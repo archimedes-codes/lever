@@ -1,0 +1,81 @@
+# lever.service — systemd unit for the lever backend.
+#
+# Install:
+#
+#   sudo useradd --system --home-dir /var/lib/lever --no-create-home --shell /usr/sbin/nologin lever
+#   sudo install -d -o lever -g lever /var/lib/lever
+#   sudo install -m 0755 bin/lever /usr/local/bin/lever
+#   sudo install -m 0640 -o root -g lever lever.env /etc/lever/lever.env   # chmod 0640: it holds the SMTP password
+#   sudo cp lever.service /etc/systemd/system/lever.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now lever
+#
+# The EnvironmentFile is mode 0640 root:lever because it carries
+# LEVER_DATABASE_URL and LEVER_SMTP_PASSWORD. Do not chmod it 0644: those
+# values are readable in /proc/1/environ-style tools otherwise, and `systemctl
+# show lever` will print them to anyone who can run it.
+#
+# lever runs with no database and no SMTP if the file leaves those unset — it
+# just answers /healthz and logs notifications — so this unit boots on a fresh
+# machine with an empty environment file.
+
+[Unit]
+Description=lever — Archimedes backend (pairing, settings sync, notifications)
+Documentation=https://github.com/archimedes-codes/lever
+After=network-online.target postgresql.service
+Wants=network-online.target
+# postgresql.service is in After, not Requires: lever starts and serves without
+# a database by design, and a Postgres outage should not stop the process that
+# reports /healthz.
+
+[Service]
+Type=simple
+User=lever
+Group=lever
+WorkingDirectory=/var/lib/lever
+EnvironmentFile=/etc/lever/lever.env
+ExecStart=/usr/local/bin/lever
+
+# SIGTERM, the default stop signal, is exactly what lever's main waits on: it
+# triggers http.Server.Shutdown, which drains in-flight requests within
+# LEVER_SHUTDOWN_TIMEOUT. TimeoutStopSec gives that room plus a margin, so
+# systemd only escalates to SIGKILL after the graceful window has genuinely
+# been exceeded.
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=3s
+
+# ---- Hardening --------------------------------------------------------------
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+# The unit's only writable path. lever writes nothing today; this exists so the
+# first card that needs a scratch file has a declared place for it rather than
+# loosening ProtectSystem.
+ReadWritePaths=/var/lib/lever
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Journal is the log sink: lever emits one JSON object per line, so
+# `journalctl -u lever -o cat | jq` works without a log file to rotate. Logs
+# also stay off disk where an operator may not have encrypted it.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=lever
+
+[Install]
+WantedBy=multi-user.target

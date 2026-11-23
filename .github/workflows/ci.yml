@@ -1,0 +1,106 @@
+name: CI
+
+# One workflow, one job: the same gate `make ci` runs locally, plus the build
+# and the integration tests against a real PostgreSQL.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to the same branch cancels the run in progress: the older one is
+# already obsolete and its Postgres container is not free.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    # A real PostgreSQL 16 for the `//go:build integration` tests. Those tests
+    # also skip when LEVER_DATABASE_URL is unset, so the service is what makes
+    # them run here rather than silently pass as skipped.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: lever
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d lever"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # Consumed by the integration tests and by nothing else; the plain test
+      # step deliberately does not set it, so `go test ./...` stays honest about
+      # needing no database.
+      LEVER_DATABASE_URL: postgres://postgres:postgres@localhost:5432/lever?sslmode=disable
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # The Go version comes from go.mod, so CI and `go.mod` cannot drift.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt check
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "not gofmt-clean, run 'make fmt':"
+            echo "$unformatted"
+            exit 1
+          fi
+          echo "gofmt clean"
+
+      - name: go vet
+        run: |
+          set -euo pipefail
+          go vet ./...
+          # The integration-tagged files are only type-checked by this second
+          # pass; without it a broken integration test merges green.
+          go vet -tags integration ./...
+
+      - name: go build
+        run: go build ./...
+
+      - name: go build (binary, with version stamped in)
+        run: make build
+
+      # Unit tests, with no database available on purpose: this is the step that
+      # proves the server and every package still work with no Postgres.
+      - name: go test -v ./...
+        env:
+          LEVER_DATABASE_URL: ""
+        run: go test -v ./...
+
+      # The same tests under the race detector, which is what `make ci` gates on.
+      - name: go test -race ./...
+        env:
+          LEVER_DATABASE_URL: ""
+        run: go test -race ./...
+
+      # Integration: the migration runner and the pgx store against real
+      # PostgreSQL. Behind a build tag, so it needs its own invocation.
+      - name: go test -tags integration -v ./...
+        run: go test -tags integration -v ./...
+
+      # golangci-lint is the last step so a formatting or test failure reports
+      # first. The action installs a prebuilt binary pinned to the version this
+      # repo's .golangci.yml is written for.
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.13
+          args: ./...

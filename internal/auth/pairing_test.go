@@ -1,0 +1,379 @@
+package auth
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestHashToken(t *testing.T) {
+	// SHA-256 of the empty string, the canonical published vector. If the
+	// helper ever stops being a plain SHA-256 hex digest, stored hashes from a
+	// previous deploy stop matching and every device is locked out, so this is
+	// pinned rather than derived from the implementation.
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "empty",
+			input: "",
+			want:  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		},
+		{
+			name:  "abc",
+			input: "abc",
+			want:  "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+		},
+		{
+			name:  "device token shape",
+			input: "lever_dev_deadbeef",
+			want:  "af0f9cbcc8051911a20338353fbebc2909d61e2d32b1e9df7e31b143fc53e562",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := HashToken(tc.input)
+			if len(got) != 64 {
+				t.Fatalf("HashToken(%q) length = %d, want 64 hex chars", tc.input, len(got))
+			}
+			if _, err := hex.DecodeString(got); err != nil {
+				t.Fatalf("HashToken(%q) = %q is not lowercase hex: %v", tc.input, got, err)
+			}
+			if tc.want != "" && got != tc.want {
+				t.Errorf("HashToken(%q) = %s, want %s", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHashTokenIsStableAndDistinct(t *testing.T) {
+	// Two separate calls, both bound to variables: comparing two identical
+	// inline expressions would be a tautology a reader could not tell from a
+	// real determinism check.
+	first, second := HashToken("same"), HashToken("same")
+	if first != second {
+		t.Error("HashToken is not deterministic, lookups would never hit")
+	}
+	if HashToken("a") == HashToken("b") {
+		t.Error("HashToken collides across different inputs")
+	}
+}
+
+func TestConstantTimeEqual(t *testing.T) {
+	tests := []struct {
+		name string
+		a, b string
+		want bool
+	}{
+		{"equal", "token", "token", true},
+		{"both empty", "", "", true},
+		{"different", "token", "tokend", false},
+		{"prefix", "token", "tok", false},
+		{"case differs", "Token", "token", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := constantTimeEqual(tc.a, tc.b); got != tc.want {
+				t.Errorf("constantTimeEqual(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
+// fakeVerifier is the injected TokenVerifier the middleware is tested against.
+type fakeVerifier struct {
+	// tokens maps a raw token to the device it authenticates.
+	tokens map[string]Device
+	// err, when set, is returned for every call.
+	err error
+	// calls records the raw tokens the middleware passed in.
+	calls []string
+}
+
+func (f *fakeVerifier) VerifyDeviceToken(_ context.Context, token string) (Device, error) {
+	f.calls = append(f.calls, token)
+	if f.err != nil {
+		return Device{}, f.err
+	}
+	d, ok := f.tokens[token]
+	if !ok {
+		return Device{}, ErrInvalidToken
+	}
+	return d, nil
+}
+
+func TestRequireDeviceToken(t *testing.T) {
+	const (
+		valid   = "lever_dev_0123456789abcdef"
+		revoked = "lever_dev_revoked0000000"
+	)
+
+	tests := []struct {
+		name       string
+		header     string // Authorization header value; "" means no header
+		verifier   TokenVerifier
+		wantStatus int
+		wantDevice string // expected device id in context, "" means none
+		wantErr    string // expected substring in the error body
+	}{
+		{
+			name:       "missing header is unauthorized",
+			header:     "",
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop"}}},
+			wantStatus: http.StatusUnauthorized,
+			wantErr:    "missing bearer token",
+		},
+		{
+			name:       "wrong scheme is unauthorized",
+			header:     "Basic dXNlcjpwYXNz",
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1"}}},
+			wantStatus: http.StatusUnauthorized,
+			wantErr:    "expected Authorization: Bearer",
+		},
+		{
+			name:       "lowercase scheme is accepted",
+			header:     "bearer " + valid,
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop"}}},
+			wantStatus: http.StatusOK,
+			wantDevice: "dev-1",
+		},
+		{
+			name:       "empty token is unauthorized",
+			header:     "Bearer ",
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1"}}},
+			wantStatus: http.StatusUnauthorized,
+			wantErr:    "missing bearer token",
+		},
+		{
+			name:       "unknown token is invalid",
+			header:     "Bearer not-a-real-token",
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1"}}},
+			wantStatus: http.StatusUnauthorized,
+			wantErr:    "invalid token",
+		},
+		{
+			name:       "revoked token is unauthorized",
+			header:     "Bearer " + revoked,
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1"}}},
+			wantStatus: http.StatusUnauthorized,
+			wantErr:    "invalid token",
+		},
+		{
+			name:       "valid token authenticates",
+			header:     "Bearer " + valid,
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop"}}},
+			wantStatus: http.StatusOK,
+			wantDevice: "dev-1",
+		},
+		{
+			name:       "verifier failure is service unavailable",
+			header:     "Bearer " + valid,
+			verifier:   &fakeVerifier{err: errors.New("database is unreachable")},
+			wantStatus: http.StatusServiceUnavailable,
+			wantErr:    "token lookup failed",
+		},
+		{
+			name:       "extra whitespace around the token is trimmed",
+			header:     "Bearer   " + valid + "  ",
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1"}}},
+			wantStatus: http.StatusOK,
+			wantDevice: "dev-1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotDevice Device
+			var sawDevice bool
+
+			handler := RequireDeviceToken(tc.verifier)(http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					gotDevice, sawDevice = DeviceFrom(r.Context())
+					w.WriteHeader(http.StatusOK)
+				}))
+
+			req := httptest.NewRequest(http.MethodGet, "/v1/anything", nil)
+			if tc.header != "" {
+				req.Header.Set("Authorization", tc.header)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Errorf("status = %d, want %d (body %q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+
+			if tc.wantDevice != "" {
+				if !sawDevice {
+					t.Fatal("DeviceFrom found no device in the request context, want one injected")
+				}
+				if gotDevice.ID != tc.wantDevice {
+					t.Errorf("context device id = %q, want %q", gotDevice.ID, tc.wantDevice)
+				}
+			} else if sawDevice {
+				t.Errorf("device %v leaked into context for a rejected request", gotDevice)
+			}
+
+			if tc.wantErr != "" {
+				if !strings.Contains(rec.Body.String(), tc.wantErr) {
+					t.Errorf("body = %q, want it to mention %q", rec.Body.String(), tc.wantErr)
+				}
+			}
+		})
+	}
+}
+
+func TestRequireDeviceTokenPassesRawTokenToVerifier(t *testing.T) {
+	// The verifier receives the raw token, not a hash: hashing is the store's
+	// business inside the verifier, and the middleware must not pre-hash or the
+	// lookup would be computed twice against different inputs.
+	v := &fakeVerifier{tokens: map[string]Device{"tok": {ID: "d"}}}
+	handler := RequireDeviceToken(v)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/x", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	if len(v.calls) != 1 || v.calls[0] != "tok" {
+		t.Errorf("verifier saw %v, want exactly [\"tok\"]", v.calls)
+	}
+}
+
+func TestRequireDeviceTokenDoesNotLeakTheTokenIntoResponse(t *testing.T) {
+	// The token is a bearer secret: it must not be echoed back in the response
+	// body or headers, and the injected device must not carry it.
+	v := &fakeVerifier{tokens: map[string]Device{"secret-token-value": {ID: "d"}}}
+
+	var injected Device
+	handler := RequireDeviceToken(v)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		injected, _ = DeviceFrom(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/x", nil)
+	req.Header.Set("Authorization", "Bearer secret-token-value")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if strings.Contains(rec.Body.String(), "secret-token-value") {
+		t.Errorf("response body %q echoes the bearer token", rec.Body.String())
+	}
+	for name, vals := range rec.Header() {
+		for _, val := range vals {
+			if strings.Contains(val, "secret-token-value") {
+				t.Errorf("response header %s echoes the bearer token", name)
+			}
+		}
+	}
+	if strings.Contains(injected.String(), "secret-token-value") {
+		t.Errorf("injected device %q carries the token, want identity only", injected)
+	}
+}
+
+func TestNewDeviceTokenIsUnpredictable(t *testing.T) {
+	seen := make(map[string]bool, 100)
+	for range 100 {
+		tok, err := NewDeviceToken()
+		if err != nil {
+			t.Fatalf("NewDeviceToken() returned an error: %v", err)
+		}
+		if !strings.HasPrefix(tok, TokenPrefix) {
+			t.Errorf("NewDeviceToken() = %q, want the %q prefix", tok, TokenPrefix)
+		}
+		if len(tok) < 32 {
+			t.Errorf("NewDeviceToken() = %q has %d chars, want at least 32", tok, len(tok))
+		}
+		if strings.ContainsAny(tok, "+/=") {
+			t.Errorf("NewDeviceToken() = %q contains padding or non-URL-safe characters", tok)
+		}
+		if seen[tok] {
+			t.Fatalf("NewDeviceToken() produced a duplicate: %q", tok)
+		}
+		seen[tok] = true
+	}
+}
+
+func TestNewPairingCodeIsUnpredictable(t *testing.T) {
+	seen := make(map[string]bool, 100)
+	for range 100 {
+		code, err := NewPairingCode()
+		if err != nil {
+			t.Fatalf("NewPairingCode() returned an error: %v", err)
+		}
+		if !strings.HasPrefix(code, PairingCodePrefix) {
+			t.Errorf("NewPairingCode() = %q, want the %q prefix", code, PairingCodePrefix)
+		}
+		if seen[code] {
+			t.Fatalf("NewPairingCode() produced a duplicate: %q", code)
+		}
+		seen[code] = true
+	}
+}
+
+func TestPairingServiceIsAnExplicitSeam(t *testing.T) {
+	// The pairing feature is a later card. The methods must exist so handlers
+	// can be wired, and must fail loudly rather than return plausible fakes.
+	svc := NewPairingService(nil, nil)
+
+	code, err := svc.MintPairingCode(t.Context(), "laptop")
+	if !errors.Is(err, ErrNotImplemented) {
+		t.Errorf("MintPairingCode() err = %v, want ErrNotImplemented", err)
+	}
+	if code != "" {
+		t.Errorf("MintPairingCode() returned %q, want the empty string", code)
+	}
+
+	token, err := svc.ClaimPairingCode(t.Context(), "lever_pair_abc")
+	if !errors.Is(err, ErrNotImplemented) {
+		t.Errorf("ClaimPairingCode() err = %v, want ErrNotImplemented", err)
+	}
+	if token != "" {
+		t.Errorf("ClaimPairingCode() returned %q, want the empty string", token)
+	}
+
+	if err := svc.RevokeDevice(t.Context(), "dev-1"); !errors.Is(err, ErrNotImplemented) {
+		t.Errorf("RevokeDevice() err = %v, want ErrNotImplemented", err)
+	}
+
+	if _, err := svc.VerifyDeviceToken(t.Context(), "any"); !errors.Is(err, ErrNotImplemented) {
+		t.Errorf("VerifyDeviceToken() err = %v, want ErrNotImplemented", err)
+	}
+}
+
+func TestErrNotImplementedMessagePointsAtTheCard(t *testing.T) {
+	if !strings.Contains(ErrNotImplemented.Error(), "not implemented") {
+		t.Errorf("ErrNotImplemented = %q, should say it is unimplemented", ErrNotImplemented)
+	}
+}
+
+func TestDeviceFromOnEmptyContext(t *testing.T) {
+	d, ok := DeviceFrom(context.Background())
+	if ok {
+		t.Errorf("DeviceFrom(context.Background()) = %v, want no device", d)
+	}
+	if d.ID != "" {
+		t.Errorf("DeviceFrom returned a device with id %q, want the zero Device", d.ID)
+	}
+}
+
+func TestDeviceRedactsNothingButCarriesNoSecret(t *testing.T) {
+	// Device is what handlers read out of the context. It must carry identity
+	// only — no token, no hash — so it is safe to log.
+	d := Device{ID: "dev-1", Name: "laptop"}
+	got := d.String()
+	if !strings.Contains(got, "dev-1") {
+		t.Errorf("Device.String() = %q, want it to name the device", got)
+	}
+	if strings.Contains(got, "token") {
+		t.Errorf("Device.String() = %q, want no token-shaped field mentioned", got)
+	}
+}

@@ -1,0 +1,25 @@
+# Keep the build context small and the layer cache stable.
+#
+# Without this, `COPY . .` in the Dockerfile sends the previously built binary
+# and the coverage profile into the context, so rebuilding after `make build`
+# invalidates the source layer for no reason. The compile stage needs only the
+# module files and the source.
+/bin/
+/dist/
+/coverage.out
+/coverage.html
+*.cover
+
+# Local secrets never belong in an image layer. Configuration arrives at run
+# time through the environment (see lever.service and the README env table).
+/.env
+/.env.*
+
+.git
+.gitignore
+
+# Editors and OS noise.
+.idea/
+.vscode/
+*.swp
+.DS_Store

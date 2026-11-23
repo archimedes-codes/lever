@@ -1,0 +1,263 @@
+// Package server is lever's HTTP edge: the chi router, the middleware every
+// request passes through, and the handlers.
+//
+// A Server is built once at boot from a Config, a logger and a Deps struct of
+// collaborators, and it is immutable after that — chi builds its routing tree
+// at construction and only reads it while serving, so one Server may serve any
+// number of concurrent requests.
+//
+// Handlers reach the outside world only through Deps. They never import pgx:
+// persistence is a method on store.Store, which is what allows the whole
+// router to be exercised in tests against store.Disabled with no database
+// running. See ARCHITECTURE.md for the dependency rule this follows.
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/archimedes-codes/lever/internal/auth"
+	"github.com/archimedes-codes/lever/internal/config"
+	"github.com/archimedes-codes/lever/internal/notify"
+	"github.com/archimedes-codes/lever/internal/store"
+)
+
+// defaultShutdownTimeout bounds the graceful shutdown that ctx cancellation
+// triggers inside Serve when the config supplies no ShutdownTimeout of its own.
+// It matches config's default LEVER_SHUTDOWN_TIMEOUT; main always passes the
+// configured value.
+const defaultShutdownTimeout = 10 * time.Second
+
+// Deps are the collaborators a Server serves requests with. Every field is
+// optional except Store: the routes that need a missing collaborator answer
+// 501 or 503 rather than pretending to work, which is what lets the skeleton
+// boot before the features exist.
+type Deps struct {
+	// Store is the persistence seam. Required — a nil Store is rejected by
+	// New rather than discovered on the first request.
+	Store store.Store
+
+	// Notifier delivers outbound notifications. When nil the server uses
+	// notify.Log, so a deployment with no SMTP still records what it would
+	// have sent instead of dropping it.
+	Notifier notify.Notifier
+
+	// Verifier resolves bearer tokens to devices on protected routes. When
+	// nil, auth.RequireDeviceToken answers 503: the credential may be fine,
+	// lever just cannot check it yet.
+	Verifier auth.TokenVerifier
+
+	// Version and Commit identify this build on GET /v1/version. main fills
+	// them from the package variables -ldflags -X stamps in.
+	Version string
+	// Commit is the git SHA Version was built from.
+	Commit string
+}
+
+// Server owns the HTTP listener, the router and the collaborators behind it.
+// Construct it with New; the zero value is not usable.
+type Server struct {
+	cfg      *config.Config
+	logger   *slog.Logger
+	deps     Deps
+	notifier notify.Notifier
+	router   http.Handler
+
+	httpSrv *http.Server
+
+	// mu guards ln, which Serve records so Addr can report the port actually
+	// bound when the address asked for port 0.
+	mu sync.Mutex
+	ln net.Listener
+}
+
+// New builds a Server and its router. It performs no I/O: nothing is listened
+// on and no database is contacted, so a construction failure is a programming
+// or configuration error and nothing else.
+//
+// A nil logger falls back to slog.Default. A nil cfg or a nil Deps.Store is an
+// error — both would otherwise surface as a nil-pointer dereference deep
+// inside a request goroutine.
+func New(cfg *config.Config, logger *slog.Logger, deps Deps) (*Server, error) {
+	switch {
+	case cfg == nil:
+		return nil, errors.New("server: config is required")
+	case cfg.Address == "":
+		return nil, errors.New("server: config address is required")
+	case deps.Store == nil:
+		return nil, errors.New("server: store is required (use store.NewDisabled() for no database)")
+	}
+
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	// The notifier is defaulted rather than required so a notification can
+	// never be dropped silently: with no channel configured the message is
+	// logged, which is visible, rather than discarded.
+	notifier := deps.Notifier
+	if notifier == nil {
+		notifier = notify.NewLog(logger)
+	}
+
+	s := &Server{
+		cfg:      cfg,
+		logger:   logger,
+		deps:     deps,
+		notifier: notifier,
+	}
+	s.router = s.buildRouter()
+	s.httpSrv = s.newHTTPServer()
+	return s, nil
+}
+
+// Router returns the handler that serves every route. It is the same handler
+// Start serves, so a test can drive the real middleware stack and routing
+// through httptest without opening a socket.
+func (s *Server) Router() http.Handler { return s.router }
+
+// Deps returns the collaborators this Server was built with. Handlers use it;
+// callers outside the package get a copy of a value that is already immutable.
+func (s *Server) Deps() Deps { return s.deps }
+
+// Notifier returns the notifier handlers should send through — never nil, and
+// never the zero value of a channel that is not configured.
+func (s *Server) Notifier() notify.Notifier { return s.notifier }
+
+// Logger returns the application logger. Request-scoped handlers should prefer
+// slog with the request id from RequestIDFrom.
+func (s *Server) Logger() *slog.Logger { return s.logger }
+
+// Addr is the address actually bound, which differs from the configured one
+// when the port asked for 0. It is nil until Serve has bound a listener.
+func (s *Server) Addr() net.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ln == nil {
+		return nil
+	}
+	return s.ln.Addr()
+}
+
+// newHTTPServer builds the stdlib server the router runs under.
+//
+// The timeouts are the ones that defend against a slow or malicious client
+// rather than the ones that break a legitimate request: a bounded header read
+// and idle keep-alive, with generous body and write budgets. There is no
+// WriteTimeout ceiling tight enough to be interesting yet — a later card that
+// streams will want to set it per handler.
+func (s *Server) newHTTPServer() *http.Server {
+	return &http.Server{
+		Handler:           s.router,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      90 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// MaxHeaderBytes is the stdlib default made explicit: pairing codes and
+		// bearer tokens travel in headers, so the cap has to be stated to be
+		// reviewable.
+		MaxHeaderBytes: 1 << 20,
+	}
+}
+
+// Start binds cfg.Address and serves until ctx is cancelled, at which point it
+// shuts down gracefully within the configured ShutdownTimeout. It returns nil
+// on a clean stop and an error describing the failure otherwise.
+//
+// Address may name port 0; the port actually bound is then readable from Addr
+// once the listener exists, which is what a caller embedding lever uses.
+func (s *Server) Start(ctx context.Context) error {
+	// A ListenConfig rather than net.Listen so a cancelled ctx aborts a bind
+	// that is still in flight (slow interface resolution, a paused container
+	// start) instead of leaving the process listening on a port nobody will
+	// shut down.
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", s.cfg.Address)
+	if err != nil {
+		return fmt.Errorf("server: listen on %s: %w", s.cfg.Address, err)
+	}
+	return s.Serve(ctx, ln)
+}
+
+// Serve serves the router on ln until ctx is cancelled or the server is
+// closed. It blocks; run it in a goroutine if you also need to wait on
+// something else.
+//
+// Cancelling ctx triggers a graceful Shutdown, so callers get one clean exit
+// path. A caller-supplied listener is fine and is what a test uses — bind
+// 127.0.0.1:0 yourself and read ln.Addr(), because a listener created by Start
+// inside a goroutine is not observable until Serve has recorded it.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	s.mu.Lock()
+	s.ln = ln
+	s.mu.Unlock()
+
+	// stopped closes when the watcher below finishes; returned closes when
+	// http.Server.Serve does. Both are needed because the server can be stopped
+	// two ways: ctx cancellation, which the watcher drives, or a direct
+	// Shutdown by a caller who manages their own lifecycle. Without returned,
+	// the watcher would sit on a ctx that will never be cancelled and Serve
+	// would never come back after an external Shutdown.
+	stopped := make(chan struct{})
+	returned := make(chan struct{})
+
+	go func() {
+		defer close(stopped)
+		select {
+		case <-ctx.Done():
+			// context.Background, deliberately NOT ctx: ctx is cancelled at
+			// this exact moment, so deriving from it would give the drain a
+			// deadline of zero and turn graceful shutdown into dropped
+			// connections.
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout())
+			defer cancel()
+			// The error is reported by Serve's return value below; a failure
+			// here would be the same failure reported twice.
+			_ = s.Shutdown(shutdownCtx) //nolint:contextcheck // deliberately not derived from the cancelled ctx
+		case <-returned:
+			// Someone else stopped the server. It has already drained, so
+			// there is nothing to do but let Serve return.
+		}
+	}()
+
+	err := s.httpSrv.Serve(ln)
+	close(returned)
+	<-stopped
+
+	// http.Server.Shutdown closes the tracked listener, so Serve reports
+	// http.ErrServerClosed on the ctx-cancelled path and on the direct-Shutdown
+	// path alike. Both are clean stops, not failures.
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("server: serve on %s: %w", ln.Addr(), err)
+	}
+	return nil
+}
+
+// shutdownTimeout is how long a ctx-triggered shutdown may take. The config
+// owns this number; the default only applies to a Config built by hand without
+// one, which is what a test does.
+func (s *Server) shutdownTimeout() time.Duration {
+	if s.cfg.ShutdownTimeout > 0 {
+		return s.cfg.ShutdownTimeout
+	}
+	return defaultShutdownTimeout
+}
+
+// Shutdown stops accepting new connections and waits for in-flight requests to
+// finish, bounded by ctx. It is safe to call more than once, and safe to call
+// before Serve — http.Server reports no listeners rather than panicking.
+//
+// It does not close Deps.Store: whoever opened the store closes it, so the
+// server cannot strand a pool its caller still holds.
+func (s *Server) Shutdown(ctx context.Context) error {
+	if err := s.httpSrv.Shutdown(ctx); err != nil {
+		return fmt.Errorf("server: shutdown: %w", err)
+	}
+	return nil
+}

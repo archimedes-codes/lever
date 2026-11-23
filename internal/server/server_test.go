@@ -1,0 +1,379 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/archimedes-codes/lever/internal/config"
+	"github.com/archimedes-codes/lever/internal/store"
+)
+
+// newTestServer builds a server the way main does, but with the disabled store
+// and a capturing logger: no database, no SMTP, no network.
+func newTestServer(t *testing.T) (*Server, *bytes.Buffer) {
+	t.Helper()
+	logger, buf := newTestLogger()
+	srv, err := New(testConfig(), logger, testDeps())
+	if err != nil {
+		t.Fatalf("New() returned an error: %v", err)
+	}
+	return srv, buf
+}
+
+func testConfig() *config.Config {
+	return &config.Config{
+		Address:         "127.0.0.1:0",
+		Env:             config.EnvDev,
+		LogLevel:        "debug",
+		BaseURL:         "http://localhost:8080",
+		ShutdownTimeout: defaultShutdownTimeout,
+	}
+}
+
+func testDeps() Deps {
+	return Deps{
+		Store:    store.NewDisabled(),
+		Notifier: nil, // the server must supply a working default
+		Version:  "v0.0.0-test",
+		Commit:   "abc1234",
+	}
+}
+
+func TestNewRejectsMissingDependencies(t *testing.T) {
+	logger, _ := newTestLogger()
+
+	// A nil config would panic on the first field read deep inside chi setup;
+	// New must say so at construction time.
+	if _, err := New(nil, logger, testDeps()); err == nil {
+		t.Error("New(nil config) returned no error, want one")
+	}
+
+	// A nil store is the one dependency the router genuinely dereferences.
+	if _, err := New(testConfig(), logger, Deps{Notifier: nil}); err == nil {
+		t.Error("New() with a nil Store returned no error, want one")
+	}
+}
+
+func TestNewDefaultsTheNotifier(t *testing.T) {
+	// The server must never be able to drop a notification silently: with no
+	// notifier wired it falls back to the log notifier.
+	srv, buf := newTestServer(t)
+
+	if srv.Notifier() == nil {
+		t.Fatal("Notifier() = nil, want the log notifier by default")
+	}
+	if err := srv.Notifier().Send(t.Context(), testMessage()); err != nil {
+		t.Fatalf("default notifier Send() returned an error: %v", err)
+	}
+	if !strings.Contains(buf.String(), "notify") {
+		t.Errorf("default notifier wrote %q, want a notify log record", buf.String())
+	}
+}
+
+func TestRouterAnswersHealthz(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := serve(srv, http.MethodGet, "/healthz")
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /healthz status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body %q is not JSON: %v", rec.Body.String(), err)
+	}
+	if body["status"] != "ok" {
+		t.Errorf("body = %v, want status ok", body)
+	}
+}
+
+func TestRouterHealthzDoesNotRequireADatabase(t *testing.T) {
+	// The single most important property of the skeleton: the disabled store
+	// must not stop /healthz from answering 200. Every later card's test
+	// harness depends on this.
+	srv, _ := newTestServer(t)
+	if srv.Deps().Store.Connected() {
+		t.Fatal("test server reports a connected database, want the disabled store")
+	}
+	if err := srv.Deps().Store.Ping(t.Context()); err == nil {
+		t.Fatal("the disabled store pinged successfully, the test is not testing what it claims")
+	}
+
+	rec := serve(srv, http.MethodGet, "/healthz")
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET /healthz with no database = %d, want 200", rec.Code)
+	}
+}
+
+func TestRouterVersion(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := serve(srv, http.MethodGet, "/v1/version")
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/version status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+
+	var body versionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body %q does not match versionResponse: %v", rec.Body.String(), err)
+	}
+	if body.Version != "v0.0.0-test" {
+		t.Errorf("version = %q, want the value injected through Deps", body.Version)
+	}
+	if body.Commit != "abc1234" {
+		t.Errorf("commit = %q, want the value injected through Deps", body.Commit)
+	}
+}
+
+func TestRouterUnknownRoute(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := serve(srv, http.MethodGet, "/nope")
+
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET /nope = %d, want 404", rec.Code)
+	}
+	// A JSON API answers 404 in JSON too, so clients can parse every response.
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("404 Content-Type = %q, want application/json", ct)
+	}
+}
+
+func TestRouterWrongMethod(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := serve(srv, http.MethodPost, "/healthz")
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST /healthz = %d, want 405 (chi distinguishes this from 404)", rec.Code)
+	}
+}
+
+func TestRouterHeadHealthz(t *testing.T) {
+	// chi routes GET only, so HEAD must not 404 — monitoring probes use it.
+	srv, _ := newTestServer(t)
+	rec := serve(srv, http.MethodHead, "/healthz")
+	if rec.Code != http.StatusOK && rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("HEAD /healthz = %d, want 200 or a deliberate 405", rec.Code)
+	}
+}
+
+func TestRouterServesAllRegisteredGroups(t *testing.T) {
+	// The route table is the contract the next cards build on. This test fails
+	// if a group is renamed or dropped, which is the point: a later card must
+	// add a line here, not restructure the router.
+	srv, _ := newTestServer(t)
+
+	routes := []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodGet, "/healthz", http.StatusOK},
+		{http.MethodGet, "/v1/version", http.StatusOK},
+		// Registered but unimplemented: present, and explicitly not a 404.
+		{http.MethodPost, "/v1/pairing/code", http.StatusNotImplemented},
+		{http.MethodPost, "/v1/pairing/claim", http.StatusNotImplemented},
+		{http.MethodPost, "/v1/notifications/test", http.StatusUnauthorized},
+	}
+
+	for _, r := range routes {
+		t.Run(r.method+" "+r.path, func(t *testing.T) {
+			rec := serve(srv, r.method, r.path)
+			if rec.Code != r.want {
+				t.Errorf("%s %s = %d, want %d (body %q)",
+					r.method, r.path, rec.Code, r.want, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestSeamRoutesReportNotImplementedNotNotFound(t *testing.T) {
+	// A seam that 404s looks like a missing deployment. A seam that 501s tells
+	// the client the route exists and the feature is not built yet.
+	srv, _ := newTestServer(t)
+
+	for _, path := range []string{"/v1/pairing/code", "/v1/pairing/claim"} {
+		rec := serve(srv, http.MethodPost, path)
+		if rec.Code != http.StatusNotImplemented {
+			t.Errorf("POST %s = %d, want 501", path, rec.Code)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("body %q is not JSON: %v", rec.Body.String(), err)
+		}
+		if body["error"] == nil || body["error"] == "" {
+			t.Errorf("body %v has no error message", body)
+		}
+		if !strings.Contains(rec.Body.String(), "not implemented") {
+			t.Errorf("body %q should say the route is not implemented", rec.Body.String())
+		}
+	}
+}
+
+func TestProtectedRouteRequiresAToken(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	// No header at all.
+	rec := serve(srv, http.MethodPost, "/v1/notifications/test")
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("without Authorization = %d, want 401", rec.Code)
+	}
+
+	// With one, against the not-yet-implemented verifier: 503, because the
+	// server cannot check the credential. Not 401 — that would blame the client
+	// for our unbuilt feature.
+	req := httptest.NewRequest(http.MethodPost, "/v1/notifications/test", nil)
+	req.Header.Set("Authorization", "Bearer anything")
+	rec2 := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec2, req)
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Errorf("with a token but no verifier = %d, want 503", rec2.Code)
+	}
+}
+
+func TestMiddlewareChainRecoversFromAPanic(t *testing.T) {
+	// A handler panic must produce a 500 and keep the server alive, not take
+	// the process down with the connection. The chain is exercised through the
+	// same builder the router uses, so this tests the real stack.
+	logger, buf := newTestLogger()
+	handler := buildMiddlewareChain(logger)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("handler exploded")
+	}))
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/boom", nil))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("panicky handler = %d, want 500", rec.Code)
+	}
+	if !strings.Contains(buf.String(), "panic") {
+		t.Errorf("panic was not logged: %q", buf.String())
+	}
+}
+
+func TestRequestLoggingMiddleware(t *testing.T) {
+	srv, buf := newTestServer(t)
+	serve(srv, http.MethodGet, "/healthz")
+
+	record := lastJSONRecord(t, buf.String())
+	for _, field := range []string{"method", "path", "status", "duration", "request_id"} {
+		if _, ok := record[field]; !ok {
+			t.Errorf("request log record %v is missing the %q field", record, field)
+		}
+	}
+	if record["method"] != "GET" {
+		t.Errorf("method = %v, want GET", record["method"])
+	}
+	if record["path"] != "/healthz" {
+		t.Errorf("path = %v, want /healthz", record["path"])
+	}
+	if code, ok := record["status"].(float64); !ok || int(code) != http.StatusOK {
+		t.Errorf("status = %v, want 200", record["status"])
+	}
+}
+
+func TestRequestLoggingAssignsAndPropagatesARequestID(t *testing.T) {
+	srv, buf := newTestServer(t)
+
+	// Supplied by the caller (a proxy sets X-Request-ID): must be honoured and
+	// echoed back so a client can correlate its own log with ours.
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Header.Set("X-Request-ID", "caller-supplied-id")
+	rec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, req)
+
+	if got := rec.Header().Get("X-Request-ID"); got != "caller-supplied-id" {
+		t.Errorf("X-Request-ID response header = %q, want the caller's id echoed back", got)
+	}
+	record := lastJSONRecord(t, buf.String())
+	if record["request_id"] != "caller-supplied-id" {
+		t.Errorf("logged request_id = %v, want caller-supplied-id", record["request_id"])
+	}
+}
+
+func TestRequestLoggingGeneratesARequestIDWhenAbsent(t *testing.T) {
+	srv, buf := newTestServer(t)
+	serve(srv, http.MethodGet, "/healthz")
+
+	id, _ := lastJSONRecord(t, buf.String())["request_id"].(string)
+	if id == "" {
+		t.Fatal("no request_id was logged, want a generated one")
+	}
+	if got := serve(srv, http.MethodGet, "/healthz"); got.Header().Get("X-Request-ID") == "" {
+		t.Error("response is missing the X-Request-ID header")
+	}
+}
+
+func TestRequestLoggingDoesNotLogQueryStringOrSecrets(t *testing.T) {
+	// A token or database URL that arrives in a query string must not be
+	// copied into the log by the path field: the middleware logs URL.Path, not
+	// the raw target.
+	srv, buf := newTestServer(t)
+
+	serve(srv, http.MethodGet, "/healthz?token=super-secret-value&database_url=postgres://u:p@h/db")
+
+	out := buf.String()
+	for _, secret := range []string{"super-secret-value", "postgres://u:p@h/db"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("request log leaks %q: %s", secret, out)
+		}
+	}
+	record := lastJSONRecord(t, out)
+	if record["path"] != "/healthz" {
+		t.Errorf("logged path = %v, want the bare /healthz with no query string", record["path"])
+	}
+}
+
+func TestRouterIsSafeForConcurrentUse(t *testing.T) {
+	// chi builds its tree at construction and only reads it while serving, so
+	// concurrent ServeHTTP must be clean under -race.
+	srv, _ := newTestServer(t)
+	handler := srv.Router()
+
+	const workers = 32
+	done := make(chan bool, workers)
+	for range workers {
+		go func() {
+			for range 20 {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+				if rec.Code != http.StatusOK {
+					done <- false
+					return
+				}
+			}
+			done <- true
+		}()
+	}
+	for range workers {
+		if !<-done {
+			t.Fatal("a concurrent request did not return 200")
+		}
+	}
+}
+
+func TestNotFoundAndMethodNotAllowedAreJSON(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodGet, "/nope", http.StatusNotFound},
+		{http.MethodPost, "/healthz", http.StatusMethodNotAllowed},
+	} {
+		rec := serve(srv, tc.method, tc.path)
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Errorf("%s %s body %q is not JSON: %v", tc.method, tc.path, rec.Body.String(), err)
+		}
+	}
+}
