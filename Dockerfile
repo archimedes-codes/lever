@@ -4,10 +4,12 @@
 # and no filesystem paths baked in; stage two copies that binary onto a
 # distroless base running as a non-root user.
 #
-# NOTE: reviewed by hand, not built, on the machine that authored this — there
-# is no Docker daemon there. `docker build .` in CI (or on your laptop) is the
-# proof. The Go build command itself is the one `make build` runs locally, and
-# that one is exercised.
+# NOTE: CI does not build this image. It was built and run by hand with
+# `make docker-build` on a machine with a Docker daemon: it serves /healthz,
+# runs as uid 65532, and exits on SIGTERM without escalation. `make
+# docker-build` on any machine with a daemon is the proof. The Go build
+# command itself is the one `make build` runs locally, and that one is
+# exercised.
 
 # ---- Build ------------------------------------------------------------------
 FROM golang:1.27 AS build

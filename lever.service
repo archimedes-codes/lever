@@ -11,9 +11,12 @@
 #   sudo systemctl enable --now lever
 #
 # The EnvironmentFile is mode 0640 root:lever because it carries
-# LEVER_DATABASE_URL and LEVER_SMTP_PASSWORD. Do not chmod it 0644: those
-# values are readable in /proc/1/environ-style tools otherwise, and `systemctl
-# show lever` will print them to anyone who can run it.
+# LEVER_DATABASE_URL and LEVER_SMTP_PASSWORD. Do not chmod it 0644:
+# `systemctl show lever` prints EnvironmentFile contents to anyone who can
+# query the unit, so world-readable file mode hands those secrets to every
+# local user through that systemd-inspection surface. (This is not about
+# /proc/<pid>/environ — that is mode 0400 owned by the process's uid, so the
+# env file's mode does not change what is readable through that path.)
 #
 # lever runs with no database and no SMTP if the file leaves those unset — it
 # just answers /healthz and logs notifications — so this unit boots on a fresh

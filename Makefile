@@ -154,6 +154,11 @@ migrate-down: ## Refuse to unwind migrations, with the reason (there are no down
 .PHONY: db-up
 db-up: ## Start a throwaway PostgreSQL 16 for the integration tests.
 	@echo "==> docker run postgres:16-alpine on :5432 (user/pass/db: lever)"
+	# Idempotency: --rm only cleans up on exit, so a container stopped some
+	# other way still holds the name "lever-pg" and the docker run below would
+	# fail with a name conflict. Remove any stale container first; tolerate the
+	# common case where none exists.
+	-docker rm -f lever-pg >/dev/null 2>&1
 	docker run -d --name lever-pg --rm \
 		-e POSTGRES_USER=lever -e POSTGRES_PASSWORD=lever -e POSTGRES_DB=lever \
 		-p 5432:5432 postgres:16-alpine
