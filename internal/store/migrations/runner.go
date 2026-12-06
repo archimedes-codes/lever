@@ -137,6 +137,21 @@ func Pending(all []string, applied []string) []string {
 // Applied returns the migration names recorded in schema_migrations. A database
 // with no such table reads as "nothing applied yet", which is the right answer
 // for a fresh one.
+//
+// The existence check is scoped to the SEARCH PATH, not to the whole database,
+// and that scoping is the whole point of the query rather than a detail. pg_tables
+// lists every schema, so an unqualified `tablename = 'schema_migrations'` matches
+// a table belonging to ANY schema in the database — another service, an earlier
+// run that used a different search_path, a restored dump. The check then answers
+// "it exists", the read below goes through the search_path and does NOT find it,
+// and Applied returns SQLSTATE 42P01 for a database that has nothing applied:
+// the exact opposite of the contract in the first sentence. Measured, not
+// theorised — see TestAppliedIgnoresASchemaMigrationsTableInAnotherSchema.
+//
+// current_schemas(false) is the search path itself, resolved by the server, so
+// the check asks the same question the next statement answers: "is the table I
+// am about to read reachable?". false drops the implicit pg_catalog, which cannot
+// hold this table anyway.
 func Applied(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
 	if pool == nil {
 		return nil, fmt.Errorf("migrations: applied: %w", ErrNoPool)
@@ -144,7 +159,9 @@ func Applied(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
 
 	var exists bool
 	if err := pool.QueryRow(ctx,
-		`SELECT EXISTS (SELECT 1 FROM pg_tables WHERE tablename = 'schema_migrations')`,
+		`SELECT EXISTS (SELECT 1 FROM pg_tables
+		              WHERE schemaname = ANY (current_schemas(false))
+		                AND tablename = 'schema_migrations')`,
 	).Scan(&exists); err != nil {
 		return nil, fmt.Errorf("migrations: check for schema_migrations: %w", err)
 	}

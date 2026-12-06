@@ -10,8 +10,8 @@ minted.
 **Pairing code**:
 A one-time, high-entropy string that lever mints and a client presents exactly once to
 obtain a device token. It collapses RFC 8628's `user_code` and `device_code` into a
-single value: there are no accounts in lever, so a correct pairing code yields the
-operator's own device token.
+single value: a correct pairing code yields a device token bound to the user the
+code was minted for. ADR 0001 gives lever a `users` table for that owner.
 _Avoid_: user code, device code, activation code, OTP — and note that because lever's
 code is both the human-copied string and the credential, RFC 8628 §5.1's reasoning about
 short human-typed codes does **not** transfer to it.

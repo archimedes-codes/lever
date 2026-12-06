@@ -180,7 +180,10 @@ func TestRouterServesAllRegisteredGroups(t *testing.T) {
 		{http.MethodGet, "/v1/version", http.StatusOK},
 		// Registered but unimplemented: present, and explicitly not a 404.
 		{http.MethodPost, "/v1/pairing/code", http.StatusNotImplemented},
-		{http.MethodPost, "/v1/pairing/claim", http.StatusNotImplemented},
+		// Claim is implemented; with testDeps() supplying no Pairing the route
+		// answers 503, which still proves the route exists. handlers_pairing_test.go
+		// covers what it answers when a service is wired.
+		{http.MethodPost, "/v1/pairing/claim", http.StatusServiceUnavailable},
 		{http.MethodPost, "/v1/notifications/test", http.StatusUnauthorized},
 	}
 
@@ -198,9 +201,13 @@ func TestRouterServesAllRegisteredGroups(t *testing.T) {
 func TestSeamRoutesReportNotImplementedNotNotFound(t *testing.T) {
 	// A seam that 404s looks like a missing deployment. A seam that 501s tells
 	// the client the route exists and the feature is not built yet.
+	//
+	// Pairing's claim endpoint is implemented, so it is no longer in this set;
+	// handlers_pairing_test.go proves it answers 503 when Deps.Pairing is nil
+	// and never 404.
 	srv, _ := newTestServer(t)
 
-	for _, path := range []string{"/v1/pairing/code", "/v1/pairing/claim"} {
+	for _, path := range []string{"/v1/pairing/code"} {
 		rec := serve(srv, http.MethodPost, path)
 		if rec.Code != http.StatusNotImplemented {
 			t.Errorf("POST %s = %d, want 501", path, rec.Code)

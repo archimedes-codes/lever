@@ -23,6 +23,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/archimedes-codes/lever/internal/auth"
 	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/notify"
 	"github.com/archimedes-codes/lever/internal/server"
@@ -105,6 +106,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	}
 
 	notifier := buildNotifier(cfg, logger)
+	pairing, verifier := buildPairing(st, logger)
 
 	return &app{
 		store:    st,
@@ -112,12 +114,63 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 		deps: server.Deps{
 			Store:    st,
 			Notifier: notifier,
-			// Verifier is nil until the pairing card supplies one; protected
-			// routes answer 503 rather than guessing about a token.
-			Version: version,
-			Commit:  commit,
+			// Pairing is the service, because server.Deps.Pairing is a concrete
+			// *auth.PairingService. Verifier is tokenVerifier over that same
+			// service, because the middleware calls a TokenVerifier directly
+			// and that is the call the device-miss translation has to sit on —
+			// and because the wrapper's type, not the service's, is what makes
+			// the translation impossible to bypass (see buildPairing).
+			//
+			// Both are nil together when LEVER_DATABASE_URL is unset, because
+			// buildPairing needs a *store.PG and store.Open returned
+			// store.Disabled. Then POST /v1/pairing/claim answers 503, and a
+			// protected route answers 503 with a bearer token and 401 without
+			// one — never a plausible fake, and never a 401 for a token that
+			// was merely never checked.
+			Pairing:  pairing,
+			Verifier: verifier,
+			Version:  version,
+			Commit:   commit,
 		},
 	}, nil
+}
+
+// buildPairing returns the two collaborators the composition root hands to the
+// server, or nil for both when there is no database to back either.
+//
+// Pairing is the *auth.PairingService the claim handler calls. Verifier is
+// tokenVerifier over that same service: auth.RequireDeviceToken calls a
+// TokenVerifier directly and the device-miss translation has to be on that path
+// — see pairing.go. Both are nil together or not at all, so the two routes can
+// never disagree about whether a database exists.
+//
+// The verifier is deliberately NOT the service itself. *auth.PairingService
+// satisfies auth.TokenVerifier, so returning it would compile and would still
+// answer 401 for a revoked device — but only because the adapter happens to sit
+// inside the service's store field, which is a fact about this line and not
+// about the wiring. tokenVerifier's method set is what makes the translation
+// reachable by construction; TestBuildPairingWiresAVerifierThatIsNotABareService
+// pins it, and the point of the type is that a future card cannot bypass it.
+//
+// store.Open returns the store.Store INTERFACE, which is why this is a type
+// assertion at all: the pairing methods live on *store.PG, and a store.Store
+// value can never satisfy auth.PairingStore. The assertion failing IS the "no
+// database" case — store.Open returns store.Disabled exactly when
+// LEVER_DATABASE_URL is unset — so the nil return is a configuration answer and
+// not a failure, and buildApp must not fail on it.
+//
+// The nil is not logged: store.Open has already warned at Warn level that
+// LEVER_DATABASE_URL is unset, and a second line would be the same fact twice.
+func buildPairing(st store.Store, logger *slog.Logger) (pairing *auth.PairingService, verifier auth.TokenVerifier) {
+	pg, ok := st.(*store.PG)
+	if !ok {
+		return nil, nil
+	}
+	service := auth.NewPairingService(productionSetPairingStore(pg), logger)
+	// The verifier is the adapter type, NOT the service: tokenVerifier's method
+	// set exists so the device-miss translation cannot be bypassed by a future
+	// card wiring the service straight into Deps.Verifier (see pairing.go).
+	return service, tokenVerifier{pairing: service}
 }
 
 // buildNotifier picks the notification channel from configuration. With no

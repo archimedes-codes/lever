@@ -53,7 +53,8 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 | `internal/store` | The `Store` seam, `PG`, `Disabled`. Its `migrations/` subpackage owns the embedded schema and runner. | HTTP status codes. |
 
 `server.Deps` is the injection point: `Store` (required), `Notifier` (defaults
-to `notify.Log`), `Verifier` (nil ⇒ protected routes answer 503), and the build
+to `notify.Log`), `Pairing` and `Verifier` (both nil ⇒ `POST /v1/pairing/claim`
+answers 503 and protected routes answer 503 with a bearer token), and the build
 identity. `New` validates only what would otherwise nil-dereference in a request
 goroutine.
 
@@ -114,8 +115,25 @@ migration — once it knows what it is rolling back.
 
 ## Seams left open on purpose
 
-Nothing here claims to be implemented that is not. The open seams are marked
-`UNIMPLEMENTED` at their definitions: `auth.PairingService` (every method returns
-`ErrNotImplemented`), `auth.PairingStore` (all four), the three handlers in
-`internal/server/handlers_seams.go`, and `server.Deps.Verifier`. A route wired to
-any of them answers 501 or 503 — never a plausible fake, never a 404.
+Nothing here claims to be implemented that is not. The seams still open are marked
+`UNIMPLEMENTED` at their definitions: `POST /v1/pairing/code` (minting a code needs
+an authenticated caller, and nothing authenticates one yet — see ADR 0001),
+`POST /v1/notifications/test`, and the expiry sweep, which nothing runs.
+
+Pairing itself is no longer a seam: `auth.PairingService` mints and claims, `*store.PG`
+implements `auth.PairingStore`, and `cmd/lever` supplies both `server.Deps.Pairing`
+and `server.Deps.Verifier`, so the two cannot disagree about whether a database
+exists. Each is nil only when `LEVER_DATABASE_URL` is unset — then the claim route
+answers 503, and a protected route answers 503 with a bearer token and 401 without
+one, exactly as it did while the code was unwritten.
+
+`cmd/lever` also holds the one translation no other package can make: the store
+reports a device miss as `pgx.ErrNoRows`, which `auth` cannot name and cannot mirror,
+so the adapter in `cmd/lever/pairing.go` labels it `auth.ErrInvalidToken`. Without
+that label a revoked device answers 503 "your credential is fine, lever is broken"
+instead of 401. Neither `auth` nor `store` may import the other, and
+`cmd/lever` is the only package that may import both.
+
+A route wired to a seam answers 501 or 503 — never a plausible fake, never a 404.
+That distinction is the point: a 404 sends someone to debug their URL, a 501 points
+at the right backlog.

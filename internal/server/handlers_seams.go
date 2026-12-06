@@ -6,8 +6,10 @@ import (
 	"github.com/archimedes-codes/lever/internal/auth"
 )
 
-// The pairing and notification endpoints are wired into the router before their
-// features exist, and they answer 501 Not Implemented rather than 404.
+// The notification endpoint, and pairing's mint endpoint, are wired into the
+// router before their features exist and answer 501 Not Implemented rather than
+// 404. (Pairing's claim endpoint is implemented and lives in
+// handlers_pairing.go.)
 //
 // The distinction is the whole reason these handlers exist. A 404 from a
 // deployed lever reads as "your client is pointed at the wrong server", which
@@ -18,21 +20,15 @@ import (
 // pairingCodeHandler is the seam for POST /v1/pairing/code: mint a one-time
 // pairing code for a new device.
 //
-// UNIMPLEMENTED — the pairing card replaces this body with a call to
-// auth.PairingService.MintPairingCode and returns the code once, in the
-// response, never in a log.
+// UNIMPLEMENTED, and deliberately so. auth.PairingService.MintPairingCode is
+// real as of the pairing card, but no route in lever is authenticated, and the
+// only credential that exists is a device token — circular for the first
+// device. Wiring this route up unauthenticated would let anyone mint a code
+// that yields a device token, so mint stays a service seam for a trusted
+// caller until something authenticated can call it (ADR 0001). The route stays
+// registered so a client sees 501, not 404 and not a plausible fake.
 func pairingCodeHandler(w http.ResponseWriter, _ *http.Request) {
 	respondError(w, http.StatusNotImplemented, "minting a pairing code is not implemented yet")
-}
-
-// pairingClaimHandler is the seam for POST /v1/pairing/claim: redeem a pairing
-// code for a long-lived device token.
-//
-// UNIMPLEMENTED — the pairing card replaces this body with a call to
-// auth.PairingService.ClaimPairingCode. The token it returns is shown once and
-// is never written to the log or stored in plaintext.
-func pairingClaimHandler(w http.ResponseWriter, _ *http.Request) {
-	respondError(w, http.StatusNotImplemented, "claiming a pairing code is not implemented yet")
 }
 
 // notificationTestHandler is the seam for POST /v1/notifications/test: emit one

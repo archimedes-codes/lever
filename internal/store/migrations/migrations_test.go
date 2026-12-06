@@ -195,6 +195,7 @@ func TestMigrationNamePattern(t *testing.T) {
 		want bool
 	}{
 		{"baseline", "0001_init.sql", true},
+		{"users and owner columns", "0002_users_and_owner.sql", true},
 		{"later", "0042_settings_sync.sql", true},
 		{"digits in name", "0003_add_idx2.sql", true},
 		{"too short", "1_init.sql", false},

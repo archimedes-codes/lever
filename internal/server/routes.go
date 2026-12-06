@@ -56,17 +56,20 @@ func (s *Server) buildRouter() http.Handler {
 }
 
 // routePairing registers the pairing endpoints under the shared /v1 throttle.
-// Both handlers are seams today; the routes are live so a client sees 501.
+// Claim is implemented; mint is still a seam, so its route is live and answers
+// 501 rather than 404.
 func (s *Server) routePairing(r chi.Router) {
 	r.Group(func(r chi.Router) {
 		r.Use(chimw.ThrottleBacklog(apiThrottle, apiThrottleBacklog, apiThrottleBacklogTimeout))
 
 		r.Route("/v1/pairing", func(r chi.Router) {
-			// Mint a one-time code for a new device (paired client, already
-			// authenticated) and redeem one (unpaired client, hence no auth
-			// middleware — the code is the credential).
+			// Mint a one-time code for a new device — a service seam, because
+			// no route here is authenticated yet and the only credential that
+			// exists is a device token, which is circular for the first one —
+			// and claim one (unpaired client, hence no auth middleware: the
+			// code is the credential).
 			r.Post("/code", pairingCodeHandler)
-			r.Post("/claim", pairingClaimHandler)
+			r.Post("/claim", s.handlePairingClaim)
 		})
 	})
 }

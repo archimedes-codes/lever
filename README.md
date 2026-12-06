@@ -15,7 +15,7 @@ for where each one plugs in.
 Three features, in build order:
 
 1. **Pairing / login.** An Archimedes client pastes a one-time pairing code that
-   lever mints; the exchange yields a long-lived device token. There are no
+   lever mints; the claim yields a long-lived device token. There are no
    passwords anywhere in lever.
 2. **Settings sync.** Push and pull Archimedes settings so they survive a machine
    change.
@@ -26,6 +26,10 @@ Three features, in build order:
 ## Requirements
 
 - Go 1.27 (`go.mod` pins the exact patch). Nothing else to run the server.
+- PostgreSQL **14 or newer**. That is pgx/v5's own floor (it supports "the major
+  releases in the last 5 years"); the schema needs only 13, for
+  `gen_random_uuid()`, and this repo is developed and tested against
+  `postgres:16-alpine` (`make db-up`, CI).
 - PostgreSQL is needed only for the integration
   tests and the migration targets; SMTP only to send real mail. **With neither
   configured, lever boots, `/healthz` answers 200, and notifications are

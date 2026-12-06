@@ -53,6 +53,14 @@ type Deps struct {
 	// lever just cannot check it yet.
 	Verifier auth.TokenVerifier
 
+	// Pairing mints and claims pairing codes. When nil, POST /v1/pairing/claim
+	// answers 503: no database is configured, so no code can be stored or
+	// consumed and a claim cannot succeed. Unlike Verifier, it is a concrete
+	// pointer rather than an interface, so the nil the handler tests for can
+	// only ever be a real nil — auth.NewPairingService is the sole
+	// constructor and returns either a usable service or nothing.
+	Pairing *auth.PairingService
+
 	// Version and Commit identify this build on GET /v1/version. main fills
 	// them from the package variables -ldflags -X stamps in.
 	Version string

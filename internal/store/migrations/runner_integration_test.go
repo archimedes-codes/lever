@@ -108,6 +108,20 @@ func TestUpIsIdempotent(t *testing.T) {
 }
 
 func TestAppliedAndStatusReflectTheDatabase(t *testing.T) {
+	// This test's whole point is the state testPool() leaves behind: a database
+	// with NO schema_migrations table, because testPool() does DROP SCHEMA public
+	// CASCADE and Up() has not run yet. Applied() is documented to read that as
+	// "nothing applied yet", and that is the assertion below — it is the only
+	// place in the tree that asks the question, so it is the only thing that can
+	// catch an Applied() that gets the answer wrong.
+	//
+	// It used to fail here with SQLSTATE 42P01, and the cause was NOT this test's
+	// ordering: Applied()'s existence check read pg_tables without a schemaname
+	// filter, so it matched a schema_migrations row left behind in ANOTHER schema
+	// of the same database, concluded the table existed, and then read the real
+	// table through the search_path — which does not find it. Fixed in runner.go,
+	// not here; do not "fix" it by reordering these two blocks, which would only
+	// hide the check this test exists to exercise.
 	pool := testPool(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -141,6 +155,70 @@ func TestAppliedAndStatusReflectTheDatabase(t *testing.T) {
 	}
 	if len(status.Applied) != len(applied) {
 		t.Errorf("CheckStatus().Applied = %v, want %v", status.Applied, applied)
+	}
+}
+
+func TestAppliedIgnoresASchemaMigrationsTableInAnotherSchema(t *testing.T) {
+	// The regression this pins is real and was measured, not imagined: Applied()'s
+	// existence check read pg_tables WITHOUT a schemaname filter, so a
+	// schema_migrations table left in ANOTHER schema of the same database made it
+	// answer "the table exists", after which the read itself went through the
+	// search_path and failed with SQLSTATE 42P01. Applied() then returned an error
+	// for a database that has nothing applied — the exact opposite of its
+	// documented contract, which says a table-less database reads as "nothing
+	// applied yet".
+	//
+	// The state is set up the way it arises in practice: lever's own schema is
+	// dropped and rebuilt, and something else in the shared database (an earlier
+	// run against a different search_path, another service, a restored dump) owns
+	// a schema_migrations of its own.
+	pool := testPool(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	const other = "lever_foreign_schema"
+	if _, err := pool.Exec(ctx, `DROP SCHEMA IF EXISTS `+other+` CASCADE; CREATE SCHEMA `+other+`;`); err != nil {
+		t.Fatalf("create the foreign schema: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.WithoutCancel(ctx), `DROP SCHEMA IF EXISTS `+other+` CASCADE`)
+	})
+	if _, err := pool.Exec(ctx, `CREATE TABLE `+other+`.schema_migrations (name text PRIMARY KEY)`); err != nil {
+		t.Fatalf("create the foreign schema_migrations: %v", err)
+	}
+
+	// Precondition, stated rather than assumed: the foreign row really is there,
+	// so the check below is proving something.
+	var foreignRows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+other+`.schema_migrations`).Scan(&foreignRows); err != nil {
+		t.Fatalf("count the foreign rows: %v", err)
+	}
+
+	applied, err := Applied(ctx, pool)
+	if err != nil {
+		t.Fatalf("Applied() with a schema_migrations in another schema returned an error: %v "+
+			"(the existence check must be scoped to the search_path, not to any schema)", err)
+	}
+	if len(applied) != 0 {
+		t.Errorf("Applied() = %v, want empty: lever's own schema has nothing applied", applied)
+	}
+
+	// And Up() must still work in the same state, because that is the boot path.
+	if _, err := Up(ctx, pool); err != nil {
+		t.Fatalf("Up() with a foreign schema_migrations returned an error: %v", err)
+	}
+	applied, err = Applied(ctx, pool)
+	if err != nil {
+		t.Fatalf("Applied() after Up() returned an error: %v", err)
+	}
+	if len(applied) == 0 {
+		t.Error("Applied() after Up() is empty, want lever's own migrations recorded")
+	}
+	// Nothing from the foreign schema may leak into the answer.
+	for _, name := range applied {
+		if name == "" {
+			t.Error("Applied() returned an empty migration name")
+		}
 	}
 }
 

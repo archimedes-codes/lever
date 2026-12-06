@@ -1,14 +1,16 @@
 // Package auth is the device pairing and authentication seam.
 //
 // Lever has no passwords. An Archimedes client pastes a one-time pairing code
-// that lever mints, exchanges it for a long-lived device token, and presents
-// that token as a bearer credential on later API calls.
+// that lever mints and claims it exactly once for a long-lived device token,
+// then presents that token as a bearer credential on later API calls.
 //
-// This file implements the parts that are self-contained and safe to land
-// before the feature: token/code generation, the SHA-256 hashing used before
-// anything secret is stored, and the middleware that authenticates a request.
-// The database-backed pairing itself is a later card and returns
-// ErrNotImplemented rather than a plausible fake.
+// This package holds the minting and hashing primitives, the sentinel errors
+// that say *why* a claim failed, the middleware that authenticates a request,
+// and PairingService, which turns a minted code into a device over the
+// PairingStore seam. auth imports nothing of ours: PairingStore and
+// TokenVerifier are declared here, in the consuming package, so the persistence
+// implementation can satisfy PairingStore and *PairingService can satisfy
+// TokenVerifier without either side importing the other.
 package auth
 
 import (
@@ -25,6 +27,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Token prefixes. They are cosmetic but they make a leaked secret
@@ -41,6 +45,21 @@ const (
 // be safe against guessing (a rate limit is still added for hygiene later).
 const randomBytes = 32
 
+// PairingCodeTTL is how long a minted pairing code stays claimable. Ten minutes
+// is the window OpenIddict and Vault ship with; it bounds the phishing window
+// of a code that has been read over a shoulder or pasted into the wrong place.
+// The claim's expiry test lives in SQL (expires_at > now()), so this constant
+// is the mint's side of one agreement — changing it changes what gets stored,
+// not what a stored row is judged against.
+const PairingCodeTTL = 10 * time.Minute
+
+// MaxDeviceNameLength bounds the device name a caller may supply at mint time.
+// It is the in-tree pattern's equivalent of server's maxRequestIDLen, exported
+// because the server validates its own request body against the same bound
+// rather than discovering it from a 500. 100 runes fits every human label and
+// keeps one field of one log record bounded.
+const MaxDeviceNameLength = 100
+
 // ErrInvalidToken means the presented token does not authenticate: unknown,
 // revoked, or expired. The middleware reports it as a 401 and deliberately
 // does not distinguish the three cases, which would leak which devices exist.
@@ -50,6 +69,61 @@ var ErrInvalidToken = errors.New("auth: invalid token")
 // It is returned rather than a zero value so a caller that wires a route too
 // early gets a loud failure instead of a silently empty result.
 var ErrNotImplemented = errors.New("auth: not implemented; pairing is a later backlog card")
+
+// The three ErrCode* sentinels below are TAXONOMY, not wire values.
+//
+// No production path returns them: a PairingStore implementation labels a claim
+// failure with its OWN sentinel values, and this package passes them through
+// untouched with %w. internal/server classifies them, because it is the layer
+// that imports both. These three are the documented taxonomy a fake or test
+// store implements — DO NOT add an auth-side classifier: errors.Is matches by
+// interface identity, not by message, so it can never match a value from another
+// package, and a mirror value cannot help either.
+
+// ErrCodeExpired means the pairing code's expires_at has passed. It is distinct
+// from ErrCodeUnknown on purpose: RFC 8628 §3.5 requires a client to be able to
+// tell "act again" (re-mint a code) from "start over", and those are different
+// next moves. The HTTP layer reports it as 410 Gone.
+var ErrCodeExpired = errors.New("auth: pairing code expired")
+
+// ErrCodeConsumed means the code's consumed_at is set: it was already claimed,
+// and one code yields exactly one device. Distinguishable from ErrCodeExpired
+// for forensics, which stamp-and-keep preserves; reported as 409 Conflict.
+var ErrCodeConsumed = errors.New("auth: pairing code already claimed")
+
+// ErrCodeUnknown means a pairing code could not be claimed and nothing more
+// specific could be said about why. In this package it is the label for the
+// state itself: the code cannot be used and no reason can be given.
+//
+// It is reported with the SAME response as ErrCodeExpired — same status, same
+// body — so a client cannot use this error to learn whether a code exists. That
+// collapse is a status decision, so it is made in the HTTP layer, not here;
+// nothing in this package maps a sentinel to a response.
+//
+// The persistence layer keeps TWO names for this state — an "unknown" label (a
+// row matched the presented hash but nothing could be put on it) and a
+// "not found" label (the hash was never inserted at all) — because an operator
+// log benefits from telling them apart. A real claim failure therefore arrives
+// at the HTTP layer carrying one of the persistence layer's values, not this
+// one, and the persistence layer's "unknown" and "not found" values are the two
+// collapsed together there, onto the SAME response as expired and under ONE
+// message. Do not read this value as "no row matched" in the sense of a fourth
+// distinct state, and do not treat its absence from a real handler's match list
+// as a gap.
+//
+// Do not interpolate the presented code into this error, and do not log the
+// code alongside it.
+var ErrCodeUnknown = errors.New("auth: pairing code unknown")
+
+// ErrStoreUnavailable means the operation could not be performed at all, because
+// no PairingStore was configured. It is deliberately NOT ErrNotImplemented: the
+// feature is implemented, the deployment has no database, and those are
+// different facts that a caller must be able to tell apart (503 vs 501).
+//
+// A nil store reaches here through NewPairingService, which accepts nil so a
+// process can still boot with no database. The service returns this error rather
+// than dereferencing a nil interface, which would panic in a request goroutine.
+var ErrStoreUnavailable = errors.New("auth: pairing store is not configured")
 
 // Device is the authenticated identity a handler reads from the request
 // context. It carries identity only — no token, no token hash — so it is safe
@@ -231,42 +305,78 @@ func writeAuthError(w http.ResponseWriter, status int, message string) {
 	_, _ = w.Write(body)
 }
 
-// PairingStore is the persistence the pairing feature will need. It lives here,
-// in the consuming package, so auth does not import store and the pairing card
-// can implement and test it independently.
+// PairingStore is the persistence the pairing feature needs. It lives here, in
+// the consuming package, so auth does not import store and the pairing card can
+// implement and test it independently.
+//
+// The methods return plain strings and errors rather than types from this
+// package on purpose. DeviceByTokenHash returns (id, name) instead of a Device
+// so that the persistence implementation satisfies this interface with no
+// import of auth, and auth keeps no import of the persistence layer: neither
+// side of the boundary names a type from the other. Returning a Device here
+// looks tidier and costs a dependency edge from the persistence layer into
+// crypto/*, net/http and encoding/*; do not "clean it up".
 type PairingStore interface {
 	// InsertPairingCode stores the SHA-256 hash of a pairing code together
-	// with the device name it will create and its expiry.
+	// with the device name it will create, its owner, and its expiry.
 	//
-	// UNIMPLEMENTED: filled in by the pairing card, together with its store
-	// implementation and its own tests.
-	InsertPairingCode(ctx context.Context, codeHash, deviceName string, expiresAt time.Time) error
+	// codeHash must already be HashToken(code): plaintext never crosses this
+	// boundary. userID is the owning user's id, or "" for no owner — the
+	// users table has nothing in it yet (ADR 0001), so every code minted
+	// today is ownerless and the claim copies "" onto the device it creates.
+	// expiresAt is an absolute instant; the store compares it against now()
+	// on the database's clock, not the application's.
+	InsertPairingCode(ctx context.Context, userID, codeHash, deviceName string, expiresAt time.Time) error
 
 	// ClaimPairingCode atomically consumes the pairing code whose hash is
-	// codeHash and creates the device, returning the new device id and the
-	// plaintext token. The atomic consume is what makes a code single-use.
+	// codeHash, creates the device it names, and returns the new device id and
+	// the plaintext token. The atomic consume is what makes a code single-use,
+	// and the token is generated inside the same transaction that supplies its
+	// hash to the devices INSERT — so it exists only in the return value and in
+	// the caller's memory. **The returned token is already minted and already
+	// hashed into the row; a caller must pass it through and must never hash it
+	// again.**
 	//
-	// UNIMPLEMENTED: filled in by the pairing card.
+	// When no row could be claimed, the returned error wraps the IMPLEMENTING
+	// store's own claim sentinel, with %w, and this package deliberately places
+	// no further constraint on which one: the persistence package cannot import
+	// auth, so the values it returns are not the ErrCode* declared above, and
+	// any code here that tried to name them would need an import the dependency
+	// rule forbids. The caller must therefore not branch on their identity and
+	// must not substitute a sentinel of its own — it passes the wrapped error
+	// straight through with %w, because that wrapped value is the only thing the
+	// HTTP layer, which is the one package that imports both, can classify.
+	//
+	// The zero-row UPDATE result is the loss signal; the classification is a
+	// read-only follow-up SELECT and never drives the decision.
 	ClaimPairingCode(ctx context.Context, codeHash string) (deviceID, token string, err error)
 
-	// DeviceByTokenHash looks up the device whose stored token hash matches.
+	// DeviceByTokenHash looks up the device whose stored token hash matches,
+	// returning its id and name. A device that must not authenticate any more
+	// (revoked_at set) is not returned at all: return a non-nil error, which the
+	// service reports as ErrInvalidToken.
 	//
-	// UNIMPLEMENTED: filled in by the pairing card.
-	DeviceByTokenHash(ctx context.Context, tokenHash string) (Device, error)
+	// The two strings are what keeps the persistence layer from importing auth
+	// (see the interface doc above). The service assembles the Device.
+	DeviceByTokenHash(ctx context.Context, tokenHash string) (id, name string, err error)
 
-	// RevokeDevice sets revoked_at on a device so its token stops working.
-	//
-	// UNIMPLEMENTED: filled in by the pairing card.
+	// RevokeDevice sets revoked_at on a device so its token stops working. The
+	// row stays: audit history survives revocation.
 	RevokeDevice(ctx context.Context, deviceID string) error
 }
 
-// PairingService mints and redeems pairing codes and verifies device tokens.
+// PairingService mints pairing codes, claims them for devices, revokes devices,
+// and verifies device tokens.
 //
-// Every method here is a declared seam: the signatures, the error contract and
-// the doc comments are settled, the bodies are not. Each returns
-// ErrNotImplemented so a route wired to it fails loudly. The helpers above
-// (NewPairingCode, NewDeviceToken, HashToken, TokenMatches) are real and are
-// what the implementation will be built from.
+// It is the orchestrating layer over PairingStore: it mints the entropy
+// (NewPairingCode), hashes before anything crosses into the store
+// (HashToken), owns the TTL (PairingCodeTTL), bounds and sanitises the device
+// name (MaxDeviceNameLength), and turns whatever the store reports back into the
+// sentinel errors a caller branches on. It owns no SQL and no HTTP status code.
+//
+// No secret is ever logged and never interpolated into an error: a pairing code
+// and a device token are shown once and only their hashes are stored, so a log
+// line carrying one is a leak at any level, debug included.
 type PairingService struct {
 	store  PairingStore
 	logger *slog.Logger
@@ -281,43 +391,184 @@ func NewPairingService(store PairingStore, logger *slog.Logger) *PairingService 
 	return &PairingService{store: store, logger: logger}
 }
 
+// sanitizeDeviceName bounds and cleans a caller-supplied device name.
+//
+// It returns an error rather than truncating, because a caller that sends a
+// 40 KB name should hear "too long" instead of getting a device quietly named
+// after the first hundred characters. Every control character is stripped and
+// the result is trimmed, so no CR, LF or delimiter can reach the store or a log
+// record. The bound follows server's maxRequestIDLen, which bounds header text
+// for the same reason; auth cannot import it, so it has its own.
+//
+// The error messages name the bound and never the name, so a rejected request
+// cannot smuggle its own text back through a log line.
+func sanitizeDeviceName(name string) (string, error) {
+	if utf8.RuneCountInString(name) > MaxDeviceNameLength {
+		return "", fmt.Errorf("auth: device name is longer than %d characters", MaxDeviceNameLength)
+	}
+
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+
+	clean := strings.TrimSpace(b.String())
+	if clean == "" {
+		return "", errors.New("auth: device name is empty")
+	}
+	return clean, nil
+}
+
 // MintPairingCode creates a one-time pairing code for a new device named
 // deviceName and returns the plaintext code to display in Archimedes. Only its
-// HashToken form is ever stored, and the code expires.
+// HashToken form is ever stored; the code is claimable for PairingCodeTTL and
+// yields exactly one device.
 //
-// UNIMPLEMENTED: returns ErrNotImplemented. The pairing card implements this
-// over PairingStore.InsertPairingCode and NewPairingCode.
+// deviceName is supplied here, by the trusted caller, because the claim path has
+// no other way to receive it: claiming cannot override it. It is capped at
+// MaxDeviceNameLength runes and stripped of control characters before it reaches
+// the store or a log record, and the error paths never echo it back.
+//
+// The returned code is the only copy that exists. It is shown once, is never
+// logged, and cannot be recovered from the database.
 func (s *PairingService) MintPairingCode(ctx context.Context, deviceName string) (string, error) {
-	return "", fmt.Errorf("auth: mint pairing code for %q: %w", deviceName, ErrNotImplemented)
+	if s.store == nil {
+		return "", fmt.Errorf("auth: mint pairing code: %w", ErrStoreUnavailable)
+	}
+
+	name, err := sanitizeDeviceName(deviceName)
+	if err != nil {
+		return "", fmt.Errorf("auth: device name: %w", err)
+	}
+
+	code, err := NewPairingCode()
+	if err != nil {
+		return "", fmt.Errorf("auth: mint pairing code: %w", err)
+	}
+
+	// "" is the owner: nothing populates users yet (ADR 0001), so every code
+	// minted today is ownerless and the claim copies "" onto the device it
+	// creates. Passing the plaintext nowhere but the hasher is the point.
+	if err := s.store.InsertPairingCode(
+		ctx, "", HashToken(code), name, time.Now().Add(PairingCodeTTL),
+	); err != nil {
+		return "", fmt.Errorf("auth: store pairing code: %w", err)
+	}
+
+	s.logger.Debug("minted pairing code", "device_name", name, "ttl", PairingCodeTTL.String())
+	return code, nil
 }
 
-// ClaimPairingCode redeems a pairing code presented by a client, creating the
-// device and returning the long-lived device token. Redeeming twice fails.
+// ClaimPairingCode claims a pairing code presented by a client, creating the
+// device and returning its long-lived device token. The code is single use: a
+// second claim of the same code fails, and the token is shown once — only its
+// hash is stored, so it can never be re-displayed.
 //
-// UNIMPLEMENTED: returns ErrNotImplemented. The pairing card implements this
-// over PairingStore.ClaimPairingCode and NewDeviceToken.
+// The device is named after the name the code was minted with. The presented
+// code cannot carry a name, a length or an owner: those were fixed at mint time
+// by the trusted caller.
+//
+// The returned string is the DEVICE TOKEN and nothing else. The store's claim
+// also produces a device id, and it is deliberately not forwarded: the design's
+// error table specifies "201 + token" and RFC 8628 §3.3's token response carries
+// no device identifier. Do not widen this signature to return it.
+//
+// A failed claim returns the store's error wrapped with %w and NOTHING else.
+// The persistence package cannot import auth, so that error carries the store's
+// own claim sentinel rather than an ErrCode* declared here, and re-labelling it
+// would need an import the dependency rule forbids. Do not branch on their
+// identity here either: pass the wrapped value through unchanged, because
+// errors.Is matches by identity and the store's value is the only thing the HTTP
+// layer — the one package that imports both — can classify. Callers that hold an
+// error from a fake or a test store will see the ErrCode* above; that is the
+// documented taxonomy, not the real path.
+//
+// Nothing in this method logs or errors with the presented code, and nothing in
+// it re-hashes the returned token.
 func (s *PairingService) ClaimPairingCode(ctx context.Context, code string) (string, error) {
-	return "", fmt.Errorf("auth: claim pairing code: %w", ErrNotImplemented)
+	if s.store == nil {
+		return "", fmt.Errorf("auth: claim pairing code: %w", ErrStoreUnavailable)
+	}
+
+	// HashToken appears on the claim path exactly once, here, to compute the
+	// LOOKUP KEY for the presented pairing code. It must never appear on the
+	// token that comes back: the store minted that token inside the claim
+	// transaction and already stored its hash, so hashing it again would write
+	// sha256(sha256(token)) while returning token, and every device ever
+	// issued would then fail DeviceByTokenHash forever.
+	deviceID, token, err := s.store.ClaimPairingCode(ctx, HashToken(code))
+	if err != nil {
+		// %w and nothing else, and no substitution: the store's wrapped
+		// sentinel is the only thing the HTTP layer's chain can match on,
+		// and the code itself is never in this message.
+		return "", fmt.Errorf("auth: claim pairing code: %w", err)
+	}
+
+	// deviceID is logged and otherwise dropped. It is identity, not a
+	// credential, and the settled response shape keeps it out of the response.
+	s.logger.Debug("claimed pairing code", "device_id", deviceID)
+	return token, nil
 }
 
-// RevokeDevice invalidates a device's token.
-//
-// UNIMPLEMENTED: returns ErrNotImplemented. The pairing card implements this
-// over PairingStore.RevokeDevice.
+// RevokeDevice invalidates a device's token. The device row stays so audit
+// history survives; its token stops authenticating immediately.
 func (s *PairingService) RevokeDevice(ctx context.Context, deviceID string) error {
-	return fmt.Errorf("auth: revoke %s: %w", deviceID, ErrNotImplemented)
+	if s.store == nil {
+		return fmt.Errorf("auth: revoke device: %w", ErrStoreUnavailable)
+	}
+	if err := s.store.RevokeDevice(ctx, deviceID); err != nil {
+		return fmt.Errorf("auth: revoke %s: %w", deviceID, err)
+	}
+
+	s.logger.Debug("revoked device", "device_id", deviceID)
+	return nil
 }
 
-// VerifyDeviceToken satisfies TokenVerifier so PairingService can be handed
-// straight to RequireDeviceToken once implemented.
+// VerifyDeviceToken satisfies TokenVerifier, so a *PairingService can be handed
+// straight to RequireDeviceToken: it resolves a raw bearer token to the device
+// that holds it.
 //
-// The shape is fixed: look the device up by HashToken(token), reject it if
-// revoked_at is set, and compare with TokenMatches. Until then it returns an
-// error wrapping ErrNotImplemented, which the middleware surfaces as a 503 —
-// never as a 401, so an unimplemented feature cannot look like bad credentials.
+// The token is hashed here and only its hash crosses into the store. A device
+// the store will not return — unknown or revoked — is ErrInvalidToken, which the
+// middleware reports as a 401 and deliberately does not distinguish. Any other
+// error means the check could not be performed and is reported as a service
+// failure, never as an invalid token.
 //
-// UNIMPLEMENTED: the pairing card implements this over
-// PairingStore.DeviceByTokenHash.
+// The constant-time compare is kept even though the lookup is already
+// hash-keyed and a successful row is by definition the right one. It costs one
+// SHA-256 and it is what the settled contract on this method says; do not remove
+// it as redundant. Device deliberately carries no hash field — it is identity
+// only, so it is safe to log — which is why the hash is recomputed rather than
+// read off the Device.
 func (s *PairingService) VerifyDeviceToken(ctx context.Context, token string) (Device, error) {
-	return Device{}, fmt.Errorf("auth: verify device token: %w", ErrNotImplemented)
+	if s.store == nil {
+		return Device{}, fmt.Errorf("auth: verify device token: %w", ErrStoreUnavailable)
+	}
+
+	tokenHash := HashToken(token)
+	id, name, err := s.store.DeviceByTokenHash(ctx, tokenHash)
+	if err != nil {
+		// The store reports a refusal to authenticate — unknown or revoked —
+		// as ErrInvalidToken, and that is a 401. Any OTHER error means the
+		// check could not be performed at all (a database that is down, say)
+		// and must be reported as a service failure, never as an invalid
+		// token: collapsing the two would answer 401 for a credential that is
+		// perfectly fine. The design reserves "any other DB error" for 500.
+		if errors.Is(err, ErrInvalidToken) {
+			return Device{}, fmt.Errorf("auth: no device for token: %w", ErrInvalidToken)
+		}
+		return Device{}, fmt.Errorf("auth: verify device token: %w", err)
+	}
+	if !TokenMatches(tokenHash, token) {
+		// Belt and braces (see doc comment). Unreachable in practice: the store
+		// keyed its row on this very hash.
+		return Device{}, fmt.Errorf("auth: no device for token: %w", ErrInvalidToken)
+	}
+
+	s.logger.Debug("verified device token", "device_id", id)
+	return Device{ID: id, Name: name}, nil
 }

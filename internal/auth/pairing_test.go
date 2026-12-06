@@ -319,36 +319,6 @@ func TestNewPairingCodeIsUnpredictable(t *testing.T) {
 	}
 }
 
-func TestPairingServiceIsAnExplicitSeam(t *testing.T) {
-	// The pairing feature is a later card. The methods must exist so handlers
-	// can be wired, and must fail loudly rather than return plausible fakes.
-	svc := NewPairingService(nil, nil)
-
-	code, err := svc.MintPairingCode(t.Context(), "laptop")
-	if !errors.Is(err, ErrNotImplemented) {
-		t.Errorf("MintPairingCode() err = %v, want ErrNotImplemented", err)
-	}
-	if code != "" {
-		t.Errorf("MintPairingCode() returned %q, want the empty string", code)
-	}
-
-	token, err := svc.ClaimPairingCode(t.Context(), "lever_pair_abc")
-	if !errors.Is(err, ErrNotImplemented) {
-		t.Errorf("ClaimPairingCode() err = %v, want ErrNotImplemented", err)
-	}
-	if token != "" {
-		t.Errorf("ClaimPairingCode() returned %q, want the empty string", token)
-	}
-
-	if err := svc.RevokeDevice(t.Context(), "dev-1"); !errors.Is(err, ErrNotImplemented) {
-		t.Errorf("RevokeDevice() err = %v, want ErrNotImplemented", err)
-	}
-
-	if _, err := svc.VerifyDeviceToken(t.Context(), "any"); !errors.Is(err, ErrNotImplemented) {
-		t.Errorf("VerifyDeviceToken() err = %v, want ErrNotImplemented", err)
-	}
-}
-
 func TestErrNotImplementedMessagePointsAtTheCard(t *testing.T) {
 	if !strings.Contains(ErrNotImplemented.Error(), "not implemented") {
 		t.Errorf("ErrNotImplemented = %q, should say it is unimplemented", ErrNotImplemented)
