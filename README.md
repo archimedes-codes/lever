@@ -104,6 +104,9 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `LEVER_ADDRESS` | `:8080` | `host:port` to listen on. |
+| `LEVER_CLAIM_BURST` | `5` | Attempts allowed at once on `POST /v1/pairing/claim` before `LEVER_CLAIM_INTERVAL` governs. Zero ⇒ the attempt budget is disabled. |
+| `LEVER_CLAIM_INTERVAL` | `2m` | Minimum gap between claim attempts once the burst is spent. Zero ⇒ the attempt budget is disabled. |
+| `LEVER_CLAIM_TIMEOUT` | `5s` | Per-request deadline on the claim route's database work. Any Go duration. Zero ⇒ unbounded. |
 | `LEVER_DATABASE_URL` | *(unset)* | PostgreSQL connection string (`postgres://` or `postgresql://`). Unset ⇒ the store is `disabled`, lever still serves. |
 | `LEVER_ENV` | `dev` | `dev` or `prod`. |
 | `LEVER_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
@@ -124,9 +127,38 @@ string, so a token in a URL cannot reach the log), `status`, `duration`,
 `duration_ms`, `request_id`, `bytes`, `remote`, `route` — and the id is echoed
 back in `X-Request-ID`, honouring a caller-supplied one.
 
+A rejected claim writes a second record: one `WARN` with `msg "claim rejected"`
+and five fields — `reason` (`over_budget`, `bad_request`, `code_consumed`,
+`code_unusable`, `internal`), `status`, `route`, `remote`, `request_id`. It
+carries no pairing code and no hash of one, and no request body. A refused claim
+therefore produces two records: the request record at `INFO` and this one at
+`WARN`, so the rejection is findable by `level=warn` without changing the request
+record's field set.
+
 `RealIP` trusts `X-Forwarded-For`, `X-Real-IP` and `True-Client-IP`, which is
 only correct behind a reverse proxy that overwrites them. Direct-exposed
 deployments should strip those headers at the edge.
+
+`POST /v1/pairing/claim` is the only route with an attempt budget: `LEVER_CLAIM_BURST`
+5 plus `LEVER_CLAIM_INTERVAL` 2m over a 600 s window is ten attempts per code
+lifetime per client address, after which lever answers 429 with a JSON body and a
+whole-second `Retry-After` rounded up — and with **no** `Retry-After` at all when
+the wait would be longer than 600 s, or when it is zero, because a header
+promising 9223372036 seconds is a worse lie than none and `Retry-After: 0` is an
+instruction to retry immediately on the one route whose job is not to. Set either
+`LEVER_CLAIM_BURST` or `LEVER_CLAIM_INTERVAL` to zero and the budget is disabled
+entirely.
+
+The budget does **not** protect against guessing a code: codes are 256 bits, so
+guessing is dead at every constructible rate. What it bounds is the resource cost
+of a wrong guess — a transaction and two round trips against a 10-connection pool
+that `ThrottleBacklog`'s 256-way ceiling would otherwise let 256 concurrent
+claims occupy — and the audit trail.
+
+Its key is the client address, and that address is the one `RealIP` resolved.
+Until the proxy-trust work lands, an attacker can rename it with
+`X-Forwarded-For`, so this is a bound on an address an attacker can choose. It
+reduces the exposure; it does not close it.
 
 ## Project layout
 
@@ -138,11 +170,19 @@ internal/config/        LEVER_* environment parsing and validation. A leaf: it
 internal/server/        The HTTP edge. server.go (Server, Deps, New, Start,
                         Serve, Shutdown), routes.go (the route table),
                         middleware.go (request id, slog request log, panic
-                        recovery), respond.go (the JSON response helper),
-                        handlers_health.go, handlers_seams.go.
+                        recovery), respond.go (the JSON response helper and the
+                        Retry-After cap), handlers_health.go,
+                        handlers_seams.go, handlers_pairing.go (the claim route,
+                        its status taxonomy and its per-request deadline) and
+                        claim_budget.go (the attempt-budget middleware, mounted
+                        on that one leaf).
 internal/auth/          Pairing codes, device tokens, hashing, and the
                         RequireDeviceToken middleware. The pairing service is a
                         declared seam returning ErrNotImplemented.
+internal/ratelimit/     The claim attempt budget: one token bucket per client
+                        address over golang.org/x/time/rate, plus the sweeper
+                        that evicts idle ones. It returns a Decision; it never
+                        writes a response.
 internal/notify/        The Notifier interface (notifier.go) plus one file per
                         channel: email.go, log.go. A new channel is a new file.
 internal/store/         The Store interface, the pgx PG implementation, and
@@ -151,10 +191,10 @@ internal/store/migrations/  Embedded .sql files and the small runner that
                         applies them in filename order.
 ```
 
-Dependency direction is one way — `cmd` → `server` → `auth`/`notify` → `store` —
-with `config` a leaf everything may import. Handlers never import `pgx`. The
-rules, how to add an endpoint / a channel / a migration, and the rollback story
-are in **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+Dependency direction is one way — `cmd` → `server` → `auth`/`notify`/`ratelimit`
+→ `store` — with `config` a leaf everything may import. Handlers never import
+`pgx`. The rules, how to add an endpoint / a route-scoped middleware / a channel /
+a migration, and the rollback story are in **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ## Working in this repo
 

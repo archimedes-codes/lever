@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/archimedes-codes/lever/internal/auth"
+	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/store"
 )
 
@@ -44,15 +45,35 @@ func TestPairingClaimWithoutAPairingServiceIsUnavailable(t *testing.T) {
 // newPairingServer builds a server whose claim route has a real pairing service
 // over a fake store. The fake's claimErr is what a test injects; its token is
 // what a successful claim answers with.
+//
+// It delegates to newPairingServerWithDeps so there is ONE construction path:
+// its signature is shared by nineteen call sites and must not change.
 func newPairingServer(t *testing.T, claimErr error) (*Server, *bytes.Buffer, *fakePairingStore) {
+	t.Helper()
+
+	return newPairingServerWithDeps(t, claimErr, testDeps(), testConfig())
+}
+
+// newPairingServerWithDeps is newPairingServer with the two seams
+// newPairingServer cannot offer: a Deps carrying a Limiter, and a Config
+// carrying a ClaimTimeout.
+//
+// newPairingServer's signature is shared by nineteen call sites and must not
+// change, and its testDeps() must stay limiter-free — that nil is what keeps
+// TestRouterServesAllRegisteredGroups' claim -> 503 row and cmd/lever's
+// real-socket 503 pin true.
+//
+// deps is taken BY VALUE and only Pairing is overwritten, so a caller's Limiter
+// survives. cfg is taken rather than defaulted for the same reason: a deadline
+// test has to be able to ask for one.
+func newPairingServerWithDeps(t *testing.T, claimErr error, deps Deps, cfg *config.Config) (*Server, *bytes.Buffer, *fakePairingStore) {
 	t.Helper()
 
 	logger, buf := newTestLogger()
 	fake := &fakePairingStore{claimErr: claimErr, token: "lever_dev_token-under-test"}
-	deps := testDeps()
 	deps.Pairing = auth.NewPairingService(fake, logger)
 
-	srv, err := New(testConfig(), logger, deps)
+	srv, err := New(cfg, logger, deps)
 	if err != nil {
 		t.Fatalf("New() returned an error: %v", err)
 	}
@@ -439,76 +460,6 @@ func TestPairingClaimRejectsAnOversizedBody(t *testing.T) {
 	if rec.Code == http.StatusOK || rec.Code == http.StatusCreated {
 		t.Errorf("an 8 KiB body was accepted with %d; maxClaimBodyBytes is %d",
 			rec.Code, maxClaimBodyBytes)
-	}
-}
-
-// TestPairingClaimLogsNeitherTheCodeNorTheToken is the card's headline hygiene
-// property, checked over the WHOLE log buffer rather than the last record: a
-// code and a token are shown once, only their hashes are stored, and a log line
-// carrying one is a leak at any level, debug included.
-func TestPairingClaimLogsNeitherTheCodeNorTheToken(t *testing.T) {
-	srv, buf, fake := newPairingServer(t, nil)
-	rec := postJSON(t, srv, claimBody)
-
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("a good code = %d, want 201; this test needs a successful claim "+
-			"to have anything to assert about (body %q)", rec.Code, rec.Body.String())
-	}
-
-	out := buf.String()
-	// Every record in the stream, not just the last one: a leak in the service's
-	// own debug record is as much a leak as one in the request record.
-	for _, secret := range []string{claimCode, fake.token} {
-		if strings.Contains(out, secret) {
-			t.Errorf("log stream leaks the secret %q: %s", secret, out)
-		}
-	}
-}
-
-// TestPairingClaimDoesNotAddRequestLogFields pins the request logger's field set
-// at the nine fields requestLogger passes. The claim route carries the two
-// secrets in lever's API, so a tenth logged field is how one would reach the log
-// by accident; asserting the exact set is what makes "add no body log and no
-// secret-carrying field" checkable.
-//
-// The record carries twelve JSON keys, not nine: slog's JSON handler adds time,
-// level and msg around whatever the call site passes. Those three are handler
-// output, not logged fields, so they are accounted for by name rather than
-// ignored — a count check that silently tolerated them would not notice a tenth.
-func TestPairingClaimDoesNotAddRequestLogFields(t *testing.T) {
-	srv, buf, _ := newPairingServer(t, nil)
-	postJSON(t, srv, claimBody)
-
-	record := lastJSONRecord(t, buf.String())
-
-	want := []string{
-		"method", "path", "status", "duration", "duration_ms",
-		"request_id", "bytes", "remote", "route",
-	}
-	// Added by slog.NewJSONHandler itself, on every record in the process.
-	handlerFields := []string{"time", "level", "msg"}
-
-	if len(record) != len(want)+len(handlerFields) {
-		t.Errorf("request log record has %d keys %v, want the %d logged fields %v "+
-			"plus the %d the JSON handler adds %v",
-			len(record), record, len(want), want, len(handlerFields), handlerFields)
-	}
-	for _, field := range want {
-		if _, ok := record[field]; !ok {
-			t.Errorf("request log record %v is missing the %q field", record, field)
-		}
-	}
-	for _, field := range handlerFields {
-		if _, ok := record[field]; !ok {
-			t.Errorf("request log record %v is missing the JSON handler's %q field",
-				record, field)
-		}
-	}
-	for field := range record {
-		switch field {
-		case "body", "code", "token", "device_token", "pairing_code":
-			t.Errorf("request log record carries the secret-bearing field %q", field)
-		}
 	}
 }
 

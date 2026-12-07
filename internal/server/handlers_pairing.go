@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -52,11 +53,15 @@ const maxClaimBodyBytes = 512
 // connection string to an unauthenticated client. Never pass a wrapped error's
 // text to respondError.
 //
-// FIVE constants and no sixth: there is deliberately NO expiry-flavoured
-// message. The expired, unknown and never-inserted states collapse into ONE
-// arm, so there is no separate expiry answer left to name — and the collapse
-// being one arm is what makes "the same response as expired" structurally true
-// rather than a convention two arms happen to agree on.
+// FIVE rejection constants and a sixth budget message: there is deliberately NO
+// expiry-flavoured message. The expired, unknown and never-inserted states
+// collapse into ONE arm, so there is no separate expiry answer left to name —
+// and the collapse being one arm is what makes "the same response as expired"
+// structurally true rather than a convention two arms happen to agree on.
+//
+// The sixth is not an expiry message either: claimTooManyRequestsMessage is a
+// BUDGET message, and it is the one rejection answer on this route that says
+// nothing whatsoever about the code, because the code was never looked at.
 const (
 	// claimCodeRequiredMessage answers a body that is absent, unparseable, or
 	// carries no code. It deliberately does not say "the code is wrong" — an
@@ -84,6 +89,16 @@ const (
 	// claimInternalMessage is the catch-all. The underlying error is logged,
 	// never sent: a driver error can name a host, a constraint or a statement.
 	claimInternalMessage = "the claim could not be completed"
+	// claimTooManyRequestsMessage answers the per-address attempt budget on
+	// POST /v1/pairing/claim ONLY (claim_budget.go). The middleware answers it
+	// before this handler runs, so the handler never produces it — it lives in
+	// this const block because every client-visible message on this route does.
+	//
+	// It says nothing about the code, because the code was never looked at: the
+	// request was refused on the strength of how many times the address has
+	// knocked. That is also why it is the one message here that could not leak a
+	// code or a hash of one even if a future edit tried.
+	claimTooManyRequestsMessage = "too many claim attempts"
 )
 
 // claimRequest is the body of POST /v1/pairing/claim.
@@ -124,16 +139,27 @@ type claimResponse struct {
 // statuses here — the design's boundary table gives server handlers "request
 // parsing, status mapping, response JSON" and nothing else.
 //
-// The claim route is unauthenticated by design (the code is the credential) and
-// is protected only by chimw.ThrottleBacklog, which is a concurrency limiter and
-// NOT a rate limiter; rate limiting is card tsk_00a2c535.
+// The claim route is unauthenticated by design (the code is the credential).
+// It sits behind chimw.ThrottleBacklog, which is a CONCURRENCY limiter, and
+// behind the per-address attempt budget mounted on POST /v1/pairing/claim only
+// (claim_budget.go) — which answers 429 before this handler runs, and consumes
+// nothing of the client's budget when it does.
 //
-// Nothing here logs a code or a token. They are secrets, and the request logger
-// (middleware.go requestLogger) writes exactly nine fields — method, path,
-// status, duration, duration_ms, request_id, bytes, remote, route — none of
-// which can carry a body. The one log line this handler adds carries an error
-// that never has a code in it: the pairing service deliberately keeps the
-// presented code out of every message it builds.
+// A REJECTED claim produces TWO log records, and that is deliberate: this
+// handler's audit Warn (claimRejected, five fields) and the generic nine-field
+// Info request record requestLogger writes afterwards. The pair is what makes a
+// rejection findable by level=warn without adding a field to the request record's
+// twelve-key contract.
+//
+// No log line here carries a code or a token. They are secrets, and the request
+// logger (middleware.go requestLogger) writes exactly nine fields — method,
+// path, status, duration, duration_ms, request_id, bytes, remote, route — none
+// of which can carry a body. The log lines THIS handler adds are four kinds: the
+// unreadable-body Error, the 500 Error, and up to three Warn audit records
+// (400, 409, 410), whose five fields are reason, status, route, remote and
+// request_id — no code and no hash of one. The pairing service deliberately
+// keeps the presented code out of every message it builds, which is the other
+// half of what makes that true.
 func (s *Server) handlePairingClaim(w http.ResponseWriter, r *http.Request) {
 	// First statement, before any body is read: a deployment with no
 	// database must not spend a request's worth of parsing to answer 503.
@@ -154,15 +180,36 @@ func (s *Server) handlePairingClaim(w http.ResponseWriter, r *http.Request) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		s.logger.Error("claim: unreadable request body", "error", err)
+		// The audit record BEFORE the response helper: it carries "status", so
+		// writing it after the response would put it after requestLogger's
+		// record and make a test reading "the last record with a status" read
+		// the wrong one.
+		s.claimRejected(r, claimRejectedBadRequest, http.StatusBadRequest)
 		respondError(w, http.StatusBadRequest, claimCodeRequiredMessage)
 		return
 	}
 	if req.Code == "" {
+		s.claimRejected(r, claimRejectedBadRequest, http.StatusBadRequest)
 		respondError(w, http.StatusBadRequest, claimCodeRequiredMessage)
 		return
 	}
 
-	token, err := s.deps.Pairing.ClaimPairingCode(r.Context(), req.Code)
+	// A per-request deadline on the one path an unauthenticated client can
+	// reach. It lives HERE and not in internal/store: store is a leaf that
+	// cannot know what a request is worth, and a future card that wants
+	// per-route deadlines adds a line per route with store untouched.
+	//
+	// The number is configuration (LEVER_CLAIM_TIMEOUT); zero means unbounded,
+	// so context.WithTimeout is skipped rather than given a zero deadline, which
+	// would expire immediately and refuse every claim.
+	claimCtx := r.Context()
+	if timeout := s.claimTimeout(); timeout > 0 {
+		var cancel context.CancelFunc
+		claimCtx, cancel = context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+	}
+
+	token, err := s.deps.Pairing.ClaimPairingCode(claimCtx, req.Code)
 	// Two return values, NOT three: the service withholds the device id, and
 	// the store's (deviceID, token, error) is a different signature.
 	//
@@ -190,6 +237,11 @@ func (s *Server) handlePairingClaim(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrCodeConsumed):
 		// FIRST, ahead of expiry: consumed-and-expired is a replay and the
 		// design wants it distinguishable for forensics.
+		//
+		// The reason is a literal taken from THIS arm, never from the error: a
+		// chain can carry both sentinels, and a classifier would answer
+		// code_unusable on a 409 — the arm right, the log contradicting it.
+		s.claimRejected(r, claimRejectedConsumed, http.StatusConflict)
 		respondError(w, http.StatusConflict, claimCodeConsumedMessage)
 	case errors.Is(err, store.ErrCodeExpired),
 		errors.Is(err, store.ErrCodeUnknown),
@@ -200,6 +252,7 @@ func (s *Server) handlePairingClaim(w http.ResponseWriter, r *http.Request) {
 		// indistinguishable from the first: "does this code exist" is the one
 		// answer worth hiding, so they are byte-identical, not merely equal in
 		// status.
+		s.claimRejected(r, claimRejectedUnusable, http.StatusGone)
 		respondError(w, http.StatusGone, claimCodeUnusableMessage)
 	default:
 		// Every error that is not one of the four store sentinels: driver
@@ -213,6 +266,21 @@ func (s *Server) handlePairingClaim(w http.ResponseWriter, r *http.Request) {
 		// If a wrapped store sentinel arrives here, this handler is answering
 		// 500 for a state the design never reserved 500 for — a sentinel is
 		// missing from arm 3 or the arms are out of order.
+		//
+		// The audit record BEFORE the Error line, and alongside it rather than
+		// instead: this is the arm claimRejectedInternal was declared for and
+		// the only one that never wrote its record, so a claim-path deadline
+		// expiry — the one failure mode the attempt budget introduces — was
+		// invisible to the level=warn search an operator runs after a spike in
+		// 500s. The Error line stays because the error text is what makes the
+		// record actionable, and the record carries no error text by design: a
+		// driver message can carry a DSN fragment or a row value, and a log
+		// AGENTS.md says never holds a pairing code must not hold either.
+		//
+		// 500 stays. A 504 would add a status the v1 surface has never carried
+		// (run decision D6; card tsk_e2171857 owns that decision), so only the
+		// record is new here.
+		s.claimRejected(r, claimRejectedInternal, http.StatusInternalServerError)
 		s.logger.Error("claim: pairing service failed", "error", err)
 		respondError(w, http.StatusInternalServerError, claimInternalMessage)
 	}

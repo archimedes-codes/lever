@@ -13,7 +13,8 @@ along.
 
 ```
 cmd/lever ─┬→ internal/server ─┬→ internal/auth      (imports nothing of ours)
-           │                   └→ internal/notify ─→ internal/config
+           │                   ├→ internal/notify ─→ internal/config
+           │                   └→ internal/ratelimit ─→ internal/config
            ├→ internal/store ─→ (pgx)
            └→ internal/store/migrations ─→ (pgx)   (only -migrate reaches this)
 
@@ -24,6 +25,9 @@ One way, no cycles. Check it with
 `go list -f '{{.ImportPath}} -> {{join .Imports " "}}' ./... | grep archimedes`.
 
 - `config` is a leaf. Nothing of ours appears in its imports.
+- `ratelimit` imports only `config` of ours and `golang.org/x/time/rate`. It
+  never imports `net/http` and never writes a response: it returns a `Decision`
+  and `internal/server` renders it.
 - Handlers never import `pgx` — `internal/server` does not import it at all.
   Everything a handler needs is a method on `store.Store` or a field on
   `server.Deps`.
@@ -49,6 +53,7 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 | `internal/config` | `LEVER_*` parsing, validation, `Safe()` masking. | Defaults for other packages. |
 | `internal/server` | The chi router, middleware, handlers, JSON responses. | Business rules; persistence. |
 | `internal/auth` | Codes, tokens, hashing, `RequireDeviceToken`, `TokenVerifier`. | The router: it returns middleware, not routes. |
+| `internal/ratelimit` | The claim attempt budget: bucket parameters, the per-address key, `Decision`. | HTTP. It never writes a response and renders no status. |
 | `internal/notify` | The `Notifier` seam and one file per channel. | Who decides to notify, or when. |
 | `internal/store` | The `Store` seam, `PG`, `Disabled`. Its `migrations/` subpackage owns the embedded schema and runner. | HTTP status codes. |
 
@@ -57,6 +62,11 @@ to `notify.Log`), `Pairing` and `Verifier` (both nil ⇒ `POST /v1/pairing/claim
 answers 503 and protected routes answer 503 with a bearer token), and the build
 identity. `New` validates only what would otherwise nil-dereference in a request
 goroutine.
+
+`Limiter` (nil ⇒ `POST /v1/pairing/claim` carries no attempt budget) is the one
+collaborator mounted on a single route rather than a group, and it is the only
+one `New` deliberately does not default: a budget nobody configured must not
+invent one.
 
 ## Adding an endpoint
 
@@ -75,6 +85,42 @@ log record, panic→500, and JSON `404`/`405`. Answer with `respondJSON` /
 marshalling-before-headers behaviour come with them. A route for an unbuilt
 feature is registered anyway and answers **501**, not 404 — `handlers_seams.go`
 says why that distinction is worth a file.
+
+## Adding a route-scoped middleware
+
+`claim_budget.go` is the in-tree example: a middleware that runs on ONE route
+instead of on every request. Three things are easy to get wrong.
+
+- **A group-level `r.Use` wraps every sibling route.** `r.Route(...)` is a fresh
+  `NewRouter` holding all of them and `Group` is `With()`, so either wraps
+  `/v1/pairing/code` as well as `/v1/pairing/claim`. `r.With(mw).Post(pattern,
+  handler)` is the only chi form that reaches one leaf (`chi@v5.2.3/mux.go:236-257,
+  428-433`). Mounting the claim budget on the group would spend a client's budget
+  on a route that answers 501.
+- **A mount-stub endpoint DOES carry a pattern, and it is the mount prefix — not
+  `""`.** `Mount` registers `mALL|mSTUB` handlers for the prefix, `prefix` and
+  `prefix+"/"` (`mux.go:322-327`), `setEndpoint` stores that pattern on the stub's
+  endpoint (`tree.go:344-368`), and `FindRoute` appends the matched endpoint's
+  pattern to `rctx.RoutePatterns` (`tree.go:388-392`). So a stub reads the prefix,
+  which is versioned and would silently start matching a new sub-route.
+  `chi.RouteContext(ctx).RoutePattern()` is exported and this package already calls
+  it on every request (`middleware.go`'s request record). The claim audit record
+  still pins `"POST /v1/pairing/claim"` as a **constant** — a choice about drift,
+  not a limitation of chi: the middleware mounts on one route, so a constant cannot
+  move without an edit review sees. Two further reasons to prefer it in a
+  middleware that answers *before* `next.ServeHTTP`: chi's own doc says to read
+  `RoutePattern` **after** calling the next handler (`context.go:109-118`), and the
+  root `Mux` registers no `mALL` endpoint for `"/"`, so a route matching at the
+  root reads `""`.
+- **`buildMiddlewareChain` is the stack every request runs through, and
+  `/healthz` is deliberately outside every limit.** Nothing that can refuse a
+  request belongs there: an operator must be able to ask "is it up" when the
+  answer is "no".
+
+A per-route **deadline** follows the same shape — one line in the handler, with
+`internal/store` untouched, because store is a leaf that cannot know what a
+request is worth. `LEVER_CLAIM_TIMEOUT` is that line on the claim path; a future
+card extending it adds a line per route.
 
 ## Adding a notification channel
 
@@ -126,6 +172,16 @@ and `server.Deps.Verifier`, so the two cannot disagree about whether a database
 exists. Each is nil only when `LEVER_DATABASE_URL` is unset — then the claim route
 answers 503, and a protected route answers 503 with a bearer token and 401 without
 one, exactly as it did while the code was unwritten.
+
+`Deps.Limiter` is a seam of the same kind and a different kind of open. It is
+mounted on `POST /v1/pairing/claim` alone, `cmd/lever` builds it from
+`LEVER_CLAIM_BURST`/`LEVER_CLAIM_INTERVAL` and owns its eviction goroutine —
+`internal/server` never calls `Sweep`, because an O(live addresses) map pass on
+lever's only unauthenticated route is the opposite of an abuse budget. What it
+still does not close is the key: `chimw.RealIP` trusts the leftmost
+`X-Forwarded-For`, so until the proxy-trust card (`tsk_bdee67d5`) lands the
+per-address key is renameable by the attacker. The budget REDUCES that exposure;
+it does not close it, and no doc here may claim otherwise.
 
 `cmd/lever` also holds the one translation no other package can make: the store
 reports a device miss as `pgx.ErrNoRows`, which `auth` cannot name and cannot mirror,

@@ -58,6 +58,12 @@ func (s *Server) buildRouter() http.Handler {
 // routePairing registers the pairing endpoints under the shared /v1 throttle.
 // Claim is implemented; mint is still a seam, so its route is live and answers
 // 501 rather than 404.
+//
+// The group carries the shared CONCURRENCY throttle, which bounds how many
+// claims may be in flight at once. The CLAIM ROUTE ALONE also carries the
+// per-address attempt budget, mounted with r.With(...).Post(...) rather than on
+// the group: the mint seam sits beside it and answers 501, so spending a
+// client's claim budget on that route would be self-inflicted denial of service.
 func (s *Server) routePairing(r chi.Router) {
 	r.Group(func(r chi.Router) {
 		r.Use(chimw.ThrottleBacklog(apiThrottle, apiThrottleBacklog, apiThrottleBacklogTimeout))
@@ -69,7 +75,13 @@ func (s *Server) routePairing(r chi.Router) {
 			// and claim one (unpaired client, hence no auth middleware: the
 			// code is the credential).
 			r.Post("/code", pairingCodeHandler)
-			r.Post("/claim", s.handlePairingClaim)
+			// The attempt budget is mounted on THIS line and no other. A
+			// group-level r.Use here would also wrap the /code seam above, and
+			// burning a client's claim budget on a route that answers 501 is
+			// self-inflicted denial of service. r.With(...).Post(...) is the
+			// only chi form that reaches one leaf: Route() is a fresh NewRouter
+			// holding both siblings, and Group is With(), which wraps both too.
+			r.With(s.claimBudget).Post("/claim", s.handlePairingClaim)
 		})
 	})
 }

@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -26,6 +27,7 @@ import (
 	"github.com/archimedes-codes/lever/internal/auth"
 	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/notify"
+	"github.com/archimedes-codes/lever/internal/ratelimit"
 	"github.com/archimedes-codes/lever/internal/server"
 	"github.com/archimedes-codes/lever/internal/store"
 	"github.com/archimedes-codes/lever/internal/store/migrations"
@@ -106,6 +108,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	}
 
 	notifier := buildNotifier(cfg, logger)
+	limiter := buildLimiter(cfg, logger)
 	pairing, verifier := buildPairing(st, logger)
 
 	return &app{
@@ -129,10 +132,50 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 			// was merely never checked.
 			Pairing:  pairing,
 			Verifier: verifier,
-			Version:  version,
-			Commit:   commit,
+			// The attempt budget is built from configuration alone, so it is
+			// NOT tied to the database the way the two above are: "no budget"
+			// is a stated configuration (a zero LEVER_CLAIM_BURST or
+			// LEVER_CLAIM_INTERVAL), not a side effect of having no store. A
+			// nil Limiter means POST /v1/pairing/claim carries no budget at all
+			// (see buildLimiter).
+			Limiter: limiter,
+			Version: version,
+			Commit:  commit,
 		},
 	}, nil
+}
+
+// buildLimiter builds the claim attempt budget from configuration, or returns
+// nil when there is none.
+//
+// nil is a configuration answer, not a failure: ratelimit.New disables the
+// budget on a zero Burst or a zero Interval, exactly as an unset
+// LEVER_DATABASE_URL means "no store", and buildApp must not fail on it. The
+// check here is deliberately kept even though New handles the disabled case,
+// because what Deps carries must be visibly nil rather than a limiter that
+// happens to permit everything.
+//
+// It does NOT depend on the database, so unlike buildPairing it is not tied to
+// a *store.PG — tying it there would drop the budget precisely when there is no
+// database, which is backwards: "no budget" is a stated configuration, not a
+// side effect.
+//
+// What the budget bounds is the resource cost of a claim, not the odds of
+// guessing one: pairing codes are 256 bits (internal/auth randomBytes = 32), so
+// guessing is dead at every constructible rate. Do not describe this as
+// anti-brute-force.
+//
+// The key is the client address chimw.RealIP resolved, and until card
+// tsk_bdee67d5 lands that value is attacker-renameable, so this is a bound on
+// an address an attacker can choose. See README.md.
+func buildLimiter(cfg *config.Config, logger *slog.Logger) ratelimit.Limiter {
+	budget := config.PairingBudget{Burst: cfg.ClaimBurst, Interval: cfg.ClaimInterval}
+	if budget.Burst == 0 || budget.Interval == 0 {
+		logger.Info("claim budget: disabled (LEVER_CLAIM_BURST or LEVER_CLAIM_INTERVAL is zero)")
+		return nil
+	}
+	logger.Info("claim budget: enabled", "burst", budget.Burst, "interval", budget.Interval.String())
+	return ratelimit.New(budget)
 }
 
 // buildPairing returns the two collaborators the composition root hands to the
@@ -208,6 +251,70 @@ func newServer(cfg *config.Config, logger *slog.Logger, deps server.Deps) (*serv
 	return srv, nil
 }
 
+// sweeper is the capability cmd/lever needs in order to own a limiter's
+// eviction. ratelimit.Limiter does not declare Run, and adding it there would
+// have meant editing internal/ratelimit/limiter.go, which this change did not
+// own — so the composition root names the method it needs instead of asserting
+// on a concrete type.
+type sweeper interface {
+	ratelimit.Limiter
+	Run(ctx context.Context) error
+}
+
+// runSweeper owns the claim budget's sweeper for as long as ctx lives: it
+// starts ratelimit.Memory.Run in a goroutine and JOINs it before returning, so
+// nothing outlives the process.
+//
+// cmd/lever owns this goroutine for the same reason it owns the store: the
+// server cannot close what it did not open ("whoever opened the store closes
+// it", internal/server/server.go), and internal/server must not start a
+// goroutine on the hot path of a collaborator it merely holds a nil-able
+// reference to. Sweep is O(live addresses), so the alternative — sweeping once
+// per claim — would put that cost on lever's only unauthenticated route, which
+// is the opposite of what an abuse budget is for.
+//
+// Run is NOT a member of ratelimit.Limiter, so the method is reached through a
+// local capability interface rather than a type assertion on ratelimit.Memory.
+// That keeps the dependency on the METHOD, not on Memory's concrete shape, lets
+// a test double stand in, and matches this package's existing habit of an
+// adapter type at the composition root (tokenVerifier, cmd/lever/pairing.go).
+//
+// A nil limiter is the "no budget" answer; a limiter without Run is a wiring bug
+// worth an Error line rather than a silent no-op.
+func runSweeper(ctx context.Context, limiter ratelimit.Limiter, logger *slog.Logger) {
+	if limiter == nil {
+		// No budget, so no entries and nothing to evict. Log it once: an
+		// operator who expects eviction to be happening should be able to see
+		// that it is not, and the reason is a config value.
+		logger.Info("claim budget: sweeper not started (LEVER_CLAIM_BURST or LEVER_CLAIM_INTERVAL is zero)")
+		return
+	}
+
+	sw, ok := limiter.(sweeper)
+	if !ok {
+		// Fail loudly rather than silently: the budget is enforcing, the
+		// eviction is not, and an operator cannot see that from a health check.
+		// Do NOT invent a per-request sweep here to compensate.
+		logger.Error("claim budget: sweeper not started, limiter has no Run",
+			"type", fmt.Sprintf("%T", limiter))
+		return
+	}
+
+	// Buffered by one so the goroutine can never block on its send, which would
+	// defeat the join this function exists to perform.
+	done := make(chan error, 1)
+	go func() { done <- sw.Run(ctx) }()
+
+	// The join. Run returns ctx.Err(), so context.Canceled is the expected value
+	// on the shutdown path.
+	err := <-done
+	if err != nil && !errors.Is(err, context.Canceled) {
+		// Anything else means the sweeper stopped while the process was still
+		// up, so the budget's memory is now unbounded until the next restart.
+		logger.Error("claim budget: sweeper stopped before shutdown", "error", err)
+	}
+}
+
 // logStartup records the build identity and the whole configuration, with every
 // secret masked by config.Safe(). This is the line an operator should paste
 // into an incident thread: it says what the process was started with, without
@@ -249,6 +356,23 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		"base_url", cfg.BaseURL,
 		"store", a.store.Driver(),
 	)
+
+	// The sweeper's goroutine is started here and joined on the way out:
+	// cmd/lever owns the limiter it handed to Deps, exactly as run owns the
+	// store above. srv.Start is the blocking call, so the defer is what makes
+	// the join happen on every return path rather than only the clean one — and
+	// it runs before `defer a.store.Close()`, in reverse order.
+	sweepCtx, stopSweep := context.WithCancel(ctx)
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		runSweeper(sweepCtx, a.deps.Limiter, logger)
+	}()
+	// stopSweep is the only stop signal: Run's contract is
+	// ctx-cancellation-only. Cancelling alone would not be enough — a defer that
+	// only cancels does not wait, and a process that returns while the sweeper
+	// is mid-tick is the leak Run's contract exists to prevent.
+	defer func() { stopSweep(); <-sweepDone }()
 
 	// Cancelling ctx — SIGINT, SIGTERM, or a test — triggers the graceful
 	// shutdown inside Serve, so there is one exit path and no second goroutine

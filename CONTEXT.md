@@ -21,6 +21,23 @@ The act of presenting a pairing code to obtain a device token. One code can be c
 once; a second claim fails.
 _Avoid_: redeem, exchange, authorise, sign in.
 
+**Client address**:
+The network address lever believes a request came from, and therefore the key an abuse
+control is partitioned on. It is the address a *trusted* proxy resolved, not merely an
+address a client asserted: when no trusted hop is configured it is the TCP peer.
+_Avoid_: IP, remote IP, source IP, X-Forwarded-For — the first three imply the value is
+the peer's, and the last names a header that is client-writable by construction. Note
+that a client address is an unverified claim about a network path, so it identifies a
+*route*, never a person: keying an abuse control on it is a rate bound, not an identity.
+
+**Attempt budget**:
+The ceiling on how many claims one client address may make in a window, after which
+lever answers 429 without touching the database. It bounds the *attacker's request rate*
+and nothing else: it never consumes, shortens or invalidates a pairing code, and a
+failed claim leaves the code exactly as claimable as it was.
+_Avoid_: lockout, cooldown, fail2ban — each implies state attached to the credential or
+to a person, which this is not.
+
 **Device**:
 An Archimedes installation that has paired with this lever. It authenticates with a
 bearer device token and can be revoked.

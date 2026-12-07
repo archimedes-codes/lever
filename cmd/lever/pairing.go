@@ -60,10 +60,9 @@ import (
 // it never landed — `grep -rn "func NewPG\|ErrDeviceNotFound" internal/store/`
 // returned nothing, and store_errors.go declares four sentinels, all claim
 // sentinels. Adding it would have meant editing internal/store/store_errors.go,
-// which was not in this task's owned file set, so the honest answer was the one
-// that compiled against the tree that existed. If that sentinel does land, this
-// list is the one place to add it, and DeviceByTokenHash below needs no other
-// edit.
+// which this change did not own, so the honest answer was the one that compiled
+// against the tree that existed. If that sentinel does land, this list is the
+// one place to add it, and DeviceByTokenHash below needs no other edit.
 //
 // A slice rather than a bare errors.Is on one value, so adding the second is one
 // line and not a rewritten loop.

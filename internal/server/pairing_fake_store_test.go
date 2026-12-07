@@ -2,9 +2,11 @@
 // handler tests drive a REAL auth.PairingService over, and the wrapper that puts
 // one of internal/store's own claim sentinels on the fake's error channel.
 //
-// It is split from handlers_pairing_test.go so each file stays one readable
-// subject: this one is the double and the injection surface, that one is the
-// tests. AGENTS.md — "a split file gets a split test file".
+// It is split from the two files that test against it so each stays one readable
+// subject: this one is the double and the injection surface,
+// handlers_pairing_test.go is the status taxonomy and the body-parsing cases, and
+// handlers_pairing_log_test.go is the log stream and the audit record.
+// AGENTS.md — "a split file gets a split test file".
 package server
 
 import (
@@ -38,6 +40,16 @@ type fakePairingStore struct {
 	// which is the only way a future card that skips the hash shows up at the
 	// wire.
 	codes []string
+	// claimCtx receives the context the claim path passed, so a test can prove
+	// the claim-path deadline actually reaches the store. It is a plain field
+	// assignment, like codes: nothing in this package drives the fake from more
+	// than one goroutine, and the concurrency pin belongs to internal/ratelimit.
+	claimCtx context.Context
+	// block, when non-nil, is awaited before the claim answers, so a test can
+	// hold the claim open until the claim path's deadline fires. A test that
+	// sets it must NOT expect a 201, and must not close it: closing it turns
+	// every later test on the same fake into a race.
+	block chan struct{}
 }
 
 // InsertPairingCode implements auth.PairingStore. The claim route never mints,
@@ -49,8 +61,22 @@ func (*fakePairingStore) InsertPairingCode(_ context.Context, _, _, _ string, _ 
 // ClaimPairingCode implements auth.PairingStore. The codeHash argument is
 // already HashToken(code): the service hashes before calling, and this records
 // the hash rather than any plaintext.
-func (f *fakePairingStore) ClaimPairingCode(_ context.Context, codeHash string) (string, string, error) {
+//
+// It keeps the context rather than discarding it, because that is the only way a
+// deadline test can observe what the claim path did with it.
+func (f *fakePairingStore) ClaimPairingCode(ctx context.Context, codeHash string) (string, string, error) {
 	f.codes = append(f.codes, codeHash)
+	f.claimCtx = ctx
+	if f.block != nil {
+		// Wait for the claim path's deadline (or for the test to close the
+		// channel) so a deadline test can observe what the context did. Never
+		// set block in a test that expects a 201.
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case <-f.block:
+		}
+	}
 	if f.claimErr != nil {
 		return "", "", f.claimErr
 	}

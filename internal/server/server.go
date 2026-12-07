@@ -25,6 +25,7 @@ import (
 	"github.com/archimedes-codes/lever/internal/auth"
 	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/notify"
+	"github.com/archimedes-codes/lever/internal/ratelimit"
 	"github.com/archimedes-codes/lever/internal/store"
 )
 
@@ -60,6 +61,23 @@ type Deps struct {
 	// only ever be a real nil — auth.NewPairingService is the sole
 	// constructor and returns either a usable service or nothing.
 	Pairing *auth.PairingService
+
+	// Limiter bounds how many claim attempts one client address may make, and
+	// is consulted on POST /v1/pairing/claim ONLY. When nil the claim route
+	// carries no budget at all — the same degrade as Pairing and Verifier, and
+	// what keeps the no-database boot property true: with no store there is
+	// nothing to budget and /healthz still answers. It is an interface rather
+	// than a concrete type so the absence is the answer, not a permissive
+	// stand-in: New deliberately does NOT default it (contrast the notifier's
+	// defaulting in New below), because a budget nobody configured must not
+	// invent one.
+	//
+	// The budget bounds the RESOURCE cost of a claim, not the odds of guessing
+	// one — pairing codes are 256 bits — and its key is the client address
+	// chimw.RealIP resolved, which an attacker can rename until the
+	// proxy-trust work (card tsk_bdee67d5) lands. It reduces that exposure;
+	// it does not close it.
+	Limiter ratelimit.Limiter
 
 	// Version and Commit identify this build on GET /v1/version. main fills
 	// them from the package variables -ldflags -X stamps in.
@@ -255,6 +273,15 @@ func (s *Server) shutdownTimeout() time.Duration {
 		return s.cfg.ShutdownTimeout
 	}
 	return defaultShutdownTimeout
+}
+
+// claimTimeout bounds one claim's database work, and ZERO MEANS UNBOUNDED —
+// which is the one difference from shutdownTimeout(). A zero ShutdownTimeout
+// falls back to defaultShutdownTimeout because a shutdown with no ceiling is
+// a hang; a zero claim timeout is a deliberate "do not bound this", matching
+// how an unset LEVER_DATABASE_URL means "no store". Do not give it a default.
+func (s *Server) claimTimeout() time.Duration {
+	return s.cfg.ClaimTimeout
 }
 
 // Shutdown stops accepting new connections and waits for in-flight requests to

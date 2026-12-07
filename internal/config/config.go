@@ -99,6 +99,19 @@ type SMTP struct {
 // Host and From are the minimum: a server with no return address is useless.
 func (s SMTP) Configured() bool { return s.Host != "" && s.From != "" }
 
+// PairingBudget is the attempt budget POST /v1/pairing/claim enforces, and is
+// the whole budget internal/ratelimit sees: the limiter needs the two bucket
+// parameters and nothing from the rest of the configuration. A zero Burst or a
+// zero Interval means no budget at all, matching how an empty
+// DatabaseURL means no store.
+type PairingBudget struct {
+	// Burst is how many attempts may arrive at once before the interval governs.
+	Burst int
+	// Interval is the minimum gap between attempts once Burst is spent. Zero
+	// disables the budget.
+	Interval time.Duration
+}
+
 // Config is lever's fully resolved runtime configuration.
 type Config struct {
 	// Address is the host:port the HTTP server listens on.
@@ -116,6 +129,17 @@ type Config struct {
 	BaseURL string
 	// SMTP holds the outbound mail settings.
 	SMTP SMTP
+	// ClaimBurst is how many claim attempts one client address may make before
+	// ClaimInterval governs. Zero means no claim budget is constructed, so every
+	// address may keep trying.
+	ClaimBurst int
+	// ClaimInterval is the minimum gap between refilled claim attempts for one
+	// client address. The default 2m is "1 attempt per 2 minutes". Zero means no
+	// claim budget is constructed.
+	ClaimInterval time.Duration
+	// ClaimTimeout bounds one claim-path database round trip. Zero means
+	// unbounded, so a slow database is felt rather than cut off.
+	ClaimTimeout time.Duration
 }
 
 // IsProd reports whether this instance runs in the production environment.
@@ -161,6 +185,9 @@ func (c Config) Safe() map[string]string {
 		"LEVER_SMTP_USERNAME":    orUnset(c.SMTP.Username),
 		"LEVER_SMTP_PASSWORD":    secret(c.SMTP.Password != ""),
 		"LEVER_SMTP_FROM":        orUnset(c.SMTP.From),
+		"LEVER_CLAIM_BURST":      strconv.Itoa(c.ClaimBurst),
+		"LEVER_CLAIM_INTERVAL":   c.ClaimInterval.String(),
+		"LEVER_CLAIM_TIMEOUT":    c.ClaimTimeout.String(),
 	}
 }
 
@@ -184,7 +211,52 @@ const (
 	keySMTPUsername    = "LEVER_SMTP_USERNAME"
 	keySMTPPassword    = "LEVER_SMTP_PASSWORD"
 	keySMTPFrom        = "LEVER_SMTP_FROM"
+	keyClaimBurst      = "LEVER_CLAIM_BURST"
+	keyClaimInterval   = "LEVER_CLAIM_INTERVAL"
+	keyClaimTimeout    = "LEVER_CLAIM_TIMEOUT"
 )
+
+// maxClaimInterval is the ceiling on LEVER_CLAIM_INTERVAL, and it exists because
+// a parseable interval near the top of the duration range DISABLES the claim
+// budget rather than slowing it down.
+//
+// The mechanism is in x/time/rate, not here, and it is a FLOAT ROUNDING boundary
+// rather than the overflow clamp an earlier note here described. Measured against
+// the pinned golang.org/x/time v0.15.0: at an interval of math.MaxInt64, or
+// within about a MICROSECOND of it, durationFromTokens computes the wait through
+// an intermediate float64 that lands on the boundary of float64(math.MaxInt64).
+// Depending on rounding the result is either capped to rate.InfDuration (a
+// positive wait, denies correctly) or comes out as math.MinInt64, a NEGATIVE
+// wait. A negative wait still satisfies reserveN's `wait <= maxFutureReserve`
+// test, so ok stays true, the bucket IS debited as usual, and
+// timeToAct = t.Add(math.MinInt64) lands back on t -- so DelayFrom reports 0 and
+// the budget reads the over-budget attempt as permitted.
+//
+// Two consequences worth keeping straight. The band is about one microsecond wide
+// at the very top of the range, NOT "146 years and up": 146 years is
+// math.MaxInt64 expressed in years, and every interval from a few years up to
+// math.MaxInt64 - 1us denies correctly. And the bucket does drain -- an earlier
+// note here said it "never drains", which sent readers looking for a stuck bucket
+// that does not exist. internal/ratelimit's boundary regression tests pin the
+// behaviour.
+//
+// This is the fail-open direction, which is the worst one available for abuse
+// protection on lever's only unauthenticated route, so the value is rejected
+// outright rather than clamped: an operator who sets it has made a mistake
+// visible only in a number, and silently substituting a different interval would
+// hide that. A startup error names the variable and the ceiling.
+//
+// The ceiling is 365 days. Two constraints fix it from either side. It has to be
+// ABOVE 1000h, about 41 days, because internal/ratelimit's
+// TestRetryAfterIsFiniteEvenForAnAbsurdBudget builds exactly that budget to pin
+// that a denial always carries an exact wait — a ceiling below it would break a
+// test that encodes a decision. And it has to leave the product Burst x Interval
+// inside time.Duration, because the sweeper derives its window from that product
+// and an overflow there wraps to a non-positive ticker interval; 365 days x
+// math.MaxInt32, the largest LEVER_CLAIM_BURST, is about 2.8e23 ns against a
+// ceiling of 9.2e18, so that product needs its own guard rather than this one.
+// Anything at or below the default's own scale is unaffected.
+const maxClaimInterval = 365 * 24 * time.Hour
 
 // Load reads the process environment and resolves every setting.
 func Load() (*Config, error) {
@@ -240,6 +312,9 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		ShutdownTimeout: 10 * time.Second,
 		BaseURL:         "http://localhost:8080",
 		SMTP:            SMTP{Port: 587},
+		ClaimBurst:      5,
+		ClaimInterval:   2 * time.Minute,
+		ClaimTimeout:    5 * time.Second,
 	}
 
 	l := &loader{lookup: lookup}
@@ -305,6 +380,47 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 			return fmt.Errorf("must be between 1 and 65535")
 		}
 		cfg.SMTP.Port = n
+		return nil
+	})
+
+	l.field(keyClaimBurst, func(v string) error {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("must be a whole number of attempts")
+		}
+		if n < 0 {
+			return fmt.Errorf("must not be negative, or 0 to disable the budget")
+		}
+		cfg.ClaimBurst = n
+		return nil
+	})
+	l.field(keyClaimInterval, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 2m or 90s")
+		}
+		if d < 0 {
+			return fmt.Errorf("must not be negative, or 0s to disable the budget")
+		}
+		// The ceiling is not a tidiness rule: an interval in the top band of the
+		// duration range makes the budget deny nothing at all. See
+		// maxClaimInterval for the mechanism and for why 365 days and not lower.
+		if d > maxClaimInterval {
+			return fmt.Errorf("must not exceed %v (an interval that large disables the attempt "+
+				"budget instead of slowing it)", maxClaimInterval)
+		}
+		cfg.ClaimInterval = d
+		return nil
+	})
+	l.field(keyClaimTimeout, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 5s or 1m")
+		}
+		if d < 0 {
+			return fmt.Errorf("must not be negative")
+		}
+		cfg.ClaimTimeout = d
 		return nil
 	})
 
