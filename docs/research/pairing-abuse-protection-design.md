@@ -269,16 +269,28 @@ allowed over a window `T` is `burst + rate·T`:
 gets 10 claims per address per 10 minutes, so occupying the 10-connection pool needs
 roughly one address per connection per 10 minutes.
 
-Two config keys in the established `LEVER_` pattern (`internal/config/config.go:174-187`):
+Three config keys in the established `LEVER_` pattern (`internal/config/config.go:214-216`;
+they appear in `Safe()`'s mask table at `:188-190`):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `LEVER_CLAIM_RATE_PER_MINUTE` | `0.5` (1 per 2 min) | Refill rate, Go duration or float — settle in planning |
 | `LEVER_CLAIM_BURST` | `5` | Immediate attempts before refill governs |
+| `LEVER_CLAIM_INTERVAL` | `2m` | Minimum gap between refilled attempts (`rate.Every`) |
+| `LEVER_CLAIM_TIMEOUT` | `5s` | Per-request deadline on the claim path; `0` ⇒ unbounded |
 
-Both appear in `Safe()`'s mask table — neither is a secret, but the startup log prints the
-whole table and an operator must be able to see the effective budget. **Zero ⇒ the budget
-is disabled**, matching how an unset `LEVER_DATABASE_URL` means "no store".
+All three appear in `Safe()`'s mask table — none is a secret, but the startup log prints the
+whole table and an operator must be able to see the effective budget. **`LEVER_CLAIM_BURST`
+zero ⇒ the budget is disabled**, matching how an unset `LEVER_DATABASE_URL` means "no store".
+`LEVER_CLAIM_TIMEOUT`'s zero means the opposite of what that sentence says: unbounded, not
+off. It cannot reuse the `LEVER_SHUTDOWN_TIMEOUT` validator this design named, because that
+one rejects `0` (`config.go` `load`) and this key must accept it.
+
+**`LEVER_CLAIM_INTERVAL` is a duration, not a per-minute float.** This section originally
+proposed `LEVER_CLAIM_RATE_PER_MINUTE=0.5` and left the type open; open question 1 below
+settled it as a duration. `0.5/60` and `1.0/120` are the same IEEE-754 double, so the float
+buys no precision, and `strconv.ParseFloat` accepts `+Inf` silently where a duration
+rejects it. The ceiling `maxClaimInterval` exists because a huge interval overflows the
+bucket's arithmetic and would **fail open** — see the overflow guard in `Allow`.
 
 **The 429 shape.** Today the only 429 lever emits is chi's, and it is **plain text** —
 `http.Error(w, "Server capacity exceeded.", 429)` (`throttle.go:82, 106, 124`) — in a
@@ -415,23 +427,40 @@ Files touched: new `internal/ratelimit/` (2 production files + tests);
 
 ## Open questions / next step
 
-Planning (a session started from this card) must decide:
+**All four are settled.** They were resolved by the run that shipped this design
+(`dc6dc8b`); the answers are recorded here so a later reader does not re-litigate them, and
+so the doc does not read as though the decisions are still open. Each is marked with what
+the code does now.
 
-1. **The exact config type for `LEVER_CLAIM_RATE_PER_MINUTE`** — a float rate, or a Go
-   duration (`LEVER_CLAIM_INTERVAL`)? The duration form matches `LEVER_SHUTDOWN_TIMEOUT`
-   and avoids parsing a float; the per-minute form reads better next to the numbers above.
-2. **What `Decision` carries** — a bool plus a `Retry-After` duration, or a richer type
-   that also names the reason for the audit record. The audit record needs the reason, so
-   this is not free.
-3. **Whether the sweeper is owned by `Deps.Limiter` or by `Server.Shutdown`.**
-   `Server.Shutdown` "does not close `Deps.Store`: whoever opened the store closes it"
-   (`server.go:264-265`), so the precedent is that the constructor owns the lifecycle —
-   but the sweeper must be stoppable, and nothing in the repo has a stoppable goroutine
-   outside the shutdown watcher.
-4. **Whether the audit record lives in `internal/server` or in a new
-   `internal/audit` package.** Two records in two layers suggests two subjects; `AGENTS.md`
-   says a new subject is a new file, and this design has not settled whether "the audit
-   record" is one subject or two.
+1. **The exact config type for the refill rate — SETTLED: a Go duration, `LEVER_CLAIM_INTERVAL`.**
+   Not a per-minute float. `0.5/60` and `1.0/120` are the same IEEE-754 double
+   (`0x3f81111111111111`), so the float buys zero arithmetic precision; the module had **zero
+   `strconv.ParseFloat`** before this, so a float was a genuinely new parsing pattern; and
+   `ParseFloat` accepts `+Inf` silently while `NaN > 0` is false, so the float form needed a
+   guard the duration form does not. Default `2m`, which `rate.Every` turns into exactly
+   `1/120` per second. `config.go` also caps it at `maxClaimInterval`, because a huge interval
+   overflows the bucket and **fails open**.
+2. **What `Decision` carries — SETTLED: `Allowed bool` + `RetryAfter time.Duration`.**
+   No reason field. `internal/ratelimit/limiter.go:29`. The reason is a property of *why the
+   claim was refused*, and the limiter only ever knows one reason: over budget. The other four
+   (`bad_request`, `code_consumed`, `code_unusable`, `internal`) are answered by the handler
+   from store sentinels the limiter never sees. Naming them in `Decision` would have asked the
+   policy layer to know about HTTP statuses.
+3. **Whether the sweeper is owned by `Deps.Limiter` or by `Server.Shutdown` — SETTLED:
+   neither; `cmd/lever` owns it.** `Memory.Run(ctx) error` (`sweep.go:150`) is a caller-owned
+   ticker goroutine, and `cmd/lever` starts it and joins it via a narrow `sweeper` interface
+   (`main.go:259`) rather than widening `ratelimit.Limiter`. This matches the precedent the
+   question cited — whoever opened the store closes it — and it also rejected a third option:
+   an earlier plan called `Sweep(now)` per request, which is an O(n) map pass on the hot path
+   of lever's only unauthenticated route and contradicts this card's own "cannot slow the
+   server into unavailability".
+4. **Whether the audit record lives in `internal/server` or a new `internal/audit` —
+   SETTLED: `internal/server`, no new package.** There is no `internal/audit` directory. The
+   record is one `slog.Warn` from a single helper, `claimRejected` (`claim_budget.go:155`),
+   and the ownership is split by *who can see the rejection*: the handler emits the
+   400/409/410/500 arms because it answers from inside `handlePairingClaim` after decoding,
+   and the middleware emits the 429 because it decides outside the handler. One shared helper
+   is what keeps the five fields identical across both halves.
 
 Then, on other cards:
 
