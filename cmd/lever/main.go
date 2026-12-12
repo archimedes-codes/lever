@@ -110,6 +110,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	notifier := buildNotifier(cfg, logger)
 	limiter := buildLimiter(cfg, logger)
 	pairing, verifier := buildPairing(st, logger)
+	devices := buildDevices(st, logger)
 
 	return &app{
 		store:    st,
@@ -124,16 +125,27 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 			// and because the wrapper's type, not the service's, is what makes
 			// the translation impossible to bypass (see buildPairing).
 			//
-			// Both are nil together when LEVER_DATABASE_URL is unset, because
-			// buildPairing needs a *store.PG and store.Open returned
-			// store.Disabled. Then POST /v1/pairing/claim answers 503, and a
+			// Pairing, Verifier and Devices are nil together when
+			// LEVER_DATABASE_URL is unset: all three need a *store.PG and
+			// store.Open returned store.Disabled. Then POST /v1/pairing/claim
+			// and the two /v1/devices/current routes answer 503, and a
 			// protected route answers 503 with a bearer token and 401 without
 			// one — never a plausible fake, and never a 401 for a token that
 			// was merely never checked.
 			Pairing:  pairing,
 			Verifier: verifier,
+			// Devices is the self-management service over the SAME *store.PG,
+			// passed straight through: *store.PG satisfies auth.DeviceReader
+			// structurally, so there is no adapter here and there must not be
+			// one. pairingStoreAdapter exists to translate ONE method's miss
+			// (pgx.ErrNoRows → auth.ErrInvalidToken); the device read's miss
+			// needs no translation — a miss on an AUTHENTICATED device means
+			// the row vanished between authentication and the read, which is a
+			// server-side fact the handler answers with a 500, not a 401. A
+			// second adapter would be a second policy.
+			Devices: devices,
 			// The attempt budget is built from configuration alone, so it is
-			// NOT tied to the database the way the two above are: "no budget"
+			// NOT tied to the database the way the three above are: "no budget"
 			// is a stated configuration (a zero LEVER_CLAIM_BURST or
 			// LEVER_CLAIM_INTERVAL), not a side effect of having no store. A
 			// nil Limiter means POST /v1/pairing/claim carries no budget at all
@@ -214,6 +226,37 @@ func buildPairing(st store.Store, logger *slog.Logger) (pairing *auth.PairingSer
 	// set exists so the device-miss translation cannot be bypassed by a future
 	// card wiring the service straight into Deps.Verifier (see pairing.go).
 	return service, tokenVerifier{pairing: service}
+}
+
+// buildDevices returns the self-management service the composition root hands
+// the server over the SAME *store.PG buildPairing received, or nil when there
+// is no database to back it.
+//
+// The *store.PG is passed through with no adapter, and pairing.go's header is
+// the place a reader looks for one: that file's pairingStoreAdapter exists to
+// translate a SINGLE method's miss (pgx.ErrNoRows → auth.ErrInvalidToken), and
+// the device read needs no translation. A miss on an authenticated device
+// means the row vanished between authentication and the read — a server-side
+// fact the handler answers with a 500, not a 401 — so there is nothing for an
+// adapter to relabel, and a second adapter would be a second policy for the
+// same fact.
+//
+// store.Open returns the store.Store INTERFACE, so this is a type assertion for
+// the same reason buildPairing's is: the device read lives on *store.PG, and a
+// store.Store value can never satisfy auth.DeviceReader. The assertion failing
+// IS the "no database" case — store.Open returns store.Disabled exactly when
+// LEVER_DATABASE_URL is unset — so the nil return is a configuration answer and
+// not a failure, and buildApp must not fail on it.
+//
+// The nil is not logged, for the same reason buildPairing's is not: store.Open
+// has already warned at Warn level that LEVER_DATABASE_URL is unset, and a
+// second line would be the same fact twice.
+func buildDevices(st store.Store, logger *slog.Logger) *auth.DeviceService {
+	pg, ok := st.(*store.PG)
+	if !ok {
+		return nil
+	}
+	return auth.NewDeviceService(pg, logger)
 }
 
 // buildNotifier picks the notification channel from configuration. With no

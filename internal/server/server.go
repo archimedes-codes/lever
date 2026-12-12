@@ -62,6 +62,13 @@ type Deps struct {
 	// constructor and returns either a usable service or nothing.
 	Pairing *auth.PairingService
 
+	// Devices reads a device's own row and is the collaborator the
+	// self-management routes reach. When nil, GET and DELETE /v1/devices/current
+	// answer 503: no database is configured, so there is no row to read and no
+	// revocation to stamp. Like Pairing it is a concrete pointer rather than an
+	// interface, so the nil the handler tests for can only ever be a real nil.
+	Devices *auth.DeviceService
+
 	// Limiter bounds how many claim attempts one client address may make, and
 	// is consulted on POST /v1/pairing/claim ONLY. When nil the claim route
 	// carries no budget at all — the same degrade as Pairing and Verifier, and

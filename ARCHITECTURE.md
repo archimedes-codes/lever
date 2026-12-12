@@ -51,17 +51,18 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 | --- | --- | --- |
 | `cmd/lever` | Composition root; `-migrate`; signal handling; process exit. | Any handler or SQL statement. |
 | `internal/config` | `LEVER_*` parsing, validation, `Safe()` masking. | Defaults for other packages. |
-| `internal/server` | The chi router, middleware, handlers, JSON responses. | Business rules; persistence. |
-| `internal/auth` | Codes, tokens, hashing, `RequireDeviceToken`, `TokenVerifier`. | The router: it returns middleware, not routes. |
+| `internal/server` | The chi router, middleware, handlers (including the two device self-management routes), JSON responses. | Business rules; persistence. |
+| `internal/auth` | Codes, tokens, hashing, `RequireDeviceToken`, `TokenVerifier`, the device self-read service. | The router: it returns middleware, not routes. |
 | `internal/ratelimit` | The claim attempt budget: bucket parameters, the per-address key, `Decision`. | HTTP. It never writes a response and renders no status. |
 | `internal/notify` | The `Notifier` seam and one file per channel. | Who decides to notify, or when. |
-| `internal/store` | The `Store` seam, `PG`, `Disabled`. Its `migrations/` subpackage owns the embedded schema and runner. | HTTP status codes. |
+| `internal/store` | The `Store` seam, `PG` (including the device self-read), `Disabled`. Its `migrations/` subpackage owns the embedded schema and runner. | HTTP status codes. |
 
 `server.Deps` is the injection point: `Store` (required), `Notifier` (defaults
-to `notify.Log`), `Pairing` and `Verifier` (both nil ⇒ `POST /v1/pairing/claim`
-answers 503 and protected routes answer 503 with a bearer token), and the build
-identity. `New` validates only what would otherwise nil-dereference in a request
-goroutine.
+to `notify.Log`), `Pairing`, `Devices` and `Verifier` (the three nil together
+when `LEVER_DATABASE_URL` is unset ⇒ `POST /v1/pairing/claim` and the two
+`/v1/devices/current` routes answer 503 and protected routes answer 503 with a
+bearer token), and the build identity. `New` validates only what would otherwise
+nil-dereference in a request goroutine.
 
 `Limiter` (nil ⇒ `POST /v1/pairing/claim` carries no attempt budget) is the one
 collaborator mounted on a single route rather than a group, and it is the only
@@ -162,8 +163,10 @@ migration — once it knows what it is rolling back.
 ## Seams left open on purpose
 
 Nothing here claims to be implemented that is not. The seams still open are marked
-`UNIMPLEMENTED` at their definitions: `POST /v1/pairing/code` (minting a code needs
-an authenticated caller, and nothing authenticates one yet — see ADR 0001),
+`UNIMPLEMENTED` at their definitions: `POST /v1/pairing/code` — still a 501,
+because minting a code needs an authenticated caller and there is no writer for
+`users` and no OIDC yet (ADR 0001), not because nothing authenticates a device
+(`RequireDeviceToken` is mounted and `VerifyDeviceToken` is implemented) —
 `POST /v1/notifications/test`, and the expiry sweep, which nothing runs.
 
 Pairing itself is no longer a seam: `auth.PairingService` mints and claims, `*store.PG`
@@ -172,6 +175,14 @@ and `server.Deps.Verifier`, so the two cannot disagree about whether a database
 exists. Each is nil only when `LEVER_DATABASE_URL` is unset — then the claim route
 answers 503, and a protected route answers 503 with a bearer token and 401 without
 one, exactly as it did while the code was unwritten.
+
+Device self-management is no longer a seam either: `GET` and `DELETE
+/v1/devices/current` are implemented, `*store.PG` satisfies `auth.DeviceReader`
+structurally, and `cmd/lever` supplies `server.Deps.Devices` over the same
+`*store.PG` — nil exactly when `Pairing` is nil, so the two routes answer 503
+exactly when the claim route does. The revoke reuses `PairingService.RevokeDevice`
+untouched; a revoked device gets lever's existing single 401, proved end to end by
+`cmd/lever/devices_test.go`.
 
 `Deps.Limiter` is a seam of the same kind and a different kind of open. It is
 mounted on `POST /v1/pairing/claim` alone, `cmd/lever` builds it from

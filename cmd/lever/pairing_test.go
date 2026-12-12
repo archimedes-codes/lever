@@ -62,6 +62,14 @@ func TestBuildAppLeavesPairingNilWithoutADatabase(t *testing.T) {
 		t.Error("Deps.Pairing is non-nil with no database, want nil: " +
 			"POST /v1/pairing/claim would answer 503 for the wrong reason")
 	}
+	// Devices is nil with Pairing for the SAME reason — both need a *store.PG
+	// and store.Open returned store.Disabled — so the two routes answer 503
+	// exactly when the claim route does. This is the no-database half of that
+	// pair; TestBuildAppWiresDevicesWithADatabase is the other.
+	if app.deps.Devices != nil {
+		t.Error("Deps.Devices is non-nil with no database, want nil: GET " +
+			"/v1/devices/current would answer 503 for the wrong reason")
+	}
 	if app.deps.Verifier != nil {
 		t.Error("Deps.Verifier is non-nil with no database, want nil: a protected route " +
 			"would answer 503 for a bearer token it never checked, rather than 503 " +
@@ -149,6 +157,47 @@ func TestBuildPairingLeavesBothNilForANonPGStore(t *testing.T) {
 					"not *store.PG cannot back a pairing service", st, verifier)
 			}
 		})
+	}
+}
+
+// TestBuildDevicesLeavesNilForANonPGStore is buildDevices's own nil branch,
+// covered the same way buildPairing's is: *store.Disabled and a store.Store
+// that is not a *store.PG both answer nil, because the device read lives on
+// *store.PG and no other store type has the method.
+func TestBuildDevicesLeavesNilForANonPGStore(t *testing.T) {
+	for name, st := range map[string]store.Store{
+		"the disabled store":              store.NewDisabled(),
+		"a store that is not a *store.PG": memoryStore{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if devices := buildDevices(st, quietLogger()); devices != nil {
+				t.Errorf("buildDevices(%T) = %v, want nil: the store has no device "+
+					"read to build a service over", st, devices)
+			}
+		})
+	}
+}
+
+// TestBuildDevicesSatisfiesDeviceReaderWithoutAnAdapter is the structural
+// premise the wiring rests on, pinned at the type level: *store.PG satisfies
+// auth.DeviceReader, so buildDevices can pass it through and cmd/lever needs no
+// second adapter. pairing.go's pairingStoreAdapter exists for ONE method whose
+// miss must be relabelled; a poolless *store.PG answers store.ErrDisabled from
+// CurrentDevice, which is NOT a miss and proves the pass-through carries the
+// real store rather than a wrapper.
+func TestBuildDevicesSatisfiesDeviceReaderWithoutAnAdapter(t *testing.T) {
+	pg := &store.PG{}
+	devices := buildDevices(pg, quietLogger())
+	if devices == nil {
+		t.Fatal("buildDevices(*store.PG) = nil, want the device service over it")
+	}
+	// The service's reader is the *store.PG itself: the store error travels
+	// through it untouched, which is the proof that what buildDevices holds is
+	// the real store and not an adapter that could relabel it. ErrDisabled is
+	// not a device miss, and a wrapper that invented one would say so here.
+	if _, err := devices.Current(t.Context(), "device-1"); !errors.Is(err, store.ErrDisabled) {
+		t.Errorf("devices.Current() over a poolless *store.PG = %v, want it to wrap "+
+			"store.ErrDisabled", err)
 	}
 }
 

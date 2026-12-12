@@ -122,6 +122,50 @@ const revokeSQL = `UPDATE devices SET revoked_at = now() WHERE id = $1 AND revok
 // (0001_init.sql:39-41) was built for.
 const deviceSQLName = `SELECT id, name FROM devices WHERE token_hash = $1 AND revoked_at IS NULL`
 
+// touchLastUsedSQL stamps last_used_at, and its WHERE clause IS the throttle: the
+// stamp is written on first use and then at most once per window. On most
+// requests it matches zero rows and writes nothing at all — no dead tuple, no
+// WAL. That is the whole of what the throttle buys, and it is worth stating
+// exactly, because research F6's table does NOT carry the shape this ships: its
+// 2.4x row is the throttled touch on an INDEXED column, and the throttled-and-
+// UNINDEXED touch is a variant F6 never measured (its unindexed, unthrottled row
+// is 8.3x). The throttle removes the writes; it does not remove the index cost,
+// and it does not relieve pool pressure — a throttled UPDATE still acquires a
+// connection and still round-trips, so it does not bound auth-path latency under
+// contention. Card tsk_8dbd90b1 owns query deadlines and inherits that.
+//
+// revoked_at IS NULL is here so a revoked device cannot advance its own stamp, and
+// last_used_at <= now() - $2 is the debounce rather than a policy: nothing reads
+// the value to decide anything.
+//
+// now() is the DATABASE clock on both sides of the comparison, so the app clock
+// and the DB clock cannot disagree about what "one window ago" means — the same
+// reason claimSQL's expiry predicate uses it. $2::interval carries the window as
+// a PARAMETER rather than a literal so the debounce is tunable from Go without a
+// second statement, and the explicit cast is what lets PostgreSQL infer the
+// parameter's type. Verified against PostgreSQL 16: a Go time.Duration binds
+// correctly, and so does a string such as "1 minute".
+//
+// $1 is the device ID, numbered from the first BOUND parameter for the reason
+// deviceSQL's placeholder comment records. The token hash is never passed here,
+// so the statement has no credential to leak.
+const touchLastUsedSQL = `UPDATE devices SET last_used_at = now()
+     WHERE id = $1
+       AND revoked_at IS NULL
+       AND (last_used_at IS NULL OR last_used_at <= now() - $2::interval)`
+
+// lastUsedThrottle is how often one device's last_used_at may advance. One minute is
+// the shape CAPEv2 ships and GitLab's activity lease uses; OpenHands debounces at
+// 5 s and AWS buckets at 15 min, and nobody in the survey stores sub-minute
+// precision, because the field is read as an approximation.
+//
+// A CONSTANT, not a setting: nothing branches on the timestamp, so a knob would
+// buy configurability for a value no decision reads, at the cost of a LEVER_
+// variable's eight registration points. TestLastUsedThrottleWindowIsAWindow
+// bounds it; do not shorten it to make a test faster, which would exercise a
+// different constant than the one that ships.
+const lastUsedThrottle = time.Minute
+
 // InsertPairingCode stores a pre-hashed pairing code, the user it was minted
 // for, the device name it will create and its expiry.
 //
@@ -213,6 +257,18 @@ func (p *PG) DeviceByTokenHash(ctx context.Context, tokenHash string) (id, name 
 	if scanErr := row.Scan(&id, &name); scanErr != nil {
 		return "", "", fmt.Errorf("store: no active device for token: %w", scanErr)
 	}
+
+	if err := p.touchLastUsed(ctx, id, lastUsedThrottle); err != nil {
+		// Best effort, and the request still succeeds. A visibility column must
+		// not be able to turn lever's auth path into an outage: the timestamp is
+		// worth less than the request, and the failure is logged so a permanently
+		// broken stamp is visible rather than silent.
+		//
+		// Nothing here may log a token. The device id is identity, not a
+		// credential, so it is safe (auth.Device's doc, pairing.go:128-130).
+		p.logger.Warn("store: could not stamp last_used_at",
+			"device_id", id, "error", err)
+	}
 	return id, name, nil
 }
 
@@ -240,6 +296,32 @@ func (p *PG) RevokeDevice(ctx context.Context, deviceID string) error {
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("store: revoke device %s: %w", deviceID, errDeviceNotRevocable)
+	}
+	return nil
+}
+
+// touchLastUsed stamps last_used_at if the throttle window has elapsed. It is
+// deliberately best-effort: an error is returned so the caller can log it, and a
+// zero-rows result is the NORMAL outcome, not a failure.
+//
+// That last clause is the one to unlearn from the method directly above.
+// RevokeDevice treats zero rows as the signal and returns an error, because a
+// caller that believes it revoked something should find out; here zero rows is
+// what a correct touch looks like on most requests, because the WHERE clause is
+// the throttle and most requests are still inside the window. The row count is
+// therefore not even read — see the comment at the Exec below.
+func (p *PG) touchLastUsed(ctx context.Context, deviceID string, window time.Duration) error {
+	if p.pool == nil {
+		return fmt.Errorf("store: touch last used: %w", ErrDisabled)
+	}
+
+	// The row count is discarded on purpose. Unlike RevokeDevice, nothing branches
+	// on it: the throttle already decided inside the statement, so a zero count is
+	// the expected result on most requests and a one is the equally expected first
+	// stamp. Reading RowsAffected here would only invite someone to turn "no rows"
+	// back into an error, which would log a warning on every authenticated request.
+	if _, err := p.pool.Exec(ctx, touchLastUsedSQL, deviceID, window); err != nil {
+		return fmt.Errorf("store: touch last used: %w", err)
 	}
 	return nil
 }

@@ -44,6 +44,7 @@ func (s *Server) buildRouter() http.Handler {
 
 	s.routePairing(r)
 	s.routeNotifications(r)
+	s.routeDevices(r)
 
 	// Every unanswered request is answered in JSON, so a client parses the
 	// same shape whether it hit a route, mistyped a method, or mistyped a
@@ -98,6 +99,66 @@ func (s *Server) routeNotifications(r chi.Router) {
 
 		r.Route("/v1/notifications", func(r chi.Router) {
 			r.Post("/test", notificationTestHandler)
+		})
+	})
+}
+
+// routeDevices registers the self-management endpoints. They are the second group
+// behind RequireDeviceToken and the first whose handlers are implemented rather
+// than seams.
+//
+// Three things about this group are decisions rather than defaults:
+//
+//   - A NEW r.Group, not a line added to routeNotifications. A group-level r.Use
+//     wraps every sibling, so mounting these routes there would silently change
+//     what routeNotifications' doc claims ("the first routes behind
+//     RequireDeviceToken") and would make TestProtectedRouteRequiresAToken's
+//     premise stale.
+//
+//   - Its own ThrottleBacklog line, because the concurrency throttle is
+//     PER-GROUP and does not carry across groups. Same three constants as its
+//     two siblings.
+//
+//   - s.claimBudget is NOT mounted here. The budget exists for POST
+//     /v1/pairing/claim, lever's only unauthenticated route, and spending a
+//     client's claim budget on a device-authenticated route would be
+//     self-inflicted denial of service. Nothing in the suite pins this. The two
+//     pins that stop a limit creeping outward
+//     (TestClaimBudgetNeverTouchesTheMintRoute, TestHealthzIsNeverRateLimited)
+//     do not cover this group, and mounting the budget here was verified to
+//     leave the whole suite green.
+//
+//     That gap is NOT cheap to close from a devices test, and the reason is
+//     worth knowing before someone tries. s.claimBudget is
+//     func(http.Handler) http.Handler, so chi's With() takes it and there is no
+//     observable difference between "mounted" and "mounted with some other
+//     middleware". The only way to see it is to mount a limiter that REFUSES and
+//     assert the route answers 429 instead of proceeding — which means
+//     constructing a Deps with a Limiter plus a wired Verifier, Devices and
+//     Pairing, i.e. a third full server constructor. Two of those constructors
+//     already exist (newDevicesServer, newPairingServerWithDeps), both of which
+//     build a server no test can reuse for this, and the assertion would be a
+//     duplicate of the one claim_budget_test.go is already the home of. So the
+//     pin belongs there, beside its two siblings, and not here.
+//
+//     The group's own ThrottleBacklog line is unpinned for a harder reason: it is
+//     a pure concurrency bound. It only sheds load when 256 requests are in
+//     flight and a 257th arrives, so pinning it means saturating a real bucket
+//     inside a unit test — an assertion about timing rather than about the route
+//     table, and the kind that goes flaky under -race.
+func (s *Server) routeDevices(r chi.Router) {
+	r.Group(func(r chi.Router) {
+		r.Use(
+			chimw.ThrottleBacklog(apiThrottle, apiThrottleBacklog, apiThrottleBacklogTimeout),
+			s.requireDeviceToken(),
+		)
+
+		r.Route("/v1/devices", func(r chi.Router) {
+			// Both routes are self-scoped: the device id comes from the request
+			// context, never from a path parameter, so there is no /v1/devices/{id}
+			// and no ownership check to write.
+			r.Get("/current", s.handleCurrentDevice)
+			r.Delete("/current", s.revokeCurrentDevice)
 		})
 	})
 }

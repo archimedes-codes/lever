@@ -184,6 +184,26 @@ func TestRouterServesAllRegisteredGroups(t *testing.T) {
 		// answers 503, which still proves the route exists. handlers_pairing_test.go
 		// covers what it answers when a service is wired.
 		{http.MethodPost, "/v1/pairing/claim", http.StatusServiceUnavailable},
+		// The two self-management routes, implemented like the claim row above but
+		// answering 401 rather than 503 — and the difference is the header, not the
+		// route's implementation.
+		//
+		// serve() in helpers_test.go sends no Authorization header, and
+		// auth.RequireDeviceToken's bearerToken check runs BEFORE the verifier is
+		// ever consulted: a request with no credential is a 401 "missing bearer
+		// token" no matter what the verifier is. testDeps() supplies no Verifier, so
+		// the 503 ("token lookup failed") the notifications row and
+		// TestProtectedRouteRequiresAToken's second arm depend on needs a PRESENT
+		// token, which the table's rows do not carry.
+		//
+		// 401 is therefore the stronger of the two answers for this table: it proves
+		// the route is registered AND that it sits behind RequireDeviceToken, in the
+		// same move the notifications row makes. handlers_devices_test.go covers the
+		// rest — a wired fake verifier that authenticates, which is the only way to
+		// reach the handlers at all — including the 503 each handler answers for a
+		// nil collaborator.
+		{http.MethodGet, "/v1/devices/current", http.StatusUnauthorized},
+		{http.MethodDelete, "/v1/devices/current", http.StatusUnauthorized},
 		{http.MethodPost, "/v1/notifications/test", http.StatusUnauthorized},
 	}
 

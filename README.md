@@ -4,11 +4,14 @@ The Go backend for the **Archimedes** family of tools. Archimedes is a desktop
 coding harness; lever is the small control plane that lets it pair a device, keep
 its settings across machines, and tell a human when a session needs one.
 
-**Status: skeleton.** The HTTP edge, the configuration, the persistence seam and
-the notification seam exist and are tested. Pairing, settings sync and real email
-delivery are declared seams that answer `501 Not Implemented` (or `503` behind
-authentication) rather than pretending to work. See [ARCHITECTURE.md](ARCHITECTURE.md)
-for where each one plugs in.
+**Status: most of it works.** The HTTP edge, the configuration, the persistence
+seam and the notification seam exist and are tested. Pairing's claim, and device
+self-management (`GET`/`DELETE /v1/devices/current`) are implemented and wired.
+What remains a seam: `POST /v1/pairing/code` (minting a code needs an
+authenticated caller), `POST /v1/notifications/test`, and the expiry sweep —
+those answer `501 Not Implemented` (or `503` behind authentication) rather than
+pretending to work. See [ARCHITECTURE.md](ARCHITECTURE.md) for where each one
+plugs in.
 
 ## What it does
 
@@ -38,7 +41,7 @@ Three features, in build order:
   `make lint` fails with install instructions rather than passing silently.
 
 > Lint note for this machine: `golangci-lint` cannot type-check against the local
-> `go1.27.4-X:nodwarf5` toolchain — go/types here reads export data ≤ v4 and the
+> `go1.27.5-X:nodwarf5` toolchain — go/types here reads export data ≤ v4 and the
 > toolchain writes v5, so it reports `could not import` on every file including a
 > two-line `package main`. `make lint` therefore exits non-zero locally. The tree
 > is `0 issues` under a stock go1.27.0 build of the same linter version, which is
@@ -173,7 +176,8 @@ internal/server/        The HTTP edge. server.go (Server, Deps, New, Start,
                         recovery), respond.go (the JSON response helper and the
                         Retry-After cap), handlers_health.go,
                         handlers_seams.go, handlers_pairing.go (the claim route,
-                        its status taxonomy and its per-request deadline) and
+                        its status taxonomy and its per-request deadline),
+                        handlers_devices.go (the two self-management routes) and
                         claim_budget.go (the attempt-budget middleware, mounted
                         on that one leaf).
 internal/auth/          Pairing codes, device tokens, hashing, and the
@@ -185,8 +189,9 @@ internal/ratelimit/     The claim attempt budget: one token bucket per client
                         writes a response.
 internal/notify/        The Notifier interface (notifier.go) plus one file per
                         channel: email.go, log.go. A new channel is a new file.
-internal/store/         The Store interface, the pgx PG implementation, and
-                        Disabled for the no-database case.
+internal/store/         The Store interface, the pgx PG implementation (the
+                        device self-read included), and Disabled for the
+                        no-database case.
 internal/store/migrations/  Embedded .sql files and the small runner that
                         applies them in filename order.
 ```

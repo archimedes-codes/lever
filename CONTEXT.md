@@ -47,3 +47,17 @@ _Avoid_: client, node, agent, host, machine.
 The long-lived opaque bearer credential a device presents on later API calls. Only its
 SHA-256 hash is stored, so it is shown once at claim time and can never be re-displayed.
 _Avoid_: access token, API key, session.
+
+**Revoke**:
+The act of stamping a device's `revoked_at`, which stops its token working while the
+row survives — the token stops authenticating immediately, and the row is kept so
+audit history outlives the machine.
+_Avoid_: delete, remove, expire, deactivate — the first three imply the row goes
+away, and the last implies a policy or a timer, which this is not.
+
+**Last used** (`last_used_at`):
+The most recent authenticated request a device was allowed to stamp, throttled to
+one write per window. It is a **visibility** signal, not an enforcement one: nothing
+in lever expires or retires a device for an old value, and a client must not read it
+as a deadline.
+_Avoid_: last seen (as an expiry input), inactivity, idle timeout.

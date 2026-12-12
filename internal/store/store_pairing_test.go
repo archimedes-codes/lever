@@ -324,6 +324,118 @@ func TestClaimSQLShape(t *testing.T) {
 	}
 }
 
+// TestTouchSQLShape pins the properties the throttled last_used_at stamp rests
+// on. It is a sibling of TestClaimSQLShape rather than an extension of it: the
+// statement has a different subject and a different failure mode. claimSQL's
+// WHERE clause is the correctness mechanism, and losing it mints two devices
+// from one code; touchLastUsedSQL's WHERE clause is a DEBOUNCE, and losing it
+// costs the auth path a write on every request. Same shape, opposite stakes.
+//
+// The stamp's shape matters more than its correctness usually would, because
+// DeviceByTokenHash runs on EVERY authenticated request: research F6 measured an
+// indexed unthrottled touch there at 5.9x the throughput cost of a lookup alone
+// (4 988 -> 841 ops/s) and the SAME indexed touch, throttled, at 2.4x
+// (2 008 ops/s) — so the difference between those two figures is entirely this
+// WHERE clause matching zero rows on most requests. A shape that compiles and
+// still writes every time is the bug this test exists to make impossible to
+// miss. The 2.4x is the INDEXED row of F6's table; what ships is throttled and
+// UNINDEXED, a shape F6 never measured. See 0003_devices_last_used_at.sql.
+func TestTouchSQLShape(t *testing.T) {
+	// The stamp is the DB clock, never a Go time.Time, for the reason claimSQL's
+	// expiry predicate uses now(): the app clock and the DB clock must not
+	// disagree. `= now()` pins the ASSIGNED value to the clock rather than to a
+	// parameter — `strings.Contains(..., "now()")` on its own would also pass for
+	// a statement that stamped a placeholder and merely compared against the
+	// clock, which is the opposite of what ships.
+	if !strings.Contains(touchLastUsedSQL, "SET last_used_at = now()") {
+		t.Errorf("touchLastUsedSQL must stamp with the DATABASE clock, got:\n%s", touchLastUsedSQL)
+	}
+	// The debounce. It is a comparison against the clock rather than a parameter,
+	// so the window is the only thing $2 carries.
+	if !strings.Contains(touchLastUsedSQL, "last_used_at <= now() - $2::interval") {
+		t.Errorf("touchLastUsedSQL must carry the debounce in its WHERE clause, as "+
+			"`last_used_at <= now() - $2::interval`, got:\n%s", touchLastUsedSQL)
+	}
+	// First use must stamp. Without this arm the column reads null forever on a
+	// device the touch has never seen, which is a signal-shaped nothing.
+	if !strings.Contains(touchLastUsedSQL, "last_used_at IS NULL") {
+		t.Errorf("touchLastUsedSQL must stamp on first use, so it needs a last_used_at IS NULL arm, got:\n%s",
+			touchLastUsedSQL)
+	}
+	// A revoked device must not advance its own stamp: revoked_at IS NULL is what
+	// keeps the read's staleness signal honest about a device that is dead.
+	if !strings.Contains(touchLastUsedSQL, "revoked_at IS NULL") {
+		t.Errorf("touchLastUsedSQL must exclude revoked devices, got:\n%s", touchLastUsedSQL)
+	}
+	// The device id is the only identity in the statement, and it is $1: the
+	// token hash is never passed to the touch, so the stamp cannot log or leak a
+	// credential. Numbering from the FIRST bound parameter is also the lesson
+	// claimSQL's placeholder comment records — see deviceSQL's "THE PLACEHOLDERS
+	// ARE $1..$3" note, which fails only against a real database.
+	if !strings.Contains(touchLastUsedSQL, "WHERE id = $1") {
+		t.Errorf("touchLastUsedSQL must bind the device id as the first parameter, got:\n%s",
+			touchLastUsedSQL)
+	}
+
+	// No row locking and no transaction control. There is no reader to lock
+	// against and nothing in the statement to make atomic; claimSQL's transaction
+	// belongs to the claim, and this runs on the request path where a lock is the
+	// cost F6 measured.
+	for _, unwanted := range []string{"FOR UPDATE", "FOR SHARE", "SKIP LOCKED", "SERIALIZABLE"} {
+		if strings.Contains(touchLastUsedSQL, unwanted) {
+			t.Errorf("touchLastUsedSQL contains %q, which the auth path cannot afford: the throttle "+
+				"is the whole mechanism, got:\n%s", unwanted, touchLastUsedSQL)
+		}
+	}
+	// pgx owns the connection's transaction block; a hand-written one here is how
+	// a request ends up with "there is already a transaction in progress".
+	for _, unwanted := range []string{"BEGIN", "COMMIT", "ROLLBACK"} {
+		if strings.Contains(touchLastUsedSQL, unwanted) {
+			t.Errorf("touchLastUsedSQL contains %q; pgx owns the transaction block, got:\n%s",
+				unwanted, touchLastUsedSQL)
+		}
+	}
+	// No RETURNING: Exec discards result rows, and nothing needs to read the
+	// stamp back — no decision branches on last_used_at anywhere in the tree.
+	if strings.Contains(touchLastUsedSQL, "RETURNING") {
+		t.Errorf("touchLastUsedSQL must not read the stamp back through RETURNING; pgx's Exec "+
+			"throws result rows away, got:\n%s", touchLastUsedSQL)
+	}
+}
+
+// TestLastUsedThrottleWindowIsAWindow bounds the debounce constant at both ends,
+// which is the only honest way to prove the window's OTHER edge without a second
+// sleep. Both bounds matter for the same reason: a window short enough to be a
+// per-request write, or long enough to be a day, would still compile and still
+// pass every assertion about the statement's shape, and it would quietly change
+// what ships.
+//
+// The lower bound is not a speed guard. lastUsedThrottle is NOT shortened to
+// make TestDeviceLookupStampsLastUsedAtOncePerWindow faster — that would test a
+// different constant than the one that ships, and the test's "the stamp did not
+// move" assertion only means anything while the window is longer than the test's
+// own runtime, which one minute comfortably is. A window of zero is a
+// per-request write by definition, and this bound is the assertion that catches
+// it, because zero is a duration under a second. Named rather than left to the
+// reader to work out.
+func TestLastUsedThrottleWindowIsAWindow(t *testing.T) {
+	if lastUsedThrottle < time.Second {
+		t.Errorf("lastUsedThrottle = %v, under one second: the stamp would be a per-request write, "+
+			"which is the write cost research F6 measured on this path (5.9x indexed and unthrottled, "+
+			"8.3x unindexed and unthrottled; the 2.4x row of its table is throttled AND indexed)",
+			lastUsedThrottle)
+	}
+	if lastUsedThrottle > time.Hour {
+		t.Errorf("lastUsedThrottle = %v, over an hour: the field is read as an approximation, and a "+
+			"day-long window makes every device look stale for a day after it paired", lastUsedThrottle)
+	}
+	// No `<= 0` arm here: zero is refused by the bound above, and a second arm
+	// would only say the same thing twice. Step 5's aging expression collapses
+	// under it too (two windows of zero is no aging at all), though step 4's
+	// throttle assertion is the one that fails first. The window that ships is a
+	// minute.
+}
+
 // TestHashShapeIsSHA256Hex bounds the store's local hash against published
 // SHA-256 vectors from OUTSIDE the code under test.
 //

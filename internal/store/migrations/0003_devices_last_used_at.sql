@@ -1,0 +1,67 @@
+-- 0003_devices_last_used_at.sql — one nullable visibility column on devices.
+--
+-- ADR: docs/decisions/0002-device-token-lifetime-revocation-and-scope.md — ON THE UNMERGED
+-- BRANCH `docs/device-token-lifecycle`, NOT ON `main`. That ADR rejects "inactivity expiry
+-- (`devices.last_used_at` plus a write on a lookup that is read-only today, and a sweep)".
+-- This card builds the COLUMN and the write, and NEITHER the enforcement NOR the sweep:
+-- nothing in this tree branches on last_used_at, nothing expires a device for an old value,
+-- and no sweep exists or is required. A reader who finds the ADR should read this paragraph
+-- as the answer to it: the card was not vetoed, it deliberately declined the enforcement
+-- half and kept the visibility half. See also the device-management plan's Decision 2.
+
+-- NULLABLE, WITH NO DEFAULT, AND THAT IS THE POINT. NULL means "never used since this column
+-- existed", which is the industry shape (AWS documents `N/A` as a meaningful state) and
+-- matches lever's existing conventions for revoked_at (0001_init.sql:34), consumed_at
+-- (0001_init.sql:52) and user_id (0002_users_and_owner.sql). Do NOT add `DEFAULT now()`: it
+-- would claim every existing device was just seen, which is a lie about data the column
+-- cannot know. A non-volatile default is cheap (measured 1.23 ms on a 200 000-row table) but
+-- it is cheap in service of a false claim.
+
+-- NO INDEX, DELIBERATELY. 0002_users_and_owner.sql sets the rule this follows: "an index on
+-- a column that is NULL for every row today would be pure write amplification. Add one when
+-- a query needs it, not before." No query in this card filters or sorts on the column, so it
+-- earns no index — and the index is the expensive half, permanently: research F6 measured that
+-- indexing the column makes every touch write four index tuples, and under real concurrency
+-- ZERO of those updates were HOT.
+--
+-- THE ATTRIBUTION, STRAIGHT, BECAUSE AN EARLIER VERSION OF THIS FILE GOT IT WRONG. F6's table
+-- (docs/research/device-management-list-and-revoke.md) measures four variants against a
+-- lookup-only baseline of 4 988 ops/s:
+--
+--     touch, indexed, unthrottled    841 ops/s   5.9x slower
+--     touch, NOT indexed, unthrottled 602 ops/s   8.3x slower
+--     touch, indexed, THROTTLED     2 008 ops/s   2.4x slower
+--
+-- The 2.4x row is throttled AND INDEXED. There is no throttled-and-unindexed row in that table
+-- at all, and this migration ships throttled and UNINDEXED (0003 adds no index), so the honest
+-- statement is that the shipped shape is one F6 never measured — not that it costs 2.4x. What
+-- the throttle provably buys is narrow: on ~59 of 60 attempts the UPDATE writes nothing at all,
+-- so it buys no dead tuples and no WAL. It does NOT buy back the index cost, and it does not
+-- relieve pool pressure either — a throttled UPDATE still acquires a connection and still
+-- round-trips, so it does not bound auth-path latency under contention. Query deadlines are
+-- card tsk_8dbd90b1's, and that card inherits the second half.
+--
+-- So the decision is unchanged — no index — but it rests on 0002's rule and on the index cost,
+-- not on the 2.4x figure. And a future "sort devices by staleness" card cannot inherit a number
+-- from this one: F6's 2.4x is the number for the INDEXED option, which is the option that card
+-- would have to pay for, and the index and the cheap write are mutually exclusive. That card
+-- must choose.
+
+-- LOCKING, MEASURED. ADD COLUMN takes ACCESS EXCLUSIVE, so a concurrent writer BLOCKS for the
+-- duration of the statement rather than being rejected. Research measured that duration and only
+-- that: 0.88 ms for the bare statement on this column's shape, 1.23 ms with a non-volatile
+-- default (both [T4] on the 200 000-row table above). A measured BLOCK is not in the research;
+-- its conclusion is the qualitative half, quoted: "at 1 ms the risk is not duration — it is
+-- queueing behind and ahead of whatever else holds the table". An exploratory probe a reviewer
+-- ran, not a repo measurement and not reproducible from anything in the tree, did see a block of
+-- that order — seconds — while another session held the ALTER, which is the queueing risk in
+-- concrete rather than a figure this file claims. On the normal path the lock is invisible,
+-- because the migrations run at boot before the listener binds and there is nothing serving yet
+-- to block. It is observable when `lever -migrate up` is pointed at an instance that is already
+-- serving.
+
+-- There is NO down migration. migrations.Down returns DownUnsupported (runner.go), so this
+-- column is permanent and rolling back is a forward-fixing migration. Card tsk_013d394a owns
+-- that policy; this card does not decide it.
+ALTER TABLE devices
+    ADD COLUMN IF NOT EXISTS last_used_at timestamptz;

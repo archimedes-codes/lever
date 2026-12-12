@@ -57,6 +57,12 @@ type Store interface {
 // failing loudly on, unlike an absent one.
 //
 // A nil logger falls back to slog.Default.
+//
+// The resolved logger is stored on the returned *PG, not kept local: a nil
+// argument is turned into slog.Default() ONCE here so every method downstream can
+// use p.logger with no nil check of its own. A call-site guard would work equally
+// well and would put the same nil question at every future use site instead.
+// Signature and behaviour for callers are unchanged.
 func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (Store, error) {
 	if !cfg.DatabaseConfigured() {
 		if logger != nil {
@@ -72,7 +78,10 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (Store, e
 	if logger != nil {
 		logger.Info("store: connected to postgres", "driver", "postgres")
 	}
-	return &PG{pool: pool}, nil
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &PG{pool: pool, logger: logger}, nil
 }
 
 // poolConfig returns the pool tuning lever uses. The values are chosen so a
@@ -123,6 +132,17 @@ func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 // PG is the PostgreSQL Store over a pgxpool.
 type PG struct {
 	pool *pgxpool.Pool
+
+	// logger is where best-effort database failures get reported — the last_used_at
+	// touch on the auth path, which fails open and must still be visible somewhere.
+	//
+	// It is never nil on a *PG built by Open: Open resolves a nil argument to
+	// slog.Default() once, here rather than at each use site. That single
+	// resolution is what lets a caller reach p.logger with no nil check, and it
+	// matters because Open's own integration helper passes a nil logger. The zero
+	// value of PG still has a nil logger and stays safe, because every method
+	// short-circuits on pool == nil before it can reach the field.
+	logger *slog.Logger
 }
 
 // Pool exposes the underlying pool to the migration runner and to the feature

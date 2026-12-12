@@ -250,6 +250,142 @@ func TestInsertDuplicateCodeHashFails(t *testing.T) {
 	}
 }
 
+// TestDeviceLookupStampsLastUsedAtOncePerWindow is the writer's proof: the auth
+// path stamps last_used_at, and the throttle's WHERE clause stops it moving on
+// the second call. Step 4 is the assertion the whole design rests on — a lookup
+// that runs on every authenticated request must write on the first and nothing at
+// all thereafter, because research F6 measured an indexed unthrottled touch there
+// at 5.9x the throughput cost of a lookup alone (4 988 -> 841 ops/s) and the same
+// indexed touch, throttled, at 2.4x (2 008 ops/s). What ships is throttled and
+// UNINDEXED, a shape F6 never measured; see 0003_devices_last_used_at.sql.
+//
+// Step 5 needs a DIRECT touchLastUsed call on a row aged out of the throttle
+// window, rather than a third lookup: the revoked lookup returns before the
+// touch runs, and a stamp left inside the window is excluded by the DEBOUNCE
+// whatever revoked_at says. Only an aged-out revoked row leaves
+// `revoked_at IS NULL` as the thing excluding it.
+//
+// The window has to outlast this test for step 4 to mean anything, and
+// lastUsedThrottle is a minute against a test that runs in milliseconds. That is
+// also why the constant is NOT shortened here: a shorter window would prove a
+// different constant than the one that ships. TestLastUsedThrottleWindowIsAWindow
+// bounds the window's other edge instead.
+func TestDeviceLookupStampsLastUsedAtOncePerWindow(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+
+	codeHash := freshCodeHash(t, "last-used")
+	if err := p.InsertPairingCode(ctx, "", codeHash, "throttled-laptop", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("InsertPairingCode() returned an error: %v", err)
+	}
+	deviceID, token, err := p.ClaimPairingCode(ctx, codeHash)
+	if err != nil {
+		t.Fatalf("ClaimPairingCode() returned an error: %v", err)
+	}
+
+	// Step 2: the column is NULL before any lookup. Claiming creates the row and
+	// writes no stamp, so a device that has never authenticated reads null — which
+	// is why this assertion is repeated here rather than left in the file that
+	// added the column.
+	if stamp := lastUsedAt(t, p, deviceID); stamp != nil {
+		t.Errorf("a device that has never authenticated has last_used_at = %v, want NULL", stamp)
+	}
+
+	// Step 3: the lookup succeeds AND stamps. The lookup is the only caller of the
+	// touch, so a stamp appearing is proof the touch is wired in and reached.
+	gotID, gotName, err := p.DeviceByTokenHash(ctx, hashToken(token))
+	if err != nil {
+		t.Fatalf("DeviceByTokenHash() on an active device returned an error: %v", err)
+	}
+	if gotID != deviceID || gotName != "throttled-laptop" {
+		t.Fatalf("DeviceByTokenHash() = (%q, %q), want (%q, %q)", gotID, gotName, deviceID, "throttled-laptop")
+	}
+	first := lastUsedAt(t, p, deviceID)
+	if first == nil {
+		t.Fatal("DeviceByTokenHash() succeeded but left last_used_at NULL; the auth path never stamps it")
+	}
+	// The stamp comes from now(), the DATABASE clock, not from a Go time.Time: it
+	// must land near the clock this process sees, which also rules out a zero or
+	// a nonsense value.
+	if drift := time.Since(*first); drift < -5*time.Second || drift > time.Minute {
+		t.Errorf("last_used_at = %v, which is %v from this process's clock; the stamp is not now()",
+			first, drift)
+	}
+
+	// Step 4: the throttle. An immediate second lookup must leave the IDENTICAL
+	// timestamp — not merely one within a tolerance, because the row was excluded
+	// by the WHERE clause rather than rewritten to the same value.
+	if _, _, err := p.DeviceByTokenHash(ctx, hashToken(token)); err != nil {
+		t.Fatalf("the second DeviceByTokenHash() returned an error: %v", err)
+	}
+	second := lastUsedAt(t, p, deviceID)
+	if !second.Equal(*first) {
+		t.Errorf("an immediate second lookup moved last_used_at from %v to %v; the throttle's WHERE "+
+			"clause is not excluding the row, so every authenticated request writes", first, second)
+	}
+
+	// Step 5: a revoked device stops authenticating AND cannot advance its own
+	// stamp — and those are two separate assertions, because only one of them can
+	// see `revoked_at IS NULL` in the touch's WHERE clause.
+	//
+	// The lookup assertion below cannot see it: DeviceByTokenHash returns as soon as
+	// the lookup's Scan fails, so the touch at the fail-open call site is never
+	// reached for a revoked token, and comparing the stamp afterwards only re-reads
+	// a value nothing had the chance to move. Worse, that comparison passes on the
+	// REAL code for a reason that has nothing to do with the predicate — step 4's
+	// lookup left the stamp inside the throttle window, so the debounce excludes
+	// the row whatever revoked_at says. Two exclusions, one assertion.
+	//
+	// So the predicate is reached by calling touchLastUsed DIRECTLY, on a row whose
+	// stamp is aged out of the window, which leaves revoked_at IS NULL as the ONLY
+	// thing excluding it. Aged rather than fresh on purpose: the fresh case is
+	// vacuous, and this is the case the predicate exists for.
+	if err := p.RevokeDevice(ctx, deviceID); err != nil {
+		t.Fatalf("RevokeDevice() returned an error: %v", err)
+	}
+	if _, _, err := p.DeviceByTokenHash(ctx, hashToken(token)); err == nil {
+		t.Error("DeviceByTokenHash() still returns a revoked device; its token would keep working")
+	}
+
+	// The device is now revoked, and its stamp is aged OUT of the throttle window:
+	// a revoked device is exactly the row the touch must not write, and leaving it
+	// inside the window would let the debounce exclude the row for a reason that
+	// has nothing to do with revoked_at.
+	aged := second.Add(-2 * lastUsedThrottle)
+	if _, err := p.Pool().Exec(ctx, `UPDATE devices SET last_used_at = $1 WHERE id = $2`, aged, deviceID); err != nil {
+		t.Fatalf("aging the revoked device's stamp out of the throttle window: %v", err)
+	}
+	if err := p.touchLastUsed(ctx, deviceID, lastUsedThrottle); err != nil {
+		t.Fatalf("touchLastUsed() on a revoked device returned an error: %v", err)
+	}
+	if after := lastUsedAt(t, p, deviceID); !after.Equal(aged) {
+		t.Errorf("the touch advanced a revoked device's last_used_at from %v to %v; the row was old "+
+			"enough for the throttle to admit it, so revoked_at IS NULL is not excluding it", aged, after)
+	}
+
+	// Step 6: the row survives, so audit history outlives the machine.
+	var exists bool
+	err = p.Pool().QueryRow(ctx, `SELECT TRUE FROM devices WHERE id = $1`, deviceID).Scan(&exists)
+	if err != nil {
+		t.Errorf("the revoked device's row is gone: %v", err)
+	}
+}
+
+// lastUsedAt reads devices.last_used_at, returning nil for SQL NULL. It is a test
+// helper, not a store method: the store has no reason to expose a raw SELECT, and
+// nothing in production reads this column back (no decision branches on it, and
+// pgx's Exec discards result rows anyway).
+func lastUsedAt(t *testing.T, p *PG, deviceID string) *time.Time {
+	t.Helper()
+
+	var stamp *time.Time
+	err := p.Pool().QueryRow(t.Context(), `SELECT last_used_at FROM devices WHERE id = $1`, deviceID).Scan(&stamp)
+	if err != nil {
+		t.Fatalf("reading devices.last_used_at for %s: %v", deviceID, err)
+	}
+	return stamp
+}
+
 // TestClaimedCodeIsNamedAfterItsMint checks the device inherits the name the
 // trusted caller supplied at mint time. The claim path has no other way to
 // receive a name, and a presented code cannot carry one.
@@ -273,4 +409,121 @@ func TestClaimedCodeIsNamedAfterItsMint(t *testing.T) {
 	if got != "daniels-work-laptop" {
 		t.Errorf("device name = %q, want %q", got, "daniels-work-laptop")
 	}
+}
+
+// TestDeviceLookupFailsOpenWhenTheTouchFails pins Decision 5 — a touch failure
+// FAILS OPEN — from the other side, against a real database.
+//
+// TestTouchLastUsedReportsAFailureRatherThanSwallowingIt below pins the half
+// that makes this possible: the touch REPORTS a failure instead of swallowing
+// it. Without that half there would be no error at this call site to log, and
+// the fail-open would be unfalsifiable. With it, a broken stamp must cost a Warn
+// and nothing else.
+//
+// The brokenness is created by renaming last_used_at away, which is what makes
+// the touch fail while the lookup still succeeds: deviceSQLName selects only id
+// and name, so the column's absence cannot reach it. That is the point — the
+// two halves are independent, and the assertion is that a failure in the
+// visibility half does not reach the credential half.
+//
+// WHAT THIS WOULD MISS: nothing here pins the log record. internal/store has no
+// capture-logger helper, and p.logger is an unexported field reached only
+// through Open's argument, so asserting the Warn — let alone that it carries no
+// token or token hash — would mean a production seam this file does not own.
+// The err == nil assertion is the inverse-mutant kill: propagate the touch's
+// error out of DeviceByTokenHash and this test fails. The log half of Decision 5
+// rests on the call site reading as written.
+func TestDeviceLookupFailsOpenWhenTheTouchFails(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+
+	codeHash := freshCodeHash(t, "fail-open")
+	if err := p.InsertPairingCode(ctx, "", codeHash, "fail-open-laptop", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("InsertPairingCode() returned an error: %v", err)
+	}
+	deviceID, token, err := p.ClaimPairingCode(ctx, codeHash)
+	if err != nil {
+		t.Fatalf("ClaimPairingCode() returned an error: %v", err)
+	}
+	tokenHash := hashToken(token)
+
+	// Break the stamp: every touch now errors with "column last_used_at does not
+	// exist", while the lookup keeps working.
+	renameColumn(t, p, "last_used_at", "last_used_at_gone")
+
+	// Sanity, so the assertion below cannot pass vacuously: with the column gone,
+	// the touch really is failing rather than quietly succeeding.
+	if err := p.touchLastUsed(ctx, deviceID, lastUsedThrottle); err == nil {
+		t.Fatal("touchLastUsed() succeeded with last_used_at renamed away, so this test would be " +
+			"asserting the fail-open against a touch that never failed")
+	}
+
+	gotID, gotName, err := p.DeviceByTokenHash(ctx, tokenHash)
+	if err != nil {
+		t.Errorf("DeviceByTokenHash() on an active device returned %v; a visibility column that "+
+			"cannot be stamped must not be able to break authentication (Decision 5)", err)
+	}
+	if gotID != deviceID || gotName != "fail-open-laptop" {
+		t.Errorf("DeviceByTokenHash() = (%q, %q), want (%q, %q): a failed touch changed the "+
+			"answer rather than only the log", gotID, gotName, deviceID, "fail-open-laptop")
+	}
+}
+
+// TestTouchLastUsedReportsAFailureRatherThanSwallowingIt is the M15 kill, and it
+// needs no database surgery: a cancelled context makes the touch fail without
+// touching the schema.
+//
+// It lives in the INTEGRATION file rather than beside the rest of the unit tests
+// because openLivePG skips without LEVER_DATABASE_URL and applies the migrations
+// this package's tests all assume; the zero-value PG that store_pairing_test.go
+// builds would answer ErrDisabled from a nil pool and prove nothing about the
+// Exec's error path.
+//
+// WHY A RETURNED ERROR MATTERS WHEN THE CALLER DISCARDS IT: DeviceByTokenHash
+// logs the touch's error and carries on, so a swallowed error is not merely a
+// lost return value — it is the difference between a Warn on every authenticated
+// request and a stamp that is broken forever in silence.
+func TestTouchLastUsedReportsAFailureRatherThanSwallowingIt(t *testing.T) {
+	p := openLivePG(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if err := p.touchLastUsed(ctx, "some-device", lastUsedThrottle); err == nil {
+		t.Error("touchLastUsed() on a cancelled context returned nil: the caller's fail-open log " +
+			"would never fire, and a permanently broken stamp would be silent instead of a Warn on " +
+			"every authenticated request")
+	}
+}
+
+// renameColumn renames one column of devices, and renames it back at the end of
+// the test. It exists for tests that need the touch to fail against a real
+// database: a missing column fails the touch while leaving the id-and-name
+// lookup intact.
+//
+// It runs on a private per-test schema, so a test that fails mid-way cannot
+// leave a shared database without the column; the restore is belt and braces.
+func renameColumn(t *testing.T, p *PG, from, to string) {
+	t.Helper()
+
+	// Each rename carries its OWN context with its own deadline. In particular the
+	// restoring one must NOT ride t.Context(): by the time t.Cleanup runs, the test's
+	// context is already cancelled, and a statement issued under it fails with
+	// "context canceled" — which would leave the column renamed away behind the
+	// test that renamed it. The background context is what freshTestSchema's own
+	// schema drop uses, for the same reason.
+	exec := func(column, target string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, err := p.Pool().Exec(ctx, "ALTER TABLE devices RENAME COLUMN "+column+" TO "+target)
+		return err
+	}
+
+	if err := exec(from, to); err != nil {
+		t.Fatalf("renaming devices.%s to %s: %v", from, to, err)
+	}
+	t.Cleanup(func() {
+		if err := exec(to, from); err != nil {
+			t.Errorf("restoring devices.%s to %s: %v", to, from, err)
+		}
+	})
 }
