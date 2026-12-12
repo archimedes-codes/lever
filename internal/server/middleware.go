@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"runtime/debug"
 	"time"
 
@@ -43,27 +44,41 @@ func RequestIDFrom(ctx context.Context) string {
 // buildMiddlewareChain returns the middleware every request runs through, in
 // the order it runs:
 //
-//  1. requestID    — adopt or mint the correlation id, echo it back
-//  2. RealIP       — take the client address from proxy headers
-//  3. requestLogger— one structured record per request
-//  4. recoverer    — a handler panic becomes a 500, logged
-//  5. Compress     — gzip JSON for clients that ask for it
+//  1. requestID     — adopt or mint the correlation id, echo it back
+//  2. clientAddress — resolve the client address from the TCP peer, plus
+//     X-Forwarded-For only from a peer in trustedProxies
+//  3. requestLogger — one structured record per request
+//  4. recoverer     — a handler panic becomes a 500, logged
+//  5. Compress      — gzip JSON for clients that ask for it
 //
 // The order matters twice over. The request id comes first so every later
 // layer, including the panic log, can attribute its output to one request. The
 // logger sits outside the recoverer so a request that panics is still logged —
 // with a 500 — instead of vanishing from the log exactly when it is most
-// interesting.
+// interesting. The client address comes before the logger because that is what
+// logs it.
 //
-// RealIP trusts X-Forwarded-For and friends, which is only correct behind a
-// reverse proxy that overwrites them; see README.md.
-func buildMiddlewareChain(logger *slog.Logger) func(http.Handler) http.Handler {
+// Layer 2 is resolveClientIP, and it is here rather than chimw.RealIP because
+// RealIP reads X-Forwarded-For, X-Real-IP and True-Client-IP from anybody who
+// sends them and overwrites r.RemoteAddr with the leftmost of the chain. That is
+// only correct behind a reverse proxy that overwrites the headers, lever does not
+// know whether it is behind one, and chi deprecates it for exactly that reason
+// (GHSA-3fxj-6jh8-hvhx names rate-limit evasion). resolveClientIP believes the
+// headers only from a peer in trustedProxies and walks the chain right to left,
+// and it leaves r.RemoteAddr alone — see its doc comment.
+//
+// trustedProxies is a parameter rather than a Config field read at request time
+// so this function stays pure: one slice in, one middleware out, and a test can
+// build either half of the trust rule without constructing a Server. An empty
+// slice means trust nothing, which is the default with no LEVER_TRUSTED_PROXIES
+// set.
+func buildMiddlewareChain(logger *slog.Logger, trustedProxies []netip.Prefix) func(http.Handler) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return chi.Chain(
 		requestID,
-		chimw.RealIP,
+		resolveClientIP(trustedProxies),
 		requestLogger(logger),
 		recoverer(logger),
 		chimw.Compress(5, "application/json"),
@@ -143,7 +158,20 @@ func requestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 				"duration_ms", float64(elapsed.Microseconds())/1000,
 				"request_id", RequestIDFrom(r.Context()),
 				"bytes", rec.BytesWritten(),
-				"remote", r.RemoteAddr,
+				// The resolved client address, not r.RemoteAddr: the two agree
+				// only when no trusted proxy is configured, and the field has to
+				// carry the one an abuse control is keyed on.
+				//
+				// The field KEEPS the name "remote" even though CONTEXT.md bans
+				// "remote IP" as a TERM. It is a wire contract: two tests pin the
+				// name (TestRequestLogIncludesRoutePatternAndBytes and
+				// TestPairingClaimDoesNotAddRequestLogFields) and README.md
+				// documents it, so renaming it would break every saved query
+				// against the log for a word. The ban is on the prose and the
+				// identifiers — nothing here is called remoteIP, remoteIPFrom or
+				// remote_addr — and the field name is the one exception, stated
+				// so a reader does not "fix" it.
+				"remote", ClientIPFrom(r.Context()),
 				"route", chi.RouteContext(r.Context()).RoutePattern(),
 			)
 		})

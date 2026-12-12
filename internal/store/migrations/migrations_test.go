@@ -159,6 +159,179 @@ func TestPendingIsIdempotent(t *testing.T) {
 	}
 }
 
+const provisioningMigration = "0004_users_provisioning_and_sessions.sql"
+
+func TestProvisioningMigrationIsDiscovered(t *testing.T) {
+	// The migration must be picked up by the embed + regex filter, not merely
+	// present on disk: a file that Names() skips is a file Up() never applies,
+	// and a fresh database would then have no scoped subject key at all.
+	names, err := Names()
+	if err != nil {
+		t.Fatalf("Names() returned an error: %v", err)
+	}
+	found := false
+	for _, name := range names {
+		if name == provisioningMigration {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Names() = %v, want it to include %s", names, provisioningMigration)
+	}
+
+	if len(names) != 4 {
+		t.Errorf("Names() has %d migrations (%v), want 4 — the schema is 0001..0004 "+
+			"and a fifth file here means a card landed out of order", len(names), names)
+	}
+}
+
+func TestReadProvisioningMigration(t *testing.T) {
+	sql, err := Read(provisioningMigration)
+	if err != nil {
+		t.Fatalf("Read(%s) returned an error: %v", provisioningMigration, err)
+	}
+
+	// Each of these is a separate failure with a different blast radius, which is
+	// why they are listed rather than folded into one "contains DDL" check.
+	for _, want := range []struct {
+		what, needle string
+	}{
+		{"the configured namespace label column", "oidc_issuer_label"},
+		{"the label is NOT NULL, because a nullable column does not dedupe in a unique index", "NOT NULL DEFAULT ''"},
+		{"the raw iss claim, kept for audit", "oidc_issuer"},
+		{"the bare-subject constraint 0002 created", "DROP CONSTRAINT IF EXISTS users_oidc_subject_key"},
+		{"the replacement composite key", "users_subject_idx"},
+		{"the key covers label then subject", "(oidc_issuer_label, oidc_subject)"},
+		{"the sessions table", "CREATE TABLE IF NOT EXISTS sessions"},
+		{"the session id is stored hashed, never in the clear", "id_hash"},
+		{"a session for a deleted user does not outlive them", "ON DELETE CASCADE"},
+		{"the expiry sweep's index", "sessions_expiry_idx"},
+	} {
+		if !strings.Contains(sql, want.needle) {
+			t.Errorf("%s is missing %s: %q", provisioningMigration, want.what, want.needle)
+		}
+	}
+
+	// THE ONE THAT CANNOT BE GOT WRONG. The replacement key is inferred by
+	// `ON CONFLICT (oidc_issuer_label, oidc_subject)`, and PostgreSQL infers a
+	// PARTIAL index only when the query's WHERE clause implies the index's —
+	// which the store's upsert has no reason to spell. A `WHERE oidc_issuer_label
+	// IS NOT NULL` here is not redundant with NOT NULL, it is a query that fails
+	// at runtime with "no unique or exclusion constraint matching" instead of
+	// deduping. Grep the statement rather than the file: the index is the only
+	// place a WHERE could hide.
+	idx := strings.Index(sql, "CREATE UNIQUE INDEX IF NOT EXISTS users_subject_idx")
+	if idx < 0 {
+		t.Fatalf("%s has no `CREATE UNIQUE INDEX IF NOT EXISTS users_subject_idx`, "+
+			"so ON CONFLICT (oidc_issuer_label, oidc_subject) has nothing to infer",
+			provisioningMigration)
+	}
+	stmt := sql[idx:]
+	if end := strings.Index(stmt, ";"); end >= 0 {
+		stmt = stmt[:end]
+	}
+	if strings.Contains(stmt, "WHERE") {
+		t.Errorf("the users_subject_idx index is partial:\n%s\n\nA partial unique index is "+
+			"not inferable by ON CONFLICT, so this is a runtime failure, not a redundancy", stmt)
+	}
+}
+
+func TestProvisioningMigrationDoesNotWidenTheBaseline(t *testing.T) {
+	// 0001 is pinned and 0002 is already applied on deployed databases, so this
+	// migration may reshape `users` but must not rewrite either file. The
+	// constraint removal belongs HERE, which is what makes these two assertions
+	// the other half of TestReadProvisioningMigration's DROP CONSTRAINT check.
+	for name, forbidden := range map[string][]string{
+		"0001_init.sql":            {"oidc_issuer_label", "sessions"},
+		"0002_users_and_owner.sql": {"oidc_issuer_label", "users_subject_idx", "DROP CONSTRAINT"},
+	} {
+		sql, err := Read(name)
+		if err != nil {
+			t.Fatalf("Read(%s) returned an error: %v", name, err)
+		}
+		for _, needle := range forbidden {
+			if strings.Contains(sql, needle) {
+				t.Errorf("%s was widened with %q; the scoped key belongs in %s alone",
+					name, needle, provisioningMigration)
+			}
+		}
+	}
+
+	// The bare UNIQUE stays exactly where 0002 put it — as inline `UNIQUE` on the
+	// column — and is removed by 0004 rather than being edited out here.
+	baseline, err := Read("0002_users_and_owner.sql")
+	if err != nil {
+		t.Fatalf("Read(0002_users_and_owner.sql) returned an error: %v", err)
+	}
+	if !strings.Contains(baseline, "oidc_subject  text        NOT NULL UNIQUE") {
+		t.Error("0002_users_and_owner.sql no longer declares `oidc_subject ... NOT NULL UNIQUE` " +
+			"in place; 0004 drops the constraint that declaration creates, so editing it here " +
+			"silently strands that DROP")
+	}
+}
+
+func TestProvisioningMigrationReshapesUsersBeforeSessionsReferencesIt(t *testing.T) {
+	// PostgreSQL resolves a REFERENCES target at statement time, so an ordering
+	// slip here fails the whole file on a FRESH database with 42P01 rather than
+	// on a live one that already has both tables. Same class of mistake 0002's
+	// header warns about, so it gets a test rather than a comment.
+	sql, err := Read(provisioningMigration)
+	if err != nil {
+		t.Fatalf("Read(%s) returned an error: %v", provisioningMigration, err)
+	}
+
+	order := []struct{ what, needle string }{
+		{"the label column", "ADD COLUMN IF NOT EXISTS oidc_issuer_label"},
+		{"the bare-subject constraint drop", "DROP CONSTRAINT IF EXISTS users_oidc_subject_key"},
+		{"the composite unique index", "CREATE UNIQUE INDEX IF NOT EXISTS users_subject_idx"},
+		{"the sessions table", "CREATE TABLE IF NOT EXISTS sessions"},
+	}
+	prev := -1
+	for _, step := range order {
+		at := strings.Index(sql, step.needle)
+		if at < 0 {
+			t.Fatalf("%s is missing %s: %q", provisioningMigration, step.what, step.needle)
+		}
+		if at < prev {
+			t.Errorf("%s places %s (%q) before %s; `sessions.user_id` references "+
+				"`users (id)`, and an ALTER naming a table or constraint that is not "+
+				"ready fails on a fresh database",
+				provisioningMigration, step.what, step.needle, order[0].what)
+		}
+		prev = at
+	}
+}
+
+func TestProvisioningMigrationKeepsItsRationale(t *testing.T) {
+	// This file is mostly rationale comments and the DDL comes last, in the house
+	// style 0002 and 0003 set. The comments are not decoration: the irreversible
+	// statement is a constraint drop with no rollback, and three of the decisions
+	// below look like mistakes unless the reason is on the page.
+	sql, err := Read(provisioningMigration)
+	if err != nil {
+		t.Fatalf("Read(%s) returned an error: %v", provisioningMigration, err)
+	}
+	for _, want := range []string{
+		// Why NOT NULL is load-bearing rather than tidiness.
+		"NULLs",
+		// The divergence from the research, which keyed on the raw iss claim.
+		"iss",
+		// Why the two-phase dance 0002 describes does not apply to this constraint
+		// class, and why doing the retrofit now is free.
+		"NOT VALID",
+		// Why CASCADE here and SET NULL on the two owner columns is deliberate.
+		"SET NULL",
+		// Why the hash is described as a construction and not as a call: internal
+		// /store must never import internal/auth.
+		"hashToken",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("%s does not record %q, which a reader needs in order not to "+
+				"\"simplify\" the schema the wrong way", provisioningMigration, want)
+		}
+	}
+}
+
 func TestDownIsExplicitlyUnsupported(t *testing.T) {
 	// The runner must refuse rather than pretend: a silently successful
 	// "migrate-down" would be worse than an error, because an operator would
@@ -196,6 +369,7 @@ func TestMigrationNamePattern(t *testing.T) {
 	}{
 		{"baseline", "0001_init.sql", true},
 		{"users and owner columns", "0002_users_and_owner.sql", true},
+		{"provisioning and sessions", "0004_users_provisioning_and_sessions.sql", true},
 		{"later", "0042_settings_sync.sql", true},
 		{"digits in name", "0003_add_idx2.sql", true},
 		{"too short", "1_init.sql", false},

@@ -78,6 +78,8 @@ durable answer to questions that were open only on a Task card.**
   a mint route that can authenticate — which is also what makes `POST /v1/pairing/code` more
   than a seam — or lever issuing tokens to many parties, which is the premise GitLab and npm
   were answering. Either reopens the decision on its evidence, not on the shape of this record.
+  **(The first half of that trigger FIRED on 2026-12-14 — see the addendum. The decision
+  stands; the pointer is here so a reader of this bullet does not miss it.)**
 - **Verification is a per-request database read and stays one.**
   `auth.PairingService.VerifyDeviceToken` hashes and calls `store.DeviceByTokenHash`, whose
   `deviceSQLName` carries `AND revoked_at IS NULL`; `cmd/lever`'s `pairingStoreAdapter` is what
@@ -163,3 +165,41 @@ no scope, and revocation-only retirement. A reader who wants inactivity expiry h
 ADR on its own evidence — the lockout-with-no-exit argument and the missing sweep
 (`tsk_53979621`) both still stand — and not read the column's existence as a decision that was
 already taken.
+
+## Addendum — 2026-12-14: this record's own trigger fired, and the decision stands
+
+The front-door card (ADR 0003) landed, and with it the exact event Consequences names as
+reopening evidence: **a mint route that can authenticate now exists.** `POST /mint` in
+`internal/web`, behind `RequireHumanSession`, mints a code FOR the signed-in human;
+`POST /v1/pairing/code` is gone from `/v1` and answers the router's JSON 404. The record's
+two load-bearing facts — "`POST /v1/pairing/code` is still the 501 seam
+`pairingCodeHandler` is" and "`users` has no writer" — are no longer true: the mint route
+shipped and `auth.UserService.Provision` populates `users`, backed by
+`store.UpsertUser` over `(oidc_issuer_label, oidc_subject)`.
+
+**The decision does not change, and nothing here re-derives it.** It stands on its remaining
+grounds, each of which the front door left untouched:
+
+- **There is still no root secret behind `auth.randomBytes`.** Device tokens are 32 random
+  bytes with nothing to re-mint from; the bare-opaque-random category and its
+  long-lived-and-revocation-only shape are unchanged. An authenticated mint route does not
+  mint a signing key.
+- **The deployment shape is unchanged.** lever is still not issuing tokens to many parties,
+  which is the premise GitLab's and npm's caps were answering. A human minting codes for
+  their own devices is what lever has always been for.
+- **The sweep is still missing.** Nothing in the tree expires a device token. The three
+  background sweepers `cmd/lever` owns and joins are the claim budget, the login budget and
+  SESSION rows — `DeleteExpiredSessions` deletes sessions, and no code path deletes or
+  expires devices. Card `tsk_53979621` still stands.
+
+**What the trigger firing does reopen is the scope of the re-opening, not the answer.** The
+Consequences bullet "the window closes at the first successful claim" is now live rather
+than prospective: the first device to pair converts an additive `ALTER` into a retrofit
+against live credentials, exactly as this record predicted — so if anyone ever wants scope,
+the retrofit asymmetry is the argument to bring to the board, sooner rather than later.
+
+**What this record still decides, unchanged:** no expiry, no rotation, no positive-result
+cache, no scope, and revocation-only retirement. `status` and `superseded-by` are untouched.
+The consequence a reader may be looking for — what the authenticated mint route changes for
+token LIFETIME — is owned by card `#27` (`tsk_699964b3`), which follows this record and does
+not rewrite it.

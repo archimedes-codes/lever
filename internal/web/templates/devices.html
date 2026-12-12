@@ -1,0 +1,28 @@
+{{define "title"}}your devices{{end}}
+{{define "content"}}
+<h1>your devices</h1>
+{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+{{if .Devices}}
+<table>
+<thead><tr><th>Name</th><th>Paired</th><th>Last used</th><th></th></tr></thead>
+<tbody>
+{{range .Devices}}
+<tr>
+<td>{{.Name}}</td>
+<td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td>
+<td>{{if .LastUsedAt}}{{.LastUsedAt.Format "2006-01-02 15:04"}}{{else}}never{{end}}</td>
+<td>
+<form method="post" action="{{$.BaseURL}}/devices/revoke">
+<input type="hidden" name="device_id" value="{{.ID}}">
+<button type="submit">Revoke</button>
+</form>
+</td>
+</tr>
+{{end}}
+</tbody>
+</table>
+{{else}}
+<p>You have no devices.</p>
+{{end}}
+<p><a href="{{$.BaseURL}}/mint">Mint a pairing code</a></p>
+{{end}}

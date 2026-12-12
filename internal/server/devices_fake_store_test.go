@@ -204,7 +204,7 @@ func newDevicesServer(t *testing.T) (*Server, *bytes.Buffer, *devicesServer) {
 // reaches the handler.
 //
 // This is the first test in the repository to drive a route PAST
-// RequireDeviceToken into a real handler. Until now every protected route was a
+// RequireDeviceToken into a real handler. Until now every PROTECTED route was a
 // 501 seam and testDeps() supplied no Verifier, so no test ever reached
 // notificationTestHandler with a working credential. That is why this file wires a
 // fake Verifier at all, and why the shape of that wiring is worth reading before

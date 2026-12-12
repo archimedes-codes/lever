@@ -1,0 +1,270 @@
+// The loading machinery: Load, the loader that threads the first failure through the
+// parse sequence, and the defaults literal.
+//
+// Split out of config.go in the commit that grew it past 600 lines, which is
+// AGENTS.md's rule rather than a preference. The seam is "reads the environment";
+// config.go keeps the shape of the result and config_validate.go keeps the shape of
+// one value. load() is the one function that names every variable, so it stays whole
+// here rather than being split per key family.
+
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Load reads the process environment and resolves every setting.
+func Load() (*Config, error) {
+	return load(os.LookupEnv)
+}
+
+// loader threads the first validation failure through the parse sequence so a
+// single bad variable aborts the load with a precise message. Validators are
+// responsible for assigning the value they accept, which means an absent
+// variable can never clobber the default already held by the Config.
+type loader struct {
+	lookup func(string) (string, bool)
+	err    error
+}
+
+// field reads key and hands the value to set. A variable that is absent, or
+// present but exactly empty, is skipped so the default stands — that is how a
+// blank line in a systemd EnvironmentFile or an unset CI variable reads. A
+// value that is only whitespace is a typo, not an absence, so it is reported
+// rather than silently defaulted.
+func (l *loader) field(key string, set func(string) error) {
+	if l.err != nil {
+		return
+	}
+	raw, present := l.lookup(key)
+	if !present || raw == "" {
+		return
+	}
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		l.err = &Error{Key: key, Reason: ReasonInvalid, Detail: "must not be blank"}
+		return
+	}
+	if set == nil {
+		return
+	}
+	if err := set(value); err != nil {
+		var cfgErr *Error
+		if !errors.As(err, &cfgErr) {
+			cfgErr = &Error{Key: key, Value: value, Reason: ReasonInvalid, Detail: err.Error()}
+		}
+		l.err = cfgErr
+	}
+}
+
+// load is the testable core of Load: the environment lookup is injected so
+// every branch can be exercised without mutating global state.
+func load(lookup func(string) (string, bool)) (*Config, error) {
+	cfg := &Config{
+		Address:              ":8080",
+		Env:                  EnvDev,
+		LogLevel:             "info",
+		ShutdownTimeout:      10 * time.Second,
+		BaseURL:              "http://localhost:8080",
+		SMTP:                 SMTP{Port: 587},
+		ClaimBurst:           5,
+		ClaimInterval:        2 * time.Minute,
+		ClaimTimeout:         5 * time.Second,
+		LoginBurst:           20,
+		LoginInterval:        time.Minute,
+		SessionTTL:           24 * time.Hour,
+		SessionSweepInterval: time.Hour,
+	}
+
+	l := &loader{lookup: lookup}
+
+	l.field(keyAddress, func(v string) error {
+		if err := validateAddress(v); err != nil {
+			return err
+		}
+		cfg.Address = v
+		return nil
+	})
+	l.field(keyDatabaseURL, func(v string) error {
+		if err := validateDatabaseURL(v); err != nil {
+			return err
+		}
+		cfg.DatabaseURL = v
+		return nil
+	})
+	l.field(keyEnv, func(v string) error {
+		if err := oneOf(EnvDev, EnvProd)(v); err != nil {
+			return err
+		}
+		cfg.Env = v
+		return nil
+	})
+	l.field(keyLogLevel, func(v string) error {
+		if err := oneOf("debug", "info", "warn", "error")(v); err != nil {
+			return err
+		}
+		cfg.LogLevel = v
+		return nil
+	})
+	l.field(keyBaseURL, func(v string) error {
+		if err := validateBaseURL(v); err != nil {
+			return err
+		}
+		cfg.BaseURL = v
+		return nil
+	})
+	l.field(keySMTPHost, func(v string) error { cfg.SMTP.Host = v; return nil })
+	l.field(keySMTPUsername, func(v string) error { cfg.SMTP.Username = v; return nil })
+	l.field(keySMTPPassword, func(v string) error { cfg.SMTP.Password = v; return nil })
+	l.field(keySMTPFrom, func(v string) error { cfg.SMTP.From = v; return nil })
+
+	l.field(keyShutdownTimeout, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 10s or 1m")
+		}
+		if d <= 0 {
+			return fmt.Errorf("must be greater than zero")
+		}
+		cfg.ShutdownTimeout = d
+		return nil
+	})
+
+	l.field(keySMTPPort, func(v string) error {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("must be a number")
+		}
+		if n < 1 || n > 65535 {
+			return fmt.Errorf("must be between 1 and 65535")
+		}
+		cfg.SMTP.Port = n
+		return nil
+	})
+
+	l.field(keyClaimBurst, func(v string) error {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("must be a whole number of attempts")
+		}
+		if n < 0 {
+			return fmt.Errorf("must not be negative, or 0 to disable the budget")
+		}
+		cfg.ClaimBurst = n
+		return nil
+	})
+	l.field(keyClaimInterval, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 2m or 90s")
+		}
+		if d < 0 {
+			return fmt.Errorf("must not be negative, or 0s to disable the budget")
+		}
+		// The ceiling is not a tidiness rule: an interval in the top band of the
+		// duration range makes the budget deny nothing at all. See
+		// maxClaimInterval for the mechanism and for why 365 days and not lower.
+		if d > maxClaimInterval {
+			return fmt.Errorf("must not exceed %v (an interval that large disables the attempt "+
+				"budget instead of slowing it)", maxClaimInterval)
+		}
+		cfg.ClaimInterval = d
+		return nil
+	})
+	l.field(keyClaimTimeout, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 5s or 1m")
+		}
+		if d < 0 {
+			return fmt.Errorf("must not be negative")
+		}
+		cfg.ClaimTimeout = d
+		return nil
+	})
+
+	// The OIDC front door. The list parsers are in config_oidc.go; these are their
+	// registration sites, and they stay here so load() reads as one list of every
+	// variable it accepts.
+	l.field(keyTrustedProxies, func(v string) error {
+		prefixes, err := parseTrustedProxies(keyTrustedProxies, v)
+		if err != nil {
+			return err
+		}
+		cfg.TrustedProxies = prefixes
+		return nil
+	})
+	l.field(keyLoginBurst, func(v string) error {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("must be a whole number of login attempts")
+		}
+		if n < 0 {
+			return fmt.Errorf("must not be negative, or 0 to disable the login budget")
+		}
+		cfg.LoginBurst = n
+		return nil
+	})
+	l.field(keyLoginInterval, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 1m or 90s")
+		}
+		if d < 0 {
+			return fmt.Errorf("must not be negative, or 0s to disable the login budget")
+		}
+		cfg.LoginInterval = d
+		return nil
+	})
+	l.field(keyOIDCProviders, func(v string) error {
+		// A plain-HTTP issuer is only legal in dev, where a local Identity
+		// Provider is the normal case. In prod it would mean fetching a
+		// discovery document an attacker controls.
+		providers, err := parseOIDCProviders(keyOIDCProviders, v, cfg.Env == EnvDev)
+		if err != nil {
+			return err
+		}
+		cfg.OIDCProviders = providers
+		return nil
+	})
+	l.field(keySessionTTL, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 24h or 90m")
+		}
+		// Zero is NOT "off" here, unlike the login budget: sessions has a NOT NULL
+		// expires_at, so a zero TTL would mint a session that is already expired --
+		// a login loop rather than an error an operator can read.
+		if d <= 0 {
+			return fmt.Errorf("must be greater than zero")
+		}
+		cfg.SessionTTL = d
+		return nil
+	})
+	l.field(keySessionSweepInterval, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 1h or 15m")
+		}
+		if d <= 0 {
+			return fmt.Errorf("must be greater than zero")
+		}
+		cfg.SessionSweepInterval = d
+		return nil
+	})
+
+	if l.err == nil && cfg.SMTP.Host != "" && cfg.SMTP.From == "" {
+		l.err = &Error{Key: keySMTPFrom, Reason: ReasonMissing,
+			Detail: "is required when LEVER_SMTP_HOST is set"}
+	}
+
+	if l.err != nil {
+		return nil, l.err
+	}
+	return cfg, nil
+}

@@ -47,7 +47,7 @@ const maxSweepInterval = maxSweepThreshold / 2
 // 9.2e18. Clamping to maxSweepThreshold makes the window "at least this long",
 // which errs toward keeping an entry -- the lossless direction -- instead of
 // discarding a client's budget.
-func sweepThreshold(b config.PairingBudget) time.Duration {
+func sweepThreshold(b config.AttemptBudget) time.Duration {
 	// A disabled budget has no window to speak of. Returning the zero duration
 	// keeps sweepInterval's documented "zero means no ticker" shape intact,
 	// which Run depends on: clamping this case to maxSweepThreshold would start
@@ -90,7 +90,7 @@ func sweepThreshold(b config.PairingBudget) time.Duration {
 // overflowed or non-positive interval there is the hazard the guard exists to
 // remove, and a wrapped positive one is a ticker that fires at a rate nothing
 // derived it from.
-func sweepInterval(b config.PairingBudget) time.Duration {
+func sweepInterval(b config.AttemptBudget) time.Duration {
 	interval := sweepThreshold(b) / 2
 	if interval > maxSweepInterval {
 		return maxSweepInterval

@@ -12,14 +12,28 @@ along.
 ## The dependency rule
 
 ```
-cmd/lever ─┬→ internal/server ─┬→ internal/auth      (imports nothing of ours)
-           │                   ├→ internal/notify ─→ internal/config
+cmd/lever ─┬→ internal/server ─┬→ internal/auth       (imports nothing of ours)
+           │                   ├→ internal/notify ───→ internal/config
            │                   └→ internal/ratelimit ─→ internal/config
-           ├→ internal/store ─→ (pgx)
-           └→ internal/store/migrations ─→ (pgx)   (only -migrate reaches this)
+           ├→ internal/web ────┬→ internal/oidc ─────→ (go-oidc)
+           │                   └→ internal/config
+           ├→ internal/store ──→ (pgx)
+           └→ internal/store/migrations ─→ (pgx)     (only -migrate reaches this)
 
 internal/config — leaf: imports nothing of ours; everything may import it.
+internal/oidc  — leaf too: nothing of ours; its only external library is go-oidc,
+                 and discovery is the ONE place that library is used.
+internal/web   — imports internal/config and internal/oidc only. It never names
+                 internal/store, internal/auth or internal/server, so every seam it
+                 needs is declared in it and adapted in cmd/lever.
 ```
+
+Two things that look like edges and are not. **`internal/server` does not import
+`internal/web`**: the website reaches the router as a plain `http.Handler` field on
+`server.Deps`, so the dependency rule stays one-way and the website is handed down
+the same way `Deps.Limiter` is. And the rule above is drawn from the real graph,
+re-checked with the `go list` line below rather than predicted — `cmd/lever` is the
+only package importing `web`, `oidc` and `store` together.
 
 One way, no cycles. Check it with
 `go list -f '{{.ImportPath}} -> {{join .Imports " "}}' ./... | grep archimedes`.
@@ -33,11 +47,24 @@ One way, no cycles. Check it with
   `server.Deps`.
 - `store` never imports `server`, and neither do `auth` or `notify`:
   `auth.RequireDeviceToken` writes its own error JSON for exactly this reason.
-- `auth` imports no package of ours at all. `auth.PairingStore` and
-  `auth.TokenVerifier` are declared where they are consumed, so the pairing card
-  implements them without `auth` depending on `store`.
-- `cmd/lever` is the only package reaching both `store` (to open it, and for
-  `-migrate`) and `server` (to serve), and the only one calling `os.Exit`.
+- `auth` imports no package of ours at all. `auth.PairingStore`,
+  `auth.TokenVerifier` and `auth.UserStore` are declared where they are
+  consumed, so the pairing card implements them without `auth` depending on
+  `store`. Satisfaction is NOT uniform, and the difference is the types:
+  `*store.PG` satisfies `auth.PairingStore` and `auth.TokenVerifier`
+  directly, because those interfaces' methods return plain strings; it does
+  NOT satisfy `auth.UserStore`, whose methods return `auth.User` where the
+  store returns `store.User` — same fields, different types — so
+  `cmd/lever` carries `userStoreAdapter`. The website's `web.DeviceLister`
+  is the same shape of mismatch (`web.Device` versus `store.DeviceRow`) and
+  gets the same treatment. Do not write "structurally" where the types
+  differ.
+- `cmd/lever` is the only package reaching `internal/store` AND `internal/server`
+  from OUTSIDE those two packages — the website's store-backed collaborators
+  (sessions, provisioning, the device lister) are named there and nowhere else,
+  and `internal/server`'s own files importing `internal/store` are not a
+  counter-example, because that package IS `internal/server`. `cmd/lever` is
+  also the only one calling `os.Exit`.
   Everything else returns `fmt.Errorf("…: %w", err)`.
 
 The rule earns its keep one specific way: the router takes a `store.Store`
@@ -49,25 +76,31 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 
 | Package | Owns | Deliberately does not own |
 | --- | --- | --- |
-| `cmd/lever` | Composition root; `-migrate`; signal handling; process exit. | Any handler or SQL statement. |
+| `cmd/lever` | Composition root; `-migrate`; signal handling; process exit; the website's adapters, the login budget's middleware and the three background sweepers. | Any handler or SQL statement. |
 | `internal/config` | `LEVER_*` parsing, validation, `Safe()` masking. | Defaults for other packages. |
 | `internal/server` | The chi router, middleware, handlers (including the two device self-management routes), JSON responses. | Business rules; persistence. |
-| `internal/auth` | Codes, tokens, hashing, `RequireDeviceToken`, `TokenVerifier`, the device self-read service. | The router: it returns middleware, not routes. |
-| `internal/ratelimit` | The claim attempt budget: bucket parameters, the per-address key, `Decision`. | HTTP. It never writes a response and renders no status. |
+| `internal/web` | The website: HTML views, the human session, CSRF, and the human routes — login, the per-provider start, the callback, logout, the devices page and the mint form (`POST /mint`, the mint route's home). Imports `config` and `oidc` only. | `/v1`: every JSON route stays in `internal/server`, and the website never names `store` or `auth` — its seams are declared here and adapted in `cmd/lever`. |
+| `internal/oidc` | The OIDC client: discovery, PKCE, state and nonce, ID-token verification, the provider registry. Pure: imports nothing of ours; go-oidc is used for discovery only. | Session or user concerns — it ends at a verified identity. |
+| `internal/auth` | Codes, tokens, hashing, `RequireDeviceToken`, `TokenVerifier`, the device self-read service, and `UserService.Provision` — the writer that populates `users`. | The router: it returns middleware, not routes. |
+| `internal/ratelimit` | The attempt budgets — the claim one and the login one, both from `config.AttemptBudget`: bucket parameters, the per-address key, `Decision`. | HTTP. It never writes a response and renders no status. |
 | `internal/notify` | The `Notifier` seam and one file per channel. | Who decides to notify, or when. |
-| `internal/store` | The `Store` seam, `PG` (including the device self-read), `Disabled`. Its `migrations/` subpackage owns the embedded schema and runner. | HTTP status codes. |
+| `internal/store` | The `Store` seam, `PG` (including the device self-read, the users rows and the sessions rows), `Disabled`. Its `migrations/` subpackage owns the embedded schema and runner. | HTTP status codes. |
 
 `server.Deps` is the injection point: `Store` (required), `Notifier` (defaults
 to `notify.Log`), `Pairing`, `Devices` and `Verifier` (the three nil together
 when `LEVER_DATABASE_URL` is unset ⇒ `POST /v1/pairing/claim` and the two
 `/v1/devices/current` routes answer 503 and protected routes answer 503 with a
-bearer token), and the build identity. `New` validates only what would otherwise
-nil-dereference in a request goroutine.
+bearer token), `Web` (the website as a plain `http.Handler`, nil with no
+database ⇒ the mount is skipped and everything outside `/v1` and `/healthz`
+answers the JSON 404), and the build identity. `New` validates only what would
+otherwise nil-dereference in a request goroutine.
 
 `Limiter` (nil ⇒ `POST /v1/pairing/claim` carries no attempt budget) is the one
 collaborator mounted on a single route rather than a group, and it is the only
 one `New` deliberately does not default: a budget nobody configured must not
-invent one.
+invent one. The website's login budget does not travel through `Deps` at all: it
+rides inside the `Web` handler, through `web.WebsiteConfig`'s `LoginBudget` seam,
+mounted on the `/auth/login` leaf by `internal/web`'s own route table.
 
 ## Adding an endpoint
 
@@ -97,7 +130,11 @@ instead of on every request. Three things are easy to get wrong.
   `/v1/pairing/code` as well as `/v1/pairing/claim`. `r.With(mw).Post(pattern,
   handler)` is the only chi form that reaches one leaf (`chi@v5.2.3/mux.go:236-257,
   428-433`). Mounting the claim budget on the group would spend a client's budget
-  on a route that answers 501.
+  on a route that never asked for it. (The route this example was written around
+  — `/v1/pairing/code` — has since MOVED to `internal/web`, so the sibling it
+  would have burned the budget on is now the router's 404; the leaf-mounting
+  argument is unchanged and the claim route's own mount is what this paragraph
+  is about.)
 - **A mount-stub endpoint DOES carry a pattern, and it is the mount prefix — not
   `""`.** `Mount` registers `mALL|mSTUB` handlers for the prefix, `prefix` and
   `prefix+"/"` (`mux.go:322-327`), `setEndpoint` stores that pattern on the stub's
@@ -163,14 +200,25 @@ migration — once it knows what it is rolling back.
 ## Seams left open on purpose
 
 Nothing here claims to be implemented that is not. The seams still open are marked
-`UNIMPLEMENTED` at their definitions: `POST /v1/pairing/code` — still a 501,
-because minting a code needs an authenticated caller and there is no writer for
-`users` and no OIDC yet (ADR 0001), not because nothing authenticates a device
-(`RequireDeviceToken` is mounted and `VerifyDeviceToken` is implemented) —
-`POST /v1/notifications/test`, and the expiry sweep, which nothing runs.
+`UNIMPLEMENTED` at their definitions: `POST /v1/notifications/test`, and the
+device-token expiry sweep, which nothing runs — the three background sweepers
+`cmd/lever` owns and joins are the claim budget, the login budget and expired
+SESSION rows, and no sweeper touches `devices`.
+
+The mint seam is closed. `POST /v1/pairing/code` is gone from `/v1` and answers
+the router's JSON 404; its real handler is `POST /mint` in `internal/web`,
+behind `RequireHumanSession`, minting for the signed-in human — the mint route
+this file used to list as open, in the shape ADR 0002's Consequences named as
+its reopening trigger. The writer behind it exists too:
+`auth.UserService.Provision` populates `users` over `store.UpsertUser`, scoped
+by `(oidc_issuer_label, oidc_subject)`, and the OIDC front door (login, the
+per-provider start, the callback, logout) is implemented in `internal/web` over
+`internal/oidc`. What the front door did NOT close is ADR 0002's decision:
+device tokens still have no expiry, and the reasons recorded there stand.
 
 Pairing itself is no longer a seam: `auth.PairingService` mints and claims, `*store.PG`
-implements `auth.PairingStore`, and `cmd/lever` supplies both `server.Deps.Pairing`
+implements `auth.PairingStore` — directly, because that interface's methods
+return plain strings — and `cmd/lever` supplies both `server.Deps.Pairing`
 and `server.Deps.Verifier`, so the two cannot disagree about whether a database
 exists. Each is nil only when `LEVER_DATABASE_URL` is unset — then the claim route
 answers 503, and a protected route answers 503 with a bearer token and 401 without
@@ -178,21 +226,29 @@ one, exactly as it did while the code was unwritten.
 
 Device self-management is no longer a seam either: `GET` and `DELETE
 /v1/devices/current` are implemented, `*store.PG` satisfies `auth.DeviceReader`
-structurally, and `cmd/lever` supplies `server.Deps.Devices` over the same
-`*store.PG` — nil exactly when `Pairing` is nil, so the two routes answer 503
-exactly when the claim route does. The revoke reuses `PairingService.RevokeDevice`
-untouched; a revoked device gets lever's existing single 401, proved end to end by
-`cmd/lever/devices_test.go`.
+structurally — its single method returns plain strings, the one pairing-side
+seam the store meets directly — and `cmd/lever` supplies `server.Deps.Devices`
+over the same `*store.PG` — nil exactly when `Pairing` is nil, so the two routes
+answer 503 exactly when the claim route does. The revoke reuses
+`PairingService.RevokeDevice` untouched; a revoked device gets lever's existing
+single 401, proved end to end by `cmd/lever/devices_test.go`. The website's
+device lister is NOT structural, though: `store.DevicesForUser` returns
+`[]store.DeviceRow` where `web.DeviceLister` wants `[]web.Device`, so
+`cmd/lever` maps the rows.
 
-`Deps.Limiter` is a seam of the same kind and a different kind of open. It is
+`Deps.Limiter` is no longer a seam, and its old caveat is retired with it. It is
 mounted on `POST /v1/pairing/claim` alone, `cmd/lever` builds it from
 `LEVER_CLAIM_BURST`/`LEVER_CLAIM_INTERVAL` and owns its eviction goroutine —
 `internal/server` never calls `Sweep`, because an O(live addresses) map pass on
-lever's only unauthenticated route is the opposite of an abuse budget. What it
-still does not close is the key: `chimw.RealIP` trusts the leftmost
-`X-Forwarded-For`, so until the proxy-trust card (`tsk_bdee67d5`) lands the
-per-address key is renameable by the attacker. The budget REDUCES that exposure;
-it does not close it, and no doc here may claim otherwise.
+the one `/v1` route an unauthenticated client can reach is the opposite of an
+abuse budget. The key it partitions on is no longer renameable by the attacker:
+`chimw.RealIP` is out of the middleware chain, and a lever-owned resolver
+(`internal/server`'s `clientip.go`) puts the client address on the request
+context — the TCP peer by default, and `X-Forwarded-For` believed only when the
+peer is a configured trusted proxy (`LEVER_TRUSTED_PROXIES`). The second budget,
+the login one, is mounted the same way on the website's `/auth/login` leaf
+alone; the callback carries no budget, because refusing a human mid-flow is
+worse than the flood it prevents.
 
 `cmd/lever` also holds the one translation no other package can make: the store
 reports a device miss as `pgx.ErrNoRows`, which `auth` cannot name and cannot mirror,
@@ -201,6 +257,11 @@ that label a revoked device answers 503 "your credential is fine, lever is broke
 instead of 401. Neither `auth` nor `store` may import the other, and
 `cmd/lever` is the only package that may import both.
 
-A route wired to a seam answers 501 or 503 — never a plausible fake, never a 404.
-That distinction is the point: a 404 sends someone to debug their URL, a 501 points
-at the right backlog.
+The 501/503 convention is unchanged and still load-bearing: a route WIRED to a
+seam answers 501 or 503 — never a plausible fake, never a 404. That distinction
+is the point: a 404 sends someone to debug their URL, a 501 points at the right
+backlog. What changed is which routes are wired to seams: a route whose feature
+has LANDED is not a seam and must not answer 501 — the mint route answered 501
+until the day it shipped, and on that day it MOVED to the package that can
+authenticate it and `/v1` answers 404, the honest answer for a path this server
+does not serve any more.

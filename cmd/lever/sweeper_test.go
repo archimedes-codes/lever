@@ -269,3 +269,171 @@ func TestStartAppWithLimiterJoinsTheSweeperOnCancellation(t *testing.T) {
 		t.Error("the composition root never started the sweeper")
 	}
 }
+
+// --- the website's two sweepers ---------------------------------------------
+//
+// The session sweeper and the login budget's sweeper join the claim budget's
+// above. All three live in cmd/lever and all three are joined by ONE function,
+// runBackgroundSweepers, so the join order is one place rather than three:
+// internal/server must never start any of them, because it holds nil-able
+// references and "whoever opened it owns it" is the rule that put the limiter's
+// sweeper here in the first place.
+
+// fakeSessionSweeper is a sessionSweeper that records the sweeps it served. The
+// JOIN is observed through runSessionSweepLoop's own return rather than through a
+// channel on the double: the loop IS the goroutine's body, so "the function
+// returned" and "the loop stopped" are the same event, and a double that also
+// announced its own exit would be announcing twice.
+type fakeSessionSweeper struct {
+	// swept counts the SweepExpired calls the double served.
+	swept int
+}
+
+func (f *fakeSessionSweeper) SweepExpired(context.Context, time.Time) (int, error) {
+	f.swept++
+	return 0, nil
+}
+
+// TestRunSessionSweeperJoinsBeforeReturningIsTheJoinPinForTheSecondGoroutine:
+// runSessionSweeper starts the loop in a goroutine and must WAIT for it, because a
+// sweeper that outlives the process is the leak ratelimit.Memory.Run's contract
+// exists to prevent — and here the leak would be a goroutine still holding a
+// reference to a store the caller is about to close.
+//
+// The ordering IS the assertion: the sweeper is entered, cancelled, and the return
+// is observed AFTER the cancellation, with a sweep performed on the way out.
+func TestRunSessionSweeperJoinsBeforeReturning(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	svc := &fakeSessionSweeper{}
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		runSessionSweeper(ctx, svc, time.Hour, quietLogger())
+	}()
+
+	// Give the goroutine a moment to enter, then cancel. The sweep-on-the-way-out
+	// is what proves the loop ran rather than merely that a goroutine existed.
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runSessionSweeper did not return after cancellation: the goroutine leaked")
+	}
+	if svc.swept == 0 {
+		t.Error("the sweeper never swept: the loop did not run, so the join proved nothing")
+	}
+}
+
+// TestRunSessionSweeperWithoutAServiceIsANoOpIsTheNoDatabaseBootPath: with no
+// database there is no session service and no rows to sweep, and the process must
+// still boot. The reason is logged once, the way the disabled claim budget's is.
+func TestRunSessionSweeperWithoutAServiceIsANoOp(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var buf bytes.Buffer
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		runSessionSweeper(ctx, nil, time.Hour, recordingLogger(&buf))
+	}()
+
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("runSessionSweeper(nil) did not return, want the no-database path to be a no-op")
+	}
+	if !strings.Contains(buf.String(), "session sweeper") {
+		t.Errorf("the disabled-session record does not say which sweeper it means: %s", buf.String())
+	}
+}
+
+// TestRunBackgroundSweepersJoinsEveryGoroutineIsTheOneThatrunCalls: three
+// sweepers in, one function out, and EVERY goroutine joined before it returns.
+// This is the pin that would fail if a future card added a fourth sweeper and
+// forgot to join it — the failure mode is a leak no health check shows.
+func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	claim := &recordingSweeper{entered: make(chan struct{}), joined: make(chan struct{})}
+	login := &recordingSweeper{entered: make(chan struct{}), joined: make(chan struct{})}
+	sessions := &fakeSessionSweeper{}
+
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		runBackgroundSweepers(ctx, backgroundSweepers{
+			sessions:        sessions,
+			sessionInterval: time.Hour,
+			claim:           claim,
+			login:           login,
+			logger:          quietLogger(),
+		})
+	}()
+
+	// Every goroutine was entered before the cancellation, so none of them is
+	// started-and-forgotten.
+	for name, entered := range map[string]chan struct{}{
+		"claim": claim.entered,
+		"login": login.entered,
+	} {
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatalf("runBackgroundSweepers never started the %s sweeper", name)
+		}
+	}
+
+	cancel()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runBackgroundSweepers did not return after cancellation")
+	}
+
+	// Both limiters were joined, and the session loop swept on the way out.
+	for name, joined := range map[string]chan struct{}{
+		"claim": claim.joined,
+		"login": login.joined,
+	} {
+		select {
+		case <-joined:
+		default:
+			t.Errorf("runBackgroundSweepers returned without joining the %s sweeper", name)
+		}
+	}
+	if sessions.swept == 0 {
+		t.Error("the session sweeper never swept: runBackgroundSweepers did not run it")
+	}
+}
+
+// TestRunBackgroundSweepersToleratesTheNoDatabaseCaseIsTheBootProperty'sSweeper
+// Half: with no database there is no session service, and with no login budget
+// configured there is no second limiter. Neither may stop the process from
+// booting, and neither may start a goroutine that blocks.
+func TestRunBackgroundSweepersToleratesTheNoDatabaseCase(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		runBackgroundSweepers(ctx, backgroundSweepers{
+			sessions:        nil,
+			sessionInterval: 0,
+			claim:           nil,
+			login:           nil,
+			logger:          quietLogger(),
+		})
+	}()
+
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("runBackgroundSweepers with nothing configured did not return")
+	}
+}

@@ -123,8 +123,12 @@ func TestUserIDRoundTripsAsNullable(t *testing.T) {
 		t.Errorf("an ownerless code produced a device owned by %v, want NULL", owner)
 	}
 
-	// A real owner, inserted directly because nothing in this card creates users
-	// (signup and OIDC are out of scope per ADR 0001).
+	// A real owner, seeded with a raw INSERT rather than through
+	// auth.UserService.Provision (which `users` now has, over store.UpsertUser):
+	// this test proves the PAIRING store's owner plumbing in isolation, so the
+	// user row is fixture material, and the full service-to-device chain is
+	// crossed by cmd/lever's devices_test.go
+	// (TestUserIDRoundTripsThroughEverySeamToTheDeviceRow).
 	const userID = "user-round-trip"
 	if _, err := p.Pool().Exec(ctx,
 		`INSERT INTO users (id, oidc_subject) VALUES ($1, $2) ON CONFLICT DO NOTHING`,

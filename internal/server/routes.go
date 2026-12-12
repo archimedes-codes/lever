@@ -33,7 +33,10 @@ func (s *Server) buildRouter() http.Handler {
 	// routes it serves: chi registers GET only, so without it a HEAD probe of
 	// /healthz gets a 405 for a route that plainly exists.
 	r.Use(
-		buildMiddlewareChain(s.logger),
+		// The trusted-proxy allowlist reaches the chain here and nowhere else:
+		// it is the one piece of config the client-address rule is parameterised
+		// by, and an empty slice is the default that trusts nothing.
+		buildMiddlewareChain(s.logger, s.cfg.TrustedProxies),
 		chimw.GetHead,
 	)
 
@@ -46,6 +49,29 @@ func (s *Server) buildRouter() http.Handler {
 	s.routeNotifications(r)
 	s.routeDevices(r)
 
+	// The website mounts LAST and at "/", so every route registered above still
+	// wins: chi's trie puts a registered pattern ahead of a mounted subtree, and
+	// the mount pattern "/" cannot collide with any of them.
+	//
+	// Two properties of Mount() are load-bearing here, both measured against the
+	// pinned chi v5.2.3 and both pinned by web_mount_test.go:
+	//
+	//   - The root's middleware runs over the mounted handler, because Mount
+	//     wraps it: the request logger, the recoverer, the request-id echo and
+	//     chimw.GetHead all still reach every website route, and the website's
+	//     OWN middleware stack is separate and declared inside internal/web.
+	//     That is why no per-route HEAD handler belongs there — an explicit one
+	//     would shadow the root's GetHead.
+	//   - The root's NotFound and MethodNotAllowed are copied into a *chi.Mux
+	//     child that has none of its own, so the JSON 404/405 pins survive a
+	//     bare mount. A plain http.Handler with a catch-all would swallow them.
+	//
+	// A nil Web is the no-database answer and the mount is skipped, so the JSON
+	// 404 answers every path outside /v1 and /healthz.
+	if s.deps.Web != nil {
+		r.Mount("/", s.deps.Web)
+	}
+
 	// Every unanswered request is answered in JSON, so a client parses the
 	// same shape whether it hit a route, mistyped a method, or mistyped a
 	// path. These run inside the global chain, so a 404 is logged like any
@@ -57,31 +83,31 @@ func (s *Server) buildRouter() http.Handler {
 }
 
 // routePairing registers the pairing endpoints under the shared /v1 throttle.
-// Claim is implemented; mint is still a seam, so its route is live and answers
-// 501 rather than 404.
+// Claim is implemented. MINT IS NOT HERE ANY MORE: POST /v1/pairing/code was a
+// 501 seam until the website card retired it — its real handler lives in
+// internal/web behind RequireHumanSession, mounted by the composition root at
+// "/" — so this group registers the claim route alone.
 //
 // The group carries the shared CONCURRENCY throttle, which bounds how many
 // claims may be in flight at once. The CLAIM ROUTE ALONE also carries the
 // per-address attempt budget, mounted with r.With(...).Post(...) rather than on
-// the group: the mint seam sits beside it and answers 501, so spending a
-// client's claim budget on that route would be self-inflicted denial of service.
+// the group: spending a client's claim budget on any route that is not the
+// claim would be self-inflicted denial of service.
 func (s *Server) routePairing(r chi.Router) {
 	r.Group(func(r chi.Router) {
 		r.Use(chimw.ThrottleBacklog(apiThrottle, apiThrottleBacklog, apiThrottleBacklogTimeout))
 
 		r.Route("/v1/pairing", func(r chi.Router) {
-			// Mint a one-time code for a new device — a service seam, because
-			// no route here is authenticated yet and the only credential that
-			// exists is a device token, which is circular for the first one —
-			// and claim one (unpaired client, hence no auth middleware: the
-			// code is the credential).
-			r.Post("/code", pairingCodeHandler)
+			// Claim one pairing code (unpaired client, hence no auth middleware:
+			// the code is the credential).
+			//
 			// The attempt budget is mounted on THIS line and no other. A
-			// group-level r.Use here would also wrap the /code seam above, and
-			// burning a client's claim budget on a route that answers 501 is
-			// self-inflicted denial of service. r.With(...).Post(...) is the
-			// only chi form that reaches one leaf: Route() is a fresh NewRouter
-			// holding both siblings, and Group is With(), which wraps both too.
+			// group-level r.Use here would also wrap any sibling this group
+			// gains later, and burning a client's claim budget on a route that
+			// is not the claim is self-inflicted denial of service.
+			// r.With(...).Post(...) is the only chi form that reaches one leaf:
+			// Route() is a fresh NewRouter holding both siblings, and Group is
+			// With(), which wraps both too.
 			r.With(s.claimBudget).Post("/claim", s.handlePairingClaim)
 		})
 	})
@@ -120,7 +146,8 @@ func (s *Server) routeNotifications(r chi.Router) {
 //     two siblings.
 //
 //   - s.claimBudget is NOT mounted here. The budget exists for POST
-//     /v1/pairing/claim, lever's only unauthenticated route, and spending a
+//     /v1/pairing/claim, the one /v1 route an unauthenticated client can
+//     reach with no session and no device token, and spending a
 //     client's claim budget on a device-authenticated route would be
 //     self-inflicted denial of service. Nothing in the suite pins this. The two
 //     pins that stop a limit creeping outward

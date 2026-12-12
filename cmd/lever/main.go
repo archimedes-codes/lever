@@ -31,6 +31,7 @@ import (
 	"github.com/archimedes-codes/lever/internal/server"
 	"github.com/archimedes-codes/lever/internal/store"
 	"github.com/archimedes-codes/lever/internal/store/migrations"
+	"github.com/archimedes-codes/lever/internal/web"
 )
 
 // version and commit are stamped at build time by the Makefile and Dockerfile:
@@ -94,6 +95,15 @@ type app struct {
 	notifier notify.Notifier
 	// deps is what newServer hands to the router.
 	deps server.Deps
+	// loginLimiter is the SECOND attempt budget, the one mounted on the website's
+	// login leaf. It rides on app rather than on Deps because internal/server does
+	// not know the website exists: Deps.Web is an http.Handler the composition root
+	// built with the budget already mounted on the leaf. run owns its sweeper.
+	loginLimiter ratelimit.Limiter
+	// sessions is the session service the website authenticates browsers with, and
+	// the handle run's sweeper sweeps. Nil exactly when there is no database, so
+	// the website's session routes answer 503 rather than pretending.
+	sessions *web.SessionService
 }
 
 // buildApp opens the collaborators: the store, and the notifier the SMTP
@@ -109,12 +119,31 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 
 	notifier := buildNotifier(cfg, logger)
 	limiter := buildLimiter(cfg, logger)
+	loginLimiter := buildLoginLimiter(cfg, logger)
 	pairing, verifier := buildPairing(st, logger)
 	devices := buildDevices(st, logger)
+	sessions := buildSessions(st, cfg, logger)
+
+	registry, err := buildOIDC(cfg, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	// The website, built over the SAME store and the SAME pairing service. It is
+	// nil exactly when there is no database, and NOT nil when OIDC is
+	// un-configured — that case has to answer a real 503 from a real handler,
+	// because an unmounted /auth/login would answer 404 and a 404 says the website
+	// does not exist. See buildWeb for the two conditions and why they differ.
+	webHandler, err := buildWeb(st, sessions, registry, pairing, loginLimiter, cfg, logger)
+	if err != nil {
+		return nil, err
+	}
 
 	return &app{
-		store:    st,
-		notifier: notifier,
+		store:        st,
+		notifier:     notifier,
+		loginLimiter: loginLimiter,
+		sessions:     sessions,
 		deps: server.Deps{
 			Store:    st,
 			Notifier: notifier,
@@ -151,6 +180,12 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 			// nil Limiter means POST /v1/pairing/claim carries no budget at all
 			// (see buildLimiter).
 			Limiter: limiter,
+			// Web is the website, mounted at "/" by buildRouter. Nil means the
+			// mount is skipped and every path outside /v1 and /healthz answers
+			// the JSON 404, which is what keeps the no-database boot property
+			// true: /healthz still answers 200 and nothing pretends a login
+			// exists.
+			Web:     webHandler,
 			Version: version,
 			Commit:  commit,
 		},
@@ -177,11 +212,13 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 // guessing is dead at every constructible rate. Do not describe this as
 // anti-brute-force.
 //
-// The key is the client address chimw.RealIP resolved, and until card
-// tsk_bdee67d5 lands that value is attacker-renameable, so this is a bound on
-// an address an attacker can choose. See README.md.
+// The key is the client address the server resolved: the TCP peer, unless
+// LEVER_TRUSTED_PROXIES names a proxy whose X-Forwarded-For lever believes. With
+// no allowlist configured — the default — that value cannot be renamed by a
+// header, so this is a bound on an address the connection actually arrived from
+// rather than one a client chose. See internal/server/clientip.go.
 func buildLimiter(cfg *config.Config, logger *slog.Logger) ratelimit.Limiter {
-	budget := config.PairingBudget{Burst: cfg.ClaimBurst, Interval: cfg.ClaimInterval}
+	budget := config.AttemptBudget{Burst: cfg.ClaimBurst, Interval: cfg.ClaimInterval}
 	if budget.Burst == 0 || budget.Interval == 0 {
 		logger.Info("claim budget: disabled (LEVER_CLAIM_BURST or LEVER_CLAIM_INTERVAL is zero)")
 		return nil
@@ -313,8 +350,9 @@ type sweeper interface {
 // it", internal/server/server.go), and internal/server must not start a
 // goroutine on the hot path of a collaborator it merely holds a nil-able
 // reference to. Sweep is O(live addresses), so the alternative — sweeping once
-// per claim — would put that cost on lever's only unauthenticated route, which
-// is the opposite of what an abuse budget is for.
+// per claim — would put that cost on the one route in /v1 an unauthenticated
+// client can reach with no session and no device token, which is the opposite
+// of what an abuse budget is for.
 //
 // Run is NOT a member of ratelimit.Limiter, so the method is reached through a
 // local capability interface rather than a type assertion on ratelimit.Memory.
@@ -400,22 +438,34 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		"store", a.store.Driver(),
 	)
 
-	// The sweeper's goroutine is started here and joined on the way out:
-	// cmd/lever owns the limiter it handed to Deps, exactly as run owns the
-	// store above. srv.Start is the blocking call, so the defer is what makes
-	// the join happen on every return path rather than only the clean one — and
-	// it runs before `defer a.store.Close()`, in reverse order.
-	sweepCtx, stopSweep := context.WithCancel(ctx)
-	sweepDone := make(chan struct{})
-	go func() {
-		defer close(sweepDone)
-		runSweeper(sweepCtx, a.deps.Limiter, logger)
-	}()
-	// stopSweep is the only stop signal: Run's contract is
-	// ctx-cancellation-only. Cancelling alone would not be enough — a defer that
-	// only cancels does not wait, and a process that returns while the sweeper
-	// is mid-tick is the leak Run's contract exists to prevent.
-	defer func() { stopSweep(); <-sweepDone }()
+	// The background sweepers are started here and joined on the way out:
+	// cmd/lever owns the two budgets it built and the session service it built
+	// over the store, exactly as run owns the store above. srv.Start is the
+	// blocking call, so the defer is what makes the join happen on every return
+	// path rather than only the clean one — and it runs before
+	// `defer a.store.Close()`, in reverse order, which is the order that matters:
+	// a sweeper still holding a pool reference while the pool closes would be a
+	// use-after-close rather than a leak.
+	//
+	// THREE goroutines, ONE function. The claim budget's, the login budget's and
+	// the session sweeper's are all owned here, because internal/server must never
+	// start one: it holds a nil-able reference to each, and "whoever opened it
+	// owns it" is the rule that put the limiter's sweeper in this package.
+	//
+	// The session service is reached through the capability interface
+	// sessionSweeper rather than through *web.SessionService, so the dependency is
+	// on the METHOD — the same move the sweeper interface makes for Run.
+	var sessionService sessionSweeper
+	if a.sessions != nil {
+		sessionService = a.sessions
+	}
+	defer runBackgroundSweepers(ctx, backgroundSweepers{
+		sessions:        sessionService,
+		sessionInterval: cfg.SessionSweepInterval,
+		claim:           a.deps.Limiter,
+		login:           a.loginLimiter,
+		logger:          logger,
+	})
 
 	// Cancelling ctx — SIGINT, SIGTERM, or a test — triggers the graceful
 	// shutdown inside Serve, so there is one exit path and no second goroutine

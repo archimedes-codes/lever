@@ -170,6 +170,16 @@ func TestRouterServesAllRegisteredGroups(t *testing.T) {
 	// The route table is the contract the next cards build on. This test fails
 	// if a group is renamed or dropped, which is the point: a later card must
 	// add a line here, not restructure the router.
+	//
+	// THE MINT ROW IS THE ONE THIS CARD CHANGED. POST /v1/pairing/code used to
+	// sit in this table at 501; the website card MOVED the route out of /v1 —
+	// its real handler lives in internal/web behind RequireHumanSession,
+	// mounted by the composition root at "/" — so the row now asserts the fact
+	// that replaced it: the route is GONE from /v1 and answers the router's 404
+	// in JSON, the same shape every unmatched /v1 path answers. A later card
+	// that re-adds a route here must add a line, and the 404-is-not-the-answer
+	// property is kept everywhere: the rows below still prove each EXISTING
+	// route answers its real status rather than a 404.
 	srv, _ := newTestServer(t)
 
 	routes := []struct {
@@ -178,8 +188,9 @@ func TestRouterServesAllRegisteredGroups(t *testing.T) {
 	}{
 		{http.MethodGet, "/healthz", http.StatusOK},
 		{http.MethodGet, "/v1/version", http.StatusOK},
-		// Registered but unimplemented: present, and explicitly not a 404.
-		{http.MethodPost, "/v1/pairing/code", http.StatusNotImplemented},
+		// Moved out of /v1 by the website card: the mint route's real handler
+		// is in internal/web now, so this path is unmatched and answers 404.
+		{http.MethodPost, "/v1/pairing/code", http.StatusNotFound},
 		// Claim is implemented; with testDeps() supplying no Pairing the route
 		// answers 503, which still proves the route exists. handlers_pairing_test.go
 		// covers what it answers when a service is wired.
@@ -225,12 +236,36 @@ func TestSeamRoutesReportNotImplementedNotNotFound(t *testing.T) {
 	// Pairing's claim endpoint is implemented, so it is no longer in this set;
 	// handlers_pairing_test.go proves it answers 503 when Deps.Pairing is nil
 	// and never 404.
-	srv, _ := newTestServer(t)
+	//
+	// THE LOOP HAD EXACTLY ONE MEMBER AND THIS CARD EMPTIED IT: the mint route
+	// moved out of /v1 (its row in TestRouterServesAllRegisteredGroups now
+	// asserts 404), so /v1/pairing/code is no longer a seam. The loop is
+	// re-pointed at /v1/notifications/test, which is STILL a seam — a registered
+	// route whose handler answers 501 — so the convention this test exists to
+	// pin keeps a member to pin it against. An empty loop would pass while
+	// proving nothing, which is why it is re-pointed rather than deleted.
+	//
+	// THE REQUEST CARRIES A BEARER TOKEN, AND THAT IS NOT DECORATION. The
+	// notifications route sits behind RequireDeviceToken, so a request with no
+	// credential answers 401 "missing bearer token" before the handler is ever
+	// reached — the seam's 501 would be unobservable. The verifier is wired the
+	// same way auth_middleware_test.go wires it: a real auth.PairingService over
+	// a live-device store, presenting the file's existing liveDeviceToken. With
+	// the credential resolved, the middleware passes and the handler's 501 is
+	// what the loop sees.
+	srv := newTestServerWithVerifier(t, quietTestLogger(), &liveDeviceStore{
+		id:   "device-under-test",
+		name: "work-laptop",
+	})
 
-	for _, path := range []string{"/v1/pairing/code"} {
-		rec := serve(srv, http.MethodPost, path)
+	for _, path := range []string{"/v1/notifications/test"} {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Header.Set("Authorization", "Bearer "+liveDeviceToken)
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+
 		if rec.Code != http.StatusNotImplemented {
-			t.Errorf("POST %s = %d, want 501", path, rec.Code)
+			t.Errorf("POST %s = %d, want 501 (body %q)", path, rec.Code, rec.Body.String())
 		}
 		var body map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
@@ -271,7 +306,7 @@ func TestMiddlewareChainRecoversFromAPanic(t *testing.T) {
 	// the process down with the connection. The chain is exercised through the
 	// same builder the router uses, so this tests the real stack.
 	logger, buf := newTestLogger()
-	handler := buildMiddlewareChain(logger)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	handler := buildMiddlewareChain(logger, nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		panic("handler exploded")
 	}))
 

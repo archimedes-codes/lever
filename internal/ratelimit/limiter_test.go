@@ -26,7 +26,7 @@ const testKey = "192.0.2.1:1234"
 // newTestLimiter builds a Limiter over the design's default budget: five
 // attempts at once, then one per two minutes.
 func newTestLimiter() Limiter {
-	return New(config.PairingBudget{Burst: 5, Interval: 2 * time.Minute})
+	return New(config.AttemptBudget{Burst: 5, Interval: 2 * time.Minute})
 }
 
 // TestAllowDrainsTheBurstThenGivesAnExactRetryAfter is the arithmetic contract.
@@ -167,7 +167,7 @@ func TestAllowDrainsTheBurstThenGivesAnExactRetryAfter(t *testing.T) {
 // is denied, so such an implementation fails here on the second row rather than
 // hiding behind a table of RetryAfter figures it would satisfy anyway.
 func TestAllowDeniesWithAllowedFalseNotJustANonZeroRetryAfter(t *testing.T) {
-	l := New(config.PairingBudget{Burst: 1, Interval: 2 * time.Minute})
+	l := New(config.AttemptBudget{Burst: 1, Interval: 2 * time.Minute})
 
 	first, err := l.Allow(t.Context(), testKey, testNow)
 	if err != nil {
@@ -214,18 +214,18 @@ func TestAllowDeniesWithAllowedFalseNotJustANonZeroRetryAfter(t *testing.T) {
 func TestDecisionIsSelfConsistent(t *testing.T) {
 	cases := []struct {
 		name   string
-		budget config.PairingBudget
+		budget config.AttemptBudget
 		calls  int
 		offset time.Duration
 	}{
-		{name: "default budget, inside the burst", budget: config.PairingBudget{Burst: 5, Interval: 2 * time.Minute}, calls: 5},
-		{name: "default budget, past the burst", budget: config.PairingBudget{Burst: 5, Interval: 2 * time.Minute}, calls: 8},
-		{name: "default budget, after a refill", budget: config.PairingBudget{Burst: 5, Interval: 2 * time.Minute}, calls: 6, offset: 10 * time.Minute},
-		{name: "single-attempt budget", budget: config.PairingBudget{Burst: 1, Interval: 2 * time.Minute}, calls: 3},
-		{name: "absurd budget", budget: config.PairingBudget{Burst: 1, Interval: 1000 * time.Hour}, calls: 3},
-		{name: "disabled budget, all zero", budget: config.PairingBudget{}, calls: 10},
-		{name: "disabled budget, burst only", budget: config.PairingBudget{Burst: 0, Interval: 2 * time.Minute}, calls: 10},
-		{name: "disabled budget, interval only", budget: config.PairingBudget{Burst: 5}, calls: 10},
+		{name: "default budget, inside the burst", budget: config.AttemptBudget{Burst: 5, Interval: 2 * time.Minute}, calls: 5},
+		{name: "default budget, past the burst", budget: config.AttemptBudget{Burst: 5, Interval: 2 * time.Minute}, calls: 8},
+		{name: "default budget, after a refill", budget: config.AttemptBudget{Burst: 5, Interval: 2 * time.Minute}, calls: 6, offset: 10 * time.Minute},
+		{name: "single-attempt budget", budget: config.AttemptBudget{Burst: 1, Interval: 2 * time.Minute}, calls: 3},
+		{name: "absurd budget", budget: config.AttemptBudget{Burst: 1, Interval: 1000 * time.Hour}, calls: 3},
+		{name: "disabled budget, all zero", budget: config.AttemptBudget{}, calls: 10},
+		{name: "disabled budget, burst only", budget: config.AttemptBudget{Burst: 0, Interval: 2 * time.Minute}, calls: 10},
+		{name: "disabled budget, interval only", budget: config.AttemptBudget{Burst: 5}, calls: 10},
 	}
 
 	for _, tc := range cases {
@@ -262,7 +262,7 @@ func TestDecisionIsSelfConsistent(t *testing.T) {
 // neither of InfDuration's branches is taken. The assertion is therefore written
 // as 1000 * time.Hour and never as a literal nanosecond count.
 func TestRetryAfterIsFiniteEvenForAnAbsurdBudget(t *testing.T) {
-	l := New(config.PairingBudget{Burst: 1, Interval: 1000 * time.Hour})
+	l := New(config.AttemptBudget{Burst: 1, Interval: 1000 * time.Hour})
 
 	first, err := l.Allow(t.Context(), testKey, testNow)
 	if err != nil {
@@ -299,11 +299,11 @@ func TestRetryAfterIsFiniteEvenForAnAbsurdBudget(t *testing.T) {
 func TestAllowPermitsEverythingWhenTheBudgetIsZero(t *testing.T) {
 	cases := []struct {
 		name   string
-		budget config.PairingBudget
+		budget config.AttemptBudget
 	}{
-		{name: "the all-zero PairingBudget a hand-built Config carries", budget: config.PairingBudget{}},
-		{name: "a burst of zero with a real interval", budget: config.PairingBudget{Burst: 0, Interval: 2 * time.Minute}},
-		{name: "a real burst with no interval", budget: config.PairingBudget{Burst: 5}},
+		{name: "the all-zero AttemptBudget a hand-built Config carries", budget: config.AttemptBudget{}},
+		{name: "a burst of zero with a real interval", budget: config.AttemptBudget{Burst: 0, Interval: 2 * time.Minute}},
+		{name: "a real burst with no interval", budget: config.AttemptBudget{Burst: 5}},
 	}
 
 	for _, tc := range cases {
@@ -331,7 +331,7 @@ func TestAllowPermitsEverythingWhenTheBudgetIsZero(t *testing.T) {
 // budget is untouched.
 func TestAllowReportsACancelledContextAndSpendsNothing(t *testing.T) {
 	t.Run("a cancelled context", func(t *testing.T) {
-		l := New(config.PairingBudget{Burst: 1, Interval: 2 * time.Minute})
+		l := New(config.AttemptBudget{Burst: 1, Interval: 2 * time.Minute})
 
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -357,7 +357,7 @@ func TestAllowReportsACancelledContextAndSpendsNothing(t *testing.T) {
 	})
 
 	t.Run("an expired deadline", func(t *testing.T) {
-		l := New(config.PairingBudget{Burst: 1, Interval: 2 * time.Minute})
+		l := New(config.AttemptBudget{Burst: 1, Interval: 2 * time.Minute})
 
 		ctx, cancel := context.WithTimeout(t.Context(), 0)
 		defer cancel()
@@ -380,7 +380,7 @@ func TestAllowReportsACancelledContextAndSpendsNothing(t *testing.T) {
 // from the reservation's OK predicate, for the same reason as
 // TestAllowDeniesWithAllowedFalseNotJustANonZeroRetryAfter.
 func TestAllowKeysByClientAddress(t *testing.T) {
-	l := New(config.PairingBudget{Burst: 1, Interval: 2 * time.Minute})
+	l := New(config.AttemptBudget{Burst: 1, Interval: 2 * time.Minute})
 	const other = "198.51.100.7:9"
 
 	first, err := l.Allow(t.Context(), testKey, testNow)
@@ -418,7 +418,7 @@ func TestAllowKeysByClientAddress(t *testing.T) {
 // so it is written to be run under -race: 32 goroutines over 250 addresses, all
 // through one Limiter.
 func TestAllowIsSafeForConcurrentCallers(t *testing.T) {
-	l := New(config.PairingBudget{Burst: 1000, Interval: time.Minute})
+	l := New(config.AttemptBudget{Burst: 1000, Interval: time.Minute})
 
 	const (
 		workers     = 32

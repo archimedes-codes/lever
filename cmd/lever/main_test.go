@@ -62,6 +62,43 @@ func mustGet(t *testing.T, url string) *http.Request {
 	return req
 }
 
+// mustPost builds a POST request with a body bound to the test context.
+//
+// It is a NEW helper rather than a reshaping of mustGet: mustGet returns an
+// *http.Request and about ten call sites share that signature, so giving it a
+// body would change every one of them to carry a nil. The shape differs from
+// mustGet by exactly the body and the method, which is the whole difference
+// between the two.
+//
+// It exists because flooding a route is a POST or a repeated GET depending on
+// the route, and the login budget's pins need one that is explicit about which.
+func mustPost(t *testing.T, url string, body []byte) *http.Request {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build POST %s: %v", url, err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return req
+}
+
+// do drives one request against url and returns the response and its body,
+// reading the body so the connection is reusable and the caller can assert on
+// what came back.
+func do(t *testing.T, client *http.Client, req *http.Request) (*http.Response, string) {
+	t.Helper()
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", req.Method, req.URL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read %s %s body: %v", req.Method, req.URL, err)
+	}
+	return resp, string(body)
+}
+
 // freeAddr reserves an ephemeral port, releases it, and returns its address for
 // a caller that needs a concrete port to dial.
 func freeAddr(t *testing.T) string {

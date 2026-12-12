@@ -1,0 +1,14 @@
+{{define "title"}}mint a pairing code{{end}}
+{{define "content"}}
+<h1>mint a pairing code</h1>
+{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+{{if .Code}}
+<p>Your one-time pairing code. Copy it now — it is shown exactly once:</p>
+<code>{{.Code}}</code>
+{{else}}
+<form method="post" action="{{$.BaseURL}}/mint">
+<label>Device name <input type="text" name="device_name" required></label>
+<button type="submit">Mint</button>
+</form>
+{{end}}
+{{end}}

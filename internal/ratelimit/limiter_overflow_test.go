@@ -45,8 +45,8 @@ const maxInt64Duration = time.Duration(int64(^uint64(0) >> 1))
 // as usual -- but timeToAct = t.Add(math.MinInt64) lands back on t, DelayFrom
 // reports 0, and Decision.Allowed reads that as permission. Call burst+1 is
 // therefore admitted alongside every call before it and the budget denies nothing
-// at all -- the one control lever has on its only unauthenticated route, failing
-// open.
+// at all -- the one control lever has on the one /v1 route an unauthenticated
+// client can reach with no session and no device token, failing open.
 //
 // An earlier version of this comment explained the hole as the maxFutureReserve
 // clamp leaving the bucket undebited, "for any interval of about 146 years and
@@ -72,7 +72,7 @@ func TestAllowStillDeniesAtTheTopOfTheDurationRange(t *testing.T) {
 		const burst = 5
 		name := fmt.Sprintf("burst %d, interval %d", burst, int64(interval))
 		t.Run(name, func(t *testing.T) {
-			l := New(config.PairingBudget{Burst: burst, Interval: interval})
+			l := New(config.AttemptBudget{Burst: burst, Interval: interval})
 
 			// Exactly Burst attempts are admitted: the bucket is full and the
 			// burst is real.
@@ -159,7 +159,7 @@ func TestAllowNeverAdmitsAnOverBudgetAttemptAtTheTopOfTheRange(t *testing.T) {
 	} {
 		const burst = 3
 		t.Run(fmt.Sprintf("burst %d, interval %v", burst, interval), func(t *testing.T) {
-			l := New(config.PairingBudget{Burst: burst, Interval: interval})
+			l := New(config.AttemptBudget{Burst: burst, Interval: interval})
 
 			for i := 1; i <= burst; i++ {
 				got, err := l.Allow(t.Context(), testKey, testNow)
@@ -241,7 +241,7 @@ func TestAllowDoesNotMistakeADrainedBucketForTheOverflowGuard(t *testing.T) {
 		} {
 			const burst = 3
 			t.Run(fmt.Sprintf("burst %d, interval %v", burst, interval), func(t *testing.T) {
-				m := New(config.PairingBudget{Burst: burst, Interval: interval})
+				m := New(config.AttemptBudget{Burst: burst, Interval: interval})
 				// Drain the burst, then make the over-budget call.
 				for i := 1; i <= burst; i++ {
 					got, err := m.Allow(t.Context(), testKey, testNow)
@@ -302,7 +302,7 @@ func TestAllowDoesNotMistakeADrainedBucketForTheOverflowGuard(t *testing.T) {
 		// say the guard fires on the corruption and stays out of the way of a
 		// legitimate drain.
 		const burst = 3
-		l := New(config.PairingBudget{Burst: burst, Interval: maxInt64Duration})
+		l := New(config.AttemptBudget{Burst: burst, Interval: maxInt64Duration})
 		for i := 1; i <= burst; i++ {
 			if _, err := l.Allow(t.Context(), testKey, testNow); err != nil {
 				t.Fatalf("call %d: Allow() = %v, want a nil error", i, err)

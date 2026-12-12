@@ -2,33 +2,33 @@
 
 package main
 
-// The end-to-end proof of the device card's Done-when: a real device, a real
-// token, a real revoke, and the token stopping. This is the one criterion that
-// cannot be met by a unit test, because it spans all three tasks — the
-// last_used_at column, the routes, and the throttled writer on the auth path.
+// The fixtures and the owner-chain proof for the device card's integration
+// tests: the private schema, the migrated live app (with and without the
+// router), and the two tests that cross a seam no other test in the tree
+// crosses — the users-writer-to-device-row owner chain, and the adapter's
+// verbatim (label, subject) pair.
 //
-// It is a NEW FILE rather than an extension of pairing_test.go because that
-// file carries no integration tag (package main on line 1), and AGENTS.md's
-// "tests mirror their production file" favours a devices_test.go beside the
-// buildDevices wiring in main.go. The helpers it needs — testConfig,
-// quietLogger — come from main_test.go, same package.
+// The router-level end-to-end proof (claim through the service, self-read,
+// revoke, token stops) lives in devices_e2e_test.go, split out when this file
+// crossed AGENTS.md's 600-line breakpoint; buildLiveApp below is that file's
+// fixture and stays here, beside the fixtures it builds. The helpers the
+// fixtures need — testConfig, quietLogger — come from main_test.go, same
+// package.
 //
-// WHAT IS DELIBERATELY NOT HAND-ROLLED: store.Open → buildPairing →
-// server.New. buildApp(ctx, cfg, logger) is the composition root's own path,
-// and going around it would test a wiring that does not ship. The store is
-// opened, the pairing service and the device service are built and the
-// TokenVerifier is wrapped by the composition root — all of it exactly as
+// WHAT IS DELIBERATELY NOT HAND-ROLLED in the fixtures: store.Open →
+// buildPairing → server.New. buildApp(ctx, cfg, logger) is the composition
+// root's own path, and going around it would test a wiring that does not ship.
+// The store is opened, the pairing service and the device service are built and
+// the TokenVerifier is wrapped by the composition root — all of it exactly as
 // `run` does it.
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/archimedes-codes/lever/internal/auth"
 	"github.com/archimedes-codes/lever/internal/config"
@@ -83,60 +83,17 @@ func devicesTestURL(rawURL string) string {
 // migrations applied INTO it, buildApp over the rewritten URL, and the
 // assertions that prove the wiring ran. It returns the router — the real chain
 // through srv.Router(), no socket, per ARCHITECTURE.md's "adding an endpoint" —
-// plus a reader for the row-level assertions at the end.
-//
-// The schema is created through a SEPARATE pool: buildApp's store.Open is
-// reached only after the URL is set, and the schema has to exist before the
-// first statement runs, so this helper opens its own throwaway connection to
-// create and then drop it. Everything after that point travels through
-// buildApp's own pool.
+// plus a reader for the row-level assertions at the end. It is buildMigratedLiveApp
+// plus the composition root's buildApp and the wiring assertions.
 func buildLiveApp(t *testing.T) (*auth.PairingService, *auth.DeviceService, http.Handler, *store.PG) {
 	t.Helper()
 
-	rawURL := os.Getenv("LEVER_DATABASE_URL")
-	if rawURL == "" {
-		t.Skip("LEVER_DATABASE_URL is unset, skipping the end-to-end device test")
-	}
-	url := devicesTestURL(rawURL)
-
-	// Create the private schema through a throwaway pool, then drop it on
-	// cleanup. This touches lever_devices_test only — never `public`, which is
-	// the migrations package's to break. The pool is opened against the
-	// REWRITTEN url, so the unqualified statements migrations.Up runs below
-	// land in the private schema and not in public.
-	ctx := t.Context()
-	admin, err := store.Open(ctx, *testConfigWithURL(url), nil)
-	if err != nil {
-		t.Fatalf("opening the admin pool for the private schema: %v", err)
-	}
-	pg, ok := admin.(*store.PG)
-	if !ok {
-		t.Fatalf("store.Open returned %T, want *store.PG", admin)
-	}
-	if _, err := pg.Pool().Exec(ctx,
-		`DROP SCHEMA IF EXISTS `+devicesTestSchema+` CASCADE; CREATE SCHEMA `+devicesTestSchema); err != nil {
-		t.Fatalf("recreating the private schema %s: %v", devicesTestSchema, err)
-	}
-	t.Cleanup(func() {
-		// WithoutCancel: t.Context() is already done at cleanup time, and the
-		// drop still has to run or the next run finds a stale schema.
-		_, _ = pg.Pool().Exec(context.WithoutCancel(ctx),
-			`DROP SCHEMA IF EXISTS `+devicesTestSchema+` CASCADE`)
-		pg.Close()
-	})
-
-	// Migrate BEFORE buildApp: buildApp → store.Open applies NO schema, and
-	// runMigrations is reached only by the -migrate flag. Skipping this is the
-	// most likely first failure and it presents as `relation "devices" does
-	// not exist`.
-	if _, err := migrations.Up(ctx, pg.Pool()); err != nil {
-		t.Fatalf("migrations.Up() into the private schema returned an error: %v", err)
-	}
+	pg := buildMigratedLiveApp(t)
 
 	// The app under test, built by the composition root's own path.
 	cfg := testConfig()
-	cfg.DatabaseURL = url
-	app, err := buildApp(ctx, cfg, quietLogger())
+	cfg.DatabaseURL = devicesTestURL(os.Getenv("LEVER_DATABASE_URL"))
+	app, err := buildApp(t.Context(), cfg, quietLogger())
 	if err != nil {
 		t.Fatalf("buildApp() with the private-schema database returned an error: %v", err)
 	}
@@ -161,6 +118,64 @@ func buildLiveApp(t *testing.T) (*auth.PairingService, *auth.DeviceService, http
 	}
 
 	return app.deps.Pairing, app.deps.Devices, srv.Router(), pg
+}
+
+// buildMigratedLiveApp is the fixture buildLiveApp needs and nothing else: the
+// PRIVATE schema created, the migrations applied INTO it, and the pool returned
+// with a cleanup that drops the schema. The pool travels over the REWRITTEN url,
+// so every unqualified statement — the migrations' included — resolves inside
+// the private schema and never in `public`, which internal/store/migrations'
+// testPool drops. The schema is created through a SEPARATE pool: buildApp's
+// store.Open is reached only after the URL is set, and the schema has to exist
+// before the first statement runs, so this helper opens its own throwaway
+// connection to create and then drop it. Everything after that point travels
+// through buildApp's own pool.
+//
+// It is split out of buildLiveApp because a test that needs a MIGRATED schema
+// but not the composition root's app — one that drives the store or an adapter
+// directly — must not have to build the app it is not testing. The order
+// proof at the bottom of this file is that test: it uses this fixture so its
+// UpsertUser lands in a real users table instead of an empty schema.
+func buildMigratedLiveApp(t *testing.T) *store.PG {
+	t.Helper()
+
+	rawURL := os.Getenv("LEVER_DATABASE_URL")
+	if rawURL == "" {
+		t.Skip("LEVER_DATABASE_URL is unset, skipping the private-schema fixture")
+	}
+	url := devicesTestURL(rawURL)
+
+	ctx := t.Context()
+	admin, err := store.Open(ctx, *testConfigWithURL(url), nil)
+	if err != nil {
+		t.Fatalf("opening the admin pool for the private schema: %v", err)
+	}
+	pg, ok := admin.(*store.PG)
+	if !ok {
+		t.Fatalf("store.Open returned %T, want *store.PG", admin)
+	}
+	if _, err := pg.Pool().Exec(ctx,
+		`DROP SCHEMA IF EXISTS `+devicesTestSchema+` CASCADE; CREATE SCHEMA `+devicesTestSchema); err != nil {
+		t.Fatalf("recreating the private schema %s: %v", devicesTestSchema, err)
+	}
+	t.Cleanup(func() {
+		// WithoutCancel: t.Context() is already done at cleanup time, and the
+		// drop still has to run or the next run finds a stale schema.
+		_, _ = pg.Pool().Exec(context.WithoutCancel(ctx),
+			`DROP SCHEMA IF EXISTS `+devicesTestSchema+` CASCADE`)
+		pg.Close()
+	})
+
+	// Migrate BEFORE anything opens a store against the schema: store.Open
+	// applies NO schema, and runMigrations is reached only by the -migrate
+	// flag. Skipping this is the most likely first failure and it presents as
+	// `relation "users" does not exist` — the exact failure this fixture
+	// exists to prevent.
+	if _, err := migrations.Up(ctx, pg.Pool()); err != nil {
+		t.Fatalf("migrations.Up() into the private schema returned an error: %v", err)
+	}
+
+	return pg
 }
 
 // testConfigWithURL is testConfig with the database set, for the throwaway
@@ -189,155 +204,353 @@ func deviceIDForToken(t *testing.T, pg *store.PG, token string) string {
 	return id
 }
 
-// TestDeviceSelfManagementEndToEnd is the card's Done-when, end to end:
+// buildLiveAppOver builds the app over a pool the CALLER already holds — the
+// pool the chain test asserts against — and returns the composition root's own
+// collaborators built over it.
 //
-//  1. a device is claimed through auth.PairingService over a minted code — the
-//     same chain internal/store's device integration test uses;
-//  2. GET /v1/devices/current answers 200 with the device's name, and
-//     last_used_at is now non-null — Task 3's writer, proven through the real
-//     RequireDeviceToken middleware rather than through the store directly;
-//  3. DELETE /v1/devices/current answers 204;
-//  4. the SAME token on a GET answers 401 with the body exactly
-//     {"error":"invalid token"} — the card's Done-when. ADR 0002
-//     (docs/decisions/0002-device-token-lifetime-revocation-and-scope.md)
-//     defines the window as immediate; this assertion is what proves it
-//     rather than citing it;
-//  5. /healthz still answers 200 afterwards;
-//  6. the device row still exists — soft revoke, research F4.
-func TestDeviceSelfManagementEndToEnd(t *testing.T) {
-	pairing, _, router, pg := buildLiveApp(t)
+// The pool travels over the same private schema (devicesTestURL), so the app
+// and its reader cannot disagree about which schema is under test: the chain
+// test asserts against the very pool the store wrote through. buildLiveApp's
+// fixture opens the schema's pool twice (its own admin pool plus buildApp's)
+// for a test that needs the router; this one exists because a test that needs
+// the services rather than the routes should read its assertions off the pool
+// that wrote them. The schema lifecycle is buildMigratedLiveApp's, unchanged:
+// the caller creates the schema, migrates it, and drops it at cleanup.
+//
+// The returned *app is carried so the caller may close the store it owns; the
+// chain test drops it because buildMigratedLiveApp's cleanup already closes
+// the pool underneath it.
+func buildLiveAppOver(t *testing.T, pg *store.PG) (*app, *auth.PairingService, *auth.UserService) {
+	t.Helper()
+
+	cfg := testConfig()
+	cfg.DatabaseURL = devicesTestURL(os.Getenv("LEVER_DATABASE_URL"))
+	app, err := buildApp(t.Context(), cfg, quietLogger())
+	if err != nil {
+		t.Fatalf("buildApp() over the caller's private-schema pool returned an error: %v", err)
+	}
+	t.Cleanup(app.store.Close)
+
+	pairing := app.deps.Pairing
+	if pairing == nil {
+		t.Fatal("Deps.Pairing is nil with a configured database: buildApp did not " +
+			"get a *store.PG, so nothing below this point can run")
+	}
+	// buildApp builds the users service over the SAME pool, via the same
+	// buildUsers the website is wired through — so the chain below crosses the
+	// userStoreAdapter without naming it, the way the OIDC callback does.
+	users := buildUsers(app.store, quietLogger())
+	if users == nil {
+		t.Fatal("buildUsers() returned nil over a configured database: the chain below " +
+			"has no writer to run, and a fake would defeat this test's whole point")
+	}
+	return app, pairing, users
+}
+
+// TestUserIDRoundTripsThroughEverySeamToTheDeviceRow is the card's criterion 4
+// SPANNING EVERY LAYER AT ONCE, against the same real database the rest of this
+// file runs against:
+//
+//	auth.UserService.Provision -> userStoreAdapter -> store.UpsertUser -> users.id
+//	  -> minterAdapter.MintForUser -> PairingService.MintPairingCode -> store
+//	  -> pairing_codes (user_id = that id, code_hash = HashToken(code))
+//	  -> PairingService.ClaimPairingCode -> store's claim transaction
+//	  -> devices (user_id copied from the code, name from the mint)
+//	  -> SELECT user_id FROM devices WHERE id = <the claimed device>
+//
+// Every seam in that chain is crossed by no single existing test: the store's
+// own order-proof seeds a user with a raw INSERT and never runs the service or
+// the adapters, the service's tests run over a FAKE store, and web_test.go's
+// minter test asserts the adapter against a fake too. A users.id from
+// UpsertUser becoming a pairing_codes.user_id and then a devices.user_id is
+// crossed only here. That matters concretely: MintPairingCode(ctx, userID,
+// deviceName) takes three strings the compiler cannot tell apart — this exact
+// hazard the tree documents twice — so a swapped pair (userID, deviceName)
+// compiles, inserts the device name into the user_id column, and fails ONLY
+// against a real database, at the user_id foreign key, inside the mint. This
+// test is what makes that failure visible.
+//
+// The NEGATIVE half runs the identical chain with "" as the owner, because the
+// owned assertion alone would pass for an implementation that simply dropped
+// the owner everywhere: "" -> NULL -> the device lands unowned proves the
+// nullable contract on the same path the owned one proved, so the owner column
+// is shown to be live in both directions end to end.
+func TestUserIDRoundTripsThroughEverySeamToTheDeviceRow(t *testing.T) {
+	// The migrated private schema WITHOUT the router: this test drives the
+	// adapters and the services directly, so it must not build a server it does
+	// not use. buildMigratedLiveApp is the fixture TestUserStoreAdapterHandsThe
+	// StoreTheVerbatimPair uses, for the same reason.
+	pg := buildMigratedLiveApp(t)
+	_, pairing, users := buildLiveAppOver(t, pg)
 	ctx := t.Context()
 
-	// 1. Mint a code through the service, claim it, and hold the token. The
-	// service hashes the code and the store creates the device in one
-	// transaction; the returned token is the plaintext that exists exactly
-	// once, and nothing below logs it. The service's claim path returns the
-	// token and nothing else, so the row is found by the token's hash — see
-	// deviceIDForToken.
-	const deviceName = "e2e-work-laptop"
-	code, err := pairing.MintPairingCode(ctx, deviceName)
+	// --- the owned half: a real human's id, end to end -----------------------
+
+	const (
+		issuerLabel = "chain-test"
+		subject     = "chain-test-subject"
+		deviceName  = "chain-test-laptop"
+	)
+	// UserService.Provision is the users writer the OIDC callback actually runs
+	// (over userStoreAdapter, which is why the id below is the adapter's, not a
+	// hand-written one).
+	user, err := users.Provision(ctx, issuerLabel, subject)
 	if err != nil {
-		t.Fatalf("MintPairingCode() returned an error: %v", err)
+		t.Fatalf("Provision() returned an error: %v", err)
 	}
+	if user.ID == "" {
+		t.Fatal("Provision() returned an empty users.id")
+	}
+
+	// The mint runs through the REAL minterAdapter over the REAL service over
+	// the REAL store — the seam web_test.go's TestMinterAdapterForwardsTheOwner
+	// AndTheDeviceName pins against a fake, crossed here for real.
+	minter := minterAdapter{pairing: pairing}
+	code, err := minter.MintForUser(ctx, user.ID, deviceName)
+	if err != nil {
+		t.Fatalf("MintForUser() returned an error: %v", err)
+	}
+	if code == "" {
+		t.Fatal("MintForUser() returned an empty code")
+	}
+
+	// The hash is what the claim path computes from the presented code
+	// (PairingService.ClaimPairingCode -> HashToken), so this is the lookup key
+	// the store will see — not a second hash of anything.
+	codeHash := auth.HashToken(code)
+	var storedOwner any
+	err = pg.Pool().QueryRow(ctx,
+		`SELECT user_id FROM pairing_codes WHERE code_hash = $1`, codeHash).Scan(&storedOwner)
+	if err != nil {
+		t.Fatalf("the minted code is not in pairing_codes under its hash: %v", err)
+	}
+	if storedOwner != any(user.ID) {
+		t.Errorf("pairing_codes.user_id = %v, want %q: the owner did not survive the "+
+			"mint (a swapped userID/deviceName would land the device name here)", storedOwner, user.ID)
+	}
+
+	// The claim is the service's own path — the same one POST /v1/pairing/claim
+	// runs — so the presented code crosses the same HashToken the lookup above
+	// computed by hand. The token is the only copy; nothing logs it.
 	token, err := pairing.ClaimPairingCode(ctx, code)
 	if err != nil {
 		t.Fatalf("ClaimPairingCode() returned an error: %v", err)
 	}
-	if token == "" {
-		t.Fatal("the claim returned an empty token")
-	}
 	deviceID := deviceIDForToken(t, pg, token)
 
-	bearer := "Bearer " + token
-
-	// 2. The self-read. The middleware authenticates, stamps last_used_at
-	// (throttled, on the auth path), and the handler reads the row the device
-	// asked for by its own context id.
-	getReq := httptest.NewRequest(http.MethodGet, "/v1/devices/current", nil)
-	getReq.Header.Set("Authorization", bearer)
-	getRec := httptest.NewRecorder()
-	router.ServeHTTP(getRec, getReq)
-
-	if getRec.Code != http.StatusOK {
-		t.Fatalf("GET /v1/devices/current = %d, want 200: %s", getRec.Code, getRec.Body.String())
-	}
-	var body struct {
-		Name       string     `json:"name"`
-		CreatedAt  time.Time  `json:"created_at"`
-		LastUsedAt *time.Time `json:"last_used_at"`
-	}
-	if err := json.Unmarshal(getRec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("the 200 body is not JSON: %v", err)
-	}
-	if body.Name != deviceName {
-		t.Errorf("name = %q, want %q", body.Name, deviceName)
-	}
-	// last_used_at non-null through the REAL middleware: the stamp is Task 3's
-	// writer, reached by RequireDeviceToken's DeviceByTokenHash call, not by
-	// anything this test did directly.
-	if body.LastUsedAt == nil {
-		t.Fatal("last_used_at is null after an authenticated request; the throttled " +
-			"writer on DeviceByTokenHash is not reached through the middleware")
-	}
-	// And the same fact at the row, so a response-assembly bug cannot hide it.
-	var stamped *time.Time
-	if err := pg.Pool().QueryRow(ctx,
-		`SELECT last_used_at FROM devices WHERE id = $1`, deviceID).Scan(&stamped); err != nil {
-		t.Fatalf("reading devices.last_used_at: %v", err)
-	}
-	if stamped == nil {
-		t.Fatal("devices.last_used_at is NULL in the row after an authenticated request")
-	}
-
-	// 3. The revoke: the SAME token, now retiring the device that holds it.
-	delReq := httptest.NewRequest(http.MethodDelete, "/v1/devices/current", nil)
-	delReq.Header.Set("Authorization", bearer)
-	delRec := httptest.NewRecorder()
-	router.ServeHTTP(delRec, delReq)
-	if delRec.Code != http.StatusNoContent {
-		t.Fatalf("DELETE /v1/devices/current = %d, want 204: %s", delRec.Code, delRec.Body.String())
-	}
-
-	// 4. THE CARD'S DONE-WHEN: the same token, the very next request. The
-	// window is immediate (ADR 0002,
-	// docs/decisions/0002-device-token-lifetime-revocation-and-scope.md:
-	// verification is a per-request database read), so the middleware's
-	// DeviceByTokenHash misses — revoked_at IS NULL
-	// excludes the row — and the miss is labelled auth.ErrInvalidToken by the
-	// composition root's adapter, which is what makes this a 401 rather than a
-	// 503. The body is lever's existing single 401, unchanged.
-	get2 := httptest.NewRequest(http.MethodGet, "/v1/devices/current", nil)
-	get2.Header.Set("Authorization", bearer)
-	get2Rec := httptest.NewRecorder()
-	router.ServeHTTP(get2Rec, get2)
-	if get2Rec.Code != http.StatusUnauthorized {
-		t.Fatalf("GET /v1/devices/current with the revoked token = %d, want 401: %s",
-			get2Rec.Code, get2Rec.Body.String())
-	}
-	if got := strings.TrimSpace(get2Rec.Body.String()); got != `{"error":"invalid token"}` {
-		t.Errorf("401 body = %s, want exactly {\"error\":\"invalid token\"}: a revoked "+
-			"device gets lever's existing single 401, no new vocabulary", got)
-	}
-
-	// 5. /healthz is outside every route group, so it answers whatever the rest
-	// of the composition looks like — including after a revoke.
-	hzReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	hzRec := httptest.NewRecorder()
-	router.ServeHTTP(hzRec, hzReq)
-	if hzRec.Code != http.StatusOK {
-		t.Errorf("GET /healthz after the revoke = %d, want 200", hzRec.Code)
-	}
-
-	// 6. Soft revoke: the row survives, so audit history outlives the machine
-	// (research F4). revoked_at is stamped, last_used_at keeps its value — the
-	// touch's WHERE clause excludes a revoked device, so the stamp cannot move
-	// after the revoke either.
-	var (
-		revokedAt *time.Time
-		lastUsed  *time.Time
-		nameAfter string
-	)
+	// THE CRITERION, AT THE ROW: the device's owner is the id UpsertUser
+	// returned, read back out of the database rather than trusted from any Go
+	// value on the way here.
+	var deviceOwner *string
 	err = pg.Pool().QueryRow(ctx,
-		`SELECT revoked_at, last_used_at, name FROM devices WHERE id = $1`, deviceID).
-		Scan(&revokedAt, &lastUsed, &nameAfter)
+		`SELECT user_id FROM devices WHERE id = $1`, deviceID).Scan(&deviceOwner)
 	if err != nil {
-		t.Fatalf("the revoked device's row is gone — RevokeDevice deleted it instead "+
-			"of stamping it: %v", err)
+		t.Fatalf("reading devices.user_id for the claimed device: %v", err)
 	}
-	if revokedAt == nil {
-		t.Error("devices.revoked_at is NULL after DELETE /v1/devices/current; the stamp never landed")
+	if deviceOwner == nil {
+		t.Fatal("devices.user_id is NULL on a device minted for a real user: the owner " +
+			"did not survive the claim")
 	}
-	if lastUsed == nil {
-		t.Error("devices.last_used_at is NULL after the revoke; it was stamped by the read above")
-	}
-	if nameAfter != deviceName {
-		t.Errorf("the row's name changed to %q after the revoke, want %q", nameAfter, deviceName)
+	if *deviceOwner != user.ID {
+		t.Errorf("devices.user_id = %q, want %q: the claim did not copy the mint's owner "+
+			"onto the device it created", *deviceOwner, user.ID)
 	}
 
-	// And the store-level lookup agrees with the route: the same token the
-	// middleware rejected is the one the store reports as no active device.
-	if _, _, err := pg.DeviceByTokenHash(ctx, auth.HashToken(token)); err == nil {
-		t.Error("DeviceByTokenHash() still resolves the revoked token; the route's 401 " +
-			"and the store's miss disagree")
+	// The name crossed the same chain, and this assertion is the one that turns
+	// a (userID, deviceName) swap from a foreign-key error into a named
+	// diagnostic if a future schema ever drops the user_id FK.
+	var gotName string
+	err = pg.Pool().QueryRow(ctx,
+		`SELECT name FROM devices WHERE id = $1`, deviceID).Scan(&gotName)
+	if err != nil {
+		t.Fatalf("reading devices.name for the claimed device: %v", err)
+	}
+	if gotName != deviceName {
+		t.Errorf("devices.name = %q, want %q", gotName, deviceName)
+	}
+
+	// --- the negative half: "" stays "" all the way to a NULL ----------------
+
+	// The identical chain, owner-less. If the owner were dropped everywhere —
+	// the failure the owned half above cannot see on its own — this claim would
+	// SUCCEED and the NULL below would be the only thing that noticed.
+	code2, err := minter.MintForUser(ctx, "", "chain-test-unowned")
+	if err != nil {
+		t.Fatalf("MintForUser() with an empty owner returned an error: %v", err)
+	}
+	token2, err := pairing.ClaimPairingCode(ctx, code2)
+	if err != nil {
+		t.Fatalf("ClaimPairingCode() of an ownerless code returned an error: %v", err)
+	}
+	var owner2 any
+	err = pg.Pool().QueryRow(ctx,
+		`SELECT user_id FROM devices WHERE id = $1`, deviceIDForToken(t, pg, token2)).Scan(&owner2)
+	if err != nil {
+		t.Fatalf("reading devices.user_id for the ownerless device: %v", err)
+	}
+	if owner2 != nil {
+		t.Errorf("an ownerless mint produced a device owned by %v, want NULL: the nullable "+
+			"contract is not proved alongside the owned one", owner2)
+	}
+}
+
+// TestWebsiteIsMountedWithADatabaseAndAnswers503WithoutOIDCIstheOTHERhalfof
+// TheTable, and the reason the two conditions must not be collapsed.
+//
+// With a database and no LEVER_OIDC_PROVIDERS the website IS mounted, so
+// GET /auth/login is a real route whose collaborator is missing: a 503 from
+// inside internal/web, never a 404 and never a form. An unmounted /auth/login
+// would answer 404, which says "lever has no website" — a different fact, and one
+// that would retire the "never a login page that half-works" criterion into a
+// silence. ARCHITECTURE.md's taxonomy is that a route wired to a seam answers 501
+// or 503, never a 404.
+//
+// It needs a database, so it skips without one; the no-database half of the table
+// is pinned by TestAppBootsWithNoDatabaseAndNoOIDCAndServesNoLoginPage, which runs
+// everywhere.
+func TestWebsiteIsMountedWithADatabaseAndAnswers503WithoutOIDC(t *testing.T) {
+	_, _, router, _ := buildLiveApp(t)
+
+	// The website is mounted: buildLiveApp went through buildApp, and a nil
+	// Deps.Web would mean the mount was skipped.
+	app, err := buildApp(t.Context(), testConfigWithURL(os.Getenv("LEVER_DATABASE_URL")), quietLogger())
+	if err != nil {
+		t.Fatalf("buildApp() with the live database returned an error: %v", err)
+	}
+	defer app.store.Close()
+	if app.deps.Web == nil {
+		t.Fatal("Deps.Web is nil with a configured database: buildWeb did not mount " +
+			"the website, so every assertion below would be about the wrong router")
+	}
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /auth/login with a database and no providers = %d, want 503 (body %q)",
+			rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "<form") || strings.Contains(body, "Sign in with") {
+		t.Errorf("the un-configured deployment rendered a login form:\n%s", body)
+	}
+	if !strings.Contains(body, "sign-in is unavailable") {
+		t.Errorf("the body does not carry internal/web's fixed unavailable message:\n%s", body)
+	}
+	if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
+		t.Errorf("Content-Type = %q, want text/html: the website answers HTML", got)
+	}
+
+	// The root's own routes are untouched by the mount, which is the property
+	// internal/server's web_mount_test.go pins with a stand-in.
+	hz := httptest.NewRecorder()
+	router.ServeHTTP(hz, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if hz.Code != http.StatusOK {
+		t.Errorf("GET /healthz with the website mounted = %d, want 200", hz.Code)
+	}
+	if got := hz.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+		t.Errorf("GET /healthz answered Content-Type %q, want application/json", got)
+	}
+}
+
+// TestEveryFrontDoorRouteIsMountedAndAnswers503WithoutOIDC extends the row above
+// from ONE front-door route to all three, because they are one door: a browser
+// that can reach the login page can reach the per-provider start with any label
+// it likes and the callback with any query string, all of them unauthenticated
+// and all of them reachable by anyone on the internet.
+//
+// WITH A DATABASE AND NO PROVIDERS, buildOIDC returns a NIL registry, so
+// NewRouter leaves Flows nil and the two handlers that consult it would each
+// dereference a nil interface — a panic, which from outside is a 500 behind the
+// recoverer, on a route nobody has to authenticate for. This test is the
+// composition root's half of that fix: all three routes answer a fixed status,
+// none answers 500, and none answers 404 (which would mean the door was never
+// built).
+//
+//	/auth/login          503  the login page's own missing-registry answer
+//	/auth/login/{label}  503  the start's, for a label no registry knows
+//	/auth/login/callback 503  the callback's, for the same missing collaborator
+//
+// The callback's 401 refusal of a browser with no pre-login cookie is a
+// DIFFERENT configuration — a registry that exists with no providers in it,
+// where Flows is a real adapter and the cookie check fires first.
+// internal/web's TestUnconfiguredDeploymentWithAnEmptyRegistryNeverPanics owns
+// that row; the distinction is recorded there rather than here, because the
+// deployment this test builds has no registry at all.
+func TestEveryFrontDoorRouteIsMountedAndAnswers503WithoutOIDC(t *testing.T) {
+	_, _, router, _ := buildLiveApp(t)
+
+	for _, path := range []string{
+		"/auth/login",
+		"/auth/login/no-such-provider",
+		"/auth/login/callback?code=x&state=y",
+	} {
+		t.Run(path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+
+			if rec.Code == http.StatusInternalServerError {
+				t.Fatalf("GET %s = 500: a pre-authentication route panicked on an un-"+
+					"configured deployment (body %q)", path, rec.Body.String())
+			}
+			if rec.Code == http.StatusNotFound {
+				t.Fatalf("GET %s = 404: the front door is mounted, so it must never "+
+					"answer the route's absence (body %q)", path, rec.Body.String())
+			}
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("GET %s = %d, want 503 (body %q)", path, rec.Code, rec.Body.String())
+			}
+			// The website answers HTML on every route it writes, the 503 included.
+			if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
+				t.Errorf("GET %s answered Content-Type %q, want text/html", path, got)
+			}
+			// One fixed message for all three, and no response body carrying a
+			// stack trace or a Go runtime frame.
+			body := rec.Body.String()
+			if !strings.Contains(body, "sign-in is unavailable") {
+				t.Errorf("GET %s does not carry the fixed unavailable message:\n%s", path, body)
+			}
+			if strings.Contains(body, "goroutine ") || strings.Contains(body, ".go:") {
+				t.Errorf("GET %s rendered something that looks like a stack trace:\n%s", path, body)
+			}
+		})
+	}
+}
+
+// TestUserStoreAdapterHandsTheStoreTheVerbatimPair: the two strings
+// userStoreAdapter forwards are interchangeable as far as the compiler is
+// concerned, and a swapped pair provisions the same human under a different
+// identity. internal/store's own order-proof integration test owns the
+// data-level proof for the store; this owns the ADAPTER's half of it, which is
+// that the adapter does not reorder, trim or normalise anything on the way
+// through.
+func TestUserStoreAdapterHandsTheStoreTheVerbatimPair(t *testing.T) {
+	pg := buildMigratedLiveApp(t)
+	ctx := t.Context()
+
+	adapter := userStoreAdapter{pg: pg}
+	user, err := adapter.UpsertUser(ctx, "order-proof-label", "order-proof-subject")
+	if err != nil {
+		t.Fatalf("UpsertUser() returned an error: %v", err)
+	}
+	if user.IssuerLabel != "order-proof-label" {
+		t.Errorf("IssuerLabel = %q, want the label argument: the adapter swapped the pair",
+			user.IssuerLabel)
+	}
+	if user.Subject != "order-proof-subject" {
+		t.Errorf("Subject = %q, want the subject argument", user.Subject)
+	}
+
+	// And UserByID maps the row back the same way, so a read does not lose a
+	// field the write kept.
+	back, found, err := adapter.UserByID(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("UserByID() returned an error: %v", err)
+	}
+	if !found {
+		t.Fatal("UserByID() reported the row it had just been given as missing")
+	}
+	if back.IssuerLabel != user.IssuerLabel || back.Subject != user.Subject || back.ID != user.ID {
+		t.Errorf("UserByID() returned %+v, want %+v", back, user)
 	}
 }

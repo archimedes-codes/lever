@@ -1,5 +1,8 @@
 // Package ratelimit is the per-client-address attempt budget lever puts in front
-// of POST /v1/pairing/claim, its only unauthenticated route.
+// of POST /v1/pairing/claim — the one route in /v1 an unauthenticated client
+// can reach with no session and no device token. (The website's front-door
+// routes in internal/web are credential-free pre-session too; they are not
+// /v1, and this package serves no one but the claim route's server package.)
 //
 // The package holds no HTTP. It decides and returns a Decision; rendering it as
 // a JSON 429 with a Retry-After header is internal/server's job, and the split is
@@ -70,12 +73,18 @@ type Limiter interface {
 	// budget when it may.
 	//
 	// key is the client address, resolved by the caller: this package consumes
-	// the string it is handed and never produces it. Until chi's RealIP advisory
-	// fix (GHSA-3fxj-6jh8-hvhx, card tsk_bdee67d5) lands, that value is
-	// attacker-renameable -- chi v5.2.3's RealIP trusts the leftmost
-	// X-Forwarded-For with no check -- so an address-keyed budget REDUCES the
-	// exposure without closing it. Anyone reading this seam should not mistake
-	// it for a closed hole.
+	// the string it is handed and never produces it. internal/server resolves it
+	// with its own resolver, which believes X-Forwarded-For only from a peer in
+	// LEVER_TRUSTED_PROXIES and walks the chain right-to-left — so with no
+	// allowlist configured, the default, the key is the TCP peer and a header
+	// cannot rename it. Behind a configured proxy the key is the address that
+	// proxy connected from, which is the best any address-keyed control can do:
+	// a client address is an unverified claim about a network path, so this is a
+	// rate bound and never an identity.
+	//
+	// The signature takes a string rather than a resolved type on purpose. The
+	// resolution is lever's policy and lives in one place; making this interface
+	// know about prefixes would spread that policy into every budget.
 	//
 	// now is passed in rather than read from the clock because the two sets the
 	// library offers are disjoint: seven x/time/rate functions that decide take
@@ -100,7 +109,7 @@ type Limiter interface {
 // govet's copylocks, which is enabled here via enable-all.
 type Memory struct {
 	mu      sync.Mutex
-	budget  config.PairingBudget
+	budget  config.AttemptBudget
 	entries map[string]*entry
 }
 
@@ -131,7 +140,7 @@ type entry struct {
 // at time.maxDuration, and the resulting delta is capped at burst. Callers may
 // therefore treat a fresh or long-idle entry as a full bucket, which is what
 // makes an idle eviction lossless.
-func newEntry(b config.PairingBudget, now time.Time) *entry {
+func newEntry(b config.AttemptBudget, now time.Time) *entry {
 	return &entry{
 		lim:      rate.NewLimiter(rate.Every(b.Interval), b.Burst),
 		lastSeen: now,
@@ -148,7 +157,7 @@ func newEntry(b config.PairingBudget, now time.Time) *entry {
 // library: rate.Every(0) is Inf, and reserveN returns ok = true for any n under
 // an Inf limit, so an accidental Every(0) would silently permit unlimited
 // attempts -- precisely the failure this package exists to prevent.
-func New(b config.PairingBudget) Limiter {
+func New(b config.AttemptBudget) Limiter {
 	return &Memory{
 		budget:  b,
 		entries: make(map[string]*entry),

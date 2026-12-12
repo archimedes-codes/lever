@@ -66,3 +66,36 @@ exists so settings sync has a subject to attach to.
   wants the current column list should read
   `internal/store/migrations/0002_users_and_owner.sql`, which is the artefact a future migration
   author reads.
+
+## Addendum — 2026-12-14: the front door landed, and two statements above are no longer complete
+
+Neither decision here is reversed. Both statements below were true when written and are no
+longer complete, and a reader who meets them against the tree will otherwise conclude one of
+the two was ignored. The amendment is recorded in
+`docs/decisions/0003-human-session-and-federated-subject-scoping.md` rather than made by
+editing this file's accepted text.
+
+- **"…provisioned by the website, which is a separate product from this backend."** The
+  front-door card puts the website *in* lever, as its own `internal/web` package mounted by
+  the composition root. Read this line as being about **provisioning and ownership
+  authentication** — which is what this ADR was deciding — and it stands: lever still has no
+  passwords, users still do not sign up to lever, and identity is still federated. What
+  changed is the deployment shape, not the ownership model. The reason the website cannot
+  live in `internal/server` is that package's stated invariant that every route answers in
+  JSON, `respond.go`'s own doc comment; ADR 0003 records the contradiction rather than
+  leaving it to be discovered.
+- **"…the device token remains the only credential lever itself verifies."** A human session
+  is now a credential lever verifies too: a server-side Postgres row, revoked by deleting the
+  row, carrying the SHA-256 hash of an opaque session id. It is **not** a device token and
+  must never be named as one — `CONTEXT.md`'s **Human session** entry carries the
+  disambiguation, and the ban on calling a device token a "session" stays in force precisely
+  so the two do not blur. The sentence above is still the right summary of what this ADR
+  decided about *ownership*; it is simply no longer the whole list of credentials in the
+  tree.
+
+**What this record still decides, unchanged:** lever has a `users` table; identity is
+federated and password-free; a pairing code is minted for a user and claiming it binds a
+device to that user; the owner columns are nullable so a code may be minted for no one.
+The column list has moved on twice since — `0002_users_and_owner.sql` added the owner
+columns, `0004_users_provisioning_and_sessions.sql` scoped the subject — and the artefact a
+future migration author reads is still the migration, not this file.

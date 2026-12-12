@@ -1,0 +1,10 @@
+{{define "title"}}sign in{{end}}
+{{define "content"}}
+<h1>Sign in</h1>
+{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+<ul>
+{{range .Providers}}
+<li><a href="{{$.BaseURL}}/auth/login/{{.Label}}">Sign in with {{.Name}}</a></li>
+{{end}}
+</ul>
+{{end}}

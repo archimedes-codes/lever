@@ -19,7 +19,10 @@ short human-typed codes does **not** transfer to it.
 **Claim**:
 The act of presenting a pairing code to obtain a device token. One code can be claimed
 once; a second claim fails.
-_Avoid_: redeem, exchange, authorise, sign in.
+_Avoid_: redeem, exchange, authorise. The ban on **sign in** is narrowed rather than
+lifted: a human really does sign in, and that act is a **human session**, not a claim —
+but a code is never obtained by signing in, so the word must not be used for the claim
+itself. ADR 0003 names the two apart.
 
 **Client address**:
 The network address lever believes a request came from, and therefore the key an abuse
@@ -46,7 +49,10 @@ _Avoid_: client, node, agent, host, machine.
 **Device token**:
 The long-lived opaque bearer credential a device presents on later API calls. Only its
 SHA-256 hash is stored, so it is shown once at claim time and can never be re-displayed.
-_Avoid_: access token, API key, session.
+_Avoid_: access token, API key, session. The **session** ban stays even though lever now
+has something called a human session, and the reason is that deleting it would let the two
+blur: different lifetimes, different revocation stories, different audiences. The
+disambiguation lives in the **human session** entry below, not here.
 
 **Revoke**:
 The act of stamping a device's `revoked_at`, which stops its token working while the
@@ -61,3 +67,26 @@ one write per window. It is a **visibility** signal, not an enforcement one: not
 in lever expires or retires a device for an old value, and a client must not read it
 as a deadline.
 _Avoid_: last seen (as an expiry input), inactivity, idle timeout.
+
+**Human session**:
+The server-side record a signed-in browser holds, carried by an opaque cookie. The state
+lives in Postgres, so revocation is deleting a row and expiry is enforced server-side
+rather than trusted to the browser's clock. Only the SHA-256 hash of the session id is
+stored, because the plaintext only ever needs to exist in the cookie and the browser
+presents it again on every request.
+It is **not** a device token and must never be named as one: different lifetimes,
+different revocation stories, different audiences. ADR 0003 decides the shape.
+_Avoid_: device token, API key, access token — a device token is long-lived, revocation-
+only and shown once; an access token implies a scope model lever does not have; an API key
+implies a credential a human holds. None of the three is a browser session.
+
+**Issuer label**:
+The operator-chosen namespace a provider's subjects are scoped under, and the key half of
+users.(oidc_issuer_label, oidc_subject). It is chosen once in configuration and never
+derived from a token, so it is stable across proxy re-hosting, trailing-slash drift and
+Google's scheme variance. Policy: **one label per trust root** — two providers configured
+under one label collide, and the collision is silent. ADR 0003 decides the shape.
+_Avoid_: issuer URL, iss, discovery URL — all three are properties of a deployment rather
+than of a trust root, and they diverge across proxy re-hosting and Google's scheme
+variance, which is exactly why the key is not built from one. The raw `iss` claim is still
+stored, in an audit column that is never keyed.

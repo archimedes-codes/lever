@@ -15,7 +15,10 @@
 -- feature") and reviewer attention. Do not do it.
 --
 -- Both owner columns are NULLABLE, and that is the point rather than a compromise: signup,
--- OIDC and user provisioning are out of scope (ADR 0001), so nothing populates `users` in this
+-- OIDC and user provisioning were out of scope for THIS card (ADR 0001) — a note still
+-- true of 0002's own time; the writer that populates `users` landed later, with the
+-- front door (auth.UserService.Provision, 0004_users_provisioning_and_sessions.sql) —
+-- so nothing populated `users` in this
 -- card. A NOT NULL on pairing_codes.user_id would make it impossible to mint a code for anyone,
 -- which would make the card's own acceptance criteria unreachable. `userID` is a string
 -- throughout the Go layer, and "" means "no owner"; the store maps "" to NULL.
@@ -44,6 +47,45 @@
 -- provider is the only way in, and a UNIQUE constraint added later to a populated table is the
 -- expensive direction. Per-device *scope* (user / machine / machine-overridable, per VS Code's
 -- model) is a separate dimension and a pure additive ALTER when it is decided.
+--
+-- CORRECTION, landed with the users writer. The paragraph above generalises research F8's
+-- argument two ways too far, and a reader who trusts it draws the wrong conclusion about
+-- `oidc_subject text NOT NULL UNIQUE` below. Both corrections are measured, in
+-- docs/research/oidc-subject-scoping.md ("The crux, verified: NOT VALID is impossible for
+-- UNIQUE") and docs/research/oidc-human-front-door.md:
+--
+--   1. F8 was arguing about a FOREIGN KEY on `devices` — a SHARE ROW EXCLUSIVE lock plus
+--      re-auditing every query for a tenant predicate. Generalising that to a UNIQUENESS KEY
+--      on a table with zero rows and zero readers does not follow: there is no query to
+--      re-audit, and the two-column retrofit measured ~5 ms on the empty table against
+--      seconds on a populated one.
+--
+--   2. The "two-phase NOT VALID + VALIDATE CONSTRAINT dance" DOES NOT EXIST for a UNIQUE
+--      constraint. Re-measured on PG 16.16 while writing this comment:
+--
+--          ALTER TABLE t ADD CONSTRAINT uq_a UNIQUE (a) NOT VALID;
+--          ERROR:  UNIQUE constraints cannot be marked NOT VALID
+--          ALTER TABLE t ADD CONSTRAINT ck CHECK (a IS NOT NULL) NOT VALID;
+--          ALTER TABLE              -- CHECK can be NOT VALID; UNIQUE cannot
+--
+--      The non-blocking path for a UNIQUE key is CREATE UNIQUE INDEX CONCURRENTLY plus
+--      ADD CONSTRAINT ... UNIQUE USING INDEX, which F8 never considered because it was
+--      arguing about FKs.
+--
+-- ADR: docs/decisions/0003-human-session-and-federated-subject-scoping.md is the decision
+-- that acts on this, and 0004_users_provisioning_and_sessions.sql is where it lands: it drops
+-- the bare globally-unique key declared below and replaces it with a composite unique index
+-- over the configured issuer label and the subject, keying on a label plus the subject rather
+-- than on the subject alone.
+--
+-- The DDL below is NOT changed by this correction, and must not be: a migration that already
+-- ran is history, migrations.Down refuses (migrations.DownUnsupported), and 0004 forward-fixes
+-- the schema instead. Read the `UNIQUE` below as "the state as of 0002", superseded by 0004.
+--
+-- This correction deliberately names neither the label column nor the replacement index:
+-- TestProvisioningMigrationDoesNotWidenTheBaseline greps THIS FILE for both names and fails if
+-- either appears here, because a comment that names them reads like DDL that was moved across
+-- files — which is the exact mistake that test exists to catch. Read 0004 for both.
 CREATE TABLE IF NOT EXISTS users (
     id            text        PRIMARY KEY,
     oidc_subject  text        NOT NULL UNIQUE,

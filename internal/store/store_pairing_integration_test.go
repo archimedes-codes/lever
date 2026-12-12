@@ -212,7 +212,8 @@ func TestMigration0002IsAppliedByTheHelper(t *testing.T) {
 			t.Fatalf("%s.user_id does not exist after migrations.Up(): %v", table, err)
 		}
 		if nullable != "YES" {
-			t.Errorf("%s.user_id is_nullable = %q, want YES: nothing populates users yet, "+
+			t.Errorf("%s.user_id is_nullable = %q, want YES: this 0002 card could not populate "+
+				"users (the writer landed later, with the front door), "+
 				"so a NOT NULL would make it impossible to mint a code for anyone", table, nullable)
 		}
 	}

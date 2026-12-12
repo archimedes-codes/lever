@@ -65,9 +65,13 @@ const claimRoute = "POST /v1/pairing/claim"
 // makes a scanning script visible. It does not protect against guessing a code:
 // pairing codes are 256 bits, so guessing is dead at every constructible rate.
 //
-// Its key is r.RemoteAddr as chimw.RealIP left it, and until the proxy-trust
-// work (card tsk_bdee67d5) lands that value is attacker-renameable through
-// X-Forwarded-For. The budget reduces that exposure; it does not close it.
+// Its key is the client address ClientIPFrom resolved, which is the TCP peer
+// unless an operator has configured a trusted proxy in LEVER_TRUSTED_PROXIES.
+// With no allowlist — the default — an X-Forwarded-For header cannot rename it,
+// so the budget cannot be evaded by sending one. Behind a configured proxy the
+// key is the rightmost untrusted entry of the chain, which is the address that
+// proxy connected from; see clientip.go for the walk and for why it runs
+// right-to-left.
 //
 // A nil Deps.Limiter is a configuration answer and returns next untouched, so a
 // deployment with no budget pays nothing on this route.
@@ -83,10 +87,11 @@ func (s *Server) claimBudget(next http.Handler) http.Handler {
 		// ONE call to the limiter per request, and it is Allow — never Sweep.
 		// Eviction of idle per-address entries is ratelimit.Memory.Run's job,
 		// and cmd/lever owns that goroutine and joins it. Sweeping here would
-		// put an O(live addresses) map pass on the hot path of lever's only
-		// unauthenticated route, which is the opposite of what an abuse budget
+		// put an O(live addresses) map pass on the hot path of the one /v1
+		// route an unauthenticated client can reach with no session and no
+		// device token, which is the opposite of what an abuse budget
 		// is for. TestClaimBudgetNeverSweeps pins this.
-		decision, err := s.deps.Limiter.Allow(r.Context(), r.RemoteAddr, time.Now())
+		decision, err := s.deps.Limiter.Allow(r.Context(), ClientIPFrom(r.Context()), time.Now())
 		if err != nil {
 			// Fail OPEN. A limiter that cannot decide must not deny a
 			// legitimate client the credential it is pairing with; the
@@ -159,12 +164,17 @@ func (s *Server) claimRejected(r *http.Request, reason string, status int) {
 		// The constant claimRoute: see its doc comment for why it is not a
 		// RoutePattern() lookup.
 		"route", claimRoute,
-		// Post-RealIP: chimw.RealIP mutates r.RemoteAddr in place and sits
-		// earlier in the chain, so this is the address the budget keyed on.
-		// Until card tsk_bdee67d5 lands it is also an address an attacker can
-		// rename by sending X-Forwarded-For, and the record should not imply
-		// otherwise.
-		"remote", r.RemoteAddr,
+		// The address the budget keyed on, read from the same context the
+		// Allow call above used, so the record and the bucket cannot disagree.
+		// It is not r.RemoteAddr: the two differ whenever a trusted proxy is
+		// configured, and this record has to name the address the budget acted
+		// on rather than the connection's own.
+		//
+		// The field keeps the name "remote" for the reason requestLogger states
+		// where it writes the same field: it is a wire contract two tests pin and
+		// README.md documents, while CONTEXT.md's ban is on "remote IP" as a
+		// TERM in prose and identifiers.
+		"remote", ClientIPFrom(r.Context()),
 		"request_id", RequestIDFrom(r.Context()),
 	)
 }

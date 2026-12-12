@@ -1,9 +1,11 @@
 // Command mintpair mints one pairing code and prints it, so the pairing card's
-// end-to-end claim can be reproduced without giving lever a CLI for it. The
-// design keeps POST /v1/pairing/code a 501 seam — minting a code needs an
-// authenticated caller, and nothing authenticates one yet (ADR 0001) — so the
-// service is the only mint path there is, and this is the reproducible way into
-// it.
+// end-to-end claim can be reproduced without giving lever a CLI for it. When
+// this tool was written POST /v1/pairing/code was a 501 seam and the service was
+// the only mint path there is. The front-door card gave lever a real mint route
+// — POST /mint in internal/web, behind RequireHumanSession, for a signed-in
+// human — so this is no longer the only way in; what still makes the tool worth
+// having is that it mints OWNERLESS codes and needs no browser, no provider and
+// no session, which is the reproducible way into the no-owner path.
 //
 // It is a developer tool, not a shipped command. It lives under internal/, it
 // adds no flag and no subcommand to lever, and lever's own argument surface is
@@ -107,7 +109,12 @@ func runWriters(stdout, stderr io.Writer) error {
 		deviceName = os.Args[1]
 	}
 
-	code, err := auth.NewPairingService(pg, logger).MintPairingCode(ctx, deviceName)
+	// "" is the owner, and it is passed EXPLICITLY rather than left to a
+	// default: mintpair is an operator tool with no federated login behind it,
+	// so there is no user to attribute the code to. The claim copies "" onto the
+	// device it creates, and both owner columns are nullable (0002) precisely so
+	// this path keeps working.
+	code, err := auth.NewPairingService(pg, logger).MintPairingCode(ctx, "", deviceName)
 	if err != nil {
 		// The service never puts the code in an error, and store's insert error
 		// never sees one either — it fails before the row exists.

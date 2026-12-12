@@ -1,8 +1,10 @@
-// Service-level tests for PairingService: the mint/claim/revoke/verify bodies
-// over the reshaped PairingStore, the sentinel taxonomy, the nil-store guard,
-// and the no-secret-in-logs property. The primitives and the middleware live
-// in pairing_test.go; the fake the service runs against lives in
-// pairing_fake_store_test.go; this file holds the tests themselves.
+// Service-level tests for PairingService: the claim/verify/revoke bodies over
+// the reshaped PairingStore, the sentinel taxonomy, the nil-store guard, and
+// the no-secret-in-logs property. The primitives and the middleware live in
+// pairing_test.go; the fake the service runs against lives in
+// pairing_fake_store_test.go; the MINT tests were split out into
+// pairing_service_mint_test.go, which is why this file is no longer the whole
+// service's surface.
 package auth
 
 import (
@@ -28,133 +30,6 @@ func newTestService() (*PairingService, *fakePairingStore) {
 	return NewPairingService(fake, slog.New(slog.NewTextHandler(&discardWriter{}, nil))), fake
 }
 
-// TestPairingCodeTTLIsTenMinutes pins the constant itself. The floor half of
-// "cannot silently shrink": a future edit that halves the TTL fails here with
-// a named test rather than showing up as a subtle expiry bug. The floor on the
-// STORED value is TestMintPairingCodeStoresOnlyTheHashAndATenMinuteTTL.
-func TestPairingCodeTTLIsTenMinutes(t *testing.T) {
-	if PairingCodeTTL != 10*time.Minute {
-		t.Errorf("PairingCodeTTL = %v, want 10m", PairingCodeTTL)
-	}
-}
-
-// TestMintPairingCodeStoresOnlyTheHashAndATenMinuteTTL pins that the store
-// receives HashToken(code) and not the code, the sanitised name, the empty
-// owner, and a stored expiry of now()+TTL.
-func TestMintPairingCodeStoresOnlyTheHashAndATenMinuteTTL(t *testing.T) {
-	svc, fake := newTestService()
-
-	before := time.Now()
-	code, err := svc.MintPairingCode(t.Context(), "laptop")
-	if err != nil {
-		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
-	}
-	if len(fake.inserts) != 1 {
-		t.Fatalf("store received %d inserts, want 1", len(fake.inserts))
-	}
-	got := fake.inserts[0]
-
-	if got.codeHash == code {
-		t.Error("store received the plaintext pairing code; only its hash may cross the boundary")
-	}
-	if got.codeHash != HashToken(code) {
-		t.Error("stored code hash is not HashToken(code)")
-	}
-	if got.userID != "" {
-		t.Errorf("insert userID = %q, want \"\" (no owner until users exists)", got.userID)
-	}
-	if got.deviceName != "laptop" {
-		t.Errorf("stored device name = %q, want %q", got.deviceName, "laptop")
-	}
-
-	// expiresAt was stamped from before at mint time, so its remaining
-	// lifetime is PairingCodeTTL minus the (tiny) minting interval, bounded
-	// below by the clock resolution — never by a shorter TTL. A shorter TTL is
-	// a regression, not a decision; a 100-year one is a different bug.
-	remaining := got.expiresAt.Sub(before)
-	if remaining < PairingCodeTTL-time.Second || remaining > PairingCodeTTL+time.Second {
-		t.Errorf("stored expiry is %v before mint, want %v ±1s: a shorter TTL is a regression, not a decision", remaining, PairingCodeTTL)
-	}
-}
-
-// TestMintPairingCodeRejectsAnEmptyName pins that an empty or blank name is
-// rejected before the store is touched.
-func TestMintPairingCodeRejectsAnEmptyName(t *testing.T) {
-	svc, fake := newTestService()
-
-	for _, name := range []string{"", "   \t\n"} {
-		code, err := svc.MintPairingCode(t.Context(), name)
-		if err == nil || code != "" {
-			t.Errorf("MintPairingCode(%q) = (%q, %v), want the empty string and an error", name, code, err)
-		}
-	}
-	if fake.calls["insert"] != 0 {
-		t.Errorf("store received %d inserts, want 0: a rejected name must never reach it", fake.calls["insert"])
-	}
-}
-
-// TestMintPairingCodeRejectsANameOverTheBound pins that an over-long name is
-// rejected with an error that names the bound and never the name.
-func TestMintPairingCodeRejectsANameOverTheBound(t *testing.T) {
-	svc, fake := newTestService()
-
-	name := strings.Repeat("a", MaxDeviceNameLength+1)
-	code, err := svc.MintPairingCode(t.Context(), name)
-	if err == nil {
-		t.Fatalf("MintPairingCode() with a %d-char name returned no error, want a rejection", len(name))
-	}
-	if code != "" || strings.Contains(err.Error(), name) {
-		t.Errorf("MintPairingCode() = (%q, %v): the error must not echo the rejected name back at the caller", code, err)
-	}
-	if !strings.Contains(err.Error(), "100") {
-		t.Errorf("error %q does not name the bound, which it must do so the caller can fix the request", err)
-	}
-	if fake.calls["insert"] != 0 {
-		t.Errorf("store received %d inserts, want 0", fake.calls["insert"])
-	}
-}
-
-// TestMintPairingCodeStripsControlCharacters pins that control bytes are
-// stripped before the name reaches the store, so no CR, LF or delimiter can.
-func TestMintPairingCodeStripsControlCharacters(t *testing.T) {
-	svc, fake := newTestService()
-
-	if _, err := svc.MintPairingCode(t.Context(), "wo\trk\n\u007flaptop"); err != nil {
-		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
-	}
-	if len(fake.inserts) != 1 {
-		t.Fatalf("store received %d inserts, want 1", len(fake.inserts))
-	}
-	if got := fake.inserts[0].deviceName; got != "worklaptop" {
-		t.Errorf("stored device name = %q, want %q", got, "worklaptop")
-	}
-}
-
-// TestMintPairingCodeSurfacesAStoreFailure pins that a store insert failure is
-// reported as itself: not a bad credential, not a claim sentinel, not an
-// unimplemented seam.
-func TestMintPairingCodeSurfacesAStoreFailure(t *testing.T) {
-	svc, fake := newTestService()
-	fake.insertErr = errors.New("db down")
-
-	code, err := svc.MintPairingCode(t.Context(), "laptop")
-	if err == nil {
-		t.Fatal("MintPairingCode() returned no error, want the store failure")
-	}
-	if code != "" || !errors.Is(err, fake.insertErr) {
-		t.Errorf("MintPairingCode() = (%q, %v): want the empty string and the store failure wrapped with %%w", code, err)
-	}
-	if errors.Is(err, ErrInvalidToken) {
-		t.Error("a store failure must not be reported as an invalid token")
-	}
-	if errors.Is(err, ErrCodeExpired) || errors.Is(err, ErrCodeConsumed) || errors.Is(err, ErrCodeUnknown) {
-		t.Error("a store failure must not carry a claim sentinel")
-	}
-	if errors.Is(err, ErrNotImplemented) {
-		t.Error("a store failure must not be reported as an unimplemented seam")
-	}
-}
-
 // TestClaimPairingCodeReturnsTheTokenAndConsumesTheCode pins two things.
 // First, "same code claimed twice fails". Second — the pass-through pin, the
 // highest-severity seam in the run: the token the service returns is the store's
@@ -166,7 +41,7 @@ func TestMintPairingCodeSurfacesAStoreFailure(t *testing.T) {
 func TestClaimPairingCodeReturnsTheTokenAndConsumesTheCode(t *testing.T) {
 	svc, fake := newTestService()
 
-	code, err := svc.MintPairingCode(t.Context(), "laptop")
+	code, err := svc.MintPairingCode(t.Context(), "", "laptop")
 	if err != nil {
 		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 	}
@@ -255,7 +130,7 @@ func TestClaimPairingCodeSurfacesEachSentinel(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, fake := newTestService()
-			code, err := svc.MintPairingCode(t.Context(), "laptop")
+			code, err := svc.MintPairingCode(t.Context(), "", "laptop")
 			if err != nil {
 				t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 			}
@@ -371,7 +246,7 @@ func TestPairingServiceNeverLogsACodeOrAToken(t *testing.T) {
 	fake := newFakePairingStore()
 	svc := NewPairingService(fake, logger)
 
-	code, err := svc.MintPairingCode(t.Context(), "work laptop")
+	code, err := svc.MintPairingCode(t.Context(), "", "work laptop")
 	if err != nil {
 		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 	}
@@ -404,7 +279,7 @@ func TestPairingServiceNeverLogsACodeOrAToken(t *testing.T) {
 func TestVerifyDeviceTokenResolvesAMintedToken(t *testing.T) {
 	svc, _ := newTestService()
 
-	code, err := svc.MintPairingCode(t.Context(), "laptop")
+	code, err := svc.MintPairingCode(t.Context(), "", "laptop")
 	if err != nil {
 		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 	}
@@ -536,7 +411,7 @@ func TestPairingServiceWithNoStoreFailsLoudlyWithoutPanicking(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"MintPairingCode", func() error { _, err := svc.MintPairingCode(t.Context(), "laptop"); return err }()},
+		{"MintPairingCode", func() error { _, err := svc.MintPairingCode(t.Context(), "", "laptop"); return err }()},
 		{"ClaimPairingCode", func() error { _, err := svc.ClaimPairingCode(t.Context(), "lever_pair_abc"); return err }()},
 		{"RevokeDevice", svc.RevokeDevice(t.Context(), "dev-1")},
 		{"VerifyDeviceToken", func() error { _, err := svc.VerifyDeviceToken(t.Context(), "lever_dev_any"); return err }()},
@@ -560,7 +435,7 @@ func TestPairingServiceWithNoStoreFailsLoudlyWithoutPanicking(t *testing.T) {
 func TestPairingServiceDrivesTheRealMiddleware(t *testing.T) {
 	svc, _ := newTestService()
 
-	code, err := svc.MintPairingCode(t.Context(), "laptop")
+	code, err := svc.MintPairingCode(t.Context(), "", "laptop")
 	if err != nil {
 		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 	}

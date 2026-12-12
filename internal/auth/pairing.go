@@ -321,9 +321,13 @@ type PairingStore interface {
 	// with the device name it will create, its owner, and its expiry.
 	//
 	// codeHash must already be HashToken(code): plaintext never crosses this
-	// boundary. userID is the owning user's id, or "" for no owner — the
-	// users table has nothing in it yet (ADR 0001), so every code minted
-	// today is ownerless and the claim copies "" onto the device it creates.
+	// boundary. userID is the owning user's id, or "" for no owner. Codes minted
+	// by an operator (internal/cmd/mintpair) still pass "", and the claim copies
+	// "" onto the device it creates; a code minted for a signed-in human passes
+	// the id UserService.Provision returned, and the claim copies that onto the
+	// device. Both owner columns are nullable (0002_users_and_owner.sql), so the
+	// "" contract is still true — what changed is that a non-empty id can now
+	// reach here, because `users` has a writer.
 	// expiresAt is an absolute instant; the store compares it against now()
 	// on the database's clock, not the application's.
 	InsertPairingCode(ctx context.Context, userID, codeHash, deviceName string, expiresAt time.Time) error
@@ -424,9 +428,21 @@ func sanitizeDeviceName(name string) (string, error) {
 }
 
 // MintPairingCode creates a one-time pairing code for a new device named
-// deviceName and returns the plaintext code to display in Archimedes. Only its
-// HashToken form is ever stored; the code is claimable for PairingCodeTTL and
-// yields exactly one device.
+// deviceName, owned by userID, and returns the plaintext code to display in
+// Archimedes. Only its HashToken form is ever stored; the code is claimable for
+// PairingCodeTTL and yields exactly one device.
+//
+// ARGUMENT ORDER IS BINDING: (ctx, userID, deviceName string). userID goes
+// second, immediately after ctx, to match PairingStore.InsertPairingCode's
+// binding order — every parameter after ctx is a string, so a reordering here
+// would NOT fail to compile: the store would receive the device name where the
+// owner belongs and "" where the code hash belongs. Do not "tidy" this into
+// alphabetical or by-importance order; the order is an interface fact.
+//
+// userID is "" for "no owner", which is a supported state and what an
+// operator-run mintpair passes: the claim copies "" onto the device it creates
+// and both owner columns are nullable (0002_users_and_owner.sql). A human
+// session passes the id UserService.Provision returned.
 //
 // deviceName is supplied here, by the trusted caller, because the claim path has
 // no other way to receive it: claiming cannot override it. It is capped at
@@ -435,7 +451,7 @@ func sanitizeDeviceName(name string) (string, error) {
 //
 // The returned code is the only copy that exists. It is shown once, is never
 // logged, and cannot be recovered from the database.
-func (s *PairingService) MintPairingCode(ctx context.Context, deviceName string) (string, error) {
+func (s *PairingService) MintPairingCode(ctx context.Context, userID, deviceName string) (string, error) {
 	if s.store == nil {
 		return "", fmt.Errorf("auth: mint pairing code: %w", ErrStoreUnavailable)
 	}
@@ -450,11 +466,13 @@ func (s *PairingService) MintPairingCode(ctx context.Context, deviceName string)
 		return "", fmt.Errorf("auth: mint pairing code: %w", err)
 	}
 
-	// "" is the owner: nothing populates users yet (ADR 0001), so every code
-	// minted today is ownerless and the claim copies "" onto the device it
-	// creates. Passing the plaintext nowhere but the hasher is the point.
+	// Before this card "" was the only value that ever reached here: nothing
+	// populated users (ADR 0001). A human session supplies a real id; an
+	// operator-run mintpair still passes "", and the claim copies "" onto an
+	// unowned device, which is why both owner columns stay nullable.
+	// Passing the plaintext nowhere but the hasher is the point.
 	if err := s.store.InsertPairingCode(
-		ctx, "", HashToken(code), name, time.Now().Add(PairingCodeTTL),
+		ctx, userID, HashToken(code), name, time.Now().Add(PairingCodeTTL),
 	); err != nil {
 		return "", fmt.Errorf("auth: store pairing code: %w", err)
 	}

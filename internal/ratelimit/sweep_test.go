@@ -25,7 +25,7 @@ func TestSweepEvictsOnlyEntriesIdleBeyondARefill(t *testing.T) {
 		ancient = "192.0.2.3:3"
 	)
 
-	l := New(config.PairingBudget{Burst: 5, Interval: 2 * time.Minute})
+	l := New(config.AttemptBudget{Burst: 5, Interval: 2 * time.Minute})
 
 	// Three addresses with three distinct lastSeen instants, all inside the
 	// budget so none of them is denied while being set up. An ordered slice, not
@@ -78,7 +78,7 @@ func TestSweepIsLosslessForAnIdleEntry(t *testing.T) {
 	// an entry idle for exactly a full refill survives one more pass.
 	const idle = 11 * time.Minute
 
-	l := New(config.PairingBudget{Burst: 5, Interval: 2 * time.Minute})
+	l := New(config.AttemptBudget{Burst: 5, Interval: 2 * time.Minute})
 
 	first, err := l.Allow(t.Context(), key, now)
 	if err != nil {
@@ -107,7 +107,7 @@ func TestSweepIsLosslessForAnIdleEntry(t *testing.T) {
 // still be permitted: with the budget off there is no bucket to be denied from.
 func TestSweepEvictsNothingWhenTheBudgetIsDisabled(t *testing.T) {
 	now := testNow
-	l := New(config.PairingBudget{})
+	l := New(config.AttemptBudget{})
 
 	if got := l.Sweep(now.Add(time.Hour)); got != 0 {
 		t.Errorf("Sweep(+1h) on a disabled budget evicted %d entries, want 0", got)
@@ -147,17 +147,17 @@ func TestSweepEvictsNothingWhenTheBudgetIsDisabled(t *testing.T) {
 func TestSweepThresholdStaysPositiveForEveryConstructibleBurst(t *testing.T) {
 	cases := []struct {
 		name   string
-		budget config.PairingBudget
+		budget config.AttemptBudget
 	}{
-		{"the default budget", config.PairingBudget{Burst: 5, Interval: 2 * time.Minute}},
-		{"the absurd budget the finiteness test uses", config.PairingBudget{Burst: 1, Interval: 1000 * time.Hour}},
-		{"the config ceiling", config.PairingBudget{Burst: 5, Interval: 365 * 24 * time.Hour}},
+		{"the default budget", config.AttemptBudget{Burst: 5, Interval: 2 * time.Minute}},
+		{"the absurd budget the finiteness test uses", config.AttemptBudget{Burst: 1, Interval: 1000 * time.Hour}},
+		{"the config ceiling", config.AttemptBudget{Burst: 5, Interval: 365 * 24 * time.Hour}},
 		{"the ceiling with the largest burst the validator allows",
-			config.PairingBudget{Burst: math.MaxInt32, Interval: 365 * 24 * time.Hour}},
+			config.AttemptBudget{Burst: math.MaxInt32, Interval: 365 * 24 * time.Hour}},
 		{"burst 2 at the top of the duration range: the product wraps",
-			config.PairingBudget{Burst: 2, Interval: maxInt64Duration}},
-		{"burst 3 at the top of the duration range", config.PairingBudget{Burst: 3, Interval: maxInt64Duration}},
-		{"a disabled budget", config.PairingBudget{}},
+			config.AttemptBudget{Burst: 2, Interval: maxInt64Duration}},
+		{"burst 3 at the top of the duration range", config.AttemptBudget{Burst: 3, Interval: maxInt64Duration}},
+		{"a disabled budget", config.AttemptBudget{}},
 	}
 
 	for _, tc := range cases {
@@ -193,7 +193,7 @@ func TestSweepThresholdStaysPositiveForEveryConstructibleBurst(t *testing.T) {
 // TestRunReturnsWhenItsContextIsCancelled -- they coordinate goroutine lifecycle,
 // not a budget clock.
 func TestRunSurvivesABudgetWhoseProductOverflows(t *testing.T) {
-	budgets := []config.PairingBudget{
+	budgets := []config.AttemptBudget{
 		{Burst: 2, Interval: maxInt64Duration},
 		{Burst: math.MaxInt32, Interval: 365 * 24 * time.Hour},
 	}
@@ -226,7 +226,7 @@ func TestRunSurvivesABudgetWhoseProductOverflows(t *testing.T) {
 // method on the type rather than on the Limiter interface -- the interface has
 // exactly two methods so internal/server's dependency slot keeps its nil check.
 // cmd/lever owns the sweeper the same way: it holds the concrete type.
-func newMemory(b config.PairingBudget) *Memory {
+func newMemory(b config.AttemptBudget) *Memory {
 	m, ok := New(b).(*Memory)
 	if !ok {
 		panic("New must return *Memory")
@@ -257,7 +257,7 @@ func TestRunReturnsWhenItsContextIsCancelled(t *testing.T) {
 		// after it is, from the test body.
 		beforeStart bool
 		cancel      bool
-		budget      config.PairingBudget
+		budget      config.AttemptBudget
 	}{
 		{
 			// Cancelled before Run is entered. On the ticked budget this also
@@ -266,11 +266,11 @@ func TestRunReturnsWhenItsContextIsCancelled(t *testing.T) {
 			// context already dead.
 			name:        "default budget, already cancelled: exercises the ticker path",
 			beforeStart: true,
-			budget:      config.PairingBudget{Burst: 5, Interval: 2 * time.Minute},
+			budget:      config.AttemptBudget{Burst: 5, Interval: 2 * time.Minute},
 		},
 		{
 			name:   "default budget, cancelled after start: exercises the ticker path",
-			budget: config.PairingBudget{Burst: 5, Interval: 2 * time.Minute},
+			budget: config.AttemptBudget{Burst: 5, Interval: 2 * time.Minute},
 			cancel: true,
 		},
 		{
@@ -285,22 +285,22 @@ func TestRunReturnsWhenItsContextIsCancelled(t *testing.T) {
 			// A test that only called Sweep would prove nothing about it.
 			name:        "zero budget, already cancelled: sweepInterval is 0, so no ticker may be built",
 			beforeStart: true,
-			budget:      config.PairingBudget{},
+			budget:      config.AttemptBudget{},
 		},
 		{
 			name:   "zero budget, cancelled after start: no ticker, no panic",
-			budget: config.PairingBudget{},
+			budget: config.AttemptBudget{},
 			cancel: true,
 		},
 		{
 			name:        "burst of zero, already cancelled: sweepInterval is 0",
 			beforeStart: true,
-			budget:      config.PairingBudget{Burst: 0, Interval: 2 * time.Minute},
+			budget:      config.AttemptBudget{Burst: 0, Interval: 2 * time.Minute},
 		},
 		{
 			name:        "interval of zero, already cancelled: sweepInterval is 0",
 			beforeStart: true,
-			budget:      config.PairingBudget{Burst: 5},
+			budget:      config.AttemptBudget{Burst: 5},
 		},
 	}
 
@@ -349,7 +349,7 @@ func TestRunReturnsWhenItsContextIsCancelled(t *testing.T) {
 // checks that the limiter is untouched once Run has returned -- under -race, a
 // sweeper still touching m.entries after Run returns shows up here as a DATA RACE.
 func TestRunJoinsItsGoroutineBeforeReturning(t *testing.T) {
-	l := newMemory(config.PairingBudget{Burst: 5, Interval: 2 * time.Minute})
+	l := newMemory(config.AttemptBudget{Burst: 5, Interval: 2 * time.Minute})
 	ctx, cancel := context.WithCancel(t.Context())
 
 	done := make(chan error, 1)

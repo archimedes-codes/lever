@@ -1,0 +1,275 @@
+// The website's seams and their in-memory test doubles.
+//
+// It is its own file because four test files need the same fakes —
+// oidc_handlers_test.go, handlers_devices_test.go, handlers_mint_test.go and
+// render_test.go — and AGENTS.md splits a test file the way it splits a
+// production file: the fakes are shared infrastructure, not one subject's
+// apparatus.
+//
+// The fakes record every query they receive, because several acceptance
+// criteria are about the ARGUMENTS the handlers pass down: the minted code's
+// owner is the signed-in human's id, a revoke is scoped to the caller's user id,
+// a device list is read for the caller's user id and nobody else's.
+package web
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/archimedes-codes/lever/internal/config"
+)
+
+// logBuffer is an slog.Handler that appends every record's full rendering to a
+// buffer, so a test can assert what a handler logged — and, more importantly,
+// what it did NOT: a secret that reached a log line fails the assertion that
+// reads the buffer.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// newLogBuffer builds an empty buffer.
+func newLogBuffer() *logBuffer {
+	return &logBuffer{}
+}
+
+// Handle appends the record and all its attributes to the buffer.
+func (l *logBuffer) Handle(_ context.Context, r slog.Record) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fmt.Fprintf(&l.buf, "%s %s", r.Level, r.Message)
+	r.Attrs(func(a slog.Attr) bool {
+		fmt.Fprintf(&l.buf, " %s=%v", a.Key, a.Value)
+		return true
+	})
+	l.buf.WriteByte('\n')
+	return nil
+}
+
+// Enabled reports every level: the tests want the whole record, not a sample.
+func (l *logBuffer) Enabled(context.Context, slog.Level) bool { return true }
+
+// WithAttrs is the no-op the interface requires; the buffer holds every record.
+func (l *logBuffer) WithAttrs([]slog.Attr) slog.Handler { return l }
+
+// WithGroup is the no-op the interface requires.
+func (l *logBuffer) WithGroup(string) slog.Handler { return l }
+
+// Logger returns an slog.Logger writing into this buffer.
+func (l *logBuffer) Logger() *slog.Logger {
+	return slog.New(l)
+}
+
+// String renders everything logged so far.
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// fakeDeviceLister is an in-memory DeviceLister. It is deliberately a map keyed
+// by owner, because that is the shape of the real ownership predicate: a list
+// reads only one owner's devices and a revoke stamps revoked_at only where the
+// (id, owner) pair matches.
+type fakeDeviceLister struct {
+	mu      sync.Mutex
+	devices map[string][]Device // owner user id -> devices, as listed
+	// revoked records the (userID, deviceID) pairs the handler asked to revoke.
+	revoked []revokeCall
+	// listErr, when set, is returned by DevicesForUser.
+	listErr error
+	// revokeErr, when set, is returned by RevokeOwnedDevice.
+	revokeErr error
+}
+
+// revokeCall is one RevokeOwnedDevice request as the fake recorded it.
+type revokeCall struct {
+	userID   string
+	deviceID string
+}
+
+// newFakeDeviceLister seeds the fake with one owner's devices.
+func newFakeDeviceLister(owner string, devices ...Device) *fakeDeviceLister {
+	f := &fakeDeviceLister{devices: map[string][]Device{}}
+	if len(devices) > 0 {
+		f.devices[owner] = append([]Device{}, devices...)
+	}
+	return f
+}
+
+// DevicesForUser returns the owner's devices. A user with nothing gets an empty
+// slice and no error, which is a state rather than a failure — the same contract
+// *store.PG.DevicesForUser documents.
+func (f *fakeDeviceLister) DevicesForUser(_ context.Context, userID string) ([]Device, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return append([]Device{}, f.devices[userID]...), nil
+}
+
+// RevokeOwnedDevice records the request. It does not mutate the fake's map:
+// whether "not yours" and "already revoked" collapse is the HANDLER's property
+// to prove, and the fake answers nil for every request the way the real store
+// does, so a handler that branched on the answer could not tell the states apart
+// even in principle.
+func (f *fakeDeviceLister) RevokeOwnedDevice(_ context.Context, userID, deviceID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.revoked = append(f.revoked, revokeCall{userID: userID, deviceID: deviceID})
+	return f.revokeErr
+}
+
+// fakeMinter is an in-memory Minter. Every mint records the owner the handler
+// passed, because the acceptance criterion "the minted code's user_id is the
+// signed-in human's id" is about exactly that argument.
+type fakeMinter struct {
+	mu sync.Mutex
+	// minted records the (userID, deviceName) pairs the handler asked to mint.
+	minted []mintCall
+	// code is the plaintext code every mint returns. It is a fixed value so a
+	// test can assert where it appears in the response and that it appears
+	// nowhere in the log.
+	code string
+	// err, when set, is returned instead of a code.
+	err error
+}
+
+// mintCall is one MintForUser request as the fake recorded it.
+type mintCall struct {
+	userID     string
+	deviceName string
+}
+
+// newFakeMinter builds a minter that hands out the given code.
+func newFakeMinter(code string) *fakeMinter {
+	return &fakeMinter{code: code}
+}
+
+// MintForUser records the request and returns the configured code.
+func (m *fakeMinter) MintForUser(_ context.Context, userID, deviceName string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return "", m.err
+	}
+	m.minted = append(m.minted, mintCall{userID: userID, deviceName: deviceName})
+	return m.code, nil
+}
+
+// errFakeStoreDown stands in for a store failure a handler must answer as a
+// server failure rather than as a client fact.
+var errFakeStoreDown = errors.New("fake: the store is down")
+
+// fakeUserStore is an in-memory stand-in for auth.UserService's Provision.
+//
+// WHY A FAKE RATHER THAN *auth.UserService: internal/web must not import
+// internal/auth (the dependency rule is web -> {oidc, config}), so the website
+// consumes a Provisioner seam declared here, and this fake is that seam's test
+// double. The REAL provisioning behaviour — upsert semantics, the second login
+// not creating a second row — is internal/auth's own tested territory; what
+// this fake proves is that the website calls Provision with the verified
+// identity's label and subject, exactly once per successful callback.
+type fakeUserStore struct {
+	mu    sync.Mutex
+	users map[string]fakeUserRow // subject -> row
+	order []string
+}
+
+// fakeUserRow is one provisioned user as the fake recorded it.
+type fakeUserRow struct {
+	id          string
+	issuerLabel string
+	subject     string
+}
+
+// newFakeUserStore builds an empty fake.
+func newFakeUserStore() *fakeUserStore {
+	return &fakeUserStore{users: map[string]fakeUserRow{}}
+}
+
+// Provision returns the user for (issuerLabel, subject), creating it on first
+// sight — the same contract auth.UserService.Provision documents, including
+// that a repeat call returns the SAME id rather than a second row.
+func (f *fakeUserStore) Provision(_ context.Context, issuerLabel, subject string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := issuerLabel + "/" + subject
+	if row, ok := f.users[key]; ok {
+		return row.id, nil
+	}
+	id := fmt.Sprintf("user-%d", len(f.users)+1)
+	f.users[key] = fakeUserRow{id: id, issuerLabel: issuerLabel, subject: subject}
+	f.order = append(f.order, key)
+	return id, nil
+}
+
+// count reports how many users exist.
+func (f *fakeUserStore) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.users)
+}
+
+// bySubject returns the row provisioned under the given subject.
+func (f *fakeUserStore) bySubject(subject string) (fakeUserRow, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, row := range f.users {
+		if row.subject == subject {
+			return row, true
+		}
+	}
+	return fakeUserRow{}, false
+}
+
+// lastIssuerLabel returns the label of the most recent provision.
+func (f *fakeUserStore) lastIssuerLabel() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.order) == 0 {
+		return ""
+	}
+	return f.users[f.order[len(f.order)-1]].issuerLabel
+}
+
+// fakeSessionIDFor signs a user in through a REAL SessionService over the fake
+// store and returns the minted session id. Every authenticated-handler test
+// goes through it, so the service, the store and the cookie are all the real
+// ones rather than faked at the wrong layer.
+func fakeSessionIDFor(t *testing.T, store SessionStore, userID string) string {
+	t.Helper()
+	svc := NewSessionService(store, SessionConfig{TTL: time.Hour, Env: config.EnvDev})
+	if svc == nil {
+		t.Fatal("NewSessionService refused a valid config")
+	}
+	sessionID, err := svc.SignIn(context.Background(), userID)
+	if err != nil {
+		t.Fatalf("SignIn: %v", err)
+	}
+	return sessionID
+}
+
+// sessionCookieHeader renders the Set-Cookie value for a session id, using the
+// package's own builder so the test exercises the same attribute set production
+// does.
+func sessionCookieHeader(t *testing.T, sessionID string) *http.Cookie {
+	t.Helper()
+	header := SessionCookieHeader(sessionID, CookieOptions{BaseURL: "http://127.0.0.1:1", Env: config.EnvDev, TTL: time.Hour})
+	if header == "" {
+		t.Fatal("SessionCookieHeader rendered nothing")
+	}
+	cookies := (&http.Response{Header: http.Header{"Set-Cookie": []string{header}}}).Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("SessionCookieHeader rendered %d cookies, want 1", len(cookies))
+	}
+	return cookies[0]
+}

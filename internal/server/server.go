@@ -81,10 +81,31 @@ type Deps struct {
 	//
 	// The budget bounds the RESOURCE cost of a claim, not the odds of guessing
 	// one — pairing codes are 256 bits — and its key is the client address
-	// chimw.RealIP resolved, which an attacker can rename until the
-	// proxy-trust work (card tsk_bdee67d5) lands. It reduces that exposure;
-	// it does not close it.
+	// ClientIPFrom resolved: the TCP peer, unless LEVER_TRUSTED_PROXIES names a
+	// proxy whose X-Forwarded-For lever believes. With no allowlist configured —
+	// the default — a header cannot rename the key, so the budget cannot be
+	// evaded by sending one. See internal/server/clientip.go.
 	Limiter ratelimit.Limiter
+
+	// Web is the website: the HTML views and the human routes a signed-in
+	// browser reaches, mounted at "/" by buildRouter. When nil the mount is
+	// skipped entirely and every path outside /v1 and /healthz answers the JSON
+	// 404, which is what keeps the no-database, no-OIDC boot property true:
+	// /healthz still answers 200 and nothing pretends a login exists.
+	//
+	// It is a plain http.Handler rather than a *web.Router because internal/server
+	// must not import internal/web: the dependency rule runs cmd/lever → server →
+	// features, and the website is a feature the composition root hands down, the
+	// same way it hands down Deps.Limiter. The composition root builds it and
+	// mounts it (cmd/lever/web.go); the two conditions that decide whether it is
+	// nil are documented there.
+	//
+	// Mounting is safe only in one form, and it is measured against the pinned
+	// chi v5.2.3: Mount() copies the ROOT's NotFound and MethodNotAllowed into a
+	// *chi.Mux child that has none of its own, so a mounted chi router keeps
+	// those pins. A plain http.Handler with a catch-all swallows them instead,
+	// which is why web_mount_test.go pins both halves.
+	Web http.Handler
 
 	// Version and Commit identify this build on GET /v1/version. main fills
 	// them from the package variables -ldflags -X stamps in.

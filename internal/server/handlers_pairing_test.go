@@ -463,21 +463,56 @@ func TestPairingClaimRejectsAnOversizedBody(t *testing.T) {
 	}
 }
 
-// TestPairingCodeRouteIsStillNotImplemented is the mint seam's companion pin,
-// kept in the new file so the seam's fate is provable without editing
-// server_test.go's seam test. The route stays registered — a client sees 501,
-// not 404 — because no route in lever is authenticated and the only credential
-// that exists is a device token, which is circular for the first one.
+// TestPairingCodeRouteIsStillNotImplemented is the mint route's companion pin,
+// re-expressed after the website card MOVED the route out of /v1.
+//
+// WHAT CHANGED, AND WHY THE OLD REASON IS NOW FALSE. The old comment said the
+// route stays registered as a 501 seam "because no route in lever is
+// authenticated and the only credential that exists is a device token, which is
+// circular for the first one". That reason is no longer true: the website card
+// built the authenticated front door, so the mint route now lives in
+// internal/web behind RequireHumanSession, mounted by the composition root at
+// "/". The route MOVED — it was not deleted — and a client POSTing to
+// /v1/pairing/code now sees the router's 404, which is the honest answer for a
+// route that does not live in /v1 any more.
+//
+// WHAT THIS TEST NOW PINS. Two properties, both of which the move must not
+// break:
+//
+//   - The 404-is-not-the-answer convention holds for routes that DO exist in
+//     /v1: the claim route beside it still answers its real status (503 with no
+//     Pairing service), not a 404. A router that 404s everything would pass the
+//     old 501 pin and fail this one.
+//   - The moved route is not silently still there: POST /v1/pairing/code is a
+//     404 in JSON, the same shape every other unmatched /v1 path answers, so a
+//     client that has not read the changelog gets the API's standard "no such
+//     route" rather than a stale 501 that points at a backlog item that is
+//     already done.
 func TestPairingCodeRouteIsStillNotImplemented(t *testing.T) {
 	srv, _, _ := newPairingServer(t, nil)
 
+	// The moved route: 404, in JSON, like every other unmatched /v1 path.
 	rec := serve(srv, http.MethodPost, "/v1/pairing/code")
-
-	if rec.Code != http.StatusNotImplemented {
-		t.Fatalf("POST /v1/pairing/code = %d, want 501 (body %q)", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST /v1/pairing/code = %d, want 404 (body %q)", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "not implemented") {
-		t.Errorf("body %q does not say the route is not implemented", rec.Body.String())
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("404 Content-Type = %q, want application/json", ct)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body %q is not JSON: %v", rec.Body.String(), err)
+	}
+	if body["error"] == nil || body["error"] == "" {
+		t.Errorf("body %v has no error message", body)
+	}
+
+	// The route that still exists beside it: the claim route answers its real
+	// status, not a 404. This is the 404-is-not-the-answer convention, and it
+	// is the half of the pin that survives any future route move.
+	claim := serve(srv, http.MethodPost, "/v1/pairing/claim")
+	if claim.Code == http.StatusNotFound {
+		t.Errorf("POST /v1/pairing/claim = 404; a route that exists must not answer 404")
 	}
 }
 

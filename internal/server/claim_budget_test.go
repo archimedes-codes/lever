@@ -1,11 +1,15 @@
-// The claim attempt budget's rendering, mounting and pass-through tests: what
-// internal/server does with a ratelimit.Decision, and what it must NOT do to
-// the routes beside it.
+// The claim attempt budget's rendering and pass-through tests: what
+// internal/server does with a ratelimit.Decision, and the end-to-end flood.
 //
 // It is claim_budget.go's mirror (AGENTS.md — "tests mirror their production
 // file"), and it is the one name for the end-to-end abuse tests: every flood,
-// budget and pass-through test lives here rather than in a second file holding
-// the other half of one subject.
+// budget and pass-through test lives here.
+//
+// The MOUNTING half — which routes the budget reaches and which it must never
+// reach — is claim_budget_mount_test.go. The two were one file until the
+// client-address resolver's commit pushed this past AGENTS.md's 600-line
+// tripwire; the split is along the seam this header already described, and no
+// test moved across a package boundary.
 package server
 
 import (
@@ -316,14 +320,28 @@ func TestClaimBudgetIsIdentityWithoutALimiter(t *testing.T) {
 }
 
 // TestClaimBudgetAsksTheLimiterForTheClientAddressAndNow pins the two arguments:
-// the key is the address RealIP resolved (post-middleware, bare — chi's RealIP
-// replaces RemoteAddr with the parsed IP and no port), and the clock is the
-// caller's, because ratelimit.Limiter.Allow takes now explicitly.
+// the key is the resolved client address, and the clock is the caller's, because
+// ratelimit.Limiter.Allow takes now explicitly.
 //
-// The proxy header is what proves the first half: httptest.NewRequest sets
-// RemoteAddr to 192.0.2.1:1234, and RealIP replaces it with the leftmost
-// X-Forwarded-For. Until the proxy-trust card lands that value is
-// attacker-renameable, which is why the record says what it says.
+// What the first half now PROVES is the negative, and that is the whole point of
+// the rewrite. httptest.NewRequest sets RemoteAddr to 192.0.2.1:1234; the request
+// below carries X-Forwarded-For: 203.0.113.9 and NO trusted proxy is configured,
+// so the key must still be the TCP peer. A header cannot rename the bucket. The
+// positive half — that a configured proxy DOES move the key to the rightmost
+// untrusted entry — is clientip_test.go's subject, and TestClientIPResolvesThrough
+// TheRealChain plus TestClientIPAdoptsTheHeaderFromATrustedPeer pin it at the
+// resolver, which is where the trust rule lives rather than here.
+//
+// Both requests therefore land in the same bucket, which is the second thing
+// pinned: the two keys are equal, so a scanner sending a different header per
+// request cannot spread one address's spend across buckets.
+//
+// This test used to assert the opposite — that the key WAS 203.0.113.9, because
+// chimw.RealIP rewrote r.RemoteAddr from the leftmost X-Forwarded-For with no
+// trust check. That was the vulnerability, not the behaviour worth keeping.
+//
+// The now-window assertions are untouched and orthogonal: they say nothing about
+// which address was keyed.
 func TestClaimBudgetAsksTheLimiterForTheClientAddressAndNow(t *testing.T) {
 	deps := testDeps()
 	fake := &fakeLimiter{decision: ratelimit.Decision{Allowed: true}}
@@ -338,11 +356,16 @@ func TestClaimBudgetAsksTheLimiterForTheClientAddressAndNow(t *testing.T) {
 	if len(fake.keys) != 2 {
 		t.Fatalf("the limiter was asked %d times, want 2", len(fake.keys))
 	}
-	if got, want := fake.keys[0], "203.0.113.9"; got != want {
-		t.Errorf("key from X-Forwarded-For = %q, want %q (post-RealIP, with no port)", got, want)
+	if got, want := fake.keys[0], testPeerAddr; got != want {
+		t.Errorf("key with X-Forwarded-For: 203.0.113.9 = %q, want the TCP peer %q: "+
+			"an untrusted header renamed the budget key", got, want)
 	}
-	if got, want := fake.keys[1], "192.0.2.1:1234"; got != want {
+	if got, want := fake.keys[1], testPeerAddr; got != want {
 		t.Errorf("key with no proxy header = %q, want httptest's RemoteAddr %q", got, want)
+	}
+	if fake.keys[0] != fake.keys[1] {
+		t.Errorf("the two keys differ (%q and %q) with no trusted proxy configured, so one client "+
+			"address can spend several budgets by varying a header", fake.keys[0], fake.keys[1])
 	}
 	for i, now := range fake.nows {
 		if now.Before(before.Add(-time.Second)) || now.After(after.Add(time.Second)) {
@@ -355,7 +378,8 @@ func TestClaimBudgetAsksTheLimiterForTheClientAddressAndNow(t *testing.T) {
 // to the limiter per request and it is Allow.
 //
 // A per-request Sweep(now) is an O(live addresses) map pass on the hot path of
-// lever's only unauthenticated route, which is the opposite of what an abuse
+// the one /v1 route an unauthenticated client can reach with no session and no
+// device token, which is the opposite of what an abuse
 // budget is for. Eviction belongs to ratelimit.Memory.Run, and cmd/lever owns
 // that goroutine and joins it. Do not re-add a per-request sweep to make an older
 // test pass.
@@ -381,79 +405,13 @@ func TestClaimBudgetNeverSweeps(t *testing.T) {
 	}
 }
 
-// TestClaimBudgetNeverTouchesTheMintRoute is the claim-route-only pin, and the
-// one that fails if the middleware is mounted on the /v1/pairing Route or Group
-// instead of the leaf.
-//
-// Spending a client's claim budget on a route that answers 501 is self-inflicted
-// denial of service: the mint seam is unauthenticated and unimplemented, so an
-// attacker could exhaust every address's budget without ever reaching the claim.
-//
-// A sibling of, not a duplicate of, TestPairingCodeRouteIsStillNotImplemented and
-// TestSeamRoutesReportNotImplementedNotNotFound, both of which run with NO
-// limiter wired.
-func TestClaimBudgetNeverTouchesTheMintRoute(t *testing.T) {
-	deps := testDeps()
-	fake := &fakeLimiter{decision: ratelimit.Decision{RetryAfter: 60 * time.Second}}
-	deps.Limiter = fake
-	srv, _, _ := newPairingServerWithDeps(t, nil, deps, testConfig())
-
-	rec := serve(srv, http.MethodPost, "/v1/pairing/code")
-
-	if rec.Code != http.StatusNotImplemented {
-		t.Errorf("POST /v1/pairing/code with the budget exhausted = %d, want 501: the "+
-			"mint route must not carry the claim budget (body %q)", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), "not implemented") {
-		t.Errorf("body %q does not say the route is not implemented", rec.Body.String())
-	}
-	if fake.calls != 0 {
-		t.Errorf("the limiter was asked %d times by the mint route, want 0", fake.calls)
-	}
-}
-
-// TestHealthzIsNeverRateLimited guards the buildMiddlewareChain-gains-nothing
-// rule: /healthz is outside every limit, because an operator must be able to ask
-// "is it up" when the answer is "no". A budget accidentally mounted on the global
-// chain would make the health check itself refusably rate limited.
-func TestHealthzIsNeverRateLimited(t *testing.T) {
-	deps := testDeps()
-	fake := &fakeLimiter{
-		decision:          ratelimit.Decision{RetryAfter: 60 * time.Second},
-		allowFor:          0,
-		refusedRetryAfter: 60 * time.Second,
-	}
-	deps.Limiter = fake
-	srv, _, _ := newPairingServerWithDeps(t, nil, deps, testConfig())
-
-	// Three claims on the claim route first, so the address is already being
-	// refused by a mounted limiter when /healthz is probed. The double never
-	// allows anything here, so this is three refusals rather than a spent budget:
-	// what the mount point needs is a limiter that IS refusing, not one whose
-	// bucket has run dry.
-	for range 3 {
-		postClaim(srv, claimBody, nil)
-	}
-
-	rec := serve(srv, http.MethodGet, "/healthz")
-
-	if rec.Code != http.StatusOK {
-		t.Errorf("GET /healthz while the claim route is being refused = %d, want 200 (body %q)",
-			rec.Code, rec.Body.String())
-	}
-	if got := rec.Result().Header.Get("Retry-After"); got != "" {
-		t.Errorf("GET /healthz answered Retry-After %q; nothing that can refuse a "+
-			"request belongs on the health check", got)
-	}
-}
-
 // newBudgetLimiter builds a REAL ratelimit.Limiter, and exactly one test uses it:
 // the nil-versus-not contrast in TestClaimBudgetIsIdentityWithoutALimiter, where
 // a spent bucket is what an address that has been knocking looks like. Every
 // other test here drives fakeLimiter, because a real bucket's Allow() CONSUMES
 // and a fixed decision would make the second of two requests a refusal.
 func newBudgetLimiter(burst int, interval time.Duration) ratelimit.Limiter {
-	return ratelimit.New(config.PairingBudget{Burst: burst, Interval: interval})
+	return ratelimit.New(config.AttemptBudget{Burst: burst, Interval: interval})
 }
 
 // newClaimFloodServer is the flood's server: a real pairing service over the fake

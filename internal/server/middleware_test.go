@@ -69,7 +69,7 @@ func TestRequestLogRecordsAnUnwrittenResponseAsTwoHundred(t *testing.T) {
 	// A handler that returns without writing is a 200 to the client. Logging
 	// status 0 would make the record disagree with what the client saw.
 	logger, buf := newTestLogger()
-	handler := buildMiddlewareChain(logger)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	handler := buildMiddlewareChain(logger, nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
 	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/silent", nil))
 
@@ -82,7 +82,7 @@ func TestRecovererLogsAtErrorLevel(t *testing.T) {
 	// A panic must be findable by level, not only by text: an operator
 	// triaging an incident filters on level=ERROR.
 	logger, buf := newTestLogger()
-	handler := buildMiddlewareChain(logger)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	handler := buildMiddlewareChain(logger, nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		panic("boom")
 	}))
 
@@ -148,9 +148,11 @@ func jsonRecordWith(t *testing.T, out, field string) map[string]any {
 
 func TestBuildMiddlewareChainToleratesANilLogger(t *testing.T) {
 	// Every constructor in this package falls back to slog.Default rather than
-	// nil-dereferencing on the first request; the chain is no exception.
-	if buildMiddlewareChain(nil) == nil {
-		t.Fatal("buildMiddlewareChain(nil) returned nil, want a usable chain")
+	// nil-dereferencing on the first request; the chain is no exception. nil for
+	// the trusted-proxy list is the same "empty means trust nothing" default the
+	// resolver takes, so it is not a second failure mode.
+	if buildMiddlewareChain(nil, nil) == nil {
+		t.Fatal("buildMiddlewareChain(nil, nil) returned nil, want a usable chain")
 	}
 }
 
@@ -159,7 +161,7 @@ func TestRequestIDIsGeneratedAndStableWithinARequest(t *testing.T) {
 	// client's report with our log line is impossible.
 	var seenInHandler string
 	logger, buf := newTestLogger()
-	handler := buildMiddlewareChain(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := buildMiddlewareChain(logger, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenInHandler = RequestIDFrom(r.Context())
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -183,7 +185,7 @@ func TestRequestIDRejectsAnOverlongHeader(t *testing.T) {
 	// X-Request-ID is untrusted input that lands in every log record for the
 	// request, so an absurd value is replaced rather than copied.
 	logger, _ := newTestLogger()
-	handler := buildMiddlewareChain(logger)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := buildMiddlewareChain(logger, nil)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 

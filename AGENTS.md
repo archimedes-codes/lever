@@ -6,16 +6,28 @@ tools (device pairing, settings sync, notifications).
 ## What lives where
 
 ```
-cmd/lever/              main: config → store → router → serve → graceful shutdown
+cmd/lever/              main: config → store → router → serve → graceful shutdown.
+                        The composition root: web.go (the website's adapters and
+                        builders), login_budget.go (the second attempt budget),
+                        sweepers.go (the sweepers and the joins).
 internal/config/        env parsing only; a leaf package everything may import
 internal/server/        chi router, middleware, HTTP handlers
+internal/web/           the website: HTML views, human sessions, the front door,
+                        and the mint form. Imports config and oidc only; every
+                        seam is declared here and adapted in cmd/lever.
+internal/oidc/          the OIDC client: discovery, PKCE, state, nonce, ID-token
+                        verification, and the provider registry. A leaf: imports
+                        nothing of ours.
 internal/auth/          pairing codes, device tokens, RequireDeviceToken middleware
 internal/notify/        Notifier interface + one file per channel (email.go, log.go, …)
 internal/store/         Store interface, the pgx implementation, migrations/
 ```
 
-Dependency direction is one way: `cmd` → `server` → features (`auth`, `notify`) →
-`store`. Handlers never import `pgx`. `store` never imports `server`. No cycles.
+Dependency direction is one way: `cmd/lever` reaches everything; `server` →
+features (`auth`, `notify`, `ratelimit`) and `store`; `web` → `oidc` and
+`config`. The website is NOT an import of `server` — it rides in as a plain
+`http.Handler` field on `server.Deps`. Handlers never import `pgx`. `store`
+never imports `server`. No cycles.
 
 ## File size — the rule that matters most
 
@@ -92,3 +104,29 @@ find . -name '*.go' -not -path './.git/*' | xargs wc -l | sort -n | tail -20
 - Go 1.27, module `github.com/archimedes-codes/lever`. Router is chi v5, database is
   Postgres via `pgx/v5`, logging is `log/slog`, config is `LEVER_`-prefixed env vars only.
   These are settled decisions — revisit them on the board, not in a PR.
+  The OIDC front door adds `github.com/coreos/go-oidc/v3` to that settled set, which takes
+  the direct-dependency count from three to **four**: `chi/v5`, `pgx/v5`, `x/time` and
+  `go-oidc/v3`. The research counted FIVE because it counted go-oidc's own requirements —
+  `go-jose/go-jose/v4` and `golang.org/x/oauth2` — as part of the library's cost; after
+  `go mod tidy` both are `// indirect`, because no lever package imports them directly.
+  They are the library's dependencies, not lever's, and `go.mod`'s comment block records
+  the same count. `docs/decisions/0003-human-session-and-
+  federated-subject-scoping.md` is the record of why the library was added and what it costs.
+
+## Standing answers
+
+Pre-answered decisions for agent sessions in this repo. One fork per line:
+`<key>: <value>`. An agent holding a key here acts on it and says so in one
+line instead of asking. Legal keys and values:
+`~/.agents/skills/research/guides/guide-standing-answers.md` — a value that is
+not legal there is ignored, not guessed.
+
+```
+approval: auto-approve
+after-tasks: review-loop
+```
+
+`after-tasks: review-loop` was recorded 2026-12-14, after the OIDC front door run. Its delivery
+decision is **`merge`** — this repo has no git remote, so there is no PR and no CI to open; a run
+that reaches the fork merges locally per the squash-merge rule above. `open-pr` is not available
+until a remote exists.

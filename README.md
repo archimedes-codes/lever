@@ -5,10 +5,11 @@ coding harness; lever is the small control plane that lets it pair a device, kee
 its settings across machines, and tell a human when a session needs one.
 
 **Status: most of it works.** The HTTP edge, the configuration, the persistence
-seam and the notification seam exist and are tested. Pairing's claim, and device
-self-management (`GET`/`DELETE /v1/devices/current`) are implemented and wired.
-What remains a seam: `POST /v1/pairing/code` (minting a code needs an
-authenticated caller), `POST /v1/notifications/test`, and the expiry sweep —
+seam and the notification seam exist and are tested. Pairing's claim, device
+self-management (`GET`/`DELETE /v1/devices/current`), the human front door (OIDC
+login, the server-side session, and `POST /mint` for a signed-in human) are
+implemented and wired. What remains a seam: `POST /v1/notifications/test` and
+the device-token expiry sweep —
 those answer `501 Not Implemented` (or `503` behind authentication) rather than
 pretending to work. See [ARCHITECTURE.md](ARCHITECTURE.md) for where each one
 plugs in.
@@ -113,7 +114,13 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 | `LEVER_DATABASE_URL` | *(unset)* | PostgreSQL connection string (`postgres://` or `postgresql://`). Unset ⇒ the store is `disabled`, lever still serves. |
 | `LEVER_ENV` | `dev` | `dev` or `prod`. |
 | `LEVER_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
+| `LEVER_LOGIN_BURST` | `20` | Login initiations one client address may make before `LEVER_LOGIN_INTERVAL` governs. Zero ⇒ the login budget is disabled. The budget is on initiation, not on the callback. |
+| `LEVER_LOGIN_INTERVAL` | `1m` | Minimum gap between refilled login attempts once the burst is spent. Any Go duration. Zero ⇒ the login budget is disabled. |
+| `LEVER_OIDC_PROVIDERS` | *(unset)* | Semicolon-separated `label\|name\|issuer\|clientID\|clientSecret` groups. Unset ⇒ OIDC is unconfigured and lever serves with no front door. `label` scopes subjects and must be unique; one label per trust root. Every `issuer` must be `https` except under `LEVER_ENV=dev`. |
+| `LEVER_SESSION_SWEEP_INTERVAL` | `1h` | How often expired session rows are deleted. Any Go duration; must be greater than zero. |
+| `LEVER_SESSION_TTL` | `24h` | How long a signed-in browser's session lives. Any Go duration; must be greater than zero. |
 | `LEVER_SHUTDOWN_TIMEOUT` | `10s` | Ceiling on graceful HTTP shutdown. Any Go duration. |
+| `LEVER_TRUSTED_PROXIES` | *(unset)* | Comma-separated CIDR prefixes whose `X-Forwarded-For` lever believes. Unset ⇒ trust nothing, so the client address is the TCP peer. A malformed prefix is a startup error. |
 | `LEVER_BASE_URL` | `http://localhost:8080` | Externally reachable URL, for links in notifications. |
 | `LEVER_SMTP_HOST` | *(unset)* | SMTP host. Unset ⇒ notifications go to the log. |
 | `LEVER_SMTP_PORT` | `587` | SMTP port. |
@@ -121,9 +128,9 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 | `LEVER_SMTP_PASSWORD` | *(unset)* | SMTP auth secret. Never logged, never echoed in an error. |
 | `LEVER_SMTP_FROM` | *(unset)* | From address. Required when `LEVER_SMTP_HOST` is set. |
 
-The startup log line prints the whole table with `LEVER_DATABASE_URL` and
-`LEVER_SMTP_PASSWORD` masked as `[set]`/`[unset]`, so that line is safe to paste
-into an incident thread.
+The startup log line prints the whole table with `LEVER_DATABASE_URL`,
+`LEVER_SMTP_PASSWORD` and every OIDC client secret masked as `[set]`/`[unset]`, so
+that line is safe to paste into an incident thread.
 
 Every request is logged as one JSON record — `method`, `path` (never the query
 string, so a token in a URL cannot reach the log), `status`, `duration`,
@@ -138,11 +145,13 @@ therefore produces two records: the request record at `INFO` and this one at
 `WARN`, so the rejection is findable by `level=warn` without changing the request
 record's field set.
 
-`RealIP` trusts `X-Forwarded-For`, `X-Real-IP` and `True-Client-IP`, which is
-only correct behind a reverse proxy that overwrites them. Direct-exposed
-deployments should strip those headers at the edge.
+The client address is not trusted from headers by default: lever reads
+`X-Forwarded-For` only from a peer listed in `LEVER_TRUSTED_PROXIES`, and the
+TCP peer is the address everywhere else. `chi`'s `RealIP` middleware is not in
+the chain — a lever-owned resolver (`internal/server`'s `clientip.go`) makes the
+call, and a direct-exposed deployment needs no edge configuration to be correct.
 
-`POST /v1/pairing/claim` is the only route with an attempt budget: `LEVER_CLAIM_BURST`
+`POST /v1/pairing/claim` is one of two routes with an attempt budget: `LEVER_CLAIM_BURST`
 5 plus `LEVER_CLAIM_INTERVAL` 2m over a 600 s window is ten attempts per code
 lifetime per client address, after which lever answers 429 with a JSON body and a
 whole-second `Retry-After` rounded up — and with **no** `Retry-After` at all when
@@ -158,47 +167,84 @@ of a wrong guess — a transaction and two round trips against a 10-connection p
 that `ThrottleBacklog`'s 256-way ceiling would otherwise let 256 concurrent
 claims occupy — and the audit trail.
 
-Its key is the client address, and that address is the one `RealIP` resolved.
-Until the proxy-trust work lands, an attacker can rename it with
-`X-Forwarded-For`, so this is a bound on an address an attacker can choose. It
-reduces the exposure; it does not close it.
+Its key is the client address, and that address is the one the resolver in
+`internal/server`'s `clientip.go` resolved: the TCP peer by default, and
+`X-Forwarded-For` believed only when the peer is a configured trusted proxy.
+The address is still an unverified claim about a network path — a rate bound, not
+an identity — but it is no longer renameable by anyone who is not a proxy lever
+trusts. The login budget (`LEVER_LOGIN_BURST`/`LEVER_LOGIN_INTERVAL`) is the
+second instance, mounted on the website's `/auth/login` leaf alone; the callback
+carries none.
 
 ## Project layout
 
 ```
 cmd/lever/              main: config → store → notifier → router → serve → graceful stop.
-                        The only package that calls os.Exit. Owns -migrate.
+                        The only package that calls os.Exit. Owns -migrate. Also
+                        the composition root for the website: web.go (its four
+                        adapter types — minter, device lister, provisioner and
+                        the user-store mapping — plus
+                        buildOIDC/buildUsers/buildSessions/buildWeb), login_budget.go (the
+                        second attempt budget and the middleware that renders it)
+                        and sweepers.go (the session sweeper, and the one function
+                        that owns and joins every background goroutine).
 internal/config/        LEVER_* environment parsing and validation. A leaf: it
                         imports nothing of ours, everything may import it.
 internal/server/        The HTTP edge. server.go (Server, Deps, New, Start,
-                        Serve, Shutdown), routes.go (the route table),
-                        middleware.go (request id, slog request log, panic
-                        recovery), respond.go (the JSON response helper and the
-                        Retry-After cap), handlers_health.go,
-                        handlers_seams.go, handlers_pairing.go (the claim route,
-                        its status taxonomy and its per-request deadline),
-                        handlers_devices.go (the two self-management routes) and
-                        claim_budget.go (the attempt-budget middleware, mounted
-                        on that one leaf).
-internal/auth/          Pairing codes, device tokens, hashing, and the
-                        RequireDeviceToken middleware. The pairing service is a
-                        declared seam returning ErrNotImplemented.
-internal/ratelimit/     The claim attempt budget: one token bucket per client
-                        address over golang.org/x/time/rate, plus the sweeper
-                        that evicts idle ones. It returns a Decision; it never
-                        writes a response.
+                        Serve, Shutdown), routes.go (the route table, and the
+                        website's mount at "/"), middleware.go (request id, slog
+                        request log, panic recovery), respond.go (the JSON
+                        response helper and the Retry-After cap),
+                        handlers_health.go, handlers_seams.go,
+                        handlers_pairing.go (the claim route, its status taxonomy
+                        and its per-request deadline), handlers_devices.go (the
+                        two self-management routes), clientip.go (the client
+                        address rule) and claim_budget.go (the attempt-budget
+                        middleware, mounted on that one leaf).
+internal/web/           The website: the HTML views, the human session that
+                        authenticates them, the front door (login, the
+                        per-provider start, the callback, logout) and the mint
+                        form — POST /mint is the mint route's home, behind
+                        RequireHumanSession. routes.go owns
+                        WebsiteConfig and NewRouter; device_lister.go declares the
+                        Minter, DeviceLister and Provisioner seams; session.go
+                        owns SessionService and SessionStore. It imports
+                        internal/config and internal/oidc only, so every adapter
+                        between its seams and the implementations behind them
+                        lives in cmd/lever.
+internal/oidc/          The OIDC client: discovery, PKCE, state and nonce, the
+                        constant-time state comparison and the ID-token
+                        verification, behind go-oidc. registry.go owns the
+                        per-provider Registry the website reads.
+internal/auth/          Pairing codes, device tokens, hashing, the
+                        RequireDeviceToken middleware, the device self-read, and
+                        UserService.Provision — the writer that populates `users`.
+                        (This block used to call the pairing service "a declared
+                        seam returning ErrNotImplemented"; that was already stale
+                        on main before the front door — PairingService mints and
+                        claims — and ARCHITECTURE.md contradicted it. Retired
+                        here, in passing.)
+internal/ratelimit/     The attempt budgets — the claim one and the login one,
+                        both built from config.AttemptBudget: one token bucket per
+                        client address over golang.org/x/time/rate, plus the
+                        sweeper that evicts idle ones. It returns a Decision; it
+                        never writes a response.
 internal/notify/        The Notifier interface (notifier.go) plus one file per
                         channel: email.go, log.go. A new channel is a new file.
 internal/store/         The Store interface, the pgx PG implementation (the
-                        device self-read included), and Disabled for the
-                        no-database case.
+                        device self-read, the users and sessions rows included),
+                        and Disabled for the no-database case.
 internal/store/migrations/  Embedded .sql files and the small runner that
                         applies them in filename order.
 ```
 
-Dependency direction is one way — `cmd` → `server` → `auth`/`notify`/`ratelimit`
-→ `store` — with `config` a leaf everything may import. Handlers never import
-`pgx`. The rules, how to add an endpoint / a route-scoped middleware / a channel /
+Dependency direction is one way — `cmd/lever` reaches everything; `server` →
+`auth`/`notify`/`ratelimit`/`store` (store for its `Store` seam and its
+configuration); `web` → `oidc`/`config` — with `config` a leaf everything may
+import, and the website reaching the router as a plain `http.Handler` on
+`server.Deps` rather than an import. Handlers never
+import `pgx`. The rules, the full graph, how to add an endpoint / a route-scoped
+middleware / a channel /
 a migration, and the rollback story are in **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ## Working in this repo
