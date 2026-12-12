@@ -198,9 +198,10 @@ func deviceIDForToken(t *testing.T, pg *store.PG, token string) string {
 //     RequireDeviceToken middleware rather than through the store directly;
 //  3. DELETE /v1/devices/current answers 204;
 //  4. the SAME token on a GET answers 401 with the body exactly
-//     {"error":"invalid token"} — the card's Done-when. ADR 0002 defines the
-//     window as immediate; this assertion is what proves it rather than
-//     citing it;
+//     {"error":"invalid token"} — the card's Done-when. ADR 0002
+//     (docs/decisions/0002-device-token-lifetime-revocation-and-scope.md)
+//     defines the window as immediate; this assertion is what proves it
+//     rather than citing it;
 //  5. /healthz still answers 200 afterwards;
 //  6. the device row still exists — soft revoke, research F4.
 func TestDeviceSelfManagementEndToEnd(t *testing.T) {
@@ -278,8 +279,10 @@ func TestDeviceSelfManagementEndToEnd(t *testing.T) {
 	}
 
 	// 4. THE CARD'S DONE-WHEN: the same token, the very next request. The
-	// window is immediate (ADR 0002: verification is a per-request database
-	// read), so the middleware's DeviceByTokenHash misses — revoked_at IS NULL
+	// window is immediate (ADR 0002,
+	// docs/decisions/0002-device-token-lifetime-revocation-and-scope.md:
+	// verification is a per-request database read), so the middleware's
+	// DeviceByTokenHash misses — revoked_at IS NULL
 	// excludes the row — and the miss is labelled auth.ErrInvalidToken by the
 	// composition root's adapter, which is what makes this a 401 rather than a
 	// 503. The body is lever's existing single 401, unchanged.

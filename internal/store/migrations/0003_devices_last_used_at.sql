@@ -1,13 +1,19 @@
 -- 0003_devices_last_used_at.sql — one nullable visibility column on devices.
 --
--- ADR: docs/decisions/0002-device-token-lifetime-revocation-and-scope.md — ON THE UNMERGED
--- BRANCH `docs/device-token-lifecycle`, NOT ON `main`. That ADR rejects "inactivity expiry
--- (`devices.last_used_at` plus a write on a lookup that is read-only today, and a sweep)".
+-- ADR: docs/decisions/0002-device-token-lifetime-revocation-and-scope.md — on `main` (the
+-- follow-up commit to the one that added this file landed it). That ADR rejects "inactivity
+-- expiry (`devices.last_used_at` plus a write on a lookup that is read-only today, and a
+-- sweep)".
 -- This card builds the COLUMN and the write, and NEITHER the enforcement NOR the sweep:
 -- nothing in this tree branches on last_used_at, nothing expires a device for an old value,
 -- and no sweep exists or is required. A reader who finds the ADR should read this paragraph
 -- as the answer to it: the card was not vetoed, it deliberately declined the enforcement
 -- half and kept the visibility half. See also the device-management plan's Decision 2.
+--
+-- THE READER ADR 0002 ITSELF SENDS HERE: its "Inactivity expiry" bullet says a write on a
+-- lookup "read-only today" is rejected, and this file IS such a write. The rejection stands
+-- for the enforcement half only — see the addendum in that ADR, which records the column
+-- landing after it and why the two halves were decided separately.
 
 -- NULLABLE, WITH NO DEFAULT, AND THAT IS THE POINT. NULL means "never used since this column
 -- existed", which is the industry shape (AWS documents `N/A` as a meaningful state) and

@@ -19,7 +19,11 @@ what happens to a client that gets revoked?
 
 **Verified against `main@302b5e6`.** Two caveats that change how this report reads:
 
-- **ADR 0002 is not on `main`.** `docs/decisions/0002-device-token-lifetime-revocation-and-scope.md`
+- **ADR 0002 is not on `main`.** *(Resolved 2026-12-12: `docs/device-token-lifecycle` has since
+  been squash-merged, so both files below are on `main`. The caveat is left in place rather than
+  deleted because it is a statement about the tree this report was verified against — `302b5e6` —
+  and rewriting it would make the report claim more than it measured.)*
+  `docs/decisions/0002-device-token-lifetime-revocation-and-scope.md`
   and `docs/research/device-token-verification.md` exist only on the unmerged branch
   `docs/device-token-lifecycle` (5 commits ahead of `main`). Where this report relies on
   ADR 0002 it says so. `main` carries ADR 0001 only.
@@ -655,6 +659,9 @@ answers "may I act on this row?" without a second round trip.
 12. **ADR 0002 and `docs/research/device-token-verification.md` are on an unmerged branch.**
     Whichever way `docs/device-token-lifecycle` lands, this report's F5 and F6 citations to it
     need re-pointing at `main`.
+    *(Resolved 2026-12-12: it landed. The F5/F6 citations name the ADR by path and were already
+    branch-independent; the only re-pointing needed was the two caveats above and the migration's
+    header, and the migration's has a substantive addition too — see the ADR's addendum.)*
 
 ---
 

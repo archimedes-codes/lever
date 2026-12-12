@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-06
+amended: 2026-12-12
 superseded-by:
 ---
 
@@ -134,3 +135,31 @@ durable answer to questions that were open only on a Task card.**
   claims a ~1-second failure the pinned driver does not provide. That is a robustness gap, not
   a lifetime, caching or scope question, it is on the board as its own card, and nothing in
   this record decides or describes a fix for it.
+
+## Addendum — 2026-12-12: `devices.last_used_at` landed after this record
+
+Two statements above were true when written and are no longer complete. Neither decision is
+reversed; both are records of what a reader will otherwise find contradicted by the tree.
+
+- **`devices` gained a column.** It is now `id`, `name`, `created_at`, `token_hash`,
+  `revoked_at` and `last_used_at`, the last added by
+  `migrations/0003_devices_last_used_at.sql`. The consequence this record draws from the column
+  list is untouched: the device table still has no `expires_at`, nothing still expires a device,
+  and a reader grepping the schema for `expires_at` must still not conclude a device has one.
+- **The "inactivity expiry" rejection covers enforcement, and the visibility half shipped.**
+  That bullet rejects the column *plus* a write on a lookup that was read-only at the time, plus
+  a sweep — the package that buys "a bounded staleness". The device-management card built the
+  column and the write and **neither the threshold nor the sweep**: nothing in the tree branches
+  on `last_used_at`, no device is retired for an old value, and no purge exists or is required.
+  The lookup is also no longer read-only, and that was measured rather than assumed — the stamp
+  is a conditional `UPDATE` whose `WHERE` clause *is* the throttle, so most requests write
+  nothing at all, and a stamp failure fails open at `Warn` rather than breaking the request.
+  Research F6 in `docs/research/device-management-list-and-revoke.md` carries the numbers,
+  including the correction that the shape which ships — throttled and **unindexed** — is one that
+  research never measured.
+
+**What this record still decides, unchanged:** no expiry, no rotation, no positive-result cache,
+no scope, and revocation-only retirement. A reader who wants inactivity expiry has to reopen this
+ADR on its own evidence — the lockout-with-no-exit argument and the missing sweep
+(`tsk_53979621`) both still stand — and not read the column's existence as a decision that was
+already taken.
