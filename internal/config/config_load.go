@@ -263,6 +263,18 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 			Detail: "is required when LEVER_SMTP_HOST is set"}
 	}
 
+	// The prod-exposure cross-field guard, in the same shape as the SMTP one:
+	// assigned only when nothing earlier has already failed, so a per-variable
+	// error is never overwritten. It is handed the resolved Config and nothing
+	// else — the guard judges the LISTENER, not whether a variable was typed, so
+	// there is no provenance to thread through. See config_prod.go for the rule
+	// and for what it deliberately does NOT close.
+	if l.err == nil {
+		if prodErr := checkProdExposure(cfg); prodErr != nil {
+			l.err = prodErr
+		}
+	}
+
 	if l.err != nil {
 		return nil, l.err
 	}

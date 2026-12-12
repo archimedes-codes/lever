@@ -107,12 +107,12 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LEVER_ADDRESS` | `:8080` | `host:port` to listen on. |
+| `LEVER_ADDRESS` | `:8080` | `host:port` to listen on. This is the variable the `prod` guard actually reads for its loopback check: under `LEVER_ENV=prod` a **loopback bind** — `127.0.0.1:8080`, `[::1]:8080` or `localhost:8080` — is what makes a plaintext `LEVER_BASE_URL` acceptable, because a same-host proxy can still reach the listener and nothing off-host can. The default `:8080` is an empty host, i.e. every interface. See `docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md`. |
 | `LEVER_CLAIM_BURST` | `5` | Attempts allowed at once on `POST /v1/pairing/claim` before `LEVER_CLAIM_INTERVAL` governs. Zero ⇒ the attempt budget is disabled. |
 | `LEVER_CLAIM_INTERVAL` | `2m` | Minimum gap between claim attempts once the burst is spent. Zero ⇒ the attempt budget is disabled. |
 | `LEVER_CLAIM_TIMEOUT` | `5s` | Per-request deadline on the claim route's database work. Any Go duration. Zero ⇒ unbounded. |
 | `LEVER_DATABASE_URL` | *(unset)* | PostgreSQL connection string (`postgres://` or `postgresql://`). Unset ⇒ the store is `disabled`, lever still serves. |
-| `LEVER_ENV` | `dev` | `dev` or `prod`. |
+| `LEVER_ENV` | `dev` | `dev` or `prod`. `prod` refuses to start when no reverse proxy is declared and the listener is not loopback-bound — see `LEVER_TRUSTED_PROXIES`. |
 | `LEVER_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
 | `LEVER_LOGIN_BURST` | `20` | Login initiations one client address may make before `LEVER_LOGIN_INTERVAL` governs. Zero ⇒ the login budget is disabled. The budget is on initiation, not on the callback. |
 | `LEVER_LOGIN_INTERVAL` | `1m` | Minimum gap between refilled login attempts once the burst is spent. Any Go duration. Zero ⇒ the login budget is disabled. |
@@ -120,8 +120,8 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 | `LEVER_SESSION_SWEEP_INTERVAL` | `1h` | How often expired session rows are deleted. Any Go duration; must be greater than zero. |
 | `LEVER_SESSION_TTL` | `24h` | How long a signed-in browser's session lives. Any Go duration; must be greater than zero. |
 | `LEVER_SHUTDOWN_TIMEOUT` | `10s` | Ceiling on graceful HTTP shutdown. Any Go duration. |
-| `LEVER_TRUSTED_PROXIES` | *(unset)* | Comma-separated CIDR prefixes whose `X-Forwarded-For` lever believes. Unset ⇒ trust nothing, so the client address is the TCP peer. A malformed prefix is a startup error. |
-| `LEVER_BASE_URL` | `http://localhost:8080` | Externally reachable URL, for links in notifications. |
+| `LEVER_TRUSTED_PROXIES` | *(unset)* | Comma-separated CIDR prefixes whose `X-Forwarded-For` lever believes. Unset ⇒ trust nothing, so the client address is the TCP peer. A malformed prefix is a startup error. **This one variable does two jobs at once:** it is what `prod`'s plaintext refusal accepts as "a reverse proxy is in front", *and* it is what makes lever believe `X-Forwarded-For`. So do not set it merely to silence the guard — that re-opens the spoofing class `docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md` closes. Set it to the proxy's real address, or fix the topology instead. |
+| `LEVER_BASE_URL` | `http://localhost:8080` | Externally reachable URL. Recorded in the startup log line; the session cookie's base URL and the website's cross-origin protection use it. Under `LEVER_ENV=prod` it is checked against the listener: plaintext with a non-loopback `LEVER_ADDRESS` and no `LEVER_TRUSTED_PROXIES` fails startup — or set this to an `https://` URL, which is accepted whatever the listener does. Nothing builds a notification or pairing link from it yet. |
 | `LEVER_SMTP_HOST` | *(unset)* | SMTP host. Unset ⇒ notifications go to the log. |
 | `LEVER_SMTP_PORT` | `587` | SMTP port. |
 | `LEVER_SMTP_USERNAME` | *(unset)* | SMTP auth user. |
@@ -175,6 +175,11 @@ an identity — but it is no longer renameable by anyone who is not a proxy leve
 trusts. The login budget (`LEVER_LOGIN_BURST`/`LEVER_LOGIN_INTERVAL`) is the
 second instance, mounted on the website's `/auth/login` leaf alone; the callback
 carries none.
+
+That same resolved address is the `remote` field of both log records above: the
+TCP peer's `host:port` by default, or one `X-Forwarded-For` hop when a declared
+proxy sent the request. It keeps the port — the granularity an address-keyed
+budget partitions on — rather than being stripped to a bare address.
 
 ## Project layout
 
@@ -270,3 +275,26 @@ plans live on the task board, never in the repo.
   SIGTERM without escalation. CI does not build the image; `make docker-build`
   is the local proof.
 - systemd: `lever.service`, with hardening and install instructions at the top.
+
+The supported topology is **TLS terminated by a reverse proxy you operate**, which forwards to
+`LEVER_ADDRESS` (`:8080` by default). lever never terminates TLS: it has no certificate setting,
+no ACME client and no TLS listener, so put the proxy in front of it rather than looking for one
+of those settings here. Set `LEVER_TRUSTED_PROXIES` to the proxy's address (a CIDR prefix) so
+the client address lever sees and keys its attempt budgets on is the real one and not the proxy's.
+`LEVER_ENV=prod` then refuses a plaintext `LEVER_BASE_URL` when the listener is not
+loopback-bound and no proxy is declared — and what decides is the **listener's bind address**,
+not the base URL's host: `http://lever.example.com` on `:8080` fails, while the same URL on
+`127.0.0.1:8080` starts, because on loopback only a same-host proxy can reach it. The proxy owns
+HSTS and the HTTP→HTTPS redirect, because the component that terminates TLS is the component that
+knows the scheme. Note also that lever reads `X-Forwarded-For` and **only** `X-Forwarded-For`: a
+proxy configured to emit RFC 7239's `Forwarded:` instead leaves every request attributed to the
+proxy's own address, and every client sharing one attempt-budget bucket.
+
+One thing about that refusal is worth knowing before you meet it: the guard's proxy rule is a
+**declaration** check, not a match check. Any non-empty `LEVER_TRUSTED_PROXIES` list satisfies it,
+because lever cannot see the network at boot — it has no way to ask whether the peer that just
+connected really is in front of a proxy, so the operator's declaration is what settles what the
+process cannot. The rule is not "does a proxy actually exist"; it is "did the operator say one is
+in front". Which is exactly why the `LEVER_TRUSTED_PROXIES` row warns against setting the variable
+to silence the guard: the declaration silences the guard and simultaneously teaches lever to believe
+`X-Forwarded-For` from whatever you listed.

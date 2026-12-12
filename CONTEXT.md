@@ -27,7 +27,10 @@ itself. ADR 0003 names the two apart.
 **Client address**:
 The network address lever believes a request came from, and therefore the key an abuse
 control is partitioned on. It is the address a *trusted* proxy resolved, not merely an
-address a client asserted: when no trusted hop is configured it is the TCP peer.
+address a client asserted: when no trusted hop is configured it is the TCP peer. The rule is
+enforced by the `LEVER_TRUSTED_PROXIES` allowlist and the resolver in
+`internal/server/clientip.go`, which puts the answer on the request context rather than in
+`r.RemoteAddr`, decided in ADR 0004.
 _Avoid_: IP, remote IP, source IP, X-Forwarded-For — the first three imply the value is
 the peer's, and the last names a header that is client-writable by construction. Note
 that a client address is an unverified claim about a network path, so it identifies a

@@ -359,6 +359,12 @@ func TestSafeMasksEveryOIDCClientSecret(t *testing.T) {
 	cfg, err := load(fakeEnv(map[string]string{
 		"LEVER_OIDC_PROVIDERS": testProviderLabels,
 		"LEVER_ENV":            "prod",
+		// Loopback on purpose, and NOT decoration: the prod-exposure guard
+		// (config_prod.go) refuses prod on a listener that is not loopback
+		// unless the base URL is https or a proxy is declared, and this test's
+		// subject is Safe() masking OIDC secrets — not the topology. Removing
+		// this line turns the test into a guard refusal, not a masking failure.
+		"LEVER_ADDRESS": "127.0.0.1:9999",
 	}))
 	if err != nil {
 		t.Fatalf("load() returned an unexpected error: %v", err)

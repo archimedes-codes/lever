@@ -551,6 +551,12 @@ for login, the shape that follows is:
    coverage"; the login callback should therefore have **no** address-keyed
    control at all until RealIP is fixed, only the session-bound one-time state.
    **Inference, argued from verified F5 text.**
+
+   > **Closed by ADR 0004 (2026-12-14).** The "until `tsk_bdee67d5` lands" clause no longer has a
+   > future tense: that card landed, `internal/server/clientip.go` resolves the client address
+   > behind `LEVER_TRUSTED_PROXIES` (believing `X-Forwarded-For` only from a declared peer), and
+   > lever never terminates TLS — a decision, not a deferral. The advice in this item still reads
+   > correctly for a *new* address-keyed control; it just no longer waits on anything.
 3. Google/GitHub limits (Q3a) sit behind lever as a provider-side backstop
    lever does not control — do not design as if they protect lever's database.
 

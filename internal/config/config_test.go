@@ -64,15 +64,19 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		"LEVER_ENV":              "prod",
 		"LEVER_LOG_LEVEL":        "debug",
 		"LEVER_SHUTDOWN_TIMEOUT": "45s",
-		"LEVER_BASE_URL":         "https://lever.example.com",
-		"LEVER_SMTP_HOST":        "smtp.example.com",
-		"LEVER_SMTP_PORT":        "2525",
-		"LEVER_SMTP_USERNAME":    "apikey",
-		"LEVER_SMTP_PASSWORD":    "hunter2",
-		"LEVER_SMTP_FROM":        "lever@example.com",
-		"LEVER_CLAIM_BURST":      "25",
-		"LEVER_CLAIM_INTERVAL":   "90s",
-		"LEVER_CLAIM_TIMEOUT":    "15s",
+		// MUST stay https. This is prod + a configured base URL, so the
+		// prod-exposure guard (config_prod.go) is live here; "cleaning up"
+		// the scheme to http would turn this test into a guard refusal, not
+		// a loader failure. See also TestSafeMasksSecrets.
+		"LEVER_BASE_URL":       "https://lever.example.com",
+		"LEVER_SMTP_HOST":      "smtp.example.com",
+		"LEVER_SMTP_PORT":      "2525",
+		"LEVER_SMTP_USERNAME":  "apikey",
+		"LEVER_SMTP_PASSWORD":  "hunter2",
+		"LEVER_SMTP_FROM":      "lever@example.com",
+		"LEVER_CLAIM_BURST":    "25",
+		"LEVER_CLAIM_INTERVAL": "90s",
+		"LEVER_CLAIM_TIMEOUT":  "15s",
 	}
 
 	cfg, err := load(fakeEnv(env))
@@ -110,173 +114,95 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 	}
 }
 
-func TestLoadErrors(t *testing.T) {
-	tests := []struct {
-		name       string
-		env        map[string]string
-		wantKey    string
-		wantReason Reason
-		wantMsg    string
-	}{
+// The prod-exposure shapes this loader table drives end to end, split into the
+// two that must be ACCEPTED (TestLoadAcceptsEveryProdExposureShape) and the one
+// that must be REFUSED (TestLoadRefusesEveryProdExposureShape). Both were once a
+// single table whose rows carried an `errKey != ""` sentinel meaning "this row
+// is a refusal" — the sentinel is load-bearing and a typo'd key silently became
+// an acceptance row, so the split gives each direction its own runner instead of
+// one runner branching on a string.
+//
+// prodExposureRow is the shared row type. It carries no wantMsg: the message
+// each refusal produces is pinned by config_errors_test.go's TestLoadErrors,
+// which is the error-only table for every load() rejection, and repeating it
+// here would give the same string two owners.
+type prodExposureRow struct {
+	name string
+	env  map[string]string
+}
+
+// TestLoadAcceptsEveryProdExposureShape is the counterpart to the prod
+// refusals in config_errors_test.go's TestLoadErrors, and it CANNOT live in
+// that table: the runner there t.Fatalf's when err == nil, so that one is an
+// error-only table. Every row here is a composition the prod-exposure guard
+// (config_prod.go) must let through, driven end to end through load with the
+// shared fakeEnv fixture.
+func TestLoadAcceptsEveryProdExposureShape(t *testing.T) {
+	tests := []prodExposureRow{
 		{
-			name:       "blank address is rejected",
-			env:        map[string]string{"LEVER_ADDRESS": "   "},
-			wantKey:    "LEVER_ADDRESS",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must not be blank",
+			// The encrypted URL: accepted whatever the listener does.
+			name: "https base URL on the default listener",
+			env: map[string]string{
+				"LEVER_ENV":      "prod",
+				"LEVER_BASE_URL": "https://lever.example.com",
+			},
 		},
 		{
-			name:       "address without a port is rejected",
-			env:        map[string]string{"LEVER_ADDRESS": "localhost"},
-			wantKey:    "LEVER_ADDRESS",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must be a host:port",
+			// The same-host-proxy topology: the plaintext leg is contained
+			// because the listener is loopback, not because the URL is.
+			name: "plaintext base URL on a loopback listener",
+			env: map[string]string{
+				"LEVER_ENV":      "prod",
+				"LEVER_ADDRESS":  "127.0.0.1:8080",
+				"LEVER_BASE_URL": "http://lever.example.com",
+			},
 		},
 		{
-			name:       "address with a non-numeric port is rejected",
-			env:        map[string]string{"LEVER_ADDRESS": "127.0.0.1:http"},
-			wantKey:    "LEVER_ADDRESS",
-			wantReason: ReasonInvalid,
-			wantMsg:    "port is not a number",
+			// A declared proxy is the operator's answer to "is the
+			// plaintext leg protected"; lever cannot see the network.
+			name: "plaintext base URL with declared trusted proxies",
+			env: map[string]string{
+				"LEVER_ENV":             "prod",
+				"LEVER_BASE_URL":        "http://lever.example.com",
+				"LEVER_TRUSTED_PROXIES": "10.0.0.0/8",
+			},
 		},
 		{
-			name:       "address with an out-of-range port is rejected",
-			env:        map[string]string{"LEVER_ADDRESS": ":70000"},
-			wantKey:    "LEVER_ADDRESS",
-			wantReason: ReasonInvalid,
-			wantMsg:    "port out of range",
+			// The documented quickstart: dev, nothing configured, no
+			// proxies. Env defaults to dev, so the guard never engages.
+			name: "dev with the defaults and no proxies",
+			env:  map[string]string{},
 		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := load(fakeEnv(tc.env))
+			if err != nil {
+				t.Fatalf("load() returned an unexpected error, want the shape accepted: %v", err)
+			}
+			if cfg == nil {
+				t.Fatal("load() returned a nil Config with a nil error")
+			}
+		})
+	}
+}
+
+// TestLoadRefusesEveryProdExposureShape is the refusal half, through load
+// rather than through checkProdExposure directly (config_prod_test.go covers
+// that one field by field). It is NOT in config_errors_test.go's TestLoadErrors
+// only by convention — that table pins the message too, and this one's job is
+// to prove the guard holds end to end for the shape the removed baseURLSet rule
+// used to accept. A nil error here means the guard let the exposure through.
+func TestLoadRefusesEveryProdExposureShape(t *testing.T) {
+	tests := []prodExposureRow{
 		{
-			name:       "database url without a postgres scheme is rejected",
-			env:        map[string]string{"LEVER_DATABASE_URL": "mysql://localhost/lever"},
-			wantKey:    "LEVER_DATABASE_URL",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must use the postgres:// or postgresql:// scheme",
-		},
-		{
-			name:       "database url that is not a url is rejected",
-			env:        map[string]string{"LEVER_DATABASE_URL": "not a url"},
-			wantKey:    "LEVER_DATABASE_URL",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must use the postgres:// or postgresql:// scheme",
-		},
-		{
-			name:       "unknown environment name is rejected",
-			env:        map[string]string{"LEVER_ENV": "staging"},
-			wantKey:    "LEVER_ENV",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must be one of",
-		},
-		{
-			name:       "unknown log level is rejected",
-			env:        map[string]string{"LEVER_LOG_LEVEL": "shout"},
-			wantKey:    "LEVER_LOG_LEVEL",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must be one of",
-		},
-		{
-			name:       "unparseable shutdown timeout is rejected",
-			env:        map[string]string{"LEVER_SHUTDOWN_TIMEOUT": "ten seconds"},
-			wantKey:    "LEVER_SHUTDOWN_TIMEOUT",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must be a Go duration",
-		},
-		{
-			name:       "non-positive shutdown timeout is rejected",
-			env:        map[string]string{"LEVER_SHUTDOWN_TIMEOUT": "0s"},
-			wantKey:    "LEVER_SHUTDOWN_TIMEOUT",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must be greater than zero",
-		},
-		{
-			name:       "base url without a scheme is rejected",
-			env:        map[string]string{"LEVER_BASE_URL": "lever.example.com"},
-			wantKey:    "LEVER_BASE_URL",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must be an absolute URL",
-		},
-		{
-			name:       "smtp port that is not a number is rejected",
-			env:        map[string]string{"LEVER_SMTP_PORT": "twenty-five"},
-			wantKey:    "LEVER_SMTP_PORT",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must be a number",
-		},
-		{
-			name:       "smtp port out of range is rejected",
-			env:        map[string]string{"LEVER_SMTP_PORT": "99999"},
-			wantKey:    "LEVER_SMTP_PORT",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must be between 1 and 65535",
-		},
-		{
-			name:       "smtp host without a from address is rejected",
-			env:        map[string]string{"LEVER_SMTP_HOST": "smtp.example.com"},
-			wantKey:    "LEVER_SMTP_FROM",
-			wantReason: ReasonMissing,
-			wantMsg:    "is required when LEVER_SMTP_HOST is set",
-		},
-		{
-			name:       "claim burst that is not a number is rejected",
-			env:        map[string]string{"LEVER_CLAIM_BURST": "many"},
-			wantKey:    "LEVER_CLAIM_BURST",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must be a whole number",
-		},
-		{
-			name:       "negative claim burst is rejected",
-			env:        map[string]string{"LEVER_CLAIM_BURST": "-1"},
-			wantKey:    "LEVER_CLAIM_BURST",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must not be negative",
-		},
-		{
-			name:       "unparseable claim interval is rejected",
-			env:        map[string]string{"LEVER_CLAIM_INTERVAL": "ten seconds"},
-			wantKey:    "LEVER_CLAIM_INTERVAL",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must be a Go duration",
-		},
-		{
-			name:       "negative claim interval is rejected",
-			env:        map[string]string{"LEVER_CLAIM_INTERVAL": "-2m"},
-			wantKey:    "LEVER_CLAIM_INTERVAL",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must not be negative",
-		},
-		{
-			// The two spellings that parse to exactly math.MaxInt64. Both used
-			// to be accepted, and an interval there disables the claim budget
-			// entirely -- see internal/ratelimit's overflow regression test.
-			name:       "claim interval at math.MaxInt64 nanoseconds is rejected",
-			env:        map[string]string{"LEVER_CLAIM_INTERVAL": "9223372036854775807ns"},
-			wantKey:    "LEVER_CLAIM_INTERVAL",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must not exceed",
-		},
-		{
-			name:       "claim interval at math.MaxInt64 as hours is rejected",
-			env:        map[string]string{"LEVER_CLAIM_INTERVAL": "2562047h47m16.854775807s"},
-			wantKey:    "LEVER_CLAIM_INTERVAL",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must not exceed",
-		},
-		{
-			// An hour past the ceiling rather than "366d": Go durations have no
-			// day unit, and a value that failed to PARSE would pass this test
-			// for the wrong reason while proving nothing about the ceiling.
-			name:       "claim interval an hour past the ceiling is rejected",
-			env:        map[string]string{"LEVER_CLAIM_INTERVAL": "8761h"},
-			wantKey:    "LEVER_CLAIM_INTERVAL",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must not exceed",
-		},
-		{
-			name:       "unparseable claim timeout is rejected",
-			env:        map[string]string{"LEVER_CLAIM_TIMEOUT": "5000"},
-			wantKey:    "LEVER_CLAIM_TIMEOUT",
-			wantReason: ReasonInvalid,
-			wantMsg:    "must be a Go duration",
+			// prod with NOTHING configured and the default listener: REFUSED
+			// on LEVER_BASE_URL. An unset LEVER_BASE_URL does not excuse a
+			// listener on every interface, and this is the regression test for
+			// the guard's removed baseURLSet rule, which accepted exactly this.
+			name: "prod with the unconfigured boot and the default listener is refused",
+			env:  map[string]string{"LEVER_ENV": "prod"},
 		},
 	}
 
@@ -284,24 +210,18 @@ func TestLoadErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := load(fakeEnv(tc.env))
 			if err == nil {
-				t.Fatalf("load() returned nil error, want one mentioning %s", tc.wantKey)
+				t.Fatalf("load() returned no error for %v, want a refusal naming %s",
+					tc.env, keyBaseURL)
 			}
-
 			var cfgErr *Error
 			if !errors.As(err, &cfgErr) {
-				t.Fatalf("load() error %v is not a *config.Error", err)
+				t.Fatalf("load() returned %v, want a typed *Error", err)
 			}
-			if cfgErr.Key != tc.wantKey {
-				t.Errorf("Error.Key = %q, want %q", cfgErr.Key, tc.wantKey)
+			if cfgErr.Key != keyBaseURL {
+				t.Errorf("Error.Key = %q, want %q", cfgErr.Key, keyBaseURL)
 			}
-			if cfgErr.Reason != tc.wantReason {
-				t.Errorf("Error.Reason = %q, want %q", cfgErr.Reason, tc.wantReason)
-			}
-			if !strings.Contains(err.Error(), tc.wantMsg) {
-				t.Errorf("error %q does not contain %q", err.Error(), tc.wantMsg)
-			}
-			if !strings.Contains(err.Error(), tc.wantKey) {
-				t.Errorf("error %q does not name the offending variable %q", err.Error(), tc.wantKey)
+			if !strings.Contains(err.Error(), "must be https://") {
+				t.Errorf("error %q does not state the rule", err.Error())
 			}
 		})
 	}
@@ -434,13 +354,17 @@ func TestSafeMasksSecrets(t *testing.T) {
 		"LEVER_SMTP_FROM":        "lever@example.com",
 		"LEVER_LOG_LEVEL":        "debug",
 		"LEVER_SHUTDOWN_TIMEOUT": "5s",
-		"LEVER_BASE_URL":         "https://lever.example.com",
-		"LEVER_ENV":              "prod",
-		"LEVER_ADDRESS":          ":8080",
-		"LEVER_SMTP_PORT":        "587",
-		"LEVER_CLAIM_BURST":      "5",
-		"LEVER_CLAIM_INTERVAL":   "2m",
-		"LEVER_CLAIM_TIMEOUT":    "5s",
+		// MUST stay https. This is prod + a configured base URL, so the
+		// prod-exposure guard (config_prod.go) is live here; "cleaning up"
+		// the scheme to http would turn this masking test into a guard
+		// refusal. See also TestLoadReadsEveryVariable.
+		"LEVER_BASE_URL":       "https://lever.example.com",
+		"LEVER_ENV":            "prod",
+		"LEVER_ADDRESS":        ":8080",
+		"LEVER_SMTP_PORT":      "587",
+		"LEVER_CLAIM_BURST":    "5",
+		"LEVER_CLAIM_INTERVAL": "2m",
+		"LEVER_CLAIM_TIMEOUT":  "5s",
 	}))
 	if err != nil {
 		t.Fatalf("load() returned an unexpected error: %v", err)
@@ -494,7 +418,16 @@ func TestSMTPConfigured(t *testing.T) {
 }
 
 func TestIsProd(t *testing.T) {
-	cfg, err := load(fakeEnv(map[string]string{"LEVER_ENV": "prod"}))
+	// Loopback on purpose, and NOT decoration: this test is about IsProd() and
+	// the optional database, and the prod-exposure guard (config_prod.go)
+	// refuses prod on a listener that is not loopback-bound unless the base URL
+	// is https or a proxy is declared. The default LEVER_ADDRESS=:8080 means
+	// every interface, so dropping this line turns the test into a guard
+	// refusal instead of a pass or a real failure.
+	cfg, err := load(fakeEnv(map[string]string{
+		"LEVER_ENV":     "prod",
+		"LEVER_ADDRESS": "127.0.0.1:9999",
+	}))
 	if err != nil {
 		t.Fatalf("load() returned an unexpected error: %v", err)
 	}

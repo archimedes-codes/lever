@@ -659,6 +659,13 @@ check works identically whether the proxy is remote-TCP or a same-box socket). T
 resolver**, or it ships a control F7's table says is void. The card's `state` and redirect-URI
 controls do not depend on it at all.
 
+> **Closed by ADR 0004 (2026-12-14).** This sentence lists "TLS termination" among the later
+> `#12` work. It is not later work and never became work: ADR 0004 **rejects** in-process TLS
+> outright — no `TLSConfig`, no cert files, no ACME client, no HSTS and no HTTP→HTTPS redirect —
+> because a reverse proxy the operator runs terminates public TLS and lever never does. What did
+> ship from `#12` is the part this paragraph actually depends on: `internal/server/clientip.go`
+> plus the `LEVER_TRUSTED_PROXIES` list, so the peer check works as predicted.
+
 **Five things already wrong in the tree because of this**, worst first: (1) the limiter key is
 header-resettable — documented, not new; (2) the **global request logger's `"remote"` field
 records an attacker-chosen value with no disclosure comment**, while the claim record at
@@ -670,6 +677,14 @@ and under-states that `True-Client-IP` is trusted *first* and stripped by nobody
 trap for any future `SplitHostPort` consumer. And `CONTEXT.md:24-31` defines client address as
 one *"a trusted proxy resolved"* — aspirational today, since there is no trusted-proxy concept
 in lever. That is fine for a glossary, but the card that makes it true is `tsk_bdee67d5`.
+
+> **Closed by ADR 0004 (2026-12-14).** `tsk_bdee67d5` landed. `CONTEXT.md`'s "trusted proxy
+> resolved" is now executable code rather than an aspiration: `internal/server/clientip.go`
+> resolves the client address behind the `LEVER_TRUSTED_PROXIES` CIDR list, and the answer
+> rides on the request context (`ClientIPFrom`), never written back to `r.RemoteAddr`. The
+> other half of that card shipped the opposite of what this paragraph assumes — lever never
+> terminates TLS, and that is a **decision, not a deferral**: a reverse proxy the operator runs
+> terminates public TLS, with no `TLSConfig`, no cert files and no ACME client.
 
 `/healthz` is unaffected in every case: not keyed on the address, no limiter, pinned by
 `TestHealthzIsNeverRateLimited`. The spoofable resolution cannot make the probe lie about

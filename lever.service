@@ -64,6 +64,32 @@ ProtectKernelLogs=true
 ProtectControlGroups=true
 ProtectClock=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Socket-bind filter: an eBPF bind4/bind6 hook, and these two lines together
+# permit exactly tcp/8080 and nothing else.
+#
+# Four things a reader cannot guess from the directive names.
+#
+#  1. They are documented in systemd.resource-control(5), NOT
+#     systemd.socket(5) — and they are [Service] settings, not [Socket] ones,
+#     even though the name says "Socket". Putting them in a .socket unit or
+#     reading them off systemd.socket(5) are both dead ends.
+#  2. Precedence is allow-list-then-deny-list-then-allow, so the pair is
+#     evaluated as "allow tcp:8080, then deny everything, then allow again"
+#     and the net effect is exactly one permitted bind target. Neither line
+#     means anything alone.
+#  3. Port 0 is NOT allowed in the grammar. That matters because LEVER_ADDRESS
+#     may legitimately be ":0" — an ephemeral port, which tests use — and a
+#     deployment that overrides LEVER_ADDRESS must update this pair with it or
+#     the process will fail to bind with "operation not permitted" and no
+#     hint in the journal about why.
+#  4. The man page warns these directives "might not be supported on some
+#     systems", where they have no effect at all, and recommends not relying on
+#     them exclusively for IP security. They are a backstop against lever
+#     accidentally listening somewhere it was not told to, NOT a firewall: the
+#     host firewall is the tool that enforces reachability. IPAddressAllow= /
+#     IPAddressDeny= carry the same caveat, so neither is added here.
+SocketBindAllow=tcp:8080
+SocketBindDeny=any
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
@@ -76,6 +102,18 @@ AmbientCapabilities=
 # Journal is the log sink: lever emits one JSON object per line, so
 # `journalctl -u lever -o cat | jq` works without a log file to rotate. Logs
 # also stay off disk where an operator may not have encrypted it.
+#
+# There is deliberately NO log rate limit here, so the next reader does not
+# re-file it. The abuse-protection design
+# (docs/research/pairing-abuse-protection-design.md) deferred "journald
+# RateLimit=" to this unit, and that directive does not exist in a unit file at
+# all: the real ones are [Service] LogRateLimitIntervalSec= and
+# LogRateLimitBurst=, both from journald 240. Neither is added, because lever's
+# only log amplification is the claim-audit record — one WARN per rejected
+# claim — and the claim attempt budget already bounds it at ten per client
+# address per ten minutes. A second limit would bound nothing the first does
+# not. If a future card adds a log path an attacker can trigger without bound,
+# that is the card that adds these two directives.
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=lever

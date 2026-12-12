@@ -543,12 +543,17 @@ Three reasons, all citable:
    2016): a dynamic IP address constitutes personal data with respect to the operator where it
    has legal means to identify the visitor via the ISP
    ([press release CP 160112](https://curia.europa.eu/site/upload/docs/application/pdf/2016-10/cp160112en.pdf)).
-2. **It is attacker-influenceable in lever today.** GHSA-3fxj-6jh8-hvhx affects chi
-   `>= 5.2.1, < 5.3.0` and lever pins v5.2.3; `chimw.RealIP` trusts the leftmost
-   `X-Forwarded-For`. `internal/server/claim_budget.go:68` says so in code, and the abuse-
-   protection design records that the per-address key "is renameable by the attacker" until
-   `tsk_bdee67d5` lands. CONTEXT.md already rules: "**A client address identifies a *route*,
-   never a person.**"
+2. **It was attacker-influenceable, and it is not any more.** The advisory GHSA-3fxj-6jh8-hvhx
+   affected chi `>= 5.2.1, < 5.3.0`, which did cover the v5.2.3 lever pinned while this research
+   was written; the pin has since moved to **v5.5.0**, `chimw.RealIP` is **not mounted** in the
+   middleware chain, and a lever-owned resolver (`internal/server/clientip.go`) walks
+   `X-Forwarded-For` right-to-left and believes it only when the peer is in
+   `LEVER_TRUSTED_PROXIES`. The per-address key is therefore no longer renameable through
+   `X-Forwarded-For` unless a declared proxy sent the request — which is the point `tsk_bdee67d5`
+   was filed for, recorded as ADR 0004. CONTEXT.md already rules: "**A client address identifies
+   a *route*, never a person**", and that rule is why the address stays out of the device list
+   whatever the resolver says about it — a route is not a person, and a resolved route is still
+   not an identity.
 3. **No operator decision in this card depends on it.** Keycloak documents its own
    `ipAddress` as one that "may not be a valid address when behind a proxy", and deliberately
    does not distinguish online from offline sessions because "the user wouldn't know the

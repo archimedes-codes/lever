@@ -128,8 +128,8 @@ instead of on every request. Three things are easy to get wrong.
 - **A group-level `r.Use` wraps every sibling route.** `r.Route(...)` is a fresh
   `NewRouter` holding all of them and `Group` is `With()`, so either wraps
   `/v1/pairing/code` as well as `/v1/pairing/claim`. `r.With(mw).Post(pattern,
-  handler)` is the only chi form that reaches one leaf (`chi@v5.2.3/mux.go:236-257,
-  428-433`). Mounting the claim budget on the group would spend a client's budget
+  handler)` is the only chi form that reaches one leaf (`chi@v5.5.0/mux.go:241-262,
+  428-451`). Mounting the claim budget on the group would spend a client's budget
   on a route that never asked for it. (The route this example was written around
   — `/v1/pairing/code` — has since MOVED to `internal/web`, so the sibling it
   would have burned the budget on is now the router's 404; the leaf-mounting
@@ -137,17 +137,19 @@ instead of on every request. Three things are easy to get wrong.
   is about.)
 - **A mount-stub endpoint DOES carry a pattern, and it is the mount prefix — not
   `""`.** `Mount` registers `mALL|mSTUB` handlers for the prefix, `prefix` and
-  `prefix+"/"` (`mux.go:322-327`), `setEndpoint` stores that pattern on the stub's
-  endpoint (`tree.go:344-368`), and `FindRoute` appends the matched endpoint's
-  pattern to `rctx.RoutePatterns` (`tree.go:388-392`). So a stub reads the prefix,
-  which is versioned and would silently start matching a new sub-route.
+  `prefix+"/"` (`mux.go:338-341`), `setEndpoint` takes that pattern as a PARAMETER
+  and stores it on the stub's own endpoint struct — `h.pattern = pattern` for the
+  `mALL`, every-method and named-method branches alike (`tree.go:353`, body
+  `353-380`) — and `FindRoute` appends the matched endpoint's pattern to
+  `rctx.RoutePatterns` (`tree.go:400-402`). So a stub reads the prefix, which is
+  versioned and would silently start matching a new sub-route.
   `chi.RouteContext(ctx).RoutePattern()` is exported and this package already calls
   it on every request (`middleware.go`'s request record). The claim audit record
   still pins `"POST /v1/pairing/claim"` as a **constant** — a choice about drift,
   not a limitation of chi: the middleware mounts on one route, so a constant cannot
   move without an edit review sees. Two further reasons to prefer it in a
   middleware that answers *before* `next.ServeHTTP`: chi's own doc says to read
-  `RoutePattern` **after** calling the next handler (`context.go:109-118`), and the
+  `RoutePattern` **after** calling the next handler (`context.go:133-136`), and the
   root `Mux` registers no `mALL` endpoint for `"/"`, so a route matching at the
   root reads `""`.
 - **`buildMiddlewareChain` is the stack every request runs through, and
@@ -249,6 +251,15 @@ peer is a configured trusted proxy (`LEVER_TRUSTED_PROXIES`). The second budget,
 the login one, is mounted the same way on the website's `/auth/login` leaf
 alone; the callback carries no budget, because refusing a human mid-flow is
 worse than the flood it prevents.
+
+The resolver is one decision, and ADR 0004
+(`docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md`) is its record — including the
+topology it belongs to (a reverse proxy terminates TLS and lever never does) and the `prod`
+guard beside it. Two things the resolver does **not** close are open, not settled: an attacker
+on a *trusted* network path still controls what that proxy reports, and an IPv6 client rotating
+inside its own /64 gets a fresh bucket per request, because `internal/ratelimit` has no IPv6
+`/64` canonicalisation (`grep -rniE 'netip|ipv6|canonical|mask' internal/ratelimit/` returns
+nothing). Both are a filed gap, not a closed one.
 
 `cmd/lever` also holds the one translation no other package can make: the store
 reports a device miss as `pgx.ErrNoRows`, which `auth` cannot name and cannot mirror,

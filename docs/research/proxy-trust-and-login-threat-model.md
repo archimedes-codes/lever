@@ -29,6 +29,12 @@ cache, which holds the pinned versions.
   all record the exposure and the card that will close it (`tsk_bdee67d5`);
   `docs/research/pairing-abuse-protection-design.md` §F5 (`:135-168`) is the fullest prior
   treatment, including the GHSA. No doc claims it is closed.
+
+  > **Closed by ADR 0004 (2026-12-14).** `tsk_bdee67d5` landed and the exposure is closed, so
+  > "no doc claims it is closed" is no longer a true description of the tree:
+  > `docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md` records it. `internal/server/clientip.go`
+  > resolves the client address behind `LEVER_TRUSTED_PROXIES`, and lever never terminates TLS —
+  > a decision, not a deferral. The three cited files were the ones updated.
 - lever has no TLS listener and no cookies today: `internal/server/server.go:206-222`
   (`newHTTPServer` sets no `TLSConfig`; `Serve` dials plain TCP at `:214`), and
   `grep -rn 'cookie\|Cookie' internal/ cmd/ --include='*.go'` (non-test) returns nothing.
@@ -485,8 +491,20 @@ only," i.e. `RealIP` off and headers ignored, not `RealIP` on.
   #12 topology (PROXY protocol, unix socket, TLS termination are all *later* #12 work —
   the CIDR-list resolver works identically whether the proxy is remote-TCP or a
   same-box unix socket, because the peer check is on the address the OS reports).
+
+  > **Closed by ADR 0004 (2026-12-14).** "TLS termination … *later* #12 work" is the part that did
+  > not age: ADR 0004 **rejects** it outright, so it is not deferred and will not become work —
+  > lever never terminates TLS, with no `TLSConfig`, no cert files and no ACME client. The
+  > resolver's indifference to the topology, which is the claim this bullet actually rests on, held
+  > exactly as predicted: `internal/server/clientip.go` behind `LEVER_TRUSTED_PROXIES`, on the
+  > address the OS reports unless a declared proxy appended to `X-Forwarded-For`.
 - `README.md:141-143` and `ARCHITECTURE.md:192-195` must be updated in the same commit —
   they are the two places that promise the exposure stays open until `tsk_bdee67d5`.
+
+  > **Closed by ADR 0004 (2026-12-14).** Both promises were retired when `tsk_bdee67d5` landed:
+  > `internal/server/clientip.go` resolves the client address behind `LEVER_TRUSTED_PROXIES`, and
+  > the two docs now say the exposure is closed. Same card, same commit, as this bullet asked for.
+  > The topology half of `#12` shipped as the opposite of "later work": lever never terminates TLS.
 
 ## Q5. What is already wrong in the tree because of this
 
@@ -543,6 +561,11 @@ Findings, worst first:
    but the card that makes it true is `tsk_bdee67d5`; until then the entry documents an
    aspiration, and a reader of CONTEXT.md alone would not know the code disagrees.
    **Verified — flag for the Q4 card's commit to reconcile.**
+
+   > **Closed by ADR 0004 (2026-12-14).** The card that makes it true is no longer future work:
+   > `internal/server/clientip.go` implements the trusted-proxy resolution `CONTEXT.md:24-31`
+   > describes, gated on `LEVER_TRUSTED_PROXIES` with the TCP peer as the no-proxy default. The
+   > glossary entry and the code now agree; nothing in this item documents an aspiration any more.
 7. **Not a defect, worth saying: `/healthz` is unaffected.** It is not keyed on the client
    address and carries no limiter (`routes.go:38-42`, pinned by
    `TestHealthzIsNeverRateLimited` per the routes.go comment), so the spoofable resolution

@@ -28,7 +28,14 @@ import (
 const (
 	// EnvDev is the local/development environment and the default.
 	EnvDev = "dev"
-	// EnvProd is the production environment; it turns on stricter behaviour.
+	// EnvProd is the production environment. It turns on stricter behaviour,
+	// and the behaviour is named rather than promised: checkProdExposure
+	// (config_prod.go) refuses a prod instance whose clients are directed to a
+	// plaintext (non-https) LEVER_BASE_URL while no proxy is declared in
+	// LEVER_TRUSTED_PROXIES and the LEVER_ADDRESS listener is not loopback —
+	// the composition in which device tokens would cross the network in clear
+	// text on a listener anything off-host can reach. Every other dev default
+	// (and the documented quickstart, which boots on EnvDev) is unaffected.
 	EnvProd = "prod"
 )
 

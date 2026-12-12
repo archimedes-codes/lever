@@ -44,6 +44,15 @@ The chi `RealIP` trust problem — which makes any per-address key attacker-cont
 Until that lands, this card's budget is a bound on an address an attacker can rename, and
 the design says so rather than implying otherwise.
 
+> **Superseded on the pre-naming — recorded, not overwritten (ADR 0004).** The upgrade shipped,
+> but the shipped answer is not `ClientIPFrom*`: the count variant
+> `ClientIPFromXFFTrustedProxies(n)` is rejected because it never inspects `RemoteAddr` and chi's
+> own doc calls the count "brittle to network architecture changes". What shipped is a
+> hand-written resolver in `internal/server/clientip.go` behind `LEVER_TRUSTED_PROXIES`, on
+> chi v5.5.0, with the answer on the request context (`ClientIPFrom`) rather than written back to
+> `r.RemoteAddr`. `docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md` records the
+> departure and its reasons.
+
 ## F1. The card's premise is half right, and the half that is wrong matters
 
 Verified true: `chimw.ThrottleBacklog` is a concurrency limiter, not a rate limiter.
@@ -361,6 +370,14 @@ comment. Bitcoin Core's `m_bytes_dropped` / `m_messages_dropped` precedent exist
 a node logs on paths an attacker triggers constantly; that is not this shape. Journald's
 `RateLimit=` goes to card #12.
 
+> **Answered — there is no such directive (ADR 0004).** `RateLimit=` does not exist in a unit
+> file. The real journald knobs are `[Service] LogRateLimitIntervalSec=` and
+> `LogRateLimitBurst=`, both from journald 240. This card's successor **deliberately adds
+> neither**, for the reason given two sentences above: the audit record only exists on a path the
+> attempt budget already bounds (ten per address per ten minutes), so the budget *is* the log's
+> rate limit and a second limit would bound nothing. `lever.service` carries the same reasoning as
+> a comment beside `StandardOutput=journal` so the next reader does not re-file it.
+
 ### 4. The claim-path deadline
 
 A per-request deadline on the claim path, **in `internal/server`, not `internal/store`**:
@@ -394,6 +411,15 @@ Stated so the card is not oversold:
 - Its per-address key is **renameable by the attacker** until the chi `RealIP` card lands
   (F5). The honest statement is that budget + deadline **reduce** the exposure; they do not
   close it.
+
+  > **Superseded (ADR 0004).** The chi card landed and the key is no longer renameable through
+  > `X-Forwarded-For` unless a declared proxy sent the request: `chimw.RealIP` is not mounted,
+  > `internal/server/clientip.go` walks the header right-to-left and believes it only from a peer
+  > in `LEVER_TRUSTED_PROXIES`. What still stands is the shape of the honest statement — a
+  > client address is an unverified claim about a network path, so the budget reduces exposure
+  > and does not close it, and an attacker on a *trusted* network path still controls what that
+  > proxy reports. The journald item this card deferred is answered above: no such unit-file
+  > directive exists, and none was added.
 
 ## Rejected options
 
@@ -469,6 +495,18 @@ Then, on other cards:
   Deprecated in v5.5.0 naming it) is a **prerequisite for any per-address budget to be
   meaningful**. Also journald `RateLimit=` for audit-log volume, and the fact that lever
   has no TLS listener at all (`server.go:237`).
+
+  > **Superseded — that card landed, and two of its three items changed shape (ADR 0004).** The
+  > prerequisite is satisfied: chi is pinned at **v5.5.0**, `chimw.RealIP` is not mounted, and
+  > `internal/server/clientip.go` resolves the client address behind `LEVER_TRUSTED_PROXIES`, so
+  > the per-address key is no longer renameable through `X-Forwarded-For` unless a declared proxy
+  > sent the request. The journald item is answered above — `RateLimit=` is not a unit-file
+  > directive, the real ones are `[Service] LogRateLimitIntervalSec=`/`LogRateLimitBurst=`
+  > (journald 240+), and none was added, because the attempt budget already bounds the audit
+  > record's rate. And **"lever has no TLS listener at all" stays true** — that sentence is
+  > still correct — but it is now a **decision rather than a gap**: a reverse proxy terminates
+  > public TLS and lever never does, with no `TLSConfig`, no cert files and no ACME client, as
+  > `docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md` records.
 - **Card `tsk_8dbd90b1`** (query deadlines) — this card sets a deadline on the one
   unauthenticated path and deliberately leaves every other DB-backed path without one.
   Start from the claim path's shape: it is the only one an attacker can reach.

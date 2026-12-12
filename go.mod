@@ -20,7 +20,29 @@ go 1.27.4
 // `go mod tidy` draws the line the other way.
 require (
 	github.com/coreos/go-oidc/v3 v3.22.0
-	github.com/go-chi/chi/v5 v5.2.3
+	// The router. lever is a JSON API and not a browser app, so chi is a
+	// router and nothing more: no middleware chain it owns is load-bearing,
+	// and the one piece of it lever ever trusted with client identity —
+	// chimw.RealIP — was replaced by the hand-written resolver in
+	// internal/server/clientip.go precisely because RealIP believes
+	// X-Forwarded-For from anybody who sends it.
+	//
+	// The pin moved off v5.2.3 because FOUR open advisories covered
+	// chi/middleware at that version, all re-read from api.osv.dev on
+	// 2026-12-14: GHSA-9g5q-2w5x-hmxf and GHSA-rjr7-jggh-pgcp (introduced 0,
+	// fixed 5.3.0 — IP spoofing via unvalidated X-Forwarded-For in RemoteAddr
+	// resolution and in RealIP), GHSA-3fxj-6jh8-hvhx (5.2.1 → 5.3.0, IP
+	// spoofing in middleware.RealIP), and GHSA-j6qf-3m9c-vwj3 (introduced 0,
+	// fixed 5.4.0 — client IP spoofing in ClientIPFromXFF). v5.2.3 sat inside
+	// all four. The last one is why the FLOOR is v5.4.0 and not v5.3.0: it is
+	// what makes chi's own ClientIPFrom* replacement safe at all.
+	//
+	// v5.5.0 is the pin because it carries no open advisories and needs only
+	// go 1.24, below lever's 1.27.4. The bump is a pure pin move and is
+	// behaviour-preserving: lever mounts its own resolver
+	// (internal/server/middleware.go), not chi's RealIP, so no chi behaviour
+	// lever depends on changed underneath it.
+	github.com/go-chi/chi/v5 v5.5.0
 	github.com/jackc/pgx/v5 v5.13.0
 	// The per-address claim budget. lever's third direct dependency, and the
 	// design names the reason: rate.Limiter's exported AllowN(t, n) / TokensAt(t)

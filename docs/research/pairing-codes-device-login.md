@@ -525,10 +525,10 @@ OAuth device code to clipboard" (T1/T2, [manual](https://cli.github.com/manual/g
 shell history is a non-issue for output; it becomes real only if a future flag takes the code or a
 device name as an argument.
 
-**One deployment fact worth knowing:** `lever.service:79-80` sends both stdout and stderr to the
-journal, and `cmd/lever/main.go:80` builds the JSON logger on **stdout**. So for the *server*,
+**One deployment fact worth knowing:** `lever.service:117-118` sends both stdout and stderr to the
+journal, and `cmd/lever/main.go:83-84` builds the JSON logger on **stdout**. So for the *server*,
 stdout *is* the log — consistent with "the token is never logged"
-(`internal/auth/pairing.go:148`).
+(`internal/auth/pairing.go:222`).
 
 ---
 
