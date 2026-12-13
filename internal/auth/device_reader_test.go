@@ -3,9 +3,11 @@
 //
 // The interface, the row type and the service live in device_reader.go rather
 // than beside PairingService, for the reason that file's header states:
-// pairing.go is 574 lines and 26 from AGENTS.md's 600-line tripwire, so a new
-// type that belongs beside it goes in its own file. This test file mirrors that
-// split the same way pairing_fake_store_test.go mirrors pairing.go.
+// pairing.go is past AGENTS.md's 600-line tripwire — see
+// docs/decisions/0005-device-token-scope.md, which records the split that landed
+// with device-token scope and records it as partial — so a new type that belongs
+// beside it goes in its own file. This test file mirrors that split the same way
+// pairing_fake_store_test.go mirrors pairing.go.
 package auth
 
 import (

@@ -150,6 +150,23 @@ func (s *revokedStore) DeviceByTokenHash(_ context.Context, tokenHash string) (s
 	return "", "", errRevokedDeviceMiss
 }
 
+// DeviceScopeByTokenHash is the same two branches as DeviceByTokenHash, with the
+// scope in the third position.
+//
+// This is the one that matters in production: auth.PairingService.VerifyDeviceToken
+// reaches the store through it, so it is the lookup the 401 for a revoked laptop
+// is actually produced by. It answers the same miss value for the same reason —
+// deviceSQLName's `AND revoked_at IS NULL` makes a revoked row a miss in either
+// query — and it returns auth.ScopeDevice for the resolved device, because a
+// resolved device with no scope covers nothing and the middleware would answer
+// 403 instead of letting the live-device control reach its handler.
+func (s *revokedStore) DeviceScopeByTokenHash(_ context.Context, tokenHash string) (string, string, string, error) {
+	if s.live && tokenHash == auth.HashToken(liveDeviceToken) {
+		return "device-under-test", "work-laptop", auth.ScopeDevice, nil
+	}
+	return "", "", "", errRevokedDeviceMiss
+}
+
 // InsertPairingCode fails loudly: nothing here mints.
 func (*revokedStore) InsertPairingCode(context.Context, string, string, string, time.Time) error {
 	panic("revokedStore.InsertPairingCode must not be called by a revoked-device test")

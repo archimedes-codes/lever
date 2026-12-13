@@ -469,6 +469,14 @@ func (f *fakePairingCodes) DeviceByTokenHash(context.Context, string) (string, s
 	return "", "", errors.New("not exercised by the minter test")
 }
 
+// DeviceScopeByTokenHash is unreachable from the minter test, which is about
+// userID reaching InsertPairingCode and must not gain a scope answer: a fake
+// that resolved a device here would turn a test about minting into a test about
+// verification. It fails loudly, in the same voice as its neighbours.
+func (*fakePairingCodes) DeviceScopeByTokenHash(context.Context, string) (string, string, string, error) {
+	panic("fakePairingCodes.DeviceScopeByTokenHash must not be called by the minter test")
+}
+
 func (f *fakePairingCodes) RevokeDevice(context.Context, string) error { return nil }
 
 // --- the boot property -------------------------------------------------------

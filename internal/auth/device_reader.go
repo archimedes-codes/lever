@@ -4,9 +4,19 @@
 // This is a SEPARATE FILE and a SEPARATE TYPE from pairing.go's PairingService
 // on purpose, for two reasons that are both recorded in the tree:
 //
-//   - pairing.go is 574 lines and 26 from AGENTS.md's 600-line tripwire. A new
-//     type that belongs beside it goes in its own file, because growing that one
-//     past the breakpoint costs whoever reads it next.
+//   - pairing.go is PAST AGENTS.md's 600-line tripwire, and it has been since
+//     the commit that added scope.go: unauthorized, writeAuthError,
+//     VerifyDeviceTokenWithScope and insufficientScope all moved out to that
+//     file, and the file was still over the line afterwards. That split and the
+//     rule it came out of are recorded in
+//     docs/decisions/0005-device-token-scope.md, under the bullet that records
+//     the split as partial.
+//     It stays there deliberately — a second split is a design decision for its
+//     own card — so this is a note about the file's state rather than a target to
+//     walk back, and no count is written here for the same reason none is worth
+//     reading: the figure would go stale the first time either file moved. Either
+//     way a new type that belongs beside it goes in its own file, because growing
+//     that one further costs whoever reads it next.
 //   - RevokeDevice already exists on PairingStore (pairing.go) and is reached
 //     through PairingService.RevokeDevice. Declaring it here too would create a
 //     second path to the same UPDATE.
@@ -68,6 +78,15 @@ type CurrentDevice struct {
 //     device-scoped credential manage its peers, and lever has no second,
 //     higher-privilege credential class to elevate a device to. See
 //     docs/research/device-management-list-and-revoke.md, finding F2.
+//
+// None of that is reopened by scope. A device token's scope IS checked on these
+// routes now, by the RequireDeviceToken middleware before a handler runs — but
+// it is a property of the CALLER'S OWN credential, resolved from the bearer
+// token the caller presented, never from anything in the request's path or body.
+// A scope therefore names what a caller may DO with its own device, never whose
+// device it is: no scope can be spelled that lets a handler reach a second one.
+// The peer-naming prohibition stands, and ADR 0005 is where the vocabulary that
+// makes that argument possible is recorded.
 type DeviceReader interface {
 	// CurrentDevice returns the row for deviceID. A device that is not active
 	// is not returned.
@@ -81,7 +100,9 @@ type DeviceReader interface {
 
 // DeviceService answers the self-management routes over a DeviceReader. It is a
 // separate type from PairingService because PairingService.RevokeDevice already
-// owns the revoke half and pairing.go is 26 lines from the file-size tripwire.
+// owns the revoke half and pairing.go is past AGENTS.md's 600-line tripwire —
+// see docs/decisions/0005-device-token-scope.md for the split that landed with
+// device-token scope, which that record states is only partial.
 //
 // Like PairingService it owns no SQL and maps no status code: it turns whatever
 // the reader reports into a CurrentDevice and a sentinel a caller branches on,

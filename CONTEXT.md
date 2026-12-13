@@ -93,3 +93,13 @@ _Avoid_: issuer URL, iss, discovery URL — all three are properties of a deploy
 than of a trust root, and they diverge across proxy re-hosting and Google's scheme
 variance, which is exactly why the key is not built from one. The raw `iss` claim is still
 stored, in an audit column that is never keyed.
+
+**Scope** (`devices.scope`):
+The permission dimension a device token carries, checked against what the route it names
+requires. It is a closed `resource:action` string, not a list a client picks from, and every
+device lever mints today holds the one default: `lever:device`, which `NOT NULL DEFAULT` in
+0005_devices_scope.sql pins. A route with no declared requirement answers 503 rather than
+granting anything.
+_Avoid_: permission, role, capability, entitlement — and note that ADR 0001's Consequences
+names VS Code's `user` / `machine` / `machine-overridable` model, which is a *setting* scope
+deciding what syncs, not a credential permission; ADR 0005 is the vocabulary that shipped.

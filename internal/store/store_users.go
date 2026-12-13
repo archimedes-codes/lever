@@ -284,10 +284,11 @@ func (p *PG) DevicesForUser(ctx context.Context, userID string) ([]DeviceRow, er
 // Zero rows affected is the same answer as "not yours", and it is NOT an error.
 //
 // WHAT THE TREE'S RevokeDevice DOES, AND WHY THIS ONE DIFFERS — stated plainly
-// because the two sit one file apart and look like twins. *PG's RevokeDevice
-// treats a zero-row result as a wrapped errDeviceNotRevocable, because its
-// caller believes it just revoked a device it was told about and should find out
-// if nothing changed. Here the zero-row result carries TWO possible meanings —
+// because they are twins and easy to conflate. *PG's RevokeDevice, in
+// store_device_lookup.go, treats a zero-row result as a wrapped
+// errDeviceNotRevocable, because its caller believes it just revoked a device it
+// was told about and should find out if nothing changed. Here the zero-row result
+// carries TWO possible meanings —
 // the device is not the caller's, or it was already revoked — and telling them
 // apart is exactly what the enumeration defence forbids. So this method returns
 // nil for both and lets the caller decide, which is the same contract

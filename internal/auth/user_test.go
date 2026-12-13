@@ -2,10 +2,11 @@
 // UserService over it.
 //
 // user.go is a new file rather than an addition to pairing.go, for the reason
-// that file's own header and device_reader.go's both state — pairing.go is 26
-// lines from AGENTS.md's tripwire and the MintPairingCode signature change
-// lands there. This file mirrors that split the way device_reader_test.go
-// mirrors device_reader.go.
+// that file's own header and device_reader.go's both state — pairing.go is past
+// AGENTS.md's tripwire (docs/decisions/0005-device-token-scope.md records the
+// split that landed with device-token scope, and records it as partial) and the
+// MintPairingCode signature change lands there. This file mirrors that split the
+// way device_reader_test.go mirrors device_reader.go.
 //
 // The seam's whole point is that the persistence layer satisfies UserStore with
 // no import in either direction — NOT structurally, though: *store.PG's method

@@ -11,12 +11,17 @@ import (
 )
 
 // The device half of the pairing persistence, against a real PostgreSQL: the
-// active-device lookup, revocation, and the owner column 0002 adds. Its twin,
+// active-device lookups, revocation, and the owner column 0002 adds. Its twin,
 // store_pairing_integration_test.go, covers minting and the claim and owns the
 // helpers used here.
 //
-// The split follows the production file's own two subjects rather than a line
-// count: the claim transaction, and what happens to the device it creates.
+// The split follows the production files' own subjects rather than a line count:
+// the claim transaction, and what happens to the device it creates — which is now
+// two production files, store_pairing.go and store_device_lookup.go, since the
+// device-lookup subject was split out. The tests stay in one file because they
+// share the fixtures and the helpers above, and because the subject they cover —
+// a claimed device being looked up, used, stamped and retired — is one subject
+// whether the code for it lives in one file or two.
 
 // TestDeviceByTokenHashFindsAnActiveDeviceThenFailsAfterRevoke pins the
 // revoked_at IS NULL decision in the lookup: a revoked device must stop
@@ -159,7 +164,7 @@ func TestUserIDRoundTripsAsNullable(t *testing.T) {
 
 // TestInsertPairingCodeBindsUserIDFirst is the DATA-LEVEL proof of the parameter
 // order, and the only test in the tree that can give it. reflect sees types, not
-// names, so TestInsertPairingCodeSignature cannot distinguish (userID, codeHash)
+// names, so TestPairingStoreMethodShapesArePinned cannot distinguish (userID, codeHash)
 // from (codeHash, userID) — all three are strings, and a reordering compiles
 // cleanly. Here it cannot: a swapped pair puts a code hash into the user_id
 // column, the foreign key rejects it, and the insert or the claim fails loudly.
@@ -263,6 +268,22 @@ func TestInsertDuplicateCodeHashFails(t *testing.T) {
 // indexed touch, throttled, at 2.4x (2 008 ops/s). What ships is throttled and
 // UNINDEXED, a shape F6 never measured; see 0003_devices_last_used_at.sql.
 //
+// WHICH LOOKUP THESE STEPS CALL, and why it is the scoped one. The stamp lives on
+// DeviceScopeByTokenHash and nowhere else — DeviceByTokenHash does not stamp at
+// all — and DeviceScopeByTokenHash is the method every authenticated request
+// runs: auth's PairingService.VerifyDeviceToken delegates to
+// VerifyDeviceTokenWithScope, which calls it, and RequireDeviceToken invokes that
+// on every request. So calling IT here is what makes these steps prove the
+// property the file's own subject is about — that a live authenticated request
+// gets stamped — and not merely that a touch statement works.
+//
+// The unit-level half is pinned by TestScopedLookupIsTheOneSiteThatStampsLastUsedAt
+// in store_pairing_test.go, which reads the package's sources and pins both
+// halves: the scoped lookup stamps, the unscoped one does not, and there is
+// exactly one call site. What only this file can give is the same property
+// against a real PostgreSQL — the stamp is now(), it lands, and the throttle holds
+// it — rather than against the text of a statement.
+//
 // Step 5 needs a DIRECT touchLastUsed call on a row aged out of the throttle
 // window, rather than a third lookup: the revoked lookup returns before the
 // touch runs, and a stamp left inside the window is excluded by the DEBOUNCE
@@ -295,18 +316,22 @@ func TestDeviceLookupStampsLastUsedAtOncePerWindow(t *testing.T) {
 		t.Errorf("a device that has never authenticated has last_used_at = %v, want NULL", stamp)
 	}
 
-	// Step 3: the lookup succeeds AND stamps. The lookup is the only caller of the
-	// touch, so a stamp appearing is proof the touch is wired in and reached.
-	gotID, gotName, err := p.DeviceByTokenHash(ctx, hashToken(token))
+	// Step 3: the lookup the auth path actually runs, and the stamp is its.
+	// DeviceScopeByTokenHash stamps last_used_at; DeviceByTokenHash does not, so
+	// calling the scoped one is what lets `first == nil` below mean what it says:
+	// step 2 proved this column is NULL, so a stamp after this call can only have
+	// come from here. The scope is the third string and is discarded — the
+	// assertion is about the row, not about the scope's value.
+	gotID, gotName, _, err := p.DeviceScopeByTokenHash(ctx, hashToken(token))
 	if err != nil {
-		t.Fatalf("DeviceByTokenHash() on an active device returned an error: %v", err)
+		t.Fatalf("DeviceScopeByTokenHash() on an active device returned an error: %v", err)
 	}
 	if gotID != deviceID || gotName != "throttled-laptop" {
-		t.Fatalf("DeviceByTokenHash() = (%q, %q), want (%q, %q)", gotID, gotName, deviceID, "throttled-laptop")
+		t.Fatalf("DeviceScopeByTokenHash() = (%q, %q), want (%q, %q)", gotID, gotName, deviceID, "throttled-laptop")
 	}
 	first := lastUsedAt(t, p, deviceID)
 	if first == nil {
-		t.Fatal("DeviceByTokenHash() succeeded but left last_used_at NULL; the auth path never stamps it")
+		t.Fatal("DeviceScopeByTokenHash() succeeded but left last_used_at NULL; the auth path never stamps it")
 	}
 	// The stamp comes from now(), the DATABASE clock, not from a Go time.Time: it
 	// must land near the clock this process sees, which also rules out a zero or
@@ -318,9 +343,12 @@ func TestDeviceLookupStampsLastUsedAtOncePerWindow(t *testing.T) {
 
 	// Step 4: the throttle. An immediate second lookup must leave the IDENTICAL
 	// timestamp — not merely one within a tolerance, because the row was excluded
-	// by the WHERE clause rather than rewritten to the same value.
-	if _, _, err := p.DeviceByTokenHash(ctx, hashToken(token)); err != nil {
-		t.Fatalf("the second DeviceByTokenHash() returned an error: %v", err)
+	// by the WHERE clause rather than rewritten to the same value. The second call
+	// is the same scoped lookup for the same reason as the first: the touch hangs
+	// off DeviceScopeByTokenHash, so that is the lookup whose second call exercises
+	// the throttle on the path that ships.
+	if _, _, _, err := p.DeviceScopeByTokenHash(ctx, hashToken(token)); err != nil {
+		t.Fatalf("the second DeviceScopeByTokenHash() returned an error: %v", err)
 	}
 	second := lastUsedAt(t, p, deviceID)
 	if !second.Equal(*first) {
@@ -332,13 +360,15 @@ func TestDeviceLookupStampsLastUsedAtOncePerWindow(t *testing.T) {
 	// stamp — and those are two separate assertions, because only one of them can
 	// see `revoked_at IS NULL` in the touch's WHERE clause.
 	//
-	// The lookup assertion below cannot see it: DeviceByTokenHash returns as soon as
-	// the lookup's Scan fails, so the touch at the fail-open call site is never
-	// reached for a revoked token, and comparing the stamp afterwards only re-reads
-	// a value nothing had the chance to move. Worse, that comparison passes on the
-	// REAL code for a reason that has nothing to do with the predicate — step 4's
-	// lookup left the stamp inside the throttle window, so the debounce excludes
-	// the row whatever revoked_at says. Two exclusions, one assertion.
+	// The lookup assertion below cannot see it: the lookup the touch hangs off —
+	// DeviceScopeByTokenHash, which stamps, and DeviceByTokenHash, which does not —
+	// returns as soon as its Scan fails, because a revoked row matches no
+	// active-device lookup, so the touch at the fail-open call site is never reached
+	// for a revoked token, and comparing the stamp afterwards only re-reads a value
+	// nothing had the chance to move. Worse, that comparison passes on the REAL
+	// code for a reason that has nothing to do with the predicate — step 4's lookup
+	// left the stamp inside the throttle window, so the debounce excludes the row
+	// whatever revoked_at says. Two exclusions, one assertion.
 	//
 	// So the predicate is reached by calling touchLastUsed DIRECTLY, on a row whose
 	// stamp is aged out of the window, which leaves revoked_at IS NULL as the ONLY
@@ -425,18 +455,21 @@ func TestClaimedCodeIsNamedAfterItsMint(t *testing.T) {
 // and nothing else.
 //
 // The brokenness is created by renaming last_used_at away, which is what makes
-// the touch fail while the lookup still succeeds: deviceSQLName selects only id
-// and name, so the column's absence cannot reach it. That is the point — the
-// two halves are independent, and the assertion is that a failure in the
-// visibility half does not reach the credential half.
+// the touch fail while the lookup still succeeds: deviceSQLScope selects id, name
+// and scope, and last_used_at is none of them, so the column's absence cannot
+// reach it. That is the point — the two halves are independent, and the assertion
+// is that a failure in the visibility half does not reach the credential half.
+// The same holds on the unscoped lookup's deviceSQLName, which selects only id
+// and name; either way the stamp is not in the projection.
 //
 // WHAT THIS WOULD MISS: nothing here pins the log record. internal/store has no
 // capture-logger helper, and p.logger is an unexported field reached only
 // through Open's argument, so asserting the Warn — let alone that it carries no
 // token or token hash — would mean a production seam this file does not own.
 // The err == nil assertion is the inverse-mutant kill: propagate the touch's
-// error out of DeviceByTokenHash and this test fails. The log half of Decision 5
-// rests on the call site reading as written.
+// error out of the method that owns the touch's call site — DeviceScopeByTokenHash
+// now — and this test fails. The log half of Decision 5 rests on the call site
+// reading as written.
 func TestDeviceLookupFailsOpenWhenTheTouchFails(t *testing.T) {
 	p := openLivePG(t)
 	ctx := t.Context()
@@ -483,10 +516,11 @@ func TestDeviceLookupFailsOpenWhenTheTouchFails(t *testing.T) {
 // builds would answer ErrDisabled from a nil pool and prove nothing about the
 // Exec's error path.
 //
-// WHY A RETURNED ERROR MATTERS WHEN THE CALLER DISCARDS IT: DeviceByTokenHash
-// logs the touch's error and carries on, so a swallowed error is not merely a
-// lost return value — it is the difference between a Warn on every authenticated
-// request and a stamp that is broken forever in silence.
+// WHY A RETURNED ERROR MATTERS WHEN THE CALLER DISCARDS IT: the lookup that owns
+// the touch's call site — DeviceScopeByTokenHash — logs the touch's error and
+// carries on, so a swallowed error is not merely a lost return value: it is the
+// difference between a Warn on every authenticated request and a stamp that is
+// broken forever in silence.
 func TestTouchLastUsedReportsAFailureRatherThanSwallowingIt(t *testing.T) {
 	p := openLivePG(t)
 	ctx, cancel := context.WithCancel(t.Context())

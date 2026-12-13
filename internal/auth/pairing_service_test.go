@@ -432,6 +432,12 @@ func TestPairingServiceWithNoStoreFailsLoudlyWithoutPanicking(t *testing.T) {
 // through the fake authenticates with a 200 and the device in context, and an
 // unknown token answers 401 — not 503, which is what an unconfigured verifier
 // produces. The var _ TokenVerifier assertion is the compile-time half.
+//
+// It is also what proves the happy path end to end THROUGH the new scope check:
+// the minted device's scope is stamped by the fake's ClaimPairingCode, the
+// resolver below declares ScopeDevice, and the 200 is only reachable if the
+// middleware let a real claimed device past the 403 and 503 arms it gained.
+// Nothing else in the package drives a minted device through the middleware.
 func TestPairingServiceDrivesTheRealMiddleware(t *testing.T) {
 	svc, _ := newTestService()
 
@@ -446,7 +452,9 @@ func TestPairingServiceDrivesTheRealMiddleware(t *testing.T) {
 
 	var gotDevice Device
 	var sawDevice bool
-	handler := RequireDeviceToken(svc)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := RequireDeviceToken(svc, func(*http.Request) (ScopeSet, bool) {
+		return ScopeSet{ScopeDevice}, true
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotDevice, sawDevice = DeviceFrom(r.Context())
 		w.WriteHeader(http.StatusOK)
 	}))

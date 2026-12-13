@@ -139,7 +139,11 @@ func (f *fakePairingStore) ClaimPairingCode(_ context.Context, codeHash string) 
 	}
 	row.consumed = true
 	f.codes[codeHash] = row
-	f.devices[HashToken(tok)] = Device{ID: "dev-1", Name: row.deviceName}
+	// Scope is stamped here because this is the ONLY construction site for a
+	// device the fake hands out: a second one would silently produce an empty
+	// scope, and an empty scope covers nothing, so the middleware would 403 a
+	// device the test believes it just claimed.
+	f.devices[HashToken(tok)] = Device{ID: "dev-1", Name: row.deviceName, Scope: ScopeDevice}
 	f.mints = append(f.mints, tok)
 	return "dev-1", tok, nil
 }
@@ -160,6 +164,25 @@ func (f *fakePairingStore) DeviceByTokenHash(_ context.Context, tokenHash string
 		return "", "", ErrInvalidToken
 	}
 	return d.ID, d.Name, nil
+}
+
+func (f *fakePairingStore) DeviceScopeByTokenHash(_ context.Context, tokenHash string) (string, string, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.record("scope lookup")
+	f.lookups = append(f.lookups, tokenHash)
+	if f.lookupErr != nil {
+		return "", "", "", f.lookupErr
+	}
+	d, ok := f.devices[tokenHash]
+	if !ok {
+		// The same not-found-or-revoked shape as DeviceByTokenHash: the real
+		// store runs one query for both, so a revoked device is not returned
+		// here either.
+		return "", "", "", ErrInvalidToken
+	}
+	return d.ID, d.Name, d.Scope, nil
 }
 
 func (f *fakePairingStore) RevokeDevice(_ context.Context, deviceID string) error {

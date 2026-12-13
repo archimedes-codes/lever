@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -45,13 +47,18 @@ func TestPairingMethodsRejectADisconnectedStore(t *testing.T) {
 	}
 }
 
-// TestInsertPairingCodeSignature pins the SHAPE of the seam this package
-// implements: via reflect, the method value's type must be exactly
+// TestPairingStoreMethodShapesArePinned pins the SHAPE of the seam this package
+// implements: via reflect, each method value's type must be exactly the one
+// internal/auth's PairingStore declares, so a dropped or added parameter fails
+// here rather than in a sibling package that has already been written against the
+// old shape.
 //
-//	func(context.Context, string, string, string, time.Time) error
-//
-// so a dropped or added parameter fails here rather than in a sibling package
-// that has already been written against the old shape.
+// It is named for what it asserts rather than for the method it started as. Five
+// methods are pinned, not one: InsertPairingCode, DeviceByTokenHash,
+// ClaimPairingCode, RevokeDevice and DeviceScopeByTokenHash. The last is the one
+// four doc comments in this tree — including internal/auth/scope.go's — point at
+// this assertion for, because it is the method the authenticated path actually
+// runs, and until this card nothing pinned it.
 //
 // BE HONEST ABOUT WHAT IT CANNOT DO: reflect sees types, not parameter NAMES,
 // so it cannot distinguish (userID, codeHash, deviceName) from
@@ -60,7 +67,7 @@ func TestPairingMethodsRejectADisconnectedStore(t *testing.T) {
 // drift only. The ORDER proof is data-level and lives in the integration file
 // as TestInsertPairingCodeBindsUserIDFirst, where a swapped pair violates the
 // user_id foreign key and the claim fails loudly.
-func TestInsertPairingCodeSignature(t *testing.T) {
+func TestPairingStoreMethodShapesArePinned(t *testing.T) {
 	var p PG
 	got := reflect.TypeOf(p.InsertPairingCode)
 	want := reflect.TypeOf(func(context.Context, string, string, string, time.Time) error {
@@ -70,7 +77,7 @@ func TestInsertPairingCodeSignature(t *testing.T) {
 		t.Fatalf("InsertPairingCode has type %v, want func(context.Context, string, string, string, time.Time) error", got)
 	}
 
-	// The other three, for the same reason: DeviceByTokenHash's two-string
+	// The other four, for the same reason: DeviceByTokenHash's two-string
 	// return is what keeps internal/auth out of this package, so its shape is
 	// part of the contract rather than a detail.
 	if lookup := reflect.TypeOf(p.DeviceByTokenHash); lookup != wantStringStringError {
@@ -82,6 +89,15 @@ func TestInsertPairingCodeSignature(t *testing.T) {
 	if revoke := reflect.TypeOf(p.RevokeDevice); revoke != wantStringError {
 		t.Errorf("RevokeDevice has type %v, want %v", revoke, wantStringError)
 	}
+
+	// The scoped lookup, and it is the most load-bearing of the five: it is the
+	// method every authenticated request reaches (auth.PairingService.
+	// VerifyDeviceToken delegates to VerifyDeviceTokenWithScope, which calls it),
+	// so a widened or reordered return here is a 503 on every protected route in
+	// internal/server before any of this package's tests could say why.
+	if scoped := reflect.TypeOf(p.DeviceScopeByTokenHash); scoped != wantStringStringStringError {
+		t.Errorf("DeviceScopeByTokenHash has type %v, want %v", scoped, wantStringStringStringError)
+	}
 }
 
 // The expected method types, spelled as ordinary function literals so a change
@@ -91,6 +107,13 @@ var (
 		return "", "", nil
 	})
 	wantStringError = reflect.TypeOf(func(context.Context, string) error { return nil })
+
+	// The scoped lookup's shape: three strings and an error, because the scope is
+	// what the verifier needs next to the id and widening DeviceByTokenHash's
+	// two-string return would drag an auth type into this package.
+	wantStringStringStringError = reflect.TypeOf(func(context.Context, string) (string, string, string, error) {
+		return "", "", "", nil
+	})
 )
 
 // TestClaimSentinelsAreDistinct pins that the four claim labels are four
@@ -324,6 +347,92 @@ func TestClaimSQLShape(t *testing.T) {
 	}
 }
 
+// TestDeviceSQLBindsFourParameters pins the claim's INSERT after 0005 added the
+// scope column: five columns, four bound parameters, and the id still generated
+// inside the transaction.
+//
+// The substrings are asserted WITHOUT leading whitespace, the way TestClaimSQLShape
+// asserts "expires_at  > now()" rather than a whole line. deviceSQL is a raw
+// string whose continuation lines are indented to line up under the VALUES, so a
+// test that copied the indentation from one place while the constant kept another
+// would produce a red test with no visible cause — the assertion would be about
+// whitespace rather than about SQL.
+func TestDeviceSQLBindsFourParameters(t *testing.T) {
+	for _, want := range []string{
+		"INSERT INTO devices (id, name, user_id, token_hash, scope)",
+		"VALUES (gen_random_uuid()::text, $1, $2, $3, $4)",
+	} {
+		if !strings.Contains(deviceSQL, want) {
+			t.Errorf("deviceSQL is missing %q\nstatement:\n%s", want, deviceSQL)
+		}
+	}
+
+	// The first BOUND parameter must stay $1. deviceSQL's placeholder comment
+	// records why: PostgreSQL renumbers a statement's parameters, and a statement
+	// whose lowest placeholder is not $1 leaves an untyped parameter behind, which
+	// fails with SQLSTATE 42P18 only against a real database. scope is a CONSTANT
+	// (defaultDeviceScope), so it is bound as $4 rather than inlined: appending a
+	// parameter at the end renumbers nothing, and an inlined literal would put a
+	// policy value in the statement text where a reader cannot see it is a policy.
+	if !strings.HasPrefix(strings.SplitN(deviceSQL, "$", 2)[1], "1,") {
+		t.Errorf("deviceSQL's first bound parameter is not $1, which the placeholder comment "+
+			"in store_pairing.go says is the only shape PostgreSQL types correctly:\n%s", deviceSQL)
+	}
+	if strings.Contains(deviceSQL, "$5") {
+		t.Errorf("deviceSQL binds $5, so a fifth parameter arrived that the column list does "+
+			"not name:\n%s", deviceSQL)
+	}
+}
+
+// TestDeviceScopeSQLShape pins the scoped lookup: it returns the scope, it excludes
+// revoked devices, and it carries no locking or transaction text.
+//
+// The forbidden set is the one TestCurrentDeviceSQLShape uses, for the same
+// reason: this is a single-row read on the authenticated path, so FOR UPDATE would
+// be the claim's concurrency instinct reaching for a statement that needs no
+// concurrency story, and a hand-written BEGIN under pgx's managed block is how a
+// request ends up with "there is already a transaction in progress".
+func TestDeviceScopeSQLShape(t *testing.T) {
+	if !strings.Contains(deviceSQLScope, "scope") {
+		t.Errorf("deviceSQLScope must select scope — the method exists to return it, got:\n%s",
+			deviceSQLScope)
+	}
+	// The revoked filter, on the scoped lookup as well as on the two-string one. A
+	// revoked device's token is dead, so returning its scope would hand the
+	// verifier a credential-shaped row for a device that must not authenticate.
+	if !strings.Contains(deviceSQLScope, "revoked_at IS NULL") {
+		t.Errorf("deviceSQLScope must exclude revoked devices, got:\n%s", deviceSQLScope)
+	}
+	for _, unwanted := range []string{"FOR UPDATE", "FOR SHARE", "SKIP LOCKED", "BEGIN", "COMMIT", "ROLLBACK"} {
+		if strings.Contains(deviceSQLScope, unwanted) {
+			t.Errorf("deviceSQLScope contains %q; a single-row read by token hash needs no "+
+				"locking and no transaction text, got:\n%s", unwanted, deviceSQLScope)
+		}
+	}
+	// The token hash is the lookup key and is not selected back: the projection is
+	// what the verifier needs, and a credential column in the result set is a
+	// credential in a log line.
+	if strings.Contains(strings.SplitN(deviceSQLScope, "FROM", 2)[0], "token_hash") {
+		t.Errorf("deviceSQLScope must use token_hash as its WHERE key and not project it, got:\n%s",
+			deviceSQLScope)
+	}
+}
+
+// TestDefaultDeviceScope pins the constant the claim writes and the constant the
+// migration defaults to. It is a duplicate of auth.ScopeDevice by necessity —
+// internal/store may not import internal/auth — so the value itself is the
+// assertion: if either side changes and this one does not, every device's scope
+// becomes unmatchable, and no build fails. 0005_devices_scope.sql's header is
+// where a reader is told the duplication is deliberate.
+func TestDefaultDeviceScope(t *testing.T) {
+	if defaultDeviceScope != "lever:device" {
+		t.Errorf("defaultDeviceScope = %q, want %q: it must stay byte-identical to "+
+			"auth.ScopeDevice and to 0005_devices_scope.sql's DEFAULT, or every device's "+
+			"scope is unmatchable against the constant the verifier compares it to",
+			defaultDeviceScope, "lever:device")
+	}
+}
+
 // TestTouchSQLShape pins the properties the throttled last_used_at stamp rests
 // on. It is a sibling of TestClaimSQLShape rather than an extension of it: the
 // statement has a different subject and a different failure mode. claimSQL's
@@ -332,12 +441,12 @@ func TestClaimSQLShape(t *testing.T) {
 // costs the auth path a write on every request. Same shape, opposite stakes.
 //
 // The stamp's shape matters more than its correctness usually would, because
-// DeviceByTokenHash runs on EVERY authenticated request: research F6 measured an
-// indexed unthrottled touch there at 5.9x the throughput cost of a lookup alone
-// (4 988 -> 841 ops/s) and the SAME indexed touch, throttled, at 2.4x
-// (2 008 ops/s) — so the difference between those two figures is entirely this
-// WHERE clause matching zero rows on most requests. A shape that compiles and
-// still writes every time is the bug this test exists to make impossible to
+// DeviceScopeByTokenHash runs on EVERY authenticated request: research F6
+// measured an indexed unthrottled touch there at 5.9x the throughput cost of a
+// lookup alone (4 988 -> 841 ops/s) and the SAME indexed touch, throttled, at
+// 2.4x (2 008 ops/s) — so the difference between those two figures is entirely
+// this WHERE clause matching zero rows on most requests. A shape that compiles
+// and still writes every time is the bug this test exists to make impossible to
 // miss. The 2.4x is the INDEXED row of F6's table; what ships is throttled and
 // UNINDEXED, a shape F6 never measured. See 0003_devices_last_used_at.sql.
 func TestTouchSQLShape(t *testing.T) {
@@ -370,8 +479,9 @@ func TestTouchSQLShape(t *testing.T) {
 	// The device id is the only identity in the statement, and it is $1: the
 	// token hash is never passed to the touch, so the stamp cannot log or leak a
 	// credential. Numbering from the FIRST bound parameter is also the lesson
-	// claimSQL's placeholder comment records — see deviceSQL's "THE PLACEHOLDERS
-	// ARE $1..$3" note, which fails only against a real database.
+	// claimSQL's placeholder comment records — see deviceSQL's placeholder note
+	// about PostgreSQL renumbering parameters, which fails only against a real
+	// database.
 	if !strings.Contains(touchLastUsedSQL, "WHERE id = $1") {
 		t.Errorf("touchLastUsedSQL must bind the device id as the first parameter, got:\n%s",
 			touchLastUsedSQL)
@@ -434,6 +544,153 @@ func TestLastUsedThrottleWindowIsAWindow(t *testing.T) {
 	// under it too (two windows of zero is no aging at all), though step 4's
 	// throttle assertion is the one that fails first. The window that ships is a
 	// minute.
+}
+
+// TestScopedLookupIsTheOneSiteThatStampsLastUsedAt is the regression test for the
+// bug this branch shipped: devices.last_used_at went NULL forever, because the
+// stamp sat on DeviceByTokenHash while the only authenticated path in the tree
+// reaches a device through DeviceScopeByTokenHash (auth.PairingService.
+// VerifyDeviceToken delegates to VerifyDeviceTokenWithScope, and that is the one
+// the middleware calls). A stamp on a method nothing calls is not a slow stamp,
+// it is no stamp, and no test in this package can otherwise see it: a column
+// nothing writes reads NULL, which is indistinguishable from a device that has
+// genuinely never authenticated.
+//
+// HOW IT IS SAID WITHOUT A DATABASE: the two lookups are four statements apart and
+// the statement between them is the whole difference, so the fact under test is
+// the SOURCE of this package rather than its behaviour — which call site the
+// touch's SQL is reached from. Read from the package directory, the way
+// internal/cmd/mintpair's test reads main.go; `go test` always runs there. Every
+// .go file in the directory is read rather than one named file, so the subject can
+// move between files without this test going quiet: a property that fails to find
+// what it is looking for passes nothing.
+//
+// WHAT IT DOES NOT PROVE, so a reader is not misled by it: a text assertion sees
+// no runtime call chain, and it does not replace
+// TestDeviceLookupStampsLastUsedAtOncePerWindow in the integration file, which
+// proves against a real Postgres that the stamp lands and that the throttle holds
+// it. It also cannot know WHICH lookup is live — that is a fact about
+// internal/auth, which this package may not import (see this file's header). What
+// it pins is the half this package owns: the stamp is on the method that returns
+// the scope, and there is exactly one call site so no request can stamp twice.
+func TestScopedLookupIsTheOneSiteThatStampsLastUsedAt(t *testing.T) {
+	// Every PRODUCTION Go source in the package directory. Test files are skipped:
+	// the integration file calls touchLastUsed directly on purpose, to reach a
+	// revoked row's predicate, so counting those would be counting the tests
+	// rather than the code. Production files are what the assertion is about, and
+	// reading the whole directory means the subject can move between files — as it
+	// did when store_device_lookup.go was split out — without the test silently
+	// finding nothing to say.
+	sources, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob the package's sources: %v", err)
+	}
+
+	// Every body of the device lookups, concatenated, plus every production file's
+	// text for the call-site count. Both are per-package facts, not per-file ones.
+	var (
+		lookups    strings.Builder
+		production strings.Builder
+		seenFunc   int
+	)
+	for _, name := range sources {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v — without the package's sources this test cannot say "+
+				"where the stamp is, and the property it exists for goes unproven rather "+
+				"than merely untested", name, err)
+		}
+		production.WriteString(string(src))
+		production.WriteString("\n")
+
+		body := string(src)
+		for _, signature := range []string{
+			"func (p *PG) DeviceScopeByTokenHash(",
+			"func (p *PG) DeviceByTokenHash(",
+		} {
+			if fn, found := funcBody(body, signature); found {
+				seenFunc++
+				lookups.WriteString(fn)
+				lookups.WriteString("\n")
+			}
+		}
+	}
+	if seenFunc != 2 {
+		t.Fatalf("found %d of the 2 device lookups across the package's sources; the names "+
+			"this test asserts about have changed, so it is asserting about nothing", seenFunc)
+	}
+	scoped, plain := splitLookups(t, lookups.String())
+
+	// PER-SITE, not one package-wide count. A package-wide `Count == 1` looks like
+	// it pins "exactly one call site" and does not: move the stamp OUT of the scoped
+	// lookup and ONTO any third method and the package total is still 1, so the
+	// count passes and the failure lands on the next assertion with a message about
+	// a defect that is not the one present. The count is therefore taken inside
+	// each lookup body, which is what lets this test see WHICH method holds it —
+	// and the package total is still checked, against the sum of the two bodies, so
+	// a stamp anywhere else in the package is caught with its own message.
+	const touchCall = "p.touchLastUsed("
+	scopedStamps := strings.Count(scoped, touchCall)
+	plainStamps := strings.Count(plain, touchCall)
+	if scopedStamps != 1 {
+		t.Errorf("DeviceScopeByTokenHash calls p.touchLastUsed %d times, want exactly 1: it is "+
+			"the method every authenticated request runs, so zero means devices.last_used_at "+
+			"stays NULL forever and two means a request pays for a second stamp, which is "+
+			"the write the throttle exists to suppress", scopedStamps)
+	}
+	if plainStamps != 0 {
+		t.Errorf("DeviceByTokenHash calls p.touchLastUsed %d times, want 0: with the stamp on both "+
+			"lookups a caller that needs the scope pays for a second stamp on the same request, "+
+			"which is the write the throttle exists to suppress", plainStamps)
+	}
+	// And nowhere ELSE. A stamp on a THIRD method is a second auth-path write
+	// nobody designed — the same defect a package-wide count could not name, since
+	// moving it there kept the package total at 1. The two lookups' own calls are
+	// subtracted first, so this counts only calls outside them.
+	if got := strings.Count(production.String(), touchCall) - scopedStamps - plainStamps; got != 0 {
+		t.Errorf("the package's production code calls p.touchLastUsed %d time(s) outside the two "+
+			"device lookups, want 0: the touch's call site belongs to the auth path's lookup and "+
+			"nowhere else", got)
+	}
+}
+
+// splitLookups cuts the two concatenated function bodies apart, so each assertion
+// below is about one method rather than about both at once. The scoped one is
+// found by its signature and ends at the next top-level `func`, which is where the
+// unscoped one begins.
+func splitLookups(t *testing.T, concatenated string) (scoped, plain string) {
+	t.Helper()
+
+	const scopedSignature = "func (p *PG) DeviceScopeByTokenHash("
+	start := strings.Index(concatenated, scopedSignature)
+	if start < 0 {
+		t.Fatalf("DeviceScopeByTokenHash is not in the package's sources at all")
+	}
+	rest := concatenated[start:]
+	end := strings.Index(rest, "\nfunc ")
+	if end < 0 {
+		return rest, ""
+	}
+	return rest[:end], rest[end:]
+}
+
+// funcBody returns the text of one top-level function in src, found by its
+// signature's opening line, and whether it was there at all. Top-level functions
+// start at column zero and are separated by a blank line, so the next "\nfunc "
+// is this one's end — enough for a source assertion, and honest about being one.
+func funcBody(src, signature string) (string, bool) {
+	start := strings.Index(src, signature)
+	if start < 0 {
+		return "", false
+	}
+	rest := src[start:]
+	if end := strings.Index(rest, "\nfunc "); end >= 0 {
+		return rest[:end], true
+	}
+	return rest, true
 }
 
 // TestHashShapeIsSHA256Hex bounds the store's local hash against published

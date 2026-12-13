@@ -450,7 +450,7 @@ func postJSON(t *testing.T, url, body string, headers map[string]string) int {
 // not in the owned set, so the fake lives here rather than beside its siblings.
 type memoryStore struct{ *store.Disabled }
 
-// missStore is an auth.PairingStore whose DeviceByTokenHash answers err, so the
+// missStore is an auth.PairingStore whose device lookups answer err, so the
 // adapter's translation can be driven with the exact error the landed
 // store_pairing.go produces rather than an invented one. Every other method is
 // unreachable from these tests and fails loudly if it is ever reached.
@@ -459,6 +459,18 @@ type missStore struct{ err error }
 // DeviceByTokenHash returns the recorded miss.
 func (m *missStore) DeviceByTokenHash(context.Context, string) (string, string, error) {
 	return "", "", m.err
+}
+
+// DeviceScopeByTokenHash returns the recorded miss in the scoped lookup's own
+// shape.
+//
+// It mirrors DeviceByTokenHash's body rather than the caller's expectation: this
+// fake stands in for the STORE, and a store reports a miss as its own wrapped
+// pgx.ErrNoRows, never as auth.ErrInvalidToken. Returning the auth sentinel
+// here would assert the wrong layer — it would prove the fake can produce an
+// error, not that the adapter translates one.
+func (m *missStore) DeviceScopeByTokenHash(context.Context, string) (string, string, string, error) {
+	return "", "", "", m.err
 }
 
 // InsertPairingCode fails loudly: nothing in these tests mints.

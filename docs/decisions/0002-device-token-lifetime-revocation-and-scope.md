@@ -2,7 +2,7 @@
 status: accepted
 date: 2026-12-06
 amended: 2026-12-12
-superseded-by:
+superseded-by: 0005-device-token-scope.md
 ---
 
 # A lever device token has no expiry, is re-checked against the database on every request, and carries no scope

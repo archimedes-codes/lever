@@ -86,6 +86,12 @@ func (f *fakeDeviceReader) CurrentDevice(_ context.Context, deviceID string) (st
 // a map of tokens would be a second source of truth about which credentials
 // exist, and the only property under test is that a request carrying
 // testDeviceToken reaches a handler with the right device in its context.
+//
+// The Device it returns CARRIES A SCOPE, and that field is load-bearing rather
+// than decorative: RequireDeviceToken compares the route's requirement against
+// Device.Scope, so a Device with an empty Scope covers nothing and the ten d.do()
+// calls in handlers_devices_test.go would all answer 403 instead of reaching a
+// handler.
 type fakeDeviceVerifier struct {
 	// tokens records the raw tokens the middleware presented. It is how the log
 	// hygiene test knows which secret to scan the buffer for, and how it proves
@@ -99,14 +105,14 @@ func (f *fakeDeviceVerifier) VerifyDeviceToken(_ context.Context, token string) 
 	if token != testDeviceToken {
 		return auth.Device{}, fmt.Errorf("auth: no device for token: %w", auth.ErrInvalidToken)
 	}
-	return auth.Device{ID: testDeviceID, Name: testDeviceName}, nil
+	return auth.Device{ID: testDeviceID, Name: testDeviceName, Scope: auth.ScopeDevice}, nil
 }
 
 // fakeDevicePairingStore is the injected auth.PairingStore the REVOKE route is
 // driven over.
 //
 // It records the device ids RevokeDevice received, which is how a test proves
-// the handler revoked the context's device. The other three methods answer errors
+// the handler revoked the context's device. The other four methods answer errors
 // saying they must not be called: the route mints nothing, claims nothing, and
 // never verifies — verification is the middleware's, over its own verifier — so a
 // call to any of them is a bug this fake reports rather than hides.
@@ -141,6 +147,15 @@ func (*fakeDevicePairingStore) ClaimPairingCode(context.Context, string) (string
 // through a store the handlers can reach.
 func (*fakeDevicePairingStore) DeviceByTokenHash(context.Context, string) (string, string, error) {
 	return "", "", errors.New("fake: DeviceByTokenHash must not be called by the device routes")
+}
+
+// DeviceScopeByTokenHash implements auth.PairingStore, and the device routes never
+// call it for the same reason they never call DeviceByTokenHash: verification is
+// the middleware's, over the fakeDeviceVerifier above, and nothing a handler can
+// reach verifies a token. The method exists because auth.PairingStore was
+// widened with a scoped lookup, not because a device route grew one.
+func (*fakeDevicePairingStore) DeviceScopeByTokenHash(context.Context, string) (string, string, string, error) {
+	return "", "", "", errors.New("fake: DeviceScopeByTokenHash must not be called by the device routes")
 }
 
 // devicesServer bundles the server under test with the doubles whose state a test

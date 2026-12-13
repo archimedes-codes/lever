@@ -24,8 +24,10 @@ package main
 // go chasing a bug that is not there.
 //
 // cmd/lever is the only package that may import both, so the label is put on
-// here. The other three PairingStore methods need no translation and are
-// forwarded untouched.
+// here. Two of auth.PairingStore's methods need that translation and are named
+// rather than counted: DeviceByTokenHash, and DeviceScopeByTokenHash — the
+// lookup the scoped verification goes through, see deviceMiss below. The rest
+// need no translation and are forwarded untouched.
 //
 // This is the adapter status.md's R1 rejected, revived for a different reason: R1
 // rejected it as a two-field struct copy over a signature that has since changed,
@@ -48,7 +50,7 @@ import (
 )
 
 // deviceMissSentinels are the "no such device" answers the persistence layer can
-// return from DeviceByTokenHash.
+// return from DeviceByTokenHash and DeviceScopeByTokenHash.
 //
 // pgx.ErrNoRows is the one that arrives today: the lookup is a single
 // QueryRow(...).Scan, so a device that is absent — never issued, or revoked,
@@ -72,12 +74,12 @@ var deviceMissSentinels = []error{pgx.ErrNoRows}
 // translated. It is built by buildPairing and is the only implementation of that
 // interface in the program.
 type pairingStoreAdapter struct {
-	// lookup is the store the four methods are forwarded to. It is an interface
-	// rather than a *store.PG field for one reason only: so the translation can
-	// be proven against the miss *store.PG really produces, without a database.
-	// productionSetPairingStore is the only constructor and it always holds a
-	// *store.PG, so nothing can stand a fake between a real caller and the real
-	// store.
+	// lookup is the store every method the adapter forwards is delegated to. It
+	// is an interface rather than a *store.PG field for one reason only: so the
+	// translation can be proven against the miss *store.PG really produces,
+	// without a database. productionSetPairingStore is the only constructor and
+	// it always holds a *store.PG, so nothing can stand a fake between a real
+	// caller and the real store.
 	lookup auth.PairingStore
 }
 
@@ -100,21 +102,58 @@ func (a *pairingStoreAdapter) DeviceByTokenHash(ctx context.Context, tokenHash s
 	if err == nil {
 		return id, name, nil
 	}
+	return id, name, deviceMissError(err)
+}
+
+// DeviceScopeByTokenHash forwards the scoped lookup and applies the SAME
+// translation DeviceByTokenHash does, through the same helper.
+//
+// It is not optional work: auth.PairingService.VerifyDeviceToken delegates to
+// VerifyDeviceTokenWithScope, so in production this is the method the middleware's
+// token check goes through — and the store reports a revoked or unknown device
+// from it as a pgx.ErrNoRows-wrapped miss too. Without the translation here a
+// revoked laptop would answer 503 "token lookup failed" instead of 401, which is
+// the exact regression the adapter exists to prevent, reached by the one route
+// that matters.
+//
+// The scope is forwarded untouched: it is a plain string, the middleware compares
+// it against what the route names, and labelling it is not this layer's job.
+func (a *pairingStoreAdapter) DeviceScopeByTokenHash(ctx context.Context, tokenHash string) (id, name, scope string, err error) {
+	id, name, scope, err = a.lookup.DeviceScopeByTokenHash(ctx, tokenHash)
+	if err == nil {
+		return id, name, scope, nil
+	}
+	return id, name, scope, deviceMissError(err)
+}
+
+// deviceMissError applies the miss translation both lookups share: a device miss
+// becomes auth.ErrInvalidToken, and anything else is returned unchanged.
+//
+// It takes the error and the sentinel list rather than knowing either, so the
+// two callers above stay one line each and the policy lives in one place —
+// cmd/lever/verifier_test.go's two-shape pin drives both through it, and a
+// second copy of the loop would leave one of them unpinned.
+func deviceMissError(err error) error {
 	for _, miss := range deviceMissSentinels {
 		if errors.Is(err, miss) {
 			// The store's message never reaches the client: the middleware
 			// writes a fixed "invalid token", and nothing here logs it.
-			return "", "", fmt.Errorf("lever: no active device for token: %w", auth.ErrInvalidToken)
+			return fmt.Errorf("lever: no active device for token: %w", auth.ErrInvalidToken)
 		}
 	}
-	return id, name, err
+	return err
 }
 
-// The other three need no translation, so they are one line each. Written out
-// rather than embedding auth.PairingStore, because embedding would also satisfy
-// the interface for any method added to it later — silently forwarding a new
-// method through code nobody reviewed, when a new method is precisely the case
-// where someone should decide whether it needs translating.
+// The methods that need no translation are one line each, and which ones need
+// translation is a decision made per method rather than a remainder to be
+// counted: DeviceByTokenHash and DeviceScopeByTokenHash are the two above, and
+// every method below this comment forwards untouched. Written out rather than
+// embedding auth.PairingStore, because embedding would also satisfy the interface
+// for any method added to it later — silently forwarding a new method through
+// code nobody reviewed, when a new method is precisely the case where someone
+// should decide whether it needs translating. (The scope card added
+// DeviceScopeByTokenHash and decided it DOES need translating; that is the rule
+// working, not the rule being worked around.)
 func (a *pairingStoreAdapter) InsertPairingCode(ctx context.Context, userID, codeHash, deviceName string, expiresAt time.Time) error {
 	return a.lookup.InsertPairingCode(ctx, userID, codeHash, deviceName, expiresAt)
 }
@@ -149,14 +188,23 @@ func (a *pairingStoreAdapter) RevokeDevice(ctx context.Context, deviceID string)
 // It holds the service rather than embedding it, so the service's own
 // ErrInvalidToken labelling still runs and this adds no second policy.
 type tokenVerifier struct {
-	// pairing is the service whose DeviceByTokenHash went through the
-	// adapter in productionSetPairingStore.
+	// pairing is the service whose device lookups went through the adapter in
+	// productionSetPairingStore — both of them, since VerifyDeviceToken reaches
+	// the store through VerifyDeviceTokenWithScope and DeviceScopeByTokenHash.
 	pairing *auth.PairingService
 }
 
 // VerifyDeviceToken delegates to the pairing service, which reports a device
 // miss as auth.ErrInvalidToken because the store it was built over labels it
-// that way (see pairingStoreAdapter.DeviceByTokenHash).
+// that way (see pairingStoreAdapter.DeviceByTokenHash and its sibling
+// pairingStoreAdapter.DeviceScopeByTokenHash).
+//
+// The delegation is to the service's VerifyDeviceToken, and that method in turn
+// delegates to VerifyDeviceTokenWithScope: the middleware decides 403 from
+// Device.Scope, so the SCOPED lookup is what has to run, or every device would
+// arrive with an empty scope covering nothing and be refused on every protected
+// route. Naming VerifyDeviceTokenWithScope here would be a second route to the
+// same place and would leave the two names free to drift apart.
 //
 // The translation is NOT here, and must not be moved here: a second site that
 // classified misses would be a second policy, and the one in the adapter is

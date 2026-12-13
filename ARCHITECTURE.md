@@ -218,6 +218,18 @@ per-provider start, the callback, logout) is implemented in `internal/web` over
 `internal/oidc`. What the front door did NOT close is ADR 0002's decision:
 device tokens still have no expiry, and the reasons recorded there stand.
 
+Per-device scope is no longer a seam either: `devices` carries a `scope` column,
+written at claim time, and `auth.RequireDeviceToken` enforces it per route
+against a requirement table `internal/server` owns — `auth` receives a
+`ScopeResolver` callback, so it still returns middleware and still owns no
+route. A route that declares no requirement answers 503 rather than serving the
+request, and a token whose scope does not cover the route answers 403 with
+`error="insufficient_scope"`. Both protected groups require the one scope the
+tree ships, `{lever:device}`, so the 403 arm has no traffic yet. ADR 0005
+(`docs/decisions/0005-device-token-scope.md`) is the record, and it supersedes
+ADR 0002 in full on the scope half only: expiry is reaffirmed on new grounds,
+and the mint seam above stays closed.
+
 Pairing itself is no longer a seam: `auth.PairingService` mints and claims, `*store.PG`
 implements `auth.PairingStore` — directly, because that interface's methods
 return plain strings — and `cmd/lever` supplies both `server.Deps.Pairing`

@@ -124,7 +124,7 @@ func TestValidDeviceTokenReachesTheNotificationsHandler(t *testing.T) {
 	// hashing before looking up fails here rather than silently querying with the
 	// wrong key.
 	if len(lookup.hashes) != 1 {
-		t.Fatalf("DeviceByTokenHash was called %d time(s), want exactly 1: the "+
+		t.Fatalf("DeviceScopeByTokenHash was called %d time(s), want exactly 1: the "+
 			"middleware never ran, so the 501 above was not earned by a valid token",
 			len(lookup.hashes))
 	}
@@ -216,14 +216,44 @@ type liveDeviceStore struct {
 	// id and name are what the one live device resolves to.
 	id   string
 	name string
-	// hashes records the token hashes DeviceByTokenHash was asked about, which
-	// is how the test proves the SERVICE hashed the presented bearer token
+	// hashes records the token hashes DeviceScopeByTokenHash was asked about,
+	// which is how the test proves the SERVICE hashed the presented bearer token
 	// before touching the store — the same tripwire fakePairingStore.codes gives
 	// the claim tests.
+	//
+	// It counts the SCOPED lookup, not DeviceByTokenHash: the service resolves
+	// through DeviceScopeByTokenHash (see auth.PairingService.VerifyDeviceToken,
+	// which delegates to VerifyDeviceTokenWithScope), so DeviceByTokenHash is
+	// never reached from a router request. Counting the method the lookup
+	// actually goes through is the only way the assertion in
+	// TestValidDeviceTokenReachesTheNotificationsHandler still covers the lookup
+	// at all — a counter on an unreachable method reads 0 forever and quietly
+	// stops asserting anything.
 	hashes []string
 }
 
-// DeviceByTokenHash resolves the hash the test seeded, and misses otherwise.
+// DeviceScopeByTokenHash resolves the hash the test seeded, and misses otherwise.
+//
+// This is the one fake in the tree that MUST resolve, and the reason is the
+// scope: the middleware answers 403 for a Device whose Scope covers nothing the
+// route names, so a fake handing back "" would 403 every request and the 501 the
+// notifications tests assert would become unreachable. It returns the real
+// ScopeDevice for the same reason auth.PairingService does.
+func (s *liveDeviceStore) DeviceScopeByTokenHash(_ context.Context, tokenHash string) (string, string, string, error) {
+	s.hashes = append(s.hashes, tokenHash)
+
+	if tokenHash == auth.HashToken(liveDeviceToken) {
+		return s.id, s.name, auth.ScopeDevice, nil
+	}
+	return "", "", "", errDeviceMiss
+}
+
+// DeviceByTokenHash stays as it is, because auth.PairingStore kept the method
+// when the scoped one was added: its two-string return is what keeps
+// internal/store from importing auth, and its shape is pinned by an assertion on
+// *store.PG. Nothing in this package reaches it any more — the service resolves
+// through DeviceScopeByTokenHash — so it answers the same miss and is not the
+// one the lookup counter above watches.
 func (s *liveDeviceStore) DeviceByTokenHash(_ context.Context, tokenHash string) (string, string, error) {
 	s.hashes = append(s.hashes, tokenHash)
 

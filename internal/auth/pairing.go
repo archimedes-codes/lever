@@ -20,7 +20,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -133,10 +132,17 @@ type Device struct {
 	ID string
 	// Name is the human-supplied label, e.g. "work-laptop".
 	Name string
+	// Scope is the permission dimension the token carries, e.g. "lever:device". It is
+	// identity-adjacent, never a credential, and safe to log alongside ID and Name.
+	Scope string
 }
 
 // String renders the device for logging. It exists so a device can never be
 // logged as a raw struct that a future field could turn into a leak.
+//
+// It deliberately renders only ID and Name, and Scope is NOT added to it: the
+// point of the method is that logging a device goes through a fixed pair of
+// fields rather than through whatever the struct happens to hold.
 func (d Device) String() string { return fmt.Sprintf("device %s (%s)", d.ID, d.Name) }
 
 // contextKey is unexported so no other package can collide with our keys.
@@ -161,10 +167,15 @@ func DeviceFrom(ctx context.Context) (Device, bool) {
 // is what makes the middleware testable today and lets the pairing card supply
 // the real implementation by satisfying one method.
 type TokenVerifier interface {
-	// VerifyDeviceToken returns the Device the token belongs to, or
-	// ErrInvalidToken if it does not authenticate. Any other error means the
-	// check could not be performed (for example the database is down) and is
-	// reported to the client as a service failure, not as an invalid token.
+	// VerifyDeviceToken returns the Device the token belongs to, including the
+	// Scope it carries, or ErrInvalidToken if it does not authenticate. Any
+	// other error means the check could not be performed (for example the
+	// database is down) and is reported to the client as a service failure, not
+	// as an invalid token.
+	//
+	// The middleware compares the returned Scope against what the route names
+	// through ScopeResolver, so a Device whose Scope is empty covers nothing and
+	// is refused with 403 rather than waved through.
 	VerifyDeviceToken(ctx context.Context, token string) (Device, error)
 }
 
@@ -213,14 +224,29 @@ func mint(prefix string) (string, error) {
 	return prefix + base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// RequireDeviceToken returns middleware that requires a valid bearer token.
+// RequireDeviceToken returns middleware that requires a valid bearer token whose
+// scope covers what the route names. required is supplied by the caller because
+// resolving a route is chi's job and auth imports no chi; see ScopeResolver.
 //
 // It reads "Authorization: Bearer <token>", resolves it through verifier, and
 // on success injects the Device into the request context for handlers to read
 // with DeviceFrom. Failures are answered here so no handler has to remember to
-// check: 401 when the credential does not authenticate, 503 when the check
-// could not be performed. The token is never logged and never echoed back.
-func RequireDeviceToken(verifier TokenVerifier) func(http.Handler) http.Handler {
+// check: 401 when the credential does not authenticate, 403 when it does but
+// carries too narrow a scope, 503 when the check could not be performed or the
+// route declared no scope at all. The token is never logged and never echoed
+// back.
+//
+// A nil verifier is a supported degrade: it becomes unconfiguredVerifier, whose
+// single error feeds the 503 arm, so a process can boot before pairing is
+// wired. A nil required is NOT a degrade but a caller error — it answers 503
+// rather than panicking in a request goroutine — and that arm is the narrower of
+// the two 503s: Go never produces a nil func value from a method value, so
+// production callers bound to one never reach it. The "this route declares no
+// scope" case that actually fires in practice is the resolver returning ok ==
+// false, which answers the same 503 and the same fixed message. Nothing is
+// logged, because auth has no logger: the middleware is not given one, and a 503
+// body is a fixed string by contract.
+func RequireDeviceToken(verifier TokenVerifier, required ScopeResolver) func(http.Handler) http.Handler {
 	if verifier == nil {
 		verifier = unconfiguredVerifier{}
 	}
@@ -241,6 +267,55 @@ func RequireDeviceToken(verifier TokenVerifier) func(http.Handler) http.Handler 
 				// The credential may be fine; we just cannot check it. Do not
 				// tell the client the token is bad, and do not log the token.
 				writeAuthError(w, http.StatusServiceUnavailable, "token lookup failed")
+				return
+			}
+
+			if required == nil {
+				// An explicitly-nil resolver is a CALLER ERROR, and this arm
+				// answers it with 503 rather than letting the request goroutine
+				// panic on a nil call — the same reasoning ErrStoreUnavailable
+				// uses for a nil store.
+				//
+				// Be honest about when it can fire: required is bound from a
+				// method value in production (internal/server passes
+				// s.resolveRouteScopes), and Go never yields a nil func value
+				// from a method value, so this arm is NOT the reachable
+				// undeclared-route case. That case is the ok == false arm below,
+				// and it is the one that fires in practice. What remains here is
+				// a cheap guard against a caller handing over a literal nil func
+				// value, which the nil-resolver test in scope_test.go does on
+				// purpose.
+				//
+				// The message is fixed and names no route pattern: writeAuthError's
+				// contract is a fixed string, and a pattern would be a leak of
+				// server internals.
+				writeAuthError(w, http.StatusServiceUnavailable, "route scope is not declared")
+				return
+			}
+
+			// The request is passed through untouched. auth never inspects its
+			// routing state — it only asks — because reading chi's route
+			// context here would either read a mount prefix or corrupt the
+			// request's own. See ScopeResolver.
+			needed, ok := required(r)
+			if !ok {
+				writeAuthError(w, http.StatusServiceUnavailable, "route scope is not declared")
+				return
+			}
+			if !needed.Covers(device.Scope) {
+				// Authenticated, not authorised. The header carries the server's
+				// requirement, not the token's holdings.
+				//
+				// The decision is UNCONDITIONAL: there is no "an empty
+				// requirement means everything" arm. Covers returns false for an
+				// empty set and for nil, so a resolver that declares a
+				// requirement it cannot satisfy fails closed here rather than
+				// serving — ok == false already spells "no requirement declared"
+				// and answers 503 above, so ok == true with nothing in the set is
+				// a caller's table that contradicts itself, and in an
+				// authorisation layer a contradiction is not a grant. Omitting
+				// this guard is what turned it into a silent full-access grant.
+				insufficientScope(w, needed)
 				return
 			}
 
@@ -280,29 +355,6 @@ func bearerToken(r *http.Request) (token string, reason string) {
 		return "", "missing bearer token"
 	}
 	return token, ""
-}
-
-// unauthorized answers a failed authentication. The scheme is advertised
-// without a realm string, and never with a token in it.
-func unauthorized(w http.ResponseWriter, message string) {
-	w.Header().Set("WWW-Authenticate", `Bearer`)
-	writeAuthError(w, http.StatusUnauthorized, message)
-}
-
-// writeAuthError answers an auth failure with a small JSON body. It is local on
-// purpose: auth is a feature package and must not import server, so it cannot
-// reuse the server response helper. The message argument is a fixed string from
-// this file, never user input, so the literal concatenation cannot inject.
-func writeAuthError(w http.ResponseWriter, status int, message string) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	// json.Marshal keeps the escaping correct even though today's messages are
-	// fixed strings defined in this file.
-	body, err := json.Marshal(map[string]string{"error": message})
-	if err != nil {
-		body = []byte(`{"error":"internal error"}`)
-	}
-	_, _ = w.Write(body)
 }
 
 // PairingStore is the persistence the pairing feature needs. It lives here, in
@@ -362,7 +414,24 @@ type PairingStore interface {
 	//
 	// The two strings are what keeps the persistence layer from importing auth
 	// (see the interface doc above). The service assembles the Device.
+	//
+	// Its signature is deliberately NOT widened to return a scope. PairingService
+	// reads the scope through the second method below instead, because this
+	// two-string return is what keeps internal/store from importing internal/auth
+	// and its shape is pinned by an assertion on *store.PG.
 	DeviceByTokenHash(ctx context.Context, tokenHash string) (id, name string, err error)
+
+	// DeviceScopeByTokenHash looks up the device whose stored token hash matches,
+	// returning its id, name and scope. A device that must not authenticate any
+	// more (revoked_at set) is not returned at all, and neither is an unknown
+	// hash: return a non-nil error, which the service reports as ErrInvalidToken.
+	// That is the same contract DeviceByTokenHash carries.
+	//
+	// It exists beside DeviceByTokenHash rather than replacing it, and returns
+	// three strings rather than a Device, for the reason in the interface doc
+	// above: the persistence layer must satisfy this interface without importing
+	// auth.
+	DeviceScopeByTokenHash(ctx context.Context, tokenHash string) (id, name, scope string, err error)
 
 	// RevokeDevice sets revoked_at on a device so its token stops working. The
 	// row stays: audit history survives revocation.
@@ -556,37 +625,25 @@ func (s *PairingService) RevokeDevice(ctx context.Context, deviceID string) erro
 // error means the check could not be performed and is reported as a service
 // failure, never as an invalid token.
 //
-// The constant-time compare is kept even though the lookup is already
-// hash-keyed and a successful row is by definition the right one. It costs one
-// SHA-256 and it is what the settled contract on this method says; do not remove
-// it as redundant. Device deliberately carries no hash field — it is identity
-// only, so it is safe to log — which is why the hash is recomputed rather than
-// read off the Device.
+// The constant-time compare lives in VerifyDeviceTokenWithScope, not here, and
+// it is DEAD ON EVERY INPUT as written — it re-hashes the token it just hashed
+// and compares the two, so it is true by construction and no test can reach the
+// branch. It stays because the settled contract on this method calls for the
+// idiom, not because it can fail; the honest account is recorded at that call
+// site. Do not cite it as a second verification of the store's result. Device
+// deliberately carries no hash field — it is identity only, so it is safe to log
+// — which is why any hash on that path is recomputed rather than read off the
+// Device.
+//
+// It delegates to VerifyDeviceTokenWithScope rather than reading DeviceByTokenHash
+// directly, because this is the method the middleware calls and the middleware
+// decides 403 from Device.Scope. A Device assembled here WITHOUT a scope carries
+// "", which covers nothing, so every real device would be refused on every
+// protected route — a lockout that no unit test of the middleware would catch,
+// since its fakes hand back a scope. DeviceByTokenHash is therefore unreachable
+// from this package today; it stays on the interface because its two-string shape
+// is what keeps internal/store from importing auth and it is pinned by an
+// assertion on *store.PG.
 func (s *PairingService) VerifyDeviceToken(ctx context.Context, token string) (Device, error) {
-	if s.store == nil {
-		return Device{}, fmt.Errorf("auth: verify device token: %w", ErrStoreUnavailable)
-	}
-
-	tokenHash := HashToken(token)
-	id, name, err := s.store.DeviceByTokenHash(ctx, tokenHash)
-	if err != nil {
-		// The store reports a refusal to authenticate — unknown or revoked —
-		// as ErrInvalidToken, and that is a 401. Any OTHER error means the
-		// check could not be performed at all (a database that is down, say)
-		// and must be reported as a service failure, never as an invalid
-		// token: collapsing the two would answer 401 for a credential that is
-		// perfectly fine. The design reserves "any other DB error" for 500.
-		if errors.Is(err, ErrInvalidToken) {
-			return Device{}, fmt.Errorf("auth: no device for token: %w", ErrInvalidToken)
-		}
-		return Device{}, fmt.Errorf("auth: verify device token: %w", err)
-	}
-	if !TokenMatches(tokenHash, token) {
-		// Belt and braces (see doc comment). Unreachable in practice: the store
-		// keyed its row on this very hash.
-		return Device{}, fmt.Errorf("auth: no device for token: %w", ErrInvalidToken)
-	}
-
-	s.logger.Debug("verified device token", "device_id", id)
-	return Device{ID: id, Name: name}, nil
+	return s.VerifyDeviceTokenWithScope(ctx, token)
 }

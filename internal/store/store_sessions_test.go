@@ -98,7 +98,7 @@ func TestSessionMethodsRejectADisconnectedStore(t *testing.T) {
 }
 
 // TestSessionMethodSignatures pins the SHAPES of the five methods the way
-// TestInsertPairingCodeSignature pins the pairing ones: via reflect, so a
+// TestPairingStoreMethodShapesArePinned pins the pairing ones: via reflect, so a
 // dropped or added parameter fails here rather than in internal/web, which has
 // already been written against these shapes.
 //
@@ -456,7 +456,7 @@ func TestNoSessionSentinelIsDeclaredInThisPackage(t *testing.T) {
 	// sentinel: it belongs to RevokeDevice, where zero rows genuinely is a
 	// distinguishable state a caller branches on.
 	if errDeviceNotRevocable == nil {
-		t.Fatal("errDeviceNotRevocable is nil; store_pairing.go lost a sentinel")
+		t.Fatal("errDeviceNotRevocable is nil; store_device_lookup.go lost a sentinel")
 	}
 	// Every error value this package declares for a caller to branch on is
 	// exported in store_errors.go or is the device one above. Session methods

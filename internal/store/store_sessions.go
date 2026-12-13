@@ -9,11 +9,14 @@
 // revocation must be immediate, and a per-request database lookup is how it
 // stays immediate.
 //
-// WHY THIS IS A SEPARATE FILE AT ALL. store_pairing.go is already 544 lines and
-// AGENTS.md puts the breakpoint at 600–800, so a new subject gets its own file
-// from the start rather than being appended to the pile: store_users.go and
-// store_sessions.go are siblings of store_pairing.go and store_devices.go, not
-// additions to them. One subject per file, named for its subject.
+// WHY THIS IS A SEPARATE FILE AT ALL. store_pairing.go has already crossed
+// AGENTS.md's breakpoint and this file's subject is not the pairing subject, so
+// a new subject gets its own file from the start rather than being appended to
+// the pile: store_users.go and store_sessions.go are siblings of
+// store_pairing.go and store_devices.go, not additions to them. One subject per
+// file, named for its subject. No line count is written here: the figure goes
+// stale the first time any of them moves, which is the same reason the
+// internal/auth files state the rule rather than the number.
 //
 // WHAT THIS FILE DOES NOT DECLARE: a sentinel. The miss is a VALUE — the `found
 // bool` in SessionByID — and store_errors.go gains nothing here. That is not
@@ -114,10 +117,10 @@ const sessionByIDSQL = `SELECT user_id FROM sessions
 // the stamp is written on first use and then at most once per window, so on most
 // requests it matches zero rows and writes nothing at all. No dead tuple, no WAL.
 //
-// This is store_pairing.go's touchLastUsedSQL copied in shape and for the same
-// reasons, down to the $2::interval carrying the window as a PARAMETER so the
-// debounce is tunable from Go without a second statement and the explicit cast
-// is what lets PostgreSQL infer the parameter's type.
+// This is store_device_lookup.go's touchLastUsedSQL copied in shape and for the
+// same reasons, down to the $2::interval carrying the window as a PARAMETER so
+// the debounce is tunable from Go without a second statement and the explicit
+// cast is what lets PostgreSQL infer the parameter's type.
 //
 // expires_at > now() is here as well, and it is not redundancy with
 // sessionByIDSQL: without it a request that raced the sweeper — or a clock that
@@ -133,9 +136,9 @@ const touchLastSeenSQL = `UPDATE sessions SET last_seen_at = now()
        AND (last_seen_at IS NULL OR last_seen_at <= now() - $2::interval)`
 
 // lastSeenThrottle is how often one session's last_seen_at may advance. It is the
-// same minute store_pairing.go's lastUsedThrottle uses, and for the same reason:
-// the field is read as an approximation and nobody in the survey of CAPEv2,
-// GitLab, OpenHands and AWS stores sub-minute precision.
+// same minute store_device_lookup.go's lastUsedThrottle uses, and for the same
+// reason: the field is read as an approximation and nobody in the survey of
+// CAPEv2, GitLab, OpenHands and AWS stores sub-minute precision.
 //
 // A CONSTANT, not a setting: nothing branches on the timestamp, so a knob would
 // buy configurability for a value no decision reads. last_seen_at is a
@@ -145,8 +148,8 @@ const lastSeenThrottle = time.Minute
 
 // deleteSessionSQL is the logout and revocation path: delete the row.
 //
-// NOT a stamp. store_pairing.go's RevokeDevice sets devices.revoked_at and keeps
-// the row so audit history survives a lost machine, and 0004's own comment
+// NOT a stamp. store_device_lookup.go's RevokeDevice sets devices.revoked_at and
+// keeps the row so audit history survives a lost machine, and 0004's own comment
 // records the asymmetry as deliberate. A session has no audit history to keep:
 // it authenticates a browser, and revocation is the row going away.
 //

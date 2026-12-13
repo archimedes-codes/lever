@@ -119,6 +119,7 @@ func TestRequireDeviceToken(t *testing.T) {
 		name       string
 		header     string // Authorization header value; "" means no header
 		verifier   TokenVerifier
+		resolver   ScopeResolver // nil means "the route wants ScopeDevice", see the loop
 		wantStatus int
 		wantDevice string // expected device id in context, "" means none
 		wantErr    string // expected substring in the error body
@@ -126,49 +127,49 @@ func TestRequireDeviceToken(t *testing.T) {
 		{
 			name:       "missing header is unauthorized",
 			header:     "",
-			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop"}}},
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop", Scope: ScopeDevice}}},
 			wantStatus: http.StatusUnauthorized,
 			wantErr:    "missing bearer token",
 		},
 		{
 			name:       "wrong scheme is unauthorized",
 			header:     "Basic dXNlcjpwYXNz",
-			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1"}}},
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Scope: ScopeDevice}}},
 			wantStatus: http.StatusUnauthorized,
 			wantErr:    "expected Authorization: Bearer",
 		},
 		{
 			name:       "lowercase scheme is accepted",
 			header:     "bearer " + valid,
-			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop"}}},
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop", Scope: ScopeDevice}}},
 			wantStatus: http.StatusOK,
 			wantDevice: "dev-1",
 		},
 		{
 			name:       "empty token is unauthorized",
 			header:     "Bearer ",
-			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1"}}},
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Scope: ScopeDevice}}},
 			wantStatus: http.StatusUnauthorized,
 			wantErr:    "missing bearer token",
 		},
 		{
 			name:       "unknown token is invalid",
 			header:     "Bearer not-a-real-token",
-			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1"}}},
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Scope: ScopeDevice}}},
 			wantStatus: http.StatusUnauthorized,
 			wantErr:    "invalid token",
 		},
 		{
 			name:       "revoked token is unauthorized",
 			header:     "Bearer " + revoked,
-			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1"}}},
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Scope: ScopeDevice}}},
 			wantStatus: http.StatusUnauthorized,
 			wantErr:    "invalid token",
 		},
 		{
 			name:       "valid token authenticates",
 			header:     "Bearer " + valid,
-			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop"}}},
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop", Scope: ScopeDevice}}},
 			wantStatus: http.StatusOK,
 			wantDevice: "dev-1",
 		},
@@ -182,9 +183,58 @@ func TestRequireDeviceToken(t *testing.T) {
 		{
 			name:       "extra whitespace around the token is trimmed",
 			header:     "Bearer   " + valid + "  ",
-			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1"}}},
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Scope: ScopeDevice}}},
 			wantStatus: http.StatusOK,
 			wantDevice: "dev-1",
+		},
+		{
+			// The token authenticates — the verifier is satisfied — and the
+			// route names a scope it does not carry. 403, not 401: who the
+			// caller is was never in doubt.
+			name:       "scope mismatch is forbidden",
+			header:     "Bearer " + valid,
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop", Scope: ScopeDevice}}},
+			resolver:   func(*http.Request) (ScopeSet, bool) { return ScopeSet{"devices:read"}, true },
+			wantStatus: http.StatusForbidden,
+			wantErr:    "insufficient scope",
+		},
+		{
+			// ok == false: the route declared no requirement. That is a
+			// server-side gap and answers 503, never a grant — treating it as
+			// "nothing required" would make every undeclared protected route
+			// public.
+			name:       "undeclared route is unavailable",
+			header:     "Bearer " + valid,
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop", Scope: ScopeDevice}}},
+			resolver:   func(*http.Request) (ScopeSet, bool) { return ScopeSet{}, false },
+			wantStatus: http.StatusServiceUnavailable,
+			wantErr:    "route scope is not declared",
+		},
+		{
+			// ok == true with an EMPTY set is a third thing, and it is not a
+			// grant. Covers documents that an empty set covers nothing, so this
+			// is a resolver table that declared a requirement it cannot satisfy:
+			// a bug in the caller's table, and in an authorisation layer that
+			// fails closed rather than serving. The device below carries
+			// ScopeDevice, so a "nothing required means everything" reading
+			// would wave it through with a 200.
+			name:       "empty declared scope is forbidden, not granted",
+			header:     "Bearer " + valid,
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop", Scope: ScopeDevice}}},
+			resolver:   func(*http.Request) (ScopeSet, bool) { return ScopeSet{}, true },
+			wantStatus: http.StatusForbidden,
+			wantErr:    "insufficient scope",
+		},
+		{
+			// The same fact through a nil set, which is the other spelling of
+			// "declared and empty" Go lets a caller return. Covers covers nothing
+			// either, so the arm must not special-case it.
+			name:       "nil declared scope is forbidden, not granted",
+			header:     "Bearer " + valid,
+			verifier:   &fakeVerifier{tokens: map[string]Device{valid: {ID: "dev-1", Name: "laptop", Scope: ScopeDevice}}},
+			resolver:   func(*http.Request) (ScopeSet, bool) { return nil, true },
+			wantStatus: http.StatusForbidden,
+			wantErr:    "insufficient scope",
 		},
 	}
 
@@ -193,7 +243,16 @@ func TestRequireDeviceToken(t *testing.T) {
 			var gotDevice Device
 			var sawDevice bool
 
-			handler := RequireDeviceToken(tc.verifier)(http.HandlerFunc(
+			// A case with no resolver means "this route wants the default
+			// scope", which every authenticating fake above carries — so the
+			// nine original cases keep the statuses they had before scopes
+			// existed. An explicit resolver overrides it.
+			resolver := tc.resolver
+			if resolver == nil {
+				resolver = func(*http.Request) (ScopeSet, bool) { return ScopeSet{ScopeDevice}, true }
+			}
+
+			handler := RequireDeviceToken(tc.verifier, resolver)(http.HandlerFunc(
 				func(w http.ResponseWriter, r *http.Request) {
 					gotDevice, sawDevice = DeviceFrom(r.Context())
 					w.WriteHeader(http.StatusOK)
@@ -234,8 +293,10 @@ func TestRequireDeviceTokenPassesRawTokenToVerifier(t *testing.T) {
 	// The verifier receives the raw token, not a hash: hashing is the store's
 	// business inside the verifier, and the middleware must not pre-hash or the
 	// lookup would be computed twice against different inputs.
-	v := &fakeVerifier{tokens: map[string]Device{"tok": {ID: "d"}}}
-	handler := RequireDeviceToken(v)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	v := &fakeVerifier{tokens: map[string]Device{"tok": {ID: "d", Scope: ScopeDevice}}}
+	handler := RequireDeviceToken(v, func(*http.Request) (ScopeSet, bool) {
+		return ScopeSet{ScopeDevice}, true
+	})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -251,10 +312,12 @@ func TestRequireDeviceTokenPassesRawTokenToVerifier(t *testing.T) {
 func TestRequireDeviceTokenDoesNotLeakTheTokenIntoResponse(t *testing.T) {
 	// The token is a bearer secret: it must not be echoed back in the response
 	// body or headers, and the injected device must not carry it.
-	v := &fakeVerifier{tokens: map[string]Device{"secret-token-value": {ID: "d"}}}
+	v := &fakeVerifier{tokens: map[string]Device{"secret-token-value": {ID: "d", Scope: ScopeDevice}}}
 
 	var injected Device
-	handler := RequireDeviceToken(v)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := RequireDeviceToken(v, func(*http.Request) (ScopeSet, bool) {
+		return ScopeSet{ScopeDevice}, true
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		injected, _ = DeviceFrom(r.Context())
 		w.WriteHeader(http.StatusOK)
 	}))

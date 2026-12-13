@@ -106,11 +106,14 @@ func TestDeviceSelfManagementEndToEnd(t *testing.T) {
 		t.Errorf("name = %q, want %q", body.Name, deviceName)
 	}
 	// last_used_at non-null through the REAL middleware: the stamp is Task 3's
-	// writer, reached by RequireDeviceToken's DeviceByTokenHash call, not by
-	// anything this test did directly.
+	// writer, reached by RequireDeviceToken's call into auth.PairingService, which
+	// resolves the token through DeviceScopeByTokenHash — the scoped lookup is what
+	// the auth path runs, and it is where the stamp lives. Nothing in the store
+	// stamps on the unscoped DeviceByTokenHash any more, so a reader who follows
+	// this failure to the wrong method finds no writer there.
 	if body.LastUsedAt == nil {
 		t.Fatal("last_used_at is null after an authenticated request; the throttled " +
-			"writer on DeviceByTokenHash is not reached through the middleware")
+			"writer on DeviceScopeByTokenHash is not reached through the middleware")
 	}
 	// And the same fact at the row, so a response-assembly bug cannot hide it.
 	var stamped *time.Time
@@ -134,11 +137,11 @@ func TestDeviceSelfManagementEndToEnd(t *testing.T) {
 	// 4. THE CARD'S DONE-WHEN: the same token, the very next request. The
 	// window is immediate (ADR 0002,
 	// docs/decisions/0002-device-token-lifetime-revocation-and-scope.md:
-	// verification is a per-request database read), so the middleware's
-	// DeviceByTokenHash misses — revoked_at IS NULL
-	// excludes the row — and the miss is labelled auth.ErrInvalidToken by the
-	// composition root's adapter, which is what makes this a 401 rather than a
-	// 503. The body is lever's existing single 401, unchanged.
+	// verification is a per-request database read), so the middleware's scoped
+	// lookup misses — revoked_at IS NULL excludes the row — and the miss is
+	// labelled auth.ErrInvalidToken by the composition root's adapter, which is
+	// what makes this a 401 rather than a 503. The body is lever's existing
+	// single 401, unchanged.
 	get2 := httptest.NewRequest(http.MethodGet, "/v1/devices/current", nil)
 	get2.Header.Set("Authorization", bearer)
 	get2Rec := httptest.NewRecorder()

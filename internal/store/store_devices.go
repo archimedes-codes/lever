@@ -8,6 +8,14 @@
 // already have: string, time.Time, *time.Time, error. If that ever changes,
 // the answer is to change the interface in internal/auth, not to add the import.
 //
+// The one thing this file deliberately does NOT read is the device's scope. The
+// scope lives on `devices`, is granted at claim time, and is read by
+// DeviceScopeByTokenHash in store_device_lookup.go — NOT by this file's
+// deviceSQLCurrent, because the self-read already runs after authentication and
+// re-checking the caller's own scope there would be a second policy for one
+// fact. That is why CurrentDevice's four-value signature, and the
+// TestCurrentDeviceSignature assertion on it, are untouched by the scope work.
+//
 // One subject per file, per AGENTS.md: store_pairing.go owns the pairing
 // methods and the claim transaction, this file owns the device read. The split
 // is AGENTS.md's own — it names store_devices.go as the expected sibling of
@@ -31,7 +39,7 @@ import (
 // live request — a revoked device cannot authenticate, so it cannot reach the
 // route — and it is there so the read cannot ever return a row whose token is
 // dead, which would be a state lever has no other way to produce. Same
-// reasoning as deviceSQLName in store_pairing.go.
+// reasoning as deviceSQLName in store_device_lookup.go.
 const deviceSQLCurrent = `SELECT name, created_at, revoked_at, last_used_at
      FROM devices
    WHERE id = $1

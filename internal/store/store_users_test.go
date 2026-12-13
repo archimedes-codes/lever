@@ -110,7 +110,7 @@ func TestUserStoreIsSatisfiedStructurally(t *testing.T) {
 // The expected method types, spelled as ordinary function literals so a change
 // to either side reads as a diff rather than as a string comparison. A method
 // value's type does NOT carry the receiver, so each literal is a plain function
-// of (ctx, …) — the shape TestInsertPairingCodeSignature pins for the pairing
+// of (ctx, …) — the shape TestPairingStoreMethodShapesArePinned pins for the pairing
 // methods.
 var (
 	wantUpsertUserShape = reflect.TypeOf(func(context.Context, string, string) (User, error) {

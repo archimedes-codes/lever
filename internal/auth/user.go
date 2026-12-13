@@ -2,8 +2,10 @@
 // which provisions a user from a federated subject and reads one back.
 //
 // This is a NEW FILE and a NEW TYPE rather than an addition to pairing.go, for
-// the two reasons device_reader.go's header already records: pairing.go sits 26
-// lines from AGENTS.md's 600-line tripwire and the MintPairingCode signature
+// the two reasons device_reader.go's header already records: pairing.go is past
+// AGENTS.md's 600-line tripwire — see
+// docs/decisions/0005-device-token-scope.md, which records the split that landed
+// with device-token scope as only partial — and the MintPairingCode signature
 // change lands in it. A third subject bolted onto it would cost whoever reads it
 // next.
 //
