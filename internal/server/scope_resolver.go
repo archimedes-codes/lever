@@ -96,7 +96,7 @@ var routeScopes = map[string]auth.ScopeSet{
 // does not corrupt the request. Three findings, measured on a router shaped like
 // this one — a GROUP-level r.Use, which is how both protected groups mount the
 // middleware — and re-verified against chi v5.5.0 (the current pin) by the scope
-// card's first task on 2026-12-15. Symbols are cited by name, not by line: chi
+// card's first task on 2026-12-13. Symbols are cited by name, not by line: chi
 // is a third-party module and its pin has already moved once.
 //
 //  1. chi.RouteContext(ctx).RoutePattern() BEFORE next.ServeHTTP is the MOUNT

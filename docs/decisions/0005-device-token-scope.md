@@ -1,6 +1,6 @@
 ---
 status: accepted
-date: 2026-12-15
+date: 2026-12-13
 superseded-by:
 ---
 
