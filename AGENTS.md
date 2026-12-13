@@ -126,7 +126,7 @@ approval: auto-approve
 after-tasks: review-loop
 ```
 
-`after-tasks: review-loop` was recorded 2026-12-14, after the OIDC front door run. Its delivery
+`after-tasks: review-loop` was recorded 2026-12-12, after the OIDC front door run. Its delivery
 decision is **`merge`** — this repo has no git remote, so there is no PR and no CI to open; a run
 that reaches the fork merges locally per the squash-merge rule above. `open-pr` is not available
 until a remote exists.

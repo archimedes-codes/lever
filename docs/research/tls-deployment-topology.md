@@ -1,15 +1,15 @@
 ---
 status: current
 last-verified: 2026-12-12
-last-verified-note: 2026-12-14 — re-read against the tree, not re-verified; the scope note below the gap list and beside item 3 records Gap 3 (the SLAAC-rotation bypass) as CLOSED. `last-verified` is deliberately left at 2026-12-12, the date this report's evidence was actually checked; only the four code facts the scope note states (the two closing commits, `clientkey.go`'s `CanonicaliseClientAddress`, and its two consumers) were verified today.
+last-verified-note: 2026-12-13 — re-read against the tree, not re-verified; the scope note below the gap list and beside item 3 records Gap 3 (the SLAAC-rotation bypass) as CLOSED. `last-verified` is deliberately left at 2026-12-12, the date this report's evidence was actually checked; only the four code facts the scope note states (the two closing commits, `clientkey.go`'s `CanonicaliseClientAddress`, and its two consumers) were verified today.
 verified-by: web research + local code read — 4 research angles, 2026-12-12; advisory ranges and chi pin re-verified against api.osv.dev and proxy.golang.org by the main session
-plan-attached: 2026-12-14 — docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md
+plan-attached: 2026-12-12 — docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md
 task: tsk_bdee67d5-855c-4830-9e14-2712f8bf9e9c
 ---
 
 # TLS and deployment topology — the recommended package
 
-> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+> **Citation banner (added 2026-12-13):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
 
 The question this card asked: how is lever meant to be exposed, what is trusted, and what
 should refuse to start when the two disagree. Research and the recommendation were reviewed
@@ -702,7 +702,7 @@ as settled.
 > Gaps 3, 5-8 stand. Gap 3 (`internal/ratelimit`'s missing IPv6 `/64` canonicalisation) is a
 > filed gap on the Task board, not a fixed one: the SLAAC-rotation bypass is open.
 >
-> **Scope note (added 2026-12-14): Gap 3 is CLOSED. The two sentences above are a record of
+> **Scope note (added 2026-12-13): Gap 3 is CLOSED. The two sentences above are a record of
 > what was true when this report was written and are kept verbatim, exactly as gap 2's and
 > gap 4's notes above keep the settled shape of the plan they contradict. The report's body
 > is not rewritten; a snapshot that has been corrected where the reader lands is not a
@@ -753,7 +753,7 @@ as settled.
    the ready-made reference. **This is a real hole adjacent to this card's decision, and it is
    easy to ship the fix and leave it open.**
 
-   *(**Superseded 2026-12-14 — the bypass is closed and item 3 is now a warning that was
+   *(**Superseded 2026-12-13 — the bypass is closed and item 3 is now a warning that was
    taken.** The canonicalisation shipped in the consumers, not in `internal/ratelimit`:
    `server.CanonicaliseClientAddress` (`internal/server/clientkey.go`) masks an IPv6 address to
    its /64, and `internal/server/claim_budget.go` and `cmd/lever/login_budget.go` are its two

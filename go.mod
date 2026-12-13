@@ -29,7 +29,7 @@ require (
 	//
 	// The pin moved off v5.2.3 because FOUR open advisories covered
 	// chi/middleware at that version, all re-read from api.osv.dev on
-	// 2026-12-14: GHSA-9g5q-2w5x-hmxf and GHSA-rjr7-jggh-pgcp (introduced 0,
+	// 2026-12-12: GHSA-9g5q-2w5x-hmxf and GHSA-rjr7-jggh-pgcp (introduced 0,
 	// fixed 5.3.0 — IP spoofing via unvalidated X-Forwarded-For in RemoteAddr
 	// resolution and in RealIP), GHSA-3fxj-6jh8-hvhx (5.2.1 → 5.3.0, IP
 	// spoofing in middleware.RealIP), and GHSA-j6qf-3m9c-vwj3 (introduced 0,

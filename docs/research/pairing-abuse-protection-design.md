@@ -5,7 +5,7 @@ verified-by: web research + local code read — 5 research angles, 2026-12-07
 task: tsk_00a2c535-710d-4f0d-86f4-676f30532fcb
 ---
 
-> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+> **Citation banner (added 2026-12-13):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
 
 # Pairing endpoint abuse protection — approved design
 

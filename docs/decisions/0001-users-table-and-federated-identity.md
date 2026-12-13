@@ -67,7 +67,7 @@ exists so settings sync has a subject to attach to.
   `internal/store/migrations/0002_users_and_owner.sql`, which is the artefact a future migration
   author reads.
 
-## Addendum — 2026-12-14: the front door landed, and two statements above are no longer complete
+## Addendum — 2026-12-12: the front door landed, and two statements above are no longer complete
 
 Neither decision here is reversed. Both statements below were true when written and are no
 longer complete, and a reader who meets them against the tree will otherwise conclude one of

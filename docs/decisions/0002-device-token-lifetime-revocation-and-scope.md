@@ -78,7 +78,7 @@ durable answer to questions that were open only on a Task card.**
   a mint route that can authenticate — which is also what makes `POST /v1/pairing/code` more
   than a seam — or lever issuing tokens to many parties, which is the premise GitLab and npm
   were answering. Either reopens the decision on its evidence, not on the shape of this record.
-  **(The first half of that trigger FIRED on 2026-12-14 — see the addendum. The decision
+  **(The first half of that trigger FIRED on 2026-12-12 — see the addendum. The decision
   stands; the pointer is here so a reader of this bullet does not miss it.)**
 - **Verification is a per-request database read and stays one.**
   `auth.PairingService.VerifyDeviceToken` hashes and calls `store.DeviceByTokenHash`, whose
@@ -166,7 +166,7 @@ ADR on its own evidence — the lockout-with-no-exit argument and the missing sw
 (`tsk_53979621`) both still stand — and not read the column's existence as a decision that was
 already taken.
 
-## Addendum — 2026-12-14: this record's own trigger fired, and the decision stands
+## Addendum — 2026-12-12: this record's own trigger fired, and the decision stands
 
 The front-door card (ADR 0003) landed, and with it the exact event Consequences names as
 reopening evidence: **a mint route that can authenticate now exists.** `POST /mint` in

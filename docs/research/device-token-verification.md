@@ -5,7 +5,7 @@ verified-by: web research — 5 parallel angles (3 web, 2 code), ~90 sources, 20
 task: tsk_80bc2d3e-f731-4044-b626-8251ea4d5ed2
 ---
 
-> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+> **Citation banner (added 2026-12-13):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
 
 # Device-token verification: the card is already shipped, and the three open questions are not
 

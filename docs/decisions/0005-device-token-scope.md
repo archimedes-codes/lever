@@ -12,7 +12,7 @@ answer to the half that was reopened. The owner's two answers are **scope added*
 still not added**, in one record, because they were one question: ADR 0002 priced them together
 and named the same two triggers for both. **This ADR supersedes ADR 0002 in full and owns the
 scope half only** — the expiry half is reaffirmed here on new grounds rather than inherited, and
-the LIFETIME half ADR 0002's 2026-12-14 addendum stands up is not restated. What ADR 0002 keeps
+the LIFETIME half ADR 0002's 2026-12-12 addendum stands up is not restated. What ADR 0002 keeps
 is its history: no expiry, no rotation-on-use and no positive-result cache of verification are
 decided there and unchanged, and its body is not rewritten by this file.
 
@@ -45,7 +45,7 @@ taste.
   scope to — `users` has no writer". That sentence is no longer true and this ADR is where a
   reader learns it.
 - **Trigger two, many parties — the owner's decision, not a prediction.** Card `tsk_fb565d1b`
-  records it, dated 2026-12-14: **open registration, no allowlist, every account mints its own
+  records it, dated 2026-12-12: **open registration, no allowlist, every account mints its own
   devices.** That is the premise ADR 0002 attributed to GitLab and npm and then set aside as "a
   deployment shape lever is not in". It is no longer a shape lever is not in; it is the shape
   lever is shipping, which is why the option ADR 0002 rejected on that ground is decided here on

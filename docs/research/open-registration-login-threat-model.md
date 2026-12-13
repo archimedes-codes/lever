@@ -1,6 +1,6 @@
 # Open-registration attack surface: what a public login endpoint needs that a family tool does not
 
-> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+> **Citation banner (added 2026-12-13):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
 
 Angle research for the OIDC human front door. The premise under test: **lever is a
 public product with open registration.** Any Google/GitHub/Authentik account
@@ -554,7 +554,7 @@ for login, the shape that follows is:
    control at all until RealIP is fixed, only the session-bound one-time state.
    **Inference, argued from verified F5 text.**
 
-   > **Closed by ADR 0004 (2026-12-14).** The "until `tsk_bdee67d5` lands" clause no longer has a
+   > **Closed by ADR 0004 (2026-12-12).** The "until `tsk_bdee67d5` lands" clause no longer has a
    > future tense: that card landed, `internal/server/clientip.go` resolves the client address
    > behind `LEVER_TRUSTED_PROXIES` (believing `X-Forwarded-For` only from a declared peer), and
    > lever never terminates TLS — a decision, not a deferral. The advice in this item still reads

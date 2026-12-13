@@ -1,6 +1,6 @@
 # Proxy trust and the login threat model
 
-> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+> **Citation banner (added 2026-12-13):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
 
 Angle research feeding card `tsk_bdee67d5` (#12, TLS and deployment topology) **and** the
 OIDC human front-door card. Written to read from either side: #12 owns the topology, the
@@ -32,7 +32,7 @@ cache, which holds the pinned versions.
   `docs/research/pairing-abuse-protection-design.md` §F5 (`:135-168`) is the fullest prior
   treatment, including the GHSA. No doc claims it is closed.
 
-  > **Closed by ADR 0004 (2026-12-14).** `tsk_bdee67d5` landed and the exposure is closed, so
+  > **Closed by ADR 0004 (2026-12-12).** `tsk_bdee67d5` landed and the exposure is closed, so
   > "no doc claims it is closed" is no longer a true description of the tree:
   > `docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md` records it. `internal/server/clientip.go`
   > resolves the client address behind `LEVER_TRUSTED_PROXIES`, and lever never terminates TLS —
@@ -494,7 +494,7 @@ only," i.e. `RealIP` off and headers ignored, not `RealIP` on.
   the CIDR-list resolver works identically whether the proxy is remote-TCP or a
   same-box unix socket, because the peer check is on the address the OS reports).
 
-  > **Closed by ADR 0004 (2026-12-14).** "TLS termination … *later* #12 work" is the part that did
+  > **Closed by ADR 0004 (2026-12-12).** "TLS termination … *later* #12 work" is the part that did
   > not age: ADR 0004 **rejects** it outright, so it is not deferred and will not become work —
   > lever never terminates TLS, with no `TLSConfig`, no cert files and no ACME client. The
   > resolver's indifference to the topology, which is the claim this bullet actually rests on, held
@@ -503,7 +503,7 @@ only," i.e. `RealIP` off and headers ignored, not `RealIP` on.
 - `README.md:141-143` and `ARCHITECTURE.md:192-195` must be updated in the same commit —
   they are the two places that promise the exposure stays open until `tsk_bdee67d5`.
 
-  > **Closed by ADR 0004 (2026-12-14).** Both promises were retired when `tsk_bdee67d5` landed:
+  > **Closed by ADR 0004 (2026-12-12).** Both promises were retired when `tsk_bdee67d5` landed:
   > `internal/server/clientip.go` resolves the client address behind `LEVER_TRUSTED_PROXIES`, and
   > the two docs now say the exposure is closed. Same card, same commit, as this bullet asked for.
   > The topology half of `#12` shipped as the opposite of "later work": lever never terminates TLS.
@@ -564,7 +564,7 @@ Findings, worst first:
    aspiration, and a reader of CONTEXT.md alone would not know the code disagrees.
    **Verified — flag for the Q4 card's commit to reconcile.**
 
-   > **Closed by ADR 0004 (2026-12-14).** The card that makes it true is no longer future work:
+   > **Closed by ADR 0004 (2026-12-12).** The card that makes it true is no longer future work:
    > `internal/server/clientip.go` implements the trusted-proxy resolution `CONTEXT.md:24-31`
    > describes, gated on `LEVER_TRUSTED_PROXIES` with the TCP peer as the no-proxy default. The
    > glossary entry and the code now agree; nothing in this item documents an aspiration any more.

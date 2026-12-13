@@ -1,7 +1,7 @@
 ---
 status: accepted
-date: 2026-12-14
-amended: 2026-12-14
+date: 2026-12-12
+amended: 2026-12-13
 superseded-by:
 ---
 
@@ -247,7 +247,7 @@ none of the following exists or is intended:
   configured to emit `Forwarded:` instead leaves every request attributed to the proxy's own
   address.
 
-## Addendum — 2026-12-14: the IPv6 `/64` gap is CLOSED
+## Addendum — 2026-12-13: the IPv6 `/64` gap is CLOSED
 
 The Consequences bullet "The IPv6 `/64` canonicalisation gap is left OPEN" is a stale factual
 claim, and it is corrected here rather than rewritten in place: this ADR's body records what

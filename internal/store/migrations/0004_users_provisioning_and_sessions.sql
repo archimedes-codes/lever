@@ -1,7 +1,7 @@
 -- 0004_users_provisioning_and_sessions.sql — the human front door's schema.
 --
 -- ADR: docs/decisions/0003-human-session-and-federated-subject-scoping.md (accepted,
--- 2026-12-14). Research: docs/research/oidc-human-front-door.md and the six angle reports
+-- 2026-12-12). Research: docs/research/oidc-human-front-door.md and the six angle reports
 -- beside it, notably oidc-subject-scoping.md (F1-F4) and human-session-designs.md.
 --
 -- Two things land here because the second needs the first: a `users` row scoped by

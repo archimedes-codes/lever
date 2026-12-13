@@ -1,6 +1,6 @@
 ---
 status: accepted
-date: 2026-12-14
+date: 2026-12-12
 superseded-by:
 ---
 
@@ -202,7 +202,7 @@ config surface both encode them.
 - **`internal/web` does not exist yet, and this record does not pretend otherwise.** The
   package home is decided here; the routes, the callback, the CSRF cookie and the session
   writer are later cards. What lands with this record is the schema, the configuration and
-  the vocabulary those cards are written against. *(Landed 2026-12-14, by the cards this
+  the vocabulary those cards are written against. *(Landed 2026-12-12, by the cards this
   bullet pointed at: `internal/web` exists and is mounted, the front-door routes and the
   CSRF cookie ship, and `auth.UserService.Provision` is the session writer's user side. This
   bullet is kept as the record of what this card shipped — the tree it describes has moved

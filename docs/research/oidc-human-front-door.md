@@ -1,11 +1,11 @@
 ---
 status: current
-last-verified: 2026-12-14
-verified-by: web research + local code audit — 6 angles, 2026-12-14; underlying reports in `docs/research/`
+last-verified: 2026-12-12
+verified-by: web research + local code audit — 6 angles, 2026-12-12; underlying reports in `docs/research/`
 task: tsk_f66fe848-97ff-4ecc-a126-3bde15b0804a
 ---
 
-> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+> **Citation banner (added 2026-12-13):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
 
 # The human front door: six decisions, and the one the card has to make first
 
@@ -661,7 +661,7 @@ check works identically whether the proxy is remote-TCP or a same-box socket). T
 resolver**, or it ships a control F7's table says is void. The card's `state` and redirect-URI
 controls do not depend on it at all.
 
-> **Closed by ADR 0004 (2026-12-14).** This sentence lists "TLS termination" among the later
+> **Closed by ADR 0004 (2026-12-12).** This sentence lists "TLS termination" among the later
 > `#12` work. It is not later work and never became work: ADR 0004 **rejects** in-process TLS
 > outright — no `TLSConfig`, no cert files, no ACME client, no HSTS and no HTTP→HTTPS redirect —
 > because a reverse proxy the operator runs terminates public TLS and lever never does. What did
@@ -680,7 +680,7 @@ trap for any future `SplitHostPort` consumer. And `CONTEXT.md:24-31` defines cli
 one *"a trusted proxy resolved"* — aspirational today, since there is no trusted-proxy concept
 in lever. That is fine for a glossary, but the card that makes it true is `tsk_bdee67d5`.
 
-> **Closed by ADR 0004 (2026-12-14).** `tsk_bdee67d5` landed. `CONTEXT.md`'s "trusted proxy
+> **Closed by ADR 0004 (2026-12-12).** `tsk_bdee67d5` landed. `CONTEXT.md`'s "trusted proxy
 > resolved" is now executable code rather than an aspiration: `internal/server/clientip.go`
 > resolves the client address behind the `LEVER_TRUSTED_PROXIES` CIDR list, and the answer
 > rides on the request context (`ClientIPFrom`), never written back to `r.RemoteAddr`. The
