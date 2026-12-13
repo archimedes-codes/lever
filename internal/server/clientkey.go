@@ -104,10 +104,16 @@ func CanonicaliseClientAddress(addr string) string {
 
 	if ip.Zone() != "" {
 		// Zoned, so returned UNCHANGED. The parse guard above cannot catch this
-		// case: netip.ParseAddr("2001:db8::1%eth0") SUCCEEDS and keeps the zone
-		// (netip.go line 341, AddrFrom16(ip).WithZone(zone)), so without this
-		// arm a zoned address falls through to the mask below and its zone is
+		// case: netip.ParseAddr("2001:db8::1%eth0") SUCCEEDS and keeps the zone —
+		// ParseAddr's own success path returns AddrFrom16(ip).WithZone(zone), so
+		// the zone is carried through rather than stripped — which means without
+		// this arm a zoned address falls through to the mask below and its zone is
 		// silently dropped on the way.
+		//
+		// The stdlib is cited by symbol, not by line, for the reason
+		// deleteExpiredPairingCodesSQL gives for naming an index instead of citing
+		// a migration line: a line number is a fact about a file that moves, and
+		// netip.go's success path is not on a stable line across Go releases.
 		//
 		// WHY DROPPING IT IS THE WRONG DIRECTION. A zone names a local interface,
 		// not a route: %eth0 on one host and %eth0 on the next identify different

@@ -74,24 +74,41 @@ func TestPairingSweepRemovesOnlyLapsedUnclaimed(t *testing.T) {
 		t.Errorf("DeleteExpiredPairingCodes() on an all-live table = %d, want 0", got)
 	}
 
-	// Expire two of the three, on the DATABASE's clock — the same clock the sweep
-	// and the claim both use, so the test cannot pass or fail on the gap between
-	// two clocks. A day in the past is comfortably outside any skew.
-	if _, err := p.Pool().Exec(ctx,
-		`UPDATE pairing_codes SET expires_at = now() - interval '1 day' WHERE code_hash = ANY($1)`,
-		[]string{lapsed, consumed}); err != nil {
-		t.Fatalf("expiring two of the three test codes: %v", err)
-	}
-
+	// THE CLAIM COMES FIRST, AND THE ORDER IS THE WHOLE POINT OF THIS BLOCK.
+	//
 	// The third row becomes consumed the way production consumes it: through the
 	// claim. A hand-written `UPDATE … SET consumed_at = now()` would stamp the
 	// column without going through claimSQL, and this row's point is that the
 	// stamp a REAL claim leaves is the one the sweep must respect.
 	//
+	// But claimSQL is `… AND consumed_at IS NULL AND expires_at > now()`, so a
+	// row that has ALREADY been dated into the past cannot be claimed at all —
+	// the claim correctly refuses it with ErrCodeExpired, because an expired code
+	// is not claimable. Backdating first and claiming second asked the store to
+	// do something it is right to refuse, and the test failed on that refusal
+	// rather than on anything the sweep does.
+	//
+	// So: claim while the row is still live, THEN backdate it. The resulting row
+	// is the one the assertion is about — consumed_at stamped by a real claim,
+	// expires_at in the past — and it is reached through the only two operations
+	// that can produce it in that order.
+	//
 	// The claim also INSERTS the device it earned, which is harmless here: the
 	// sweep never touches devices, and each test runs in its own schema (openLivePG).
 	if _, _, err := p.ClaimPairingCode(ctx, consumed); err != nil {
 		t.Fatalf("ClaimPairingCode() on the row to be consumed returned an error: %v", err)
+	}
+
+	// Now date two of the three into the past, on the DATABASE's clock — the same
+	// clock the sweep and the claim both use, so the test cannot pass or fail on
+	// the gap between two clocks. A day in the past is comfortably outside any
+	// skew. The consumed row is in this set, which is what makes the sweep's
+	// consumed_at arm load-bearing rather than decorative: it is lapsed AND
+	// consumed, so it is inside reach of the expiry arm.
+	if _, err := p.Pool().Exec(ctx,
+		`UPDATE pairing_codes SET expires_at = now() - interval '1 day' WHERE code_hash = ANY($1)`,
+		[]string{lapsed, consumed}); err != nil {
+		t.Fatalf("expiring two of the three test codes: %v", err)
 	}
 
 	// The `now` argument is accepted and discarded; the sweep runs against the

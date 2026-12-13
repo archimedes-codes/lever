@@ -361,7 +361,8 @@ func TestApplyStatementTimeoutOnABareConfigIsAnError(t *testing.T) {
 // shipped invisible.
 //
 // So the wiring is pinned as a SOURCE SHAPE, using the precedent already in this
-// package: funcBody in store_pairing_test.go, which
+// package: funcBody in store_pairing_test.go — the seam-shape half of that file
+// after AGENTS.md's split moved the pairing tests to its siblings — which
 // TestScopedLookupIsTheOneSiteThatStampsLastUsedAt uses for the same job on
 // p.touchLastUsed. A text assertion over the production source is the only shape
 // available for a call inside a function that needs a live PostgreSQL, and it is
