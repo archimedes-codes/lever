@@ -172,6 +172,11 @@ var (
 
 // buildOIDC builds the provider registry, or nil when no provider is configured.
 //
+// ctx is the boot context, and it is CONSUMED: buildApp hands it to oidc.New,
+// which bounds the discovery fetch every provider performs at boot. Cancelling
+// it cancels that fetch, so a shutdown during boot stops the outbound HTTPS
+// rather than letting it run to completion against a dead process.
+//
 // nil is a configuration answer, not a failure, exactly as buildLimiter's is: an
 // un-configured deployment is a deployment, and the website answers /auth/login
 // with a 503 from inside the router rather than the process refusing to start.
@@ -183,7 +188,7 @@ var (
 // This is the only place internal/config meets internal/oidc: the registry takes
 // []ProviderConfig rather than a *config.Config so that internal/oidc imports
 // nothing of ours, which is the same rule internal/auth follows.
-func buildOIDC(cfg *config.Config, logger *slog.Logger) (*oidc.Registry, error) {
+func buildOIDC(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*oidc.Registry, error) {
 	if len(cfg.OIDCProviders) == 0 {
 		logger.Info("OIDC: no providers configured, /auth/login will answer 503")
 		return nil, nil
@@ -200,7 +205,7 @@ func buildOIDC(cfg *config.Config, logger *slog.Logger) (*oidc.Registry, error) 
 		})
 	}
 
-	registry, err := oidc.New(providers, logger)
+	registry, err := oidc.New(ctx, providers, logger)
 	if err != nil {
 		// The error names a label or an issuer, never a client secret: oidc.New
 		// is written that way and this wrapper must not undo it.

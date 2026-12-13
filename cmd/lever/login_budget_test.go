@@ -129,6 +129,152 @@ func TestLoginBudgetRefusesWithARetryAfterAndAnAuditRecord(t *testing.T) {
 	}
 }
 
+// TestLoginBudgetKeysOneBucketPerIPv6Slash64 is the login budget's consumer-side
+// pin on clientkey.go, and its counterpart in internal/server is
+// TestClaimBudgetKeysOneBucketPerIPv6Slash64.
+//
+// WHY THIS EXISTS AND WHY THE CLAIM BUDGET'S DID NOT COVER IT. Every other login
+// budget test in this file keys on the IPv4 peer httptest hands out
+// (198.51.100.7:1234), and CanonicaliseClientAddress is the IDENTITY on IPv4 — so
+// deleting `server.CanonicaliseClientAddress(...)` from loginBudgetMiddleware left
+// the entire repository green. The claim budget had a pin of its own for exactly
+// this; the login budget never got one, and clientkey_test.go's own header names
+// the gap it left ("the two consumers … have a pin of their own each").
+//
+// THE GAP IT CLOSES is one host with SLAAC privacy addresses: an IPv6 host handed
+// a /64 mints a fresh address inside it per destination and every 24 hours or so,
+// so a key taken from the full address gives that host a new login budget per
+// request and LEVER_LOGIN_BURST never engages for it at all. The two peers below
+// are two addresses one such host would present within a minute of each other, and
+// the third is a different /64 — a different host as far as the budget is
+// concerned.
+//
+// The peers are written the way net/http writes r.RemoteAddr: an IPv6 address in
+// BRACKETS with its port. That is also what the resolver's fallback path hands the
+// middleware verbatim, port and all, with no trusted proxy configured — the
+// default, and the shape a canonicaliser that assumed a bare address would leave
+// untouched.
+func TestLoginBudgetKeysOneBucketPerIPv6Slash64(t *testing.T) {
+	// refusingLoginLimiter refuses on its FIRST call and records every key it is
+	// handed, so one request per peer suffices: what is under test is the KEY, and
+	// the refusal is only the cheap way to make the middleware run its whole path
+	// rather than pass through.
+	const (
+		firstPeer  = "[2001:db8:1:2:3:4:5:6]:5401"
+		secondPeer = "[2001:db8:1:2:a:b:c:d]:5402"
+		otherPeer  = "[2001:db8:1:3::1]:5403"
+	)
+	// quietLogger rather than capturingLogger: the record's fields are this file's
+	// other pin's subject, and a buffer nobody reads is only noise here.
+	limiter := &refusingLoginLimiter{retryAfter: time.Minute}
+	handler := withLoginBudget(loginBudgetMiddleware(limiter, quietLogger()), okHandler)
+
+	for _, peer := range []string{firstPeer, secondPeer, otherPeer} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, loginRequest(peer))
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("GET /auth/login from %s = %d, want 429 (body %q)", peer, rec.Code, rec.Body.String())
+		}
+	}
+
+	if len(limiter.keys) != 3 {
+		t.Fatalf("the limiter was asked %d times, want 3", len(limiter.keys))
+	}
+	if limiter.keys[0] != limiter.keys[1] {
+		t.Errorf("two addresses inside one /64 keyed %q and %q, want one bucket: an SLAAC host "+
+			"mints a new address inside its /64 per request, so full-address keying lets one host "+
+			"win a fresh login budget every time", limiter.keys[0], limiter.keys[1])
+	}
+	if limiter.keys[0] == limiter.keys[2] {
+		t.Errorf("2001:db8:1:2::/64 and 2001:db8:1:3::/64 both keyed %q, want two buckets: the "+
+			"canonicalisation must not collapse unrelated hosts", limiter.keys[0])
+	}
+	// The key is the MASKED ADDRESS and not the CIDR spelling of it. A key reading
+	// "2001:db8:1:2::/64" beside a log line carrying an address is two spellings of
+	// one client, which is the failure clientkey.go's last comment block exists to
+	// prevent.
+	if got, want := limiter.keys[0], "2001:db8:1:2::"; got != want {
+		t.Errorf("the key for a /64 peer = %q, want %q: the port comes off and the host bits are "+
+			"masked", got, want)
+	}
+	if got, want := limiter.keys[2], "2001:db8:1:3::"; got != want {
+		t.Errorf("the key for the other /64 = %q, want %q", got, want)
+	}
+}
+
+// TestLoginBudgetReportsTheResolvedAddressAndNotTheKey is the audit record's half
+// of the same two-line split: the "remote" field carries the address the resolver
+// produced, with its port, and NOT the /64 key the limiter was handed.
+//
+// The two are different strings for an IPv6 client, so this test fails the moment
+// the record and the Allow call are collapsed back onto one variable — which is
+// how the field got here, and how the next reader would undo it. clientkey.go
+// states the rule as being about its own return value ("WHAT IT MUST NOT BE USED
+// FOR: … the claim-rejected audit record's 'remote' field … Do not 'unify' them");
+// this is the login route's half of that rule, and the reason it is a rule is that
+// the first operator to correlate a login 429 with a request-log line or with a
+// claim-rejected record for the same client joins on this field.
+func TestLoginBudgetReportsTheResolvedAddressAndNotTheKey(t *testing.T) {
+	const (
+		// The peer net/http writes for an IPv4 client: port included, and the
+		// port is the part the two forms disagree about for IPv4 too, because
+		// clientip.go keeps it as a deliberate policy — many clients behind one
+		// NAT are distinguished by it and by nothing else.
+		v4Peer = "198.51.100.7:1234"
+		v6Peer = "[2001:db8:1:2:3:4:5:6]:5401"
+	)
+
+	for _, tc := range []struct {
+		name       string
+		peer       string
+		wantRemote string
+		wantKey    string
+	}{
+		{
+			name:       "ipv4 keeps its source port",
+			peer:       v4Peer,
+			wantRemote: v4Peer,
+			wantKey:    v4Peer,
+		},
+		{
+			name: "ipv6 reports the peer, keys the /64",
+			peer: v6Peer,
+			// Verbatim, brackets included: the resolver never ran on this
+			// request, so the middleware's fallback is r.RemoteAddr exactly as
+			// net/http wrote it. What matters is that it is the PEER and not the
+			// masked key — the mask would read "2001:db8:1:2::" here.
+			wantRemote: "[2001:db8:1:2:3:4:5:6]:5401",
+			wantKey:    "2001:db8:1:2::",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, buf := capturingLogger()
+			limiter := &refusingLoginLimiter{retryAfter: time.Minute}
+			handler := withLoginBudget(loginBudgetMiddleware(limiter, logger), okHandler)
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, loginRequest(tc.peer))
+
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("refused GET /auth/login = %d, want 429 (body %q)", rec.Code, rec.Body.String())
+			}
+			record := loginRefusalRecord(t, buf.String())
+
+			// The fact about the connection, verbatim — r.RemoteAddr with the
+			// resolver's answer ahead of it when one ran. For the IPv6 peer it is
+			// the PEER, brackets and port included, and NOT the /64 key.
+			if got := record["remote"]; got != tc.wantRemote {
+				t.Errorf("the audit record's remote = %v, want %q: the record carries the RESOLVED "+
+					"address and not the canonicalised key (full record %s)", got, tc.wantRemote, buf.String())
+			}
+			// And the bucket decision stayed a bucket decision.
+			if len(limiter.keys) != 1 || limiter.keys[0] != tc.wantKey {
+				t.Errorf("the budget keyed on %v, want [%q]", limiter.keys, tc.wantKey)
+			}
+		})
+	}
+}
+
 // TestLoginAuditRecordsCarryNoLiveCredentialIstheAcceptanceCriterion: state,
 // nonce and the session id are credentials, and AGENTS.md says they are never
 // logged. The refusal record is checked field by field, and the whole log line is

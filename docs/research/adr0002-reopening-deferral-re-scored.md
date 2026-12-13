@@ -5,6 +5,8 @@ verified-by: web research — 3 parallel angles (1 web/standards, 2 code), ~120 
 task: tsk_699964b3-3fdb-4d3d-bb1a-715373beea8c
 ---
 
+> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+
 # ADR 0002's deferral survives, but not on the grounds it gives
 
 Research for card `tsk_699964b3` — "Open registration fires ADR 0002's reopening condition." ADR 0002

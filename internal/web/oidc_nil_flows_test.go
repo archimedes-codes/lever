@@ -137,7 +137,7 @@ func TestNilFlowsNeverPanicsOnTheFrontDoor(t *testing.T) {
 // with no pre-login cookie, so it answers its own 401. Both are fixed answers
 // on a route that is mounted and working — that is the property here.
 func TestUnconfiguredDeploymentWithAnEmptyRegistryNeverPanics(t *testing.T) {
-	registry, err := oidc.New(nil, nil)
+	registry, err := oidc.New(t.Context(), nil, nil)
 	if err != nil {
 		t.Fatalf("oidc.New(nil, nil): %v", err)
 	}

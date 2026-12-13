@@ -267,16 +267,20 @@ func TestCurrentDeviceReportsAnInternalFailureWithoutLeaking(t *testing.T) {
 // 204, a JSON Content-Type like every other response in this package, and NO
 // message of any kind in the body.
 //
-// The body assertion is written against what was MEASURED, not against what a 204
-// is supposed to look like. respondJSON marshals nil to "null" and writes it, and
-// chi does not strip a 204's body, so a recorder sees four bytes of "null"; a
-// real client sees an empty body, because net/http suppresses a 204's payload at
-// the transport. Asserting rec.Body == "" would be asserting a lie about this
-// stack, and asserting nothing at all would leave the one property that matters
-// unpinned — that no message can ride along.
+// The body is asserted EMPTY, because it is: respondJSON special-cases the two
+// statuses RFC 9110 declares bodyless and writes no payload at all on them
+// (respond.go), so the recorder and a real client agree. This assertion used to
+// accept "null or empty", and its comment used to explain why — respondJSON
+// marshalled nil to "null" and chi did not strip a 204's body, so the recorder
+// saw four bytes no client would ever read. That explanation is now false and was
+// removed with it; the reason it existed was measurement, and the measurement is
+// what found the defect.
 //
-// So the body is asserted to carry nothing but JSON null: not an error body, not
-// a message, nothing a client could parse into a claim.
+// What survives from the old version is the property it was protecting: no
+// message can ride along. An empty body is asserted by LENGTH rather than by
+// string, and the three message constants are then asserted absent, so a body
+// that reappeared carrying a message would fail here rather than pass as
+// "not-null".
 func TestRevokeCurrentDeviceAnswersNoContentWithNoMessage(t *testing.T) {
 	_, _, d := newDevicesServer(t)
 
@@ -290,10 +294,9 @@ func TestRevokeCurrentDeviceAnswersNoContentWithNoMessage(t *testing.T) {
 			"package carries it, the 404 and the 405 included", ct)
 	}
 
-	body := strings.TrimSpace(rec.Body.String())
-	if body != "null" && body != "" {
-		t.Errorf("DELETE %s answered body %q; a 204 carries no payload, so the body may "+
-			"be empty or JSON null and nothing else", devicesPath, rec.Body.String())
+	if body := rec.Body.String(); body != "" {
+		t.Errorf("DELETE %s answered a %d-byte body %q; RFC 9110 says a 204 carries no "+
+			"body, and respondJSON writes none on it", devicesPath, len(body), body)
 	}
 	// The three message constants must not appear anywhere on this route: there
 	// is no message, and a body carrying one would mean a failure was reported

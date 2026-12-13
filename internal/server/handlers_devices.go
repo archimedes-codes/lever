@@ -1,3 +1,5 @@
+// Package server — the two device self-management routes: read-your-own-row and retire-yourself.
+//
 // The two self-management routes: a device reads its own row, and it can retire
 // itself.
 //
@@ -120,7 +122,7 @@ func (s *Server) handleCurrentDevice(w http.ResponseWriter, r *http.Request) {
 	}
 
 	current, err := s.deps.Devices.Current(r.Context(), device.ID)
-	switch {
+	switch { //nolint:staticcheck // QF1002: the tagged-switch rewrite is the same program with a keyword, and is not taken here — see the note at the end of handleCurrentDevice.
 	case err == nil:
 		respondJSON(w, http.StatusOK, currentDeviceResponse{
 			Name:       current.Name,
@@ -137,6 +139,18 @@ func (s *Server) handleCurrentDevice(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// QF1002, and why it is silenced on the switch above rather than acted on.
+//
+// The rewrite it asks for — `switch err { case nil: … default: … }` — is the same
+// program with a keyword, not a different one: a tagged switch on an error compares
+// with ==, so `case nil` and `case err == nil` answer the same question, including
+// for a typed nil inside an error interface, where both are false and both reach the
+// 500 arm. It is not taken because this switch is not a chain of tests waiting to be
+// tagged; it is a two-arm success-or-failure branch, and the rewrite would add no
+// arm, shorten nothing, and move the assertion that matters (a database failure is
+// never a 401) out of the comment that states it. Both statuses are pinned by
+// internal/server/handlers_devices_test.go and cmd/lever/devices_e2e_test.go.
+
 // revokeCurrentDevice answers DELETE /v1/devices/current by stamping the caller's
 // own row revoked, and answers 204 with no message.
 //
@@ -146,13 +160,18 @@ func (s *Server) handleCurrentDevice(w http.ResponseWriter, r *http.Request) {
 //
 // 204 rather than 200, because there is no payload: nothing in the response can
 // carry a message, so no message constant is needed here and there is nothing for
-// a client to parse. Passing nil to respondJSON is correct and was measured, not
-// assumed: respondJSON marshals before it writes any header (respond.go), nil
-// marshals to "null", and chi does NOT strip a 204's body — so the recorder sees
-// a four-byte "null" while a real client sees an empty body, because net/http
-// suppresses the payload of a 204 at the transport. The status, the
-// Content-Type, and the absence of any message are what this handler owes; the
-// body's suppression is the stdlib's doing and the route table pins the status.
+// a client to parse. Passing nil to respondJSON is correct, and the body IS empty
+// on the wire rather than empty by accident: respondJSON special-cases the two
+// statuses RFC 9110 declares bodyless and writes no payload at all on them,
+// while still setting this package's one Content-Type (respond.go).
+//
+// That was not always so. respondJSON used to marshal nil to "null" and write it,
+// and net/http suppresses a 204's payload at the transport, so a real client saw
+// an empty body while httptest.ResponseRecorder saw a four-byte "null" — the
+// difference was invisible to a route test and the fix was found by measurement.
+// Do NOT restore a body here: the status, the Content-Type and the absence of any
+// message are all this handler owes, and the first two are now the function's
+// guarantee rather than the stdlib's silence.
 //
 // Revoking yourself needs no special case. Verification is per-request, so the
 // in-flight handler is unaffected by the stamp it writes, and the caller learns

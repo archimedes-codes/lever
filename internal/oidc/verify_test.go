@@ -15,8 +15,12 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rsa"
+	"encoding/base64"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -520,6 +524,250 @@ func TestVerifyRejectsUnpublishedKeyID(t *testing.T) {
 	if _, err := verifier.Verify(context.Background(), token, "nonce-abc"); err == nil {
 		t.Fatal("Verify accepted a token whose kid is not published")
 	}
+}
+
+// TestDecodeECJWKCarriesThePublishedCoordinates pins the key material the JWK
+// path hands to the verifier, which is the property the whole conversion turns
+// on: the key built from a document's `x` and `y` must be the key the document
+// describes, field for field.
+func TestDecodeECJWKCarriesThePublishedCoordinates(t *testing.T) {
+	pair := newECDSAKeyPair(t, "ec-1")
+	signing := pair.private.(*ecdsa.PrivateKey)
+
+	decoded, err := decodeJWK(mergeJWK(jwkIdentity(pair), pair.jwk))
+	if err != nil {
+		t.Fatalf("decodeJWK: %v", err)
+	}
+	public, ok := decoded.public.(*ecdsa.PublicKey)
+	if !ok {
+		t.Fatalf("decoded public key is %T, want *ecdsa.PublicKey", decoded.public)
+	}
+
+	// The curve must be the stdlib's P-256 singleton and not a same-named copy:
+	// ecdsa.Equal compares the Curve value, and a curve identity that drifted
+	// would make two equal keys look different for no cryptographic reason.
+	if public.Curve != elliptic.P256() {
+		t.Errorf("curve = %v, want elliptic.P256()", public.Curve)
+	}
+	if !public.Equal(&signing.PublicKey) {
+		t.Error("the decoded key does not equal the key the JWK was published from")
+	}
+	// Round-tripping the key back to the encoding it was assembled from proves the
+	// point bytes are the canonical uncompressed form, and comparing them against
+	// the document's own members is the direct statement of the property: same
+	// point, same coordinates, no second reading of them. The comparison goes
+	// through PublicKey.Bytes rather than the X and Y fields, which is the whole
+	// reason this conversion changed — reading a key's coordinates back out is
+	// deprecated for the same reason writing them was.
+	point, err := public.Bytes()
+	if err != nil {
+		t.Fatalf("PublicKey.Bytes: %v", err)
+	}
+	if point[0] != 4 || len(point) != 1+2*p256CoordinateBytes {
+		t.Errorf("point = %d bytes starting %#x, want %d bytes starting 0x04",
+			len(point), point[0], 1+2*p256CoordinateBytes)
+	}
+	x, y := mustDecodeMember(t, pair.jwk["x"]), mustDecodeMember(t, pair.jwk["y"])
+	if string(point[1:1+p256CoordinateBytes]) != string(x) ||
+		string(point[1+p256CoordinateBytes:]) != string(y) {
+		t.Error("the assembled point is not 0x04 || x || y of the published members")
+	}
+}
+
+// TestDecodeECJWKAcceptsACoordinateWithADroppedLeadingZero is the interoperability
+// half of the supported conversion path, and the one behaviour it adds.
+//
+// A P-256 coordinate is a 256-bit integer, so roughly one key in 256 has a
+// coordinate whose high byte is zero, and base64url carries no length: RFC 7515
+// §3.1.1's own note says a JWK may publish such a value without that byte. The
+// strict uncompressed-point parser rejects the short encoding, so the coordinate
+// is normalised to the curve's width before the point is assembled — the integer,
+// and therefore the point, is the one the document described.
+//
+// The token is signed by the REAL key, so a successful verification is proof the
+// coordinate was read as the same value rather than merely tolerated.
+func TestDecodeECJWKAcceptsACoordinateWithADroppedLeadingZero(t *testing.T) {
+	// One pair, published under the kid its own tokens carry: the fixture's JWKS
+	// endpoint selects by kid, and a pair published under a second name would be
+	// skipped by the very lookup it is meant to prove.
+	pair := ecdsaKeyPairWithShortCoordinate(t)
+	signing := pair.private.(*ecdsa.PrivateKey)
+
+	// The published members are the key's own coordinates with the leading zero
+	// byte dropped, which is what an encoder that drops it produces.
+	pair.jwk["x"] = base64.RawURLEncoding.EncodeToString(signing.X.Bytes())
+	pair.jwk["y"] = base64.RawURLEncoding.EncodeToString(signing.Y.Bytes())
+
+	decoded, err := decodeJWK(mergeJWK(jwkIdentity(pair), pair.jwk))
+	if err != nil {
+		t.Fatalf("decodeJWK on a short x coordinate: %v", err)
+	}
+	public, ok := decoded.public.(*ecdsa.PublicKey)
+	if !ok {
+		t.Fatalf("decoded public key is %T, want *ecdsa.PublicKey", decoded.public)
+	}
+	if !public.Equal(&signing.PublicKey) {
+		t.Error("the short-coordinate JWK decoded to a different key than the one that signed the token")
+	}
+
+	// And the whole published path accepts the token: the fixture serves the
+	// short-coordinate members at /jwks and the key set fetches them over HTTP, so
+	// nothing is handed across in-process. The URI is the fixture's own rather
+	// than the issuer's because fakeIssuer is deliberately unreachable — an
+	// accidental egress has to be loud — and the key set is pointed at the
+	// loopback server for the reason every other fixture fetch is.
+	fx := newIdP(t, pair)
+	set := newRemoteKeySet(fx.server.URL+"/jwks", fx.server.Client())
+	verifier := &idTokenVerifier{issuer: fakeIssuer, clientID: testClientID, set: set, now: time.Now}
+
+	token := pair.sign(t, baseClaims().claims(time.Now()))
+	if _, err := verifier.Verify(context.Background(), token, "nonce-abc"); err != nil {
+		t.Errorf("Verify over a short-coordinate JWK: %v", err)
+	}
+}
+
+// TestDecodeECJWKRejectsAPointOffTheCurve is the defect the supported conversion
+// path closes. Assigning X and Y from the document's bytes accepted ANY two
+// integers, including a pair that is not a point on P-256 at all; the encoding the
+// key is now assembled from is one the stdlib validates, so such a key never
+// reaches the verifier.
+func TestDecodeECJWKRejectsAPointOffTheCurve(t *testing.T) {
+	pair := newECDSAKeyPair(t, "ec-1")
+	members := mergeJWK(jwkIdentity(pair), pair.jwk)
+
+	// 32 zero bytes for x and y: (0, 0) is not on P-256. Every byte is legal
+	// base64url, so this is a document that decodes cleanly and describes a point
+	// the curve does not contain.
+	const notAPoint = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	members["x"] = notAPoint
+	members["y"] = notAPoint
+
+	_, err := decodeJWK(members)
+	if err == nil {
+		t.Fatal("decodeJWK accepted an EC JWK whose point is not on P-256")
+	}
+	if !strings.Contains(err.Error(), "oidc:") {
+		t.Errorf("decodeJWK err = %q, want it labelled as this package's own fact", err)
+	}
+}
+
+// TestFetchJWKSSkipsAPointOffTheCurve is the same fact at the boundary the key set
+// actually reads from: a document carrying an unusable EC key is SKIPPED rather
+// than fatal, and a document whose only key is unusable fails as "no usable key"
+// instead of handing the bad key to the verifier.
+func TestFetchJWKSSkipsAPointOffTheCurve(t *testing.T) {
+	pair := newECDSAKeyPair(t, "ec-1")
+	unusable := mergeJWK(jwkIdentity(pair), pair.jwk)
+	unusable["x"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" // (0, 0) is not on P-256
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"keys": []map[string]any{unusable}})
+	}))
+	t.Cleanup(server.Close)
+
+	keys, err := fetchJWKS(context.Background(), server.URL, server.Client())
+	if err == nil {
+		t.Fatalf("fetchJWKS served a set whose only key is unusable: %+v", keys)
+	}
+	if !strings.Contains(err.Error(), "published no usable key") {
+		t.Errorf("fetchJWKS err = %q, want the no-usable-key failure", err)
+	}
+}
+
+// TestDecodeECJWKRejectsAMalformedJWK pins the error SHAPE for a member that is
+// simply not decodable, which is a different failure from a point off the curve:
+// the base64url member is malformed, so the error names the member it came from.
+func TestDecodeECJWKRejectsAMalformedJWK(t *testing.T) {
+	pair := newECDSAKeyPair(t, "ec-1")
+	members := mergeJWK(jwkIdentity(pair), pair.jwk)
+	members["x"] = "not-base64url!!"
+
+	_, err := decodeJWK(members)
+	if err == nil {
+		t.Fatal("decodeJWK accepted a JWK whose x member is not base64url")
+	}
+	if !strings.Contains(err.Error(), "oidc: decode jwk x") {
+		t.Errorf("decodeJWK err = %q, want it to name the x member", err)
+	}
+}
+
+// TestDecodeECJWKRejectsAnOverwideCoordinate is the length half of the same
+// refusal. A coordinate wider than the curve is not a point on it, and the point
+// is assembled at a fixed width — so a document publishing one is refused rather
+// than sliced, which is the difference between an error and a panic on a path fed
+// by a network response.
+func TestDecodeECJWKRejectsAnOverwideCoordinate(t *testing.T) {
+	pair := newECDSAKeyPair(t, "ec-1")
+	members := mergeJWK(jwkIdentity(pair), pair.jwk)
+	// 33 bytes, which base64url carries happily.
+	members["x"] = base64.RawURLEncoding.EncodeToString(make([]byte, p256CoordinateBytes+1))
+
+	_, err := decodeJWK(members)
+	if err == nil {
+		t.Fatal("decodeJWK accepted an EC JWK with a coordinate wider than P-256")
+	}
+	if !strings.Contains(err.Error(), "wider than P-256") {
+		t.Errorf("decodeJWK err = %q, want it to name the width", err)
+	}
+}
+
+// jwkIdentity is the JWK's non-numeric half for a fixture pair: the members that
+// say what KIND of key it is rather than the coordinates themselves.
+func jwkIdentity(pair keyPair) map[string]any {
+	return map[string]any{"kid": pair.kid, "alg": pair.alg, "kty": pair.kty}
+}
+
+// mergeJWK copies extra over base and returns a new map, so a test can state one
+// JWK member without repeating the ones every fixture key shares.
+func mergeJWK(base, extra map[string]any) map[string]any {
+	merged := make(map[string]any, len(base)+len(extra))
+	for name, value := range base {
+		merged[name] = value
+	}
+	for name, value := range extra {
+		merged[name] = value
+	}
+	return merged
+}
+
+// mustDecodeMember decodes one base64url JWK member, failing the test if it does
+// not decode.
+func mustDecodeMember(t *testing.T, value any) []byte {
+	t.Helper()
+
+	encoded, ok := value.(string)
+	if !ok {
+		t.Fatalf("JWK member is %T, want a base64url string", value)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("decode JWK member: %v", err)
+	}
+	return raw
+}
+
+// ecdsaKeyPairWithShortCoordinate generates P-256 pairs until one has an x
+// coordinate whose high byte is zero, which is the shape a provider's encoder
+// publishes without its leading zero.
+//
+// It fails the test rather than skipping when no such key turns up: the property
+// it pins is a real one-in-256 case, and a helper that could quietly stop
+// exercising it is worse than one that shouts.
+func ecdsaKeyPairWithShortCoordinate(t *testing.T) keyPair {
+	t.Helper()
+
+	for range 8192 {
+		candidate := newECDSAKeyPair(t, "ec-short")
+		signing, ok := candidate.private.(*ecdsa.PrivateKey)
+		if !ok {
+			t.Fatalf("fixture private key is %T, want *ecdsa.PrivateKey", candidate.private)
+		}
+		if len(signing.X.Bytes()) < p256CoordinateBytes {
+			return candidate
+		}
+	}
+	t.Fatal("no P-256 key with a short x coordinate was generated in 8192 tries")
+	return keyPair{}
 }
 
 // countingKeys is a key set that records how many keys were tried, which is how

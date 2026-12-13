@@ -43,6 +43,11 @@ func (s *Server) buildRouter() http.Handler {
 	// Monitoring first, and outside every limit: an operator must be able to
 	// ask "is it up" when the answer is "no".
 	r.Get("/healthz", s.handleHealth)
+	// /readyz answers "should traffic be routed here", which is a question whose
+	// answer may be no. It is here rather than in a group because it carries no
+	// throttle, no budget and no auth: a probe that gets refused is a probe that
+	// cannot see the outage.
+	r.Get("/readyz", s.handleReady)
 	r.Get("/v1/version", s.handleVersion)
 
 	s.routePairing(r)
@@ -53,8 +58,19 @@ func (s *Server) buildRouter() http.Handler {
 	// wins: chi's trie puts a registered pattern ahead of a mounted subtree, and
 	// the mount pattern "/" cannot collide with any of them.
 	//
-	// Two properties of Mount() are load-bearing here, both measured against the
-	// pinned chi v5.2.3 and both pinned by web_mount_test.go:
+	// Two properties of Mount() are load-bearing here, and both are BEHAVIOURS
+	// rather than version numbers — which is also how they are cited: Mount
+	// wraps the mounted handler so the root's middleware reaches it, and Mount
+	// copies the root's NotFound and MethodNotAllowed into a *chi.Mux child that
+	// has none of its own. web_mount_test.go pins both and holds the measured
+	// table of what a mounted child answers.
+	//
+	// Cite them by symbol, not by pin: scope_resolver.go states its chi findings
+	// the same way, and ARCHITECTURE.md is the in-tree precedent for naming the
+	// release ONCE, in one place. This comment used to read "measured against the
+	// pinned chi <release>" and that release stopped being the pin; a version
+	// written here rots on the next bump and says nothing about what is actually
+	// relied on, so it does not go back in.
 	//
 	//   - The root's middleware runs over the mounted handler, because Mount
 	//     wraps it: the request logger, the recoverer, the request-id echo and

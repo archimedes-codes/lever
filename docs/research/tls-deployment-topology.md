@@ -1,12 +1,15 @@
 ---
 status: current
 last-verified: 2026-12-12
+last-verified-note: 2026-12-14 — re-read against the tree, not re-verified; the scope note below the gap list and beside item 3 records Gap 3 (the SLAAC-rotation bypass) as CLOSED. `last-verified` is deliberately left at 2026-12-12, the date this report's evidence was actually checked; only the four code facts the scope note states (the two closing commits, `clientkey.go`'s `CanonicaliseClientAddress`, and its two consumers) were verified today.
 verified-by: web research + local code read — 4 research angles, 2026-12-12; advisory ranges and chi pin re-verified against api.osv.dev and proxy.golang.org by the main session
 plan-attached: 2026-12-14 — docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md
 task: tsk_bdee67d5-855c-4830-9e14-2712f8bf9e9c
 ---
 
 # TLS and deployment topology — the recommended package
+
+> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
 
 The question this card asked: how is lever meant to be exposed, what is trusted, and what
 should refuse to start when the two disagree. Research and the recommendation were reviewed
@@ -698,6 +701,43 @@ as settled.
 >
 > Gaps 3, 5-8 stand. Gap 3 (`internal/ratelimit`'s missing IPv6 `/64` canonicalisation) is a
 > filed gap on the Task board, not a fixed one: the SLAAC-rotation bypass is open.
+>
+> **Scope note (added 2026-12-14): Gap 3 is CLOSED. The two sentences above are a record of
+> what was true when this report was written and are kept verbatim, exactly as gap 2's and
+> gap 4's notes above keep the settled shape of the plan they contradict. The report's body
+> is not rewritten; a snapshot that has been corrected where the reader lands is not a
+> snapshot that can still mislead.**
+>
+> The bypass was closed by **`0705b27`** ("feat: canonicalise an IPv6 client address to its
+> /64 before keying a budget") and **`59e6ce6`** ("fix: a /64 budget key is a masked address,
+> and a zoned address is not canonicalised"). The canonicalisation lives in
+> `internal/server/clientkey.go` — `CanonicaliseClientAddress`, which masks an IPv6 address to
+> its /64 and returns everything else unchanged — and in its **two consumers**,
+> `internal/server/claim_budget.go`, which keys the claim budget on
+> `CanonicaliseClientAddress(ClientIPFrom(r.Context()))`, and `cmd/lever/login_budget.go`,
+> which canonicalises the login budget's key before the `Allow` call.
+> `grep -rn 'CanonicaliseClientAddress' internal/server cmd/lever` finds all three.
+>
+> **Gap 3's own grep still returns nothing, and that is by design, not a leftover.**
+> `grep -rniE 'netip|ipv6|canonical|mask' internal/ratelimit/` returns nothing today exactly
+> as it did when this report ran it, because `ratelimit` never could hold the fix: it is a
+> leaf that never resolves an address — it partitions on whatever key it is handed — so the
+> canonicalisation belongs in the consumers, which own both the resolver's answer and the
+> request's context. A reader who took gap 3's stated location literally would "fix" the gap
+> in the wrong package. `go-chi/httprate`'s `CanonicalizeIP`, the reference gap 3 named, made
+> the same choice as `CanonicaliseClientAddress`; `clientkey.go` cites it and no dependency
+> on httprate followed.
+>
+> The scope limits are deliberate and stay visible, so a reader does not "complete" them:
+> **IPv4 is untouched** (no SLAAC analogue, and masking it would only tighten the bound for
+> no gain), **v4-mapped IPv6 is untouched** (a /64 mask of `::ffff:a.b.c.d` is `::/64`, which
+> would pool every such client into one bucket), and a **zoned address is returned unchanged**
+> (a zone names a local interface, not a route). An unparseable address is returned unchanged,
+> the fail-safe direction the resolver already promises.
+>
+> The same close is recorded in `docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md`'s
+> Addendum, in `ARCHITECTURE.md`'s seams section and in `README.md`'s budget paragraphs.
+> Gaps 5-8 stand, and gap 1 still stands exactly as written: no live PoC was built here.
 
 1. **No live PoC against chi v5.5.0.** The advisories' ranges and the v5.4.0 fix were read, not
    reproduced. A session that implements the resolver should build the spoof and confirm the peer
@@ -712,6 +752,14 @@ as settled.
    inside its own /64 and wins a fresh bucket per request. `go-chi/httprate`'s `CanonicalizeIP` is
    the ready-made reference. **This is a real hole adjacent to this card's decision, and it is
    easy to ship the fix and leave it open.**
+
+   *(**Superseded 2026-12-14 — the bypass is closed and item 3 is now a warning that was
+   taken.** The canonicalisation shipped in the consumers, not in `internal/ratelimit`:
+   `server.CanonicaliseClientAddress` (`internal/server/clientkey.go`) masks an IPv6 address to
+   its /64, and `internal/server/claim_budget.go` and `cmd/lever/login_budget.go` are its two
+   call sites — `0705b27`, extended by `59e6ce6`. The text above is kept as the record of the
+   risk; the full close, including why the `internal/ratelimit` grep still returns nothing by
+   design, is the scope note in the gap list above.)*
 4. **The exact prod-guard rule is not pinned.** "prod + `http://` base URL + no trusted proxy" is
    the shape, but three sub-questions are open: does a `localhost`/`127.0.0.1` base URL stay
    legal in prod (Keycloak does not exempt hosts; Django's `ALLOWED_HOSTS` check does), does the

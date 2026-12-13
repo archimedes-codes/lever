@@ -1,3 +1,5 @@
+// Package web — the HTTP edge of the human session.
+//
 // The HTTP edge of the human session: the middleware a browser passes through,
 // the CSRF defence mounted on the state-changing routes, and the
 // fixed HTML messages those two answer with.

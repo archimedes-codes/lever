@@ -1,3 +1,5 @@
+// Package web — the front door: login, per-provider start, callback, logout.
+//
 // The front door: the login page, the per-provider start, the callback, and
 // logout.
 //

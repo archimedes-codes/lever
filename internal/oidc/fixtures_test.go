@@ -403,12 +403,15 @@ func renderJWKS(t *testing.T, w http.ResponseWriter, keys []keyPair) {
 // issuerURL is the issuer string the fixture advertises.
 func (fx *idp) issuerURL() string { return fakeIssuer }
 
-// tokenURL is the fixture token endpoint.
-func (fx *idp) tokenURL() string { return fx.server.URL + "/token" }
-
 // authURL is the fixture authorization endpoint. The fixture never serves it: a
 // flow's authorize URL is a string the flow builds, and no test needs the IdP to
 // answer one.
+//
+// Its unused twin, tokenURL, is gone rather than wired up: nothing can assert on it
+// without tautology, because the value IS the URL the fixture's own handler is
+// mounted at ("case \"/token\"" in newIdP). authURL earns its place because a flow
+// builds that URL and a test compares the built string against it; the token
+// endpoint is never built by anything under test.
 func (fx *idp) authURL() string { return fx.server.URL + "/authorize" }
 
 // setToken sets the ID token the token endpoint returns.

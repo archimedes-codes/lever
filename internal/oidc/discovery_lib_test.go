@@ -214,12 +214,19 @@ func TestLibraryDiscoveryClientComesFromTheContext(t *testing.T) {
 	}
 }
 
-// TestProviderMetadataJSONRoundTrips pins the shape the wrapper's discovery maps
-// onto go-oidc's providerJSON, so the two halves cannot drift into reading
+// TestProviderMetadataJSONRoundTrips pins the document's shape, and the mapping
+// lever's own discovery performs on it, so the two halves cannot drift into reading
 // different fields of the same document.
+//
+// The mapping is exercised by CALLING discoverProvider rather than by rebuilding a
+// providerMetadata field by field: a hand-built copy of the mapping is a copy of
+// the code under test, and it asserts nothing about the code. It also asserts every
+// field, not only jwks_uri — a test that checked one field left the other four free
+// to be read from a differently-named JSON key without failing anything.
 func TestProviderMetadataJSONRoundTrips(t *testing.T) {
 	raw := `{"issuer":"https://idp.test","authorization_endpoint":"https://idp.test/a","token_endpoint":"https://idp.test/t","jwks_uri":"https://idp.test/j","id_token_signing_alg_values_supported":["RS256"]}`
 
+	// The document's own shape, read the way a reader of the spec would.
 	var document struct {
 		Issuer                string   `json:"issuer"`
 		AuthorizationEndpoint string   `json:"authorization_endpoint"`
@@ -234,18 +241,40 @@ func TestProviderMetadataJSONRoundTrips(t *testing.T) {
 		t.Fatalf("document shape drifted: %+v", document)
 	}
 
-	// The wrapper maps the parsed document onto lever's providerMetadata; what
-	// this pins is that every field the wrapper reads is one the document
-	// actually carries.
-	metadata := &providerMetadata{
-		Issuer:                document.Issuer,
-		AuthorizationEndpoint: document.AuthorizationEndpoint,
-		TokenEndpoint:         document.TokenEndpoint,
-		JWKSURI:               document.JWKSURI,
-		Algorithms:            document.Algorithms,
+	// lever's own discovery, pointed at a server that serves that document. The
+	// issuer in the document must equal the configured one, so the server's URL is
+	// what the flow would be configured with.
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(strings.ReplaceAll(raw, "https://idp.test", server.URL)))
+	}))
+	t.Cleanup(server.Close)
+
+	metadata, err := discoverProvider(context.Background(), server.URL)
+	if err != nil {
+		t.Fatalf("discoverProvider: %v", err)
 	}
-	if metadata.JWKSURI != document.JWKSURI {
-		t.Errorf("metadata JWKSURI = %q, want %q", metadata.JWKSURI, document.JWKSURI)
+
+	// The served document is the literal above with its issuer rewritten to the
+	// loopback URL, because discoverProvider refuses a document whose `iss` is not
+	// the configured issuer — so the expected values are the literal's paths under
+	// that URL, not the literal's own hosts. Every field the document carries is one
+	// lever's mapping reads, and each arrives as the value the document held.
+	if metadata.Issuer != server.URL {
+		t.Errorf("metadata Issuer = %q, want %q", metadata.Issuer, server.URL)
+	}
+	if want := server.URL + "/a"; metadata.AuthorizationEndpoint != want {
+		t.Errorf("metadata AuthorizationEndpoint = %q, want %q", metadata.AuthorizationEndpoint, want)
+	}
+	if want := server.URL + "/t"; metadata.TokenEndpoint != want {
+		t.Errorf("metadata TokenEndpoint = %q, want %q", metadata.TokenEndpoint, want)
+	}
+	if want := server.URL + "/j"; metadata.JWKSURI != want {
+		t.Errorf("metadata JWKSURI = %q, want %q", metadata.JWKSURI, want)
+	}
+	if !containsString(metadata.Algorithms, "RS256") || len(metadata.Algorithms) != 1 {
+		t.Errorf("metadata Algorithms = %v, want exactly [RS256]", metadata.Algorithms)
 	}
 }
 

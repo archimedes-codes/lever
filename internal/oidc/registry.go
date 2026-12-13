@@ -46,6 +46,12 @@ type Registry struct {
 // New builds one client per provider at startup, keyed by Label, over the spec
 // discovery path and DefaultRedirectURI.
 //
+// ctx bounds the boot-time discovery fetch: it is the caller's cancellation
+// scope over the outbound HTTPS the constructor performs, so a caller that
+// shuts the process down mid-boot stops the fetch instead of letting it run to
+// completion against a dead process. New is a thin wrapper over
+// NewWithDiscovery and passes the context straight through.
+//
 // This is the entry point production uses. NewWithDiscovery is the seam a test
 // uses, and nothing else should call it.
 //
@@ -62,12 +68,17 @@ type Registry struct {
 // An empty provider list is NOT an error here — it yields a registry whose every
 // lookup fails with ErrNotConfigured — because a process must still boot with no
 // providers configured, exactly as it must boot with no database.
-func New(providers []ProviderConfig, logger *slog.Logger) (*Registry, error) {
-	return NewWithDiscovery(providers, logger, nil, DefaultRedirectURI)
+func New(ctx context.Context, providers []ProviderConfig, logger *slog.Logger) (*Registry, error) {
+	return NewWithDiscovery(ctx, providers, logger, nil, DefaultRedirectURI)
 }
 
 // NewWithDiscovery builds the registry with an explicit discovery function, HTTP
 // client and redirect URI.
+//
+// ctx bounds the discovery fetch this constructor performs for every provider:
+// the fetch belongs to the CALLER's lifecycle, not to a context this package
+// manufactures, so cancelling ctx cancels the fetch and NewWithDiscovery fails
+// rather than blocking boot on a provider that will never be reachable.
 //
 // It exists for two callers and for no other reason. The first is a test, which
 // needs the registry to talk to a fixture rather than to a real provider; the
@@ -77,7 +88,7 @@ func New(providers []ProviderConfig, logger *slog.Logger) (*Registry, error) {
 // A nil discovery falls back to the spec-path fetch, a nil client to
 // http.DefaultClient, and an empty redirect URI to DefaultRedirectURI, so the
 // zero-value case is the safe one rather than a broken one.
-func NewWithDiscovery(providers []ProviderConfig, logger *slog.Logger, discovery discoveryFunc, redirectURI string) (*Registry, error) {
+func NewWithDiscovery(ctx context.Context, providers []ProviderConfig, logger *slog.Logger, discovery discoveryFunc, redirectURI string) (*Registry, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -97,7 +108,6 @@ func NewWithDiscovery(providers []ProviderConfig, logger *slog.Logger, discovery
 	}
 
 	seen := make(map[string]int, len(providers))
-	ctx := context.Background()
 
 	// The redirect URI is ONE CONSTANT for the whole registry: lever is
 	// simultaneously the relying party and the origin of the redirect target, so

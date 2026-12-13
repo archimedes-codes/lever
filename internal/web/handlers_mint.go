@@ -1,3 +1,5 @@
+// Package web — the mint form: a signed-in human mints a one-time pairing code, and the plaintext code is shown exactly once.
+//
 // The mint form: a signed-in human mints a one-time pairing code, and the
 // plaintext code is shown exactly once.
 //

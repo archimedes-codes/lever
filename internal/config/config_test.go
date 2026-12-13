@@ -49,6 +49,10 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ClaimTimeout != 5*time.Second {
 		t.Errorf("ClaimTimeout = %v, want %v", cfg.ClaimTimeout, 5*time.Second)
 	}
+	if cfg.DatabaseTimeout != 5*time.Second {
+		t.Errorf("DatabaseTimeout = %v, want %v (the same bound ClaimTimeout already uses)",
+			cfg.DatabaseTimeout, 5*time.Second)
+	}
 	if cfg.SMTP.Configured() {
 		t.Error("SMTP.Configured() = true with no SMTP env set, want false")
 	}
@@ -68,15 +72,16 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		// prod-exposure guard (config_prod.go) is live here; "cleaning up"
 		// the scheme to http would turn this test into a guard refusal, not
 		// a loader failure. See also TestSafeMasksSecrets.
-		"LEVER_BASE_URL":       "https://lever.example.com",
-		"LEVER_SMTP_HOST":      "smtp.example.com",
-		"LEVER_SMTP_PORT":      "2525",
-		"LEVER_SMTP_USERNAME":  "apikey",
-		"LEVER_SMTP_PASSWORD":  "hunter2",
-		"LEVER_SMTP_FROM":      "lever@example.com",
-		"LEVER_CLAIM_BURST":    "25",
-		"LEVER_CLAIM_INTERVAL": "90s",
-		"LEVER_CLAIM_TIMEOUT":  "15s",
+		"LEVER_BASE_URL":         "https://lever.example.com",
+		"LEVER_SMTP_HOST":        "smtp.example.com",
+		"LEVER_SMTP_PORT":        "2525",
+		"LEVER_SMTP_USERNAME":    "apikey",
+		"LEVER_SMTP_PASSWORD":    "hunter2",
+		"LEVER_SMTP_FROM":        "lever@example.com",
+		"LEVER_CLAIM_BURST":      "25",
+		"LEVER_CLAIM_INTERVAL":   "90s",
+		"LEVER_CLAIM_TIMEOUT":    "15s",
+		"LEVER_DATABASE_TIMEOUT": "30s",
 	}
 
 	cfg, err := load(fakeEnv(env))
@@ -103,6 +108,7 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		{"ClaimBurst", cfg.ClaimBurst, 25},
 		{"ClaimInterval", cfg.ClaimInterval, 90 * time.Second},
 		{"ClaimTimeout", cfg.ClaimTimeout, 15 * time.Second},
+		{"DatabaseTimeout", cfg.DatabaseTimeout, 30 * time.Second},
 	}
 	for _, c := range checks {
 		if c.got != c.want {

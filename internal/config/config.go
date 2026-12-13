@@ -158,6 +158,13 @@ type Config struct {
 	// ClaimTimeout bounds one claim-path database round trip. Zero means
 	// unbounded, so a slow database is felt rather than cut off.
 	ClaimTimeout time.Duration
+	// DatabaseTimeout bounds one database statement. It is set on every pooled
+	// connection as a PostgreSQL `statement_timeout`, so it is enforced by the
+	// SERVER and bounds work a Go context deadline cannot reach — a pool
+	// acquire, or a ping stalled on a half-open connection. Zero means
+	// unbounded, matching LEVER_CLAIM_TIMEOUT; PostgreSQL's own default is also
+	// unbounded, so zero leaves lever exactly where an operator would expect.
+	DatabaseTimeout time.Duration
 	// TrustedProxies is the allowlist of proxy networks whose X-Forwarded-For
 	// lever believes. Empty means trust nothing, so the client address is the TCP
 	// peer — the safe default, and the reason an abuse control cannot be renamed
@@ -182,6 +189,17 @@ type Config struct {
 	// be greater than zero, because a sweep that never runs leaves expired rows
 	// in the table forever.
 	SessionSweepInterval time.Duration
+	// PairingSweepInterval is how often lapsed, unclaimed pairing codes are
+	// deleted. It must be greater than zero, because a sweep that never runs
+	// leaves expired rows in pairing_codes forever — and unlike SessionSweepInterval
+	// the default is 24h rather than 1h: a pairing code lives for
+	// auth.PairingCodeTTL (10 minutes), so an hourly sweep deletes rows an
+	// hourly-minted deployment never has, and daily keeps the table bounded without
+	// a query per hour on a small control plane. Zero is rejected for the same
+	// reason SessionSweepInterval's is, and unlike DatabaseTimeout it is not
+	// accepted as "off": a sweep that never runs IS the defect this setting exists
+	// to close.
+	PairingSweepInterval time.Duration
 }
 
 // IsProd reports whether this instance runs in the production environment.
@@ -230,6 +248,7 @@ func (c Config) Safe() map[string]string {
 		"LEVER_CLAIM_BURST":      strconv.Itoa(c.ClaimBurst),
 		"LEVER_CLAIM_INTERVAL":   c.ClaimInterval.String(),
 		"LEVER_CLAIM_TIMEOUT":    c.ClaimTimeout.String(),
+		"LEVER_DATABASE_TIMEOUT": c.DatabaseTimeout.String(),
 
 		// The front door's six. The two list-valued keys render through helpers in
 		// config_oidc.go: the provider list MUST render with every client secret
@@ -240,6 +259,7 @@ func (c Config) Safe() map[string]string {
 		"LEVER_OIDC_PROVIDERS":         renderOIDCProviders(c.OIDCProviders),
 		"LEVER_SESSION_TTL":            c.SessionTTL.String(),
 		"LEVER_SESSION_SWEEP_INTERVAL": c.SessionSweepInterval.String(),
+		"LEVER_PAIRING_SWEEP_INTERVAL": c.PairingSweepInterval.String(),
 	}
 }
 
@@ -266,6 +286,11 @@ const (
 	keyClaimBurst      = "LEVER_CLAIM_BURST"
 	keyClaimInterval   = "LEVER_CLAIM_INTERVAL"
 	keyClaimTimeout    = "LEVER_CLAIM_TIMEOUT"
+	// keyDatabaseTimeout is the one bound PostgreSQL itself enforces: it is set as
+	// a per-session statement_timeout on every pooled connection. It sits with the
+	// claim keys rather than the front door's because it bounds the same database
+	// work LEVER_CLAIM_TIMEOUT does, from the other side.
+	keyDatabaseTimeout = "LEVER_DATABASE_TIMEOUT"
 
 	// The OIDC front door. Their parsers and validators live in config_oidc.go
 	// and config_validate.go; the constants stay here because this is the one
@@ -276,4 +301,10 @@ const (
 	keyOIDCProviders        = "LEVER_OIDC_PROVIDERS"
 	keySessionTTL           = "LEVER_SESSION_TTL"
 	keySessionSweepInterval = "LEVER_SESSION_SWEEP_INTERVAL"
+	// keyPairingSweepInterval is the pairing sweep's ticker, and it sits with the
+	// front door's because the codes it sweeps are minted there. It is the only
+	// sweep whose default is a DAY: a code lives 10 minutes (auth.PairingCodeTTL),
+	// so the session sweeper's hourly cadence would query a table that almost never
+	// holds a lapsed row.
+	keyPairingSweepInterval = "LEVER_PAIRING_SWEEP_INTERVAL"
 )

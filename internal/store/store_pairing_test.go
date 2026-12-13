@@ -45,6 +45,18 @@ func TestPairingMethodsRejectADisconnectedStore(t *testing.T) {
 	if err := p.RevokeDevice(ctx, "device"); !errors.Is(err, ErrDisabled) {
 		t.Errorf("RevokeDevice() err = %v, want ErrDisabled", err)
 	}
+
+	// The sweep. The count is asserted alongside the error for the reason
+	// store_sessions_test.go's DeleteExpiredSessions row gives: a zero count is
+	// not a claim about the table, and the assertion that matters is that the
+	// error is ErrDisabled rather than a count that reads as "nothing to sweep".
+	deleted, err := p.DeleteExpiredPairingCodes(ctx, time.Now())
+	if !errors.Is(err, ErrDisabled) {
+		t.Errorf("DeleteExpiredPairingCodes() err = %v, want ErrDisabled", err)
+	}
+	if deleted != 0 {
+		t.Errorf("DeleteExpiredPairingCodes() = %d, want 0 alongside the error", deleted)
+	}
 }
 
 // TestPairingStoreMethodShapesArePinned pins the SHAPE of the seam this package
@@ -54,11 +66,17 @@ func TestPairingMethodsRejectADisconnectedStore(t *testing.T) {
 // old shape.
 //
 // It is named for what it asserts rather than for the method it started as. Five
-// methods are pinned, not one: InsertPairingCode, DeviceByTokenHash,
-// ClaimPairingCode, RevokeDevice and DeviceScopeByTokenHash. The last is the one
-// four doc comments in this tree — including internal/auth/scope.go's — point at
-// this assertion for, because it is the method the authenticated path actually
-// runs, and until this card nothing pinned it.
+// methods are pinned from auth's interface, not one: InsertPairingCode,
+// DeviceByTokenHash, ClaimPairingCode, RevokeDevice and DeviceScopeByTokenHash.
+// The last is the one four doc comments in this tree — including internal/auth/
+// scope.go's — point at this assertion for, because it is the method the
+// authenticated path actually runs, and until this card nothing pinned it.
+//
+// A SIXTH is pinned here as well and is NOT one of auth's: DeleteExpiredPairingCodes,
+// the sweep, whose shape cmd/lever's pairingSweeper interface depends on. It is
+// pinned beside the five rather than in store_pairing_sweep_test.go because the
+// five's shape and the sixth's are one question — "what does *PG expose" — and
+// splitting them would put the answer in two files.
 //
 // BE HONEST ABOUT WHAT IT CANNOT DO: reflect sees types, not parameter NAMES,
 // so it cannot distinguish (userID, codeHash, deviceName) from
@@ -98,6 +116,19 @@ func TestPairingStoreMethodShapesArePinned(t *testing.T) {
 	if scoped := reflect.TypeOf(p.DeviceScopeByTokenHash); scoped != wantStringStringStringError {
 		t.Errorf("DeviceScopeByTokenHash has type %v, want %v", scoped, wantStringStringStringError)
 	}
+
+	// The sweep is pinned beside the five rather than left to compile, because
+	// cmd/lever's pairingSweeper interface is exactly this signature: widening the
+	// return or dropping the `now` here would break the sweeper in another package
+	// with a message that says nothing about the pair.
+	//
+	// It is NOT part of internal/auth's PairingStore and must not be mistaken for
+	// one — see store_pairing_sweep_test.go's header for why this file grows a
+	// sibling instead.
+	sweep := reflect.TypeOf(p.DeleteExpiredPairingCodes)
+	if wantTimeToIntError != sweep {
+		t.Errorf("DeleteExpiredPairingCodes has type %v, want %v", sweep, wantTimeToIntError)
+	}
 }
 
 // The expected method types, spelled as ordinary function literals so a change
@@ -114,6 +145,11 @@ var (
 	wantStringStringStringError = reflect.TypeOf(func(context.Context, string) (string, string, string, error) {
 		return "", "", "", nil
 	})
+
+	// The sweep's shape, which is DeleteExpiredSessions' exactly: the `now` is
+	// accepted and discarded (the statement uses the database's clock) and the
+	// count is the report cmd/lever's sweeper logs.
+	wantTimeToIntError = reflect.TypeOf(func(context.Context, time.Time) (int, error) { return 0, nil })
 )
 
 // TestClaimSentinelsAreDistinct pins that the four claim labels are four
@@ -696,18 +732,26 @@ func funcBody(src, signature string) (string, bool) {
 // TestHashShapeIsSHA256Hex bounds the store's local hash against published
 // SHA-256 vectors from OUTSIDE the code under test.
 //
-// The expected values are properties of SHA-256, not of auth, and three of them
-// were computed on this box with `printf '%s' <input> | sha256sum` — note the
-// printf, because a trailing newline changes the digest and a test that hashed a
-// newline-terminated string would fail for the wrong reason.
+// The expected values are properties of SHA-256, not of hashToken, and all
+// four were computed on this box with `printf '%s' <input> | sha256sum` — note
+// the printf, because a trailing newline changes the digest and a test that
+// hashed a newline-terminated string would fail for the wrong reason.
+//
+// THE FOURTH VECTOR IS A SHARED PIN, NOT A FOURTH OPINION. Its input and digest
+// are asserted verbatim by TestHashToken in internal/auth/pairing_test.go, which
+// asserts them against auth.HashToken. internal/store may not import
+// internal/auth and internal/auth may not import internal/store, so neither can
+// call the other; the shared literal is the strongest pin the dependency rule
+// allows. If either implementation starts hashing twice, or otherwise diverges,
+// the test on that side goes red. docs/research/token-hash-parity.md records
+// the invariant and what remains unproven.
 //
 // WHAT THIS DOES NOT DO: it does not prove hashToken(x) == auth.HashToken(x) for
 // a minted token. A minted token is random, so no test can hold its digest, and
 // internal/store may not import internal/auth to compare. The first two vectors
-// are the same literals internal/auth's TestHashToken publishes, so the store's
-// copy and auth.HashToken cannot drift apart in algorithm without one of those
-// two tests failing; the third pins a token-shaped input, which the first two do
-// not exercise. That is the bound this test can honestly give.
+// are the same literals internal/auth's TestHashToken publishes, the fourth is
+// the token-shaped literal both files share, and the third pins a token-shaped
+// input unique to this file. That is the bound this test can honestly give.
 func TestHashShapeIsSHA256Hex(t *testing.T) {
 	tests := []struct {
 		input string
@@ -720,6 +764,12 @@ func TestHashShapeIsSHA256Hex(t *testing.T) {
 		{
 			"lever_dev_QFq3Zm1nJ0kR8vTgLwYcXb7pSdAeUf2hNiO6jKtMxyz01",
 			"7ac11e8bfc2815d281b37ba46988d7e23fa5a9cf65ce81b92f9889e7362c4f3a",
+		},
+		// The shared parity vector: identical input and digest in TestHashToken in
+		// internal/auth/pairing_test.go. Do not edit one side of this pair alone.
+		{
+			"lever_dev_ParityVector00000000000000000000000000000000000000",
+			"b3bf065e16ad58d2d16f93d90c30a97810adfb2ba578489e62a7bf69d7ec9780",
 		},
 	}
 

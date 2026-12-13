@@ -10,11 +10,30 @@ import (
 	"testing"
 )
 
+// TestHashToken bounds HashToken against published SHA-256 vectors from OUTSIDE
+// the code under test.
+//
+// The expected values are properties of SHA-256, not of this implementation.
+// Each was computed on this box with `printf '%s' <input> | sha256sum` — note
+// the printf, because a trailing newline changes the digest and a test that
+// hashed a newline-terminated string would fail for the wrong reason. So the
+// values are pinned rather than derived from the implementation: if the helper
+// ever stops being a plain SHA-256 hex digest, stored hashes from a previous
+// deploy stop matching and every device is locked out.
+//
+// THE FOURTH VECTOR IS A SHARED PIN, NOT A FOURTH OPINION. Its input and digest
+// are asserted verbatim by TestHashShapeIsSHA256Hex in
+// internal/store/store_pairing_test.go, which asserts them against the store's
+// own local hashToken. internal/store may not import internal/auth and this
+// package may not import internal/store, so neither can call the other; the
+// shared literal is the strongest pin the dependency rule allows. If either
+// implementation starts hashing twice, or otherwise diverges, the test on that
+// side goes red — and because the expectation is a constant neither side
+// computes, the pin cannot be satisfied by changing both sides together.
+// docs/research/token-hash-parity.md records the invariant and what remains
+// unproven.
 func TestHashToken(t *testing.T) {
-	// SHA-256 of the empty string, the canonical published vector. If the
-	// helper ever stops being a plain SHA-256 hex digest, stored hashes from a
-	// previous deploy stop matching and every device is locked out, so this is
-	// pinned rather than derived from the implementation.
+	// SHA-256 of the empty string, the canonical published vector.
 	tests := []struct {
 		name  string
 		input string
@@ -34,6 +53,14 @@ func TestHashToken(t *testing.T) {
 			name:  "device token shape",
 			input: "lever_dev_deadbeef",
 			want:  "af0f9cbcc8051911a20338353fbebc2909d61e2d32b1e9df7e31b143fc53e562",
+		},
+		{
+			// The shared parity vector: identical input and digest in
+			// TestHashShapeIsSHA256Hex in internal/store/store_pairing_test.go.
+			// Do not edit one side of this pair alone.
+			name:  "shared parity vector",
+			input: "lever_dev_ParityVector00000000000000000000000000000000000000",
+			want:  "b3bf065e16ad58d2d16f93d90c30a97810adfb2ba578489e62a7bf69d7ec9780",
 		},
 	}
 

@@ -51,8 +51,8 @@ const revokeSQL = `UPDATE devices SET revoked_at = now() WHERE id = $1 AND revok
 
 // deviceSQLName is the active-device lookup. It carries `revoked_at IS NULL` —
 // see DeviceByTokenHash's doc comment for why the revoked filter belongs in the
-// query and not in the caller. This is the shape devices_active_token_idx
-// (0001_init.sql:39-41) was built for.
+// query and not in the caller. This is the shape the devices_active_token_idx
+// partial index in 0001_init.sql was built for.
 const deviceSQLName = `SELECT id, name FROM devices WHERE token_hash = $1 AND revoked_at IS NULL`
 
 // deviceSQLScope is the scoped active-device lookup, and it is a SECOND statement
@@ -116,7 +116,7 @@ const lastUsedThrottle = time.Minute
 //
 // tokenHash MUST already be a hash; see InsertPairingCode. Revoked devices are
 // NOT returned: `revoked_at IS NULL` is part of the lookup, which is exactly
-// what the devices_active_token_idx partial index (0001_init.sql:39-41) exists
+// what the devices_active_token_idx partial index in 0001_init.sql exists
 // for, and it keeps the verifier's job down to a hash lookup plus a nil check.
 // No match is pgx.ErrNoRows, wrapped — match with errors.Is, never ==, because
 // pgx.ErrNoRows is a proxy error.
@@ -198,7 +198,8 @@ func (p *PG) DeviceScopeByTokenHash(ctx context.Context, tokenHash string) (id, 
 	// this costs a statement that does not write, not a write per request.
 	//
 	// Nothing here may log a token. The device id is identity, not a credential,
-	// so it is safe (auth.Device's doc, pairing.go:128-130).
+	// so it is safe (auth.Device's doc: it carries identity only, so it is safe to
+	// log).
 	if err := p.touchLastUsed(ctx, id, lastUsedThrottle); err != nil {
 		p.logger.Warn("store: could not stamp last_used_at",
 			"device_id", id, "error", err)

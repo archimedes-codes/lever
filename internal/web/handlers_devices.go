@@ -1,3 +1,5 @@
+// Package web — the devices page: the signed-in human's devices, and a revoke form per row.
+//
 // The devices page: the signed-in human's devices, and a revoke form per row.
 //
 // THE OWNERSHIP PREDICATE IS THE SECURITY BOUNDARY and it lives in the SQL,

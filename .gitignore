@@ -1,6 +1,9 @@
 # Build output (make build / go build -o bin/lever).
 /bin/
 /dist/
+# A bare `go build ./cmd/lever` drops the binary at the repository root, which
+# neither of the two directories above covers.
+/lever
 
 # Coverage (make cover).
 coverage.out

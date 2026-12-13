@@ -5,6 +5,8 @@ verified-by: web research + local code audit — 6 angles, 2026-12-14; underlyin
 task: tsk_f66fe848-97ff-4ecc-a126-3bde15b0804a
 ---
 
+> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+
 # The human front door: six decisions, and the one the card has to make first
 
 Six research angles ran against this worktree at `0bbb940`. Each wrote its own report; this

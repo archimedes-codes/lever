@@ -1,3 +1,5 @@
+// Package web — the website's own view types and the seams it consumes.
+//
 // The website's own view types and the seams it consumes, declared in the
 // package that consumes them — the pattern internal/auth's PairingStore and
 // TokenVerifier, and internal/web's own SessionStore, already follow, and

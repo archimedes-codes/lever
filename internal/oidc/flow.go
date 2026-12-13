@@ -198,7 +198,7 @@ func newFlow(ctx context.Context, in flowInput) (*flow, error) {
 		return nil, fmt.Errorf("oidc: discover %s: %w", in.label, err)
 	}
 
-	verifier, err := newIDTokenVerifier(ctx, in.issuer, in.clientID, metadata, in.httpClient)
+	verifier, err := newIDTokenVerifier(in.issuer, in.clientID, metadata, in.httpClient)
 	if err != nil {
 		return nil, fmt.Errorf("oidc: verifier for %s: %w", in.label, err)
 	}

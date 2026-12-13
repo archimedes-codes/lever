@@ -39,7 +39,7 @@ func decodeQueryValue(t *testing.T, rawURL, name string) string {
 // criterion: with nothing configured, the front door answers 503 with a fixed
 // message and NEVER a login page that half-works.
 func TestLoginWithNoProvidersIs503AndRendersNoLoginForm(t *testing.T) {
-	registry, err := oidc.New(nil, nil)
+	registry, err := oidc.New(t.Context(), nil, nil)
 	if err != nil {
 		t.Fatalf("oidc.New(nil): %v", err)
 	}

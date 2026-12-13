@@ -1,9 +1,9 @@
-// The background sweepers: the session sweeper and the one function that owns and
-// JOINS every goroutine cmd/lever starts.
+// The background sweepers: the session sweeper, the pairing-code sweeper and the
+// one function that owns and JOINS every goroutine cmd/lever starts.
 //
 // SPLIT OUT OF web.go for the reason login_budget.go's header states, and the
 // seam is the same one: main.go's runSweeper is the precedent for a sweeper owner
-// in its own file, and this file is that precedent extended to three.
+// in its own file, and this file is that precedent extended to four.
 //
 // WHY internal/server MUST NEVER START ONE OF THESE. It holds a nil-able reference
 // to each collaborator, and "whoever opened it owns it" is the rule that put the
@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/archimedes-codes/lever/internal/ratelimit"
+	"github.com/archimedes-codes/lever/internal/store"
 )
 
 // runSessionSweeper owns the session sweeper for as long as ctx lives, in exactly
@@ -62,7 +63,7 @@ func runSessionSweeper(ctx context.Context, service sessionSweeper, interval tim
 func runSessionSweepLoop(ctx context.Context, logger *slog.Logger, service sessionSweeper, interval time.Duration) error {
 	if interval <= 0 {
 		<-ctx.Done()
-		sweepSessions(logger, service, time.Now())
+		sweepSessions(ctx, logger, service, time.Now())
 		return ctx.Err()
 	}
 
@@ -71,10 +72,10 @@ func runSessionSweepLoop(ctx context.Context, logger *slog.Logger, service sessi
 	for {
 		select {
 		case <-ctx.Done():
-			sweepSessions(logger, service, time.Now())
+			sweepSessions(ctx, logger, service, time.Now())
 			return ctx.Err()
 		case tick := <-ticker.C:
-			sweepSessions(logger, service, tick)
+			sweepSessions(ctx, logger, service, tick)
 		}
 	}
 }
@@ -82,8 +83,39 @@ func runSessionSweepLoop(ctx context.Context, logger *slog.Logger, service sessi
 // sweepSessions performs one sweep and logs the outcome. A failure is logged at
 // Error rather than returned: the sweeper's job is to keep running, and one failed
 // sweep is not a reason to stop evicting.
-func sweepSessions(logger *slog.Logger, service sessionSweeper, now time.Time) {
-	deleted, err := service.SweepExpired(context.WithoutCancel(context.Background()), now)
+//
+// THE CONTEXT PARAMETER IS HERE SO THAT THE ONE DELIBERATE CONTEXT EXPRESSION IN
+// THIS FILE IS VISIBLE AT THE SWEEP IT APPLIES TO. It is threaded through rather
+// than derived from context.Background(), which is the whole of what contextcheck
+// asks for: a store call that receives a context not derived from the caller's
+// parameter is exactly the mistake the linter exists to catch, and this file makes
+// that call on purpose. The parameter is a DERIVATION SEED and nothing more — see
+// the comment at the sweep below.
+func sweepSessions(ctx context.Context, logger *slog.Logger, service sessionSweeper, now time.Time) {
+	// WITHOUT CANCEL, DELIBERATELY. ctx here is runSessionSweepLoop's, which is
+	// cancelled at exactly the moment this sweep runs — the two call sites in
+	// that loop's shutdown arm pass it as they return — so passing ctx through
+	// would abort the DELETE that is in flight precisely when the process is
+	// going away. The statement is atomic, so the real choice is "finish or
+	// never", and finishing is the one that leaves the table bounded.
+	// WithoutCancel drops the cancellation but keeps the values, which is why
+	// the seed is the live context rather than a fresh Background.
+	//
+	// WHAT IT DOES NOT GUARANTEE, said plainly because the last version of this
+	// comment concluded from it that "a sweep already in flight at shutdown still
+	// completes". WithoutCancel keeps the DEADLINE, so that conclusion holds only
+	// under a condition that is true of today's caller and not of WithoutCancel:
+	// run's context is a signal.NotifyContext, which carries no deadline at all.
+	// Wrap ctx in context.WithTimeout anywhere above this and the shutdown sweep
+	// is cut off when that deadline passes — the cancellation is gone, the
+	// deadline is not, and the DELETE dies with it.
+	//
+	// That is a KNOWN LIMIT rather than a defect to fix here, and the fix is not
+	// WithoutDeadline: the shape is right for a signal-driven process, and
+	// stripping a deadline a CALLER set would be the composition root overruling
+	// its own caller. What was wrong was the comment claiming a property the
+	// expression does not have.
+	deleted, err := service.SweepExpired(context.WithoutCancel(ctx), now)
 	if err != nil {
 		// The error carries the store's text, which can name a table. It is logged,
 		// never rendered, and no session id is anywhere near it.
@@ -105,14 +137,169 @@ type sessionSweeper interface {
 	SweepExpired(ctx context.Context, now time.Time) (int, error)
 }
 
-// backgroundSweepers are the three goroutines run() starts and joins. They are one
+// pairingSweeper is the capability runBackgroundSweepers needs in order to own
+// a pairing-code sweep: the METHOD, not a concrete type, the same move
+// sessionSweeper makes for the session sweep. *store.PG satisfies it
+// structurally, so cmd/lever needs no adapter and no type assertion beyond the
+// one buildPairing already performs.
+type pairingSweeper interface {
+	// DeleteExpiredPairingCodes deletes lapsed, unclaimed pairing codes and
+	// reports how many went.
+	DeleteExpiredPairingCodes(ctx context.Context, now time.Time) (int, error)
+}
+
+// pairingSweeperFor converts a store.Store into the pairingSweeper capability
+// run()'s background sweepers need, or nil when the store has no pairing sweep.
+//
+// WHY A FUNCTION RATHER THAN THE TYPE ASSERTION INLINED IN run. Two reasons, and
+// the first is the one that matters:
+//
+//   - It is TESTABLE. The assertion it replaces was unreachable by every test in
+//     cmd/lever: TestRunPairingSweeperWithoutAStoreIsANoOp passes a literal nil
+//     INTERFACE, which never exercises a conversion, and every unit test that
+//     drives run() uses a config with no DatabaseURL, so a.store is a
+//     *store.Disabled and the assertion's success path never ran. Neutralising the
+//     assertion left the whole cmd/lever suite green. As a named function with a
+//     type in its signature, both halves of the conversion are one call away from
+//     a test: TestThePairingSweeperTypedNilGuardKeepsADisabledStoreOutOfThe-
+//     Interface asserts a *store.Disabled yields nil and a *store.PG does not.
+//   - run() already does the identical thing one line above for sessionService,
+//     and a comment on that line did not mention the duplication. One helper for
+//     the store side removes it.
+//
+// WHAT THE NIL MEANS, and why it is not defensive noise: the conversion is the
+// no-database case. store.Open returns a *store.Disabled exactly when
+// LEVER_DATABASE_URL is unset, and a Disabled has no pairing sweep at all — the
+// method is on *PG and not on the Store interface, so there is nothing to adapt.
+// Assigning that nil *store.PG straight into an interface field would make the
+// field NON-nil while holding a nil pointer, and runBackgroundSweepers would start
+// a goroutine to sweep it.
+//
+// The guard is DEFENSIVE rather than load-bearing today, for the reason run's own
+// comment gives: store.Open is the only constructor of a Store in the tree, and a
+// *PG it returns always has a pool. This function exists so the conversion is
+// checkable now, before a second Store implementation makes it matter.
+func pairingSweeperFor(st store.Store) pairingSweeper {
+	if st == nil {
+		// A nil Store has no sweep. Reachable only from a caller that skipped
+		// store.Open, which main never does — but the alternative is handing
+		// runBackgroundSweepers an interface holding a nil pointer, which is the
+		// exact shape this conversion exists to prevent.
+		return nil
+	}
+	pg, ok := st.(*store.PG)
+	if !ok {
+		return nil
+	}
+	return pg
+}
+
+// sweepPairingCodes performs one pairing sweep and logs the outcome. It is
+// sweepSessions line for line, quirks included and deliberately so — the two
+// sweeps have the same subject seen from two tables, and a reader who has
+// learned one should not have to re-learn the other:
+//
+//   - a context derived from the caller's rather than a fresh one, and not
+//     cancellable by it, so a sweep already in flight at shutdown is
+//     deliberately NOT cancelled. Half a DELETE is the worst outcome available
+//     here: the statement is atomic, so the choice is really "finish or never",
+//     and finishing is the one that leaves the table bounded. That guarantee is
+//     CONDITIONAL, though — WithoutCancel keeps a deadline, so it holds only
+//     while the caller's context has none, which is true of run's
+//     signal.NotifyContext and not a property of the expression. sweepSessions
+//     states the condition; this function inherits it.
+//   - a failure logged at Error rather than returned, because the sweeper's job
+//     is to keep running and one failed sweep is not a reason to stop deleting.
+//   - a non-zero count logged at Debug, and nothing at all when the count is
+//     zero.
+//
+// What the two share beyond the shape is the secret policy: the only value in
+// either record is the COUNT. No pairing code, no code hash and no row content
+// reaches a log line, which is also true of the store method — its statement
+// binds nothing, so there is no credential anywhere near the error text.
+//
+// See sweepSessions for what the context parameter is and why the sweep does not
+// run under it directly.
+func sweepPairingCodes(ctx context.Context, logger *slog.Logger, sweeper pairingSweeper, now time.Time) {
+	// Without cancel, deliberately: ctx is runPairingSweeperLoop's, cancelled at
+	// exactly the moment the shutdown arm runs this, so the sweep in flight at
+	// shutdown finishes rather than being aborted mid-statement.
+	deleted, err := sweeper.DeleteExpiredPairingCodes(context.WithoutCancel(ctx), now)
+	if err != nil {
+		// ErrDisabled is a CONFIGURATION, not a fault, and telling the two apart is
+		// the whole reason this arm exists. sweepSessions' analogue is a nil service
+		// checked once at the top of runSessionSweeper and reported at Info; this
+		// sweep has no such entry point — runBackgroundSweepers starts it and nothing
+		// else — so the same fact has to be recognised where it surfaces.
+		//
+		// WHY AN INFO LINE RATHER THAN LEAVING IT AT ERROR: an Error per tick is an
+		// alert that says nothing actionable. A deployment that reached this state
+		// needs "your pairing sweeper cannot run, here is the variable" once and
+		// does not need it every 24 hours (the default cadence) forever, mixed in
+		// with the errors that mean the table is growing.
+		//
+		// Logged PER SWEEP rather than once per process on purpose. A once-per-process
+		// latch needs mutable state on this function, and a latched record is the
+		// worse failure: it goes stale on a restart, so the one time an operator
+		// looks at a freshly booted process the line is missing. Every level of
+		// deduplication on a log line trades a missing line for a stale one, and a
+		// missing diagnostic is the one that gets a card written about it.
+		//
+		// UNREACHABLE FROM PRODUCTION TODAY, stated so nobody reads this as a live
+		// path: pairingSweeperFor only ever yields a *store.PG that store.Open built
+		// from a configured URL, and that pool is non-nil by construction — see
+		// main.go's note on the guard. It becomes reachable the day a second Store
+		// implementation or a pool-less *PG appears, and this is the arm that should
+		// be waiting for it.
+		if errors.Is(err, store.ErrDisabled) {
+			logger.Info("pairing sweeper: not sweeping (no database is configured)")
+			return
+		}
+		// The error carries the store's text, which names a table. It is logged,
+		// never rendered, and no code or hash is anywhere near it.
+		logger.Error("pairing sweeper: sweep failed", "error", err)
+		return
+	}
+	if deleted > 0 {
+		logger.Debug("pairing sweeper: deleted lapsed pairing codes", "deleted", deleted)
+	}
+}
+
+// runPairingSweeperLoop is the ticker runBackgroundSweepers' pairing goroutine
+// runs. It is runSessionSweepLoop copied line for line, including the zero-interval
+// branch's reason for existing: time.NewTicker(0) PANICS, so a hand-built Config
+// with a zero interval must wait on ctx instead of constructing a ticker. That
+// branch sweeps once on the way out and returns ctx.Err(), which is the same
+// contract ratelimit.Memory.Run holds and the same contract the session loop holds.
+func runPairingSweeperLoop(ctx context.Context, logger *slog.Logger, sweeper pairingSweeper, interval time.Duration) error {
+	if interval <= 0 {
+		<-ctx.Done()
+		sweepPairingCodes(ctx, logger, sweeper, time.Now())
+		return ctx.Err()
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			sweepPairingCodes(ctx, logger, sweeper, time.Now())
+			return ctx.Err()
+		case tick := <-ticker.C:
+			sweepPairingCodes(ctx, logger, sweeper, tick)
+		}
+	}
+}
+
+// backgroundSweepers are the four goroutines run() starts and joins. They are one
 // struct rather than three call sites because the JOIN ORDER is the property being
 // owned: every sweeper has to be stopped and waited for before the store is
 // closed, and one function is one place to read that off.
 //
 // Every field is nil-able, and nil means "there is nothing to sweep" rather than
-// "something is wrong": no database means no session service, and an un-configured
-// login budget means no second limiter. Neither may stop the process from booting.
+// "something is wrong": no database means no session service and no pairing-code
+// rows, and an un-configured login budget means no second limiter. Neither may
+// stop the process from booting.
 type backgroundSweepers struct {
 	// sessions sweeps expired session rows. Nil when there is no database.
 	sessions sessionSweeper
@@ -120,6 +307,13 @@ type backgroundSweepers struct {
 	// LEVER_SESSION_SWEEP_INTERVAL. Zero means no ticker, and the loop still
 	// sweeps once on the way out.
 	sessionInterval time.Duration
+	// pairing sweeps expired, unclaimed pairing-code rows. Nil when there is no
+	// database.
+	pairing pairingSweeper
+	// pairingInterval is how often the pairing sweeper wakes, from
+	// LEVER_PAIRING_SWEEP_INTERVAL. Zero means no ticker, and the loop still
+	// sweeps once on the way out.
+	pairingInterval time.Duration
 	// claim is the claim attempt budget's limiter. Nil when no claim budget is
 	// configured.
 	claim ratelimit.Limiter
@@ -138,14 +332,14 @@ type backgroundSweepers struct {
 // runBackgroundSweepers owns every background goroutine cmd/lever starts, and it
 // JOINS every one of them before returning.
 //
-// ONE FUNCTION RATHER THAN THREE CALL SITES, and the reason is the join rather
-// than the tidy-up: run() has to stop all three before `defer a.store.Close()`
+// ONE FUNCTION RATHER THAN FOUR CALL SITES, and the reason is the join rather
+// than the tidy-up: run() has to stop all four before `defer a.store.Close()`
 // runs, in reverse order of their start, and a sweeper still holding a pool
-// reference while the pool closes is a use-after-close rather than a leak. Three
-// goroutines started from three places is three places to get that order wrong.
+// reference while the pool closes is a use-after-close rather than a leak. Four
+// goroutines started from four places is four places to get that order wrong.
 //
 // Each sweeper gets its own cancellable context derived from ctx, so a shutdown
-// stops all three at once and each join is independent: one sweeper failing to
+// stops all four at once and each join is independent: one sweeper failing to
 // stop cannot keep the others running.
 func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	logger := sweepers.logger
@@ -153,7 +347,7 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 		logger = slog.Default()
 	}
 
-	// One context for all three, cancelled by the caller's ctx. runSweeper's own
+	// One context for all four, cancelled by the caller's ctx. runSweeper's own
 	// contract is cancellation-only, and a defer that only cancels does not wait —
 	// so each goroutine announces its own exit through a channel and this function
 	// waits on all of them.
@@ -166,7 +360,7 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	// A channel that stays nil is the "never started" answer, and joinSweeper
 	// returns on it immediately: receiving from a nil channel blocks forever, so
 	// the no-database, no-budget boot path would hang here rather than boot.
-	var claimDone, loginDone, sessionDone chan error
+	var claimDone, loginDone, sessionDone, pairingDone chan error
 
 	if sweepers.claim != nil {
 		if sw, ok := sweepers.claim.(sweeper); ok {
@@ -197,12 +391,19 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 			sessionDone <- runSessionSweepLoop(sweepCtx, logger, sweepers.sessions, sweepers.sessionInterval)
 		}()
 	}
+	if sweepers.pairing != nil {
+		pairingDone = make(chan error, 1)
+		go func() {
+			pairingDone <- runPairingSweeperLoop(sweepCtx, logger, sweepers.pairing, sweepers.pairingInterval)
+		}()
+	}
 
-	// The three joins. Each waits for its own goroutine, so a sweeper that stopped
+	// The four joins. Each waits for its own goroutine, so a sweeper that stopped
 	// early is reported rather than left running behind a silent process.
 	joinSweeper(claimDone, "claim budget", logger)
 	joinSweeper(loginDone, "login budget", logger)
 	joinSweeper(sessionDone, "session sweeper", logger)
+	joinSweeper(pairingDone, "pairing sweeper", logger)
 }
 
 // joinSweeper waits for one sweeper's goroutine and reports anything other than a

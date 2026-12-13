@@ -49,9 +49,20 @@ type Deps struct {
 	// have sent instead of dropping it.
 	Notifier notify.Notifier
 
-	// Verifier resolves bearer tokens to devices on protected routes. When
-	// nil, auth.RequireDeviceToken answers 503: the credential may be fine,
-	// lever just cannot check it yet.
+	// Verifier resolves bearer tokens to devices on protected routes. When nil,
+	// auth.RequireDeviceToken falls back to unconfiguredVerifier and answers 503
+	// for every request on a protected route: no credential is checked, because
+	// there is no database to check it against. A WIRED verifier that answers 503
+	// is a different fact — the lookup could not be performed, usually a database
+	// that is down — and both reach the client as the same fixed "token lookup
+	// failed", which is deliberate: the status says "we could not authenticate
+	// you" and nothing more, so a client cannot tell an outage from a
+	// misconfiguration. In production the verifier is always wired when a
+	// database is configured: cmd/lever's buildPairing returns a tokenVerifier
+	// adapter WRAPPING a *PairingService, deliberately — the adapter is where a
+	// device miss becomes auth.ErrInvalidToken, and
+	// TestBuildPairingWiresAVerifierThatIsNotABareService pins that it stays an
+	// adapter. So the nil case is a no-database deployment, not an unbuilt one.
 	Verifier auth.TokenVerifier
 
 	// Pairing mints and claims pairing codes. When nil, POST /v1/pairing/claim
@@ -100,11 +111,18 @@ type Deps struct {
 	// mounts it (cmd/lever/web.go); the two conditions that decide whether it is
 	// nil are documented there.
 	//
-	// Mounting is safe only in one form, and it is measured against the pinned
-	// chi v5.2.3: Mount() copies the ROOT's NotFound and MethodNotAllowed into a
-	// *chi.Mux child that has none of its own, so a mounted chi router keeps
-	// those pins. A plain http.Handler with a catch-all swallows them instead,
-	// which is why web_mount_test.go pins both halves.
+	// Mounting is safe only in one form, and the property it rests on is
+	// behavioural rather than version-specific: chi's Mount() copies the ROOT's
+	// NotFound and MethodNotAllowed into a *chi.Mux child that has none of its
+	// own, so a mounted chi router keeps those pins. A plain http.Handler with a
+	// catch-all swallows them instead, which is why web_mount_test.go pins both
+	// halves — that test, not this comment, is the citation.
+	//
+	// This paragraph used to name the pin it was measured against. Naming a
+	// version in a comment rots on the next bump and was replaced by the
+	// behaviour it was standing in for; where a version IS cited in this tree,
+	// ARCHITECTURE.md cites it once and scope_resolver.go re-verifies its own
+	// findings by symbol.
 	Web http.Handler
 
 	// Version and Commit identify this build on GET /v1/version. main fills

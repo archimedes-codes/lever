@@ -98,9 +98,12 @@ jobs:
 
       # golangci-lint is the last step so a formatting or test failure reports
       # first. The action installs a prebuilt binary pinned to the version this
-      # repo's .golangci.yml is written for.
+      # repo's .golangci.yml is written for. The pin is a floor, not a taste
+      # choice: v2.15 is the first release whose embedded analysis core can
+      # decode the export data go.mod's toolchain writes, and anything older
+      # type-checks nothing and so reports nothing.
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.13
+          version: v2.15
           args: ./...

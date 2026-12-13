@@ -76,7 +76,7 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 
 | Package | Owns | Deliberately does not own |
 | --- | --- | --- |
-| `cmd/lever` | Composition root; `-migrate`; signal handling; process exit; the website's adapters, the login budget's middleware and the three background sweepers. | Any handler or SQL statement. |
+| `cmd/lever` | Composition root; `-migrate`; signal handling; process exit; the website's adapters, the login budget's middleware and the four background sweepers (the claim budget, the login budget, expired SESSION rows and lapsed pairing codes). | Any handler or SQL statement. |
 | `internal/config` | `LEVER_*` parsing, validation, `Safe()` masking. | Defaults for other packages. |
 | `internal/server` | The chi router, middleware, handlers (including the two device self-management routes), JSON responses. | Business rules; persistence. |
 | `internal/web` | The website: HTML views, the human session, CSRF, and the human routes — login, the per-provider start, the callback, logout, the devices page and the mint form (`POST /mint`, the mint route's home). Imports `config` and `oidc` only. | `/v1`: every JSON route stays in `internal/server`, and the website never names `store` or `auth` — its seams are declared here and adapted in `cmd/lever`. |
@@ -153,9 +153,19 @@ instead of on every request. Three things are easy to get wrong.
   root `Mux` registers no `mALL` endpoint for `"/"`, so a route matching at the
   root reads `""`.
 - **`buildMiddlewareChain` is the stack every request runs through, and
-  `/healthz` is deliberately outside every limit.** Nothing that can refuse a
-  request belongs there: an operator must be able to ask "is it up" when the
-  answer is "no".
+  `/healthz` and `/readyz` are deliberately outside every limit.** Nothing that
+  can refuse a request belongs there: an operator must be able to ask "is it up"
+  when the answer is "no". `/healthz` is LIVENESS — it answers a static
+  `{"status":"ok"}`, touches nothing and NEVER fails — so an uptime monitor or a
+  systemd/k8s liveness probe polls it; `/readyz` is READINESS, it pings the store
+  and MAY answer 503, so the probe that decides whether traffic should be routed
+  here polls that one — and the ping proves the database to be REACHABLE and
+  answering, not the schema to be current: `handleReady` calls only `Store.Ping`,
+  so a process on an old schema pings happily and answers `{"ready":true}`.
+  Neither carries a throttle, a claim budget or auth: a probe that can be
+  refused cannot see the outage it was watching for, and the 503 `/readyz` is
+  allowed to give comes from the store, not from a limit.
+  `TestHealthzIsNeverRateLimited` probes both and pins the absence of a limit.
 
 A per-route **deadline** follows the same shape — one line in the handler, with
 `internal/store` untouched, because store is a leaf that cannot know what a
@@ -192,20 +202,93 @@ card extending it adds a line per route.
 
 ### Rolling back
 
-**There are no down migrations, and `Down` refuses rather than guessing.**
-`migrations.DownUnsupported` is the sentinel and `make migrate-down` surfaces it,
-so an operator never wonders whether the schema reverted. A generated down for a
-table holding device credentials risks destroying data nobody can restore, so
-each card decides its own rollback — a reversible `ALTER`, or a forward-fixing
-migration — once it knows what it is rolling back.
+**Migrations are additive-only. There are no down migrations and none will
+exist**, so every change is a forward fix. The card that lands a migration also
+decides how the thing it changed gets unwound, and `migrations.Down` exists only
+to say no: `migrations.DownUnsupported` is the sentinel, `TestDownIsExplicitlyUnsupported`
+pins it, and its own message points here. An operator never wonders whether the
+schema reverted, because it did not.
+
+**Why.** A generated down is a guess about data the generator has never seen, and
+the schema holds device credentials: a destructive rollback on this database
+risks destroying data nobody can restore. The deployment it would run against is
+one self-hosted Linux box with a `lever.service` unit, so the recovery path is
+"apply the next migration", not "unwind" — the same reasoning `DownUnsupported`
+states at its definition, and the one
+`0002_users_and_owner.sql` records as a consequence rather than a surprise:
+*"Changing it later needs a forward-fixing migration — `migrations.Down` refuses
+(`migrations.DownUnsupported`), so there is no rollback to fall back on."*
+
+**What "additive" means, and what a card does instead.** Additive is: a nullable
+column, a new table, a new index, a constraint widened. Every file in
+`internal/store/migrations/` is one of those — 0002's owner columns are nullable
+precisely so minting works before `users` has a writer, and 0005's `scope` is an
+`ALTER` with a `DEFAULT`, not a narrowing of a credential already issued.
+Changing a column's MEANING is not additive, so it gets a forward-fixing
+migration written the steps above already describe; if the old column must go,
+it is dropped in a LATER migration, once nothing reads it.
+
+`make migrate-down` prints the refusal rather than acting, and it is worth being
+precise about where that happens: `runMigrations` in `cmd/lever/main.go` returns
+`migrations.DownUnsupported` **before** it checks whether a database is
+configured, so the refusal is reached with no Postgres, and `migrations.Down`
+itself — and therefore this sentinel — is only ever reached by a caller that
+calls it directly.
+
+Three questions this section used to leave open, answered against the code as it
+stands.
+
+**Concurrent migration runs.** Two processes running `-migrate up` at once are
+NOT serialised: the runner takes no advisory lock, and there is no `advisory`,
+`pg_try_advisory` or `LOCK TABLE` anywhere in production code
+(`grep -rniE 'advisory|LOCK TABLE' --include='*.go' internal/ cmd/` returns
+nothing). What does exist is narrower and worth naming exactly. Each migration
+file and its `schema_migrations` row are written in ONE transaction (`applyOne`),
+and `schema_migrations.name` is the `PRIMARY KEY`, so two runners racing on the
+same file cannot both record it: the loser fails on the duplicate key instead of
+applying the migration twice. That is safety by construction against
+double-apply — the failure mode that would corrupt a schema — and it is NOT a
+lock: the loser's run reports an error rather than waiting. The exposure is
+smaller than it sounds, because lever's own boot never runs migrations (next
+bullet), so the realistic case is two operators typing `make migrate-up` at once.
+No lock is added here; if one is ever wanted, it belongs on a card of its own.
+
+**Automatic startup migration.** lever does NOT apply pending migrations when it
+boots. `run()` never calls `runMigrations`; the only call site is inside
+`if *migrate != ""` in `main`, so `./bin/lever` with no flag serves the schema it
+was built against and changes nothing. That is the policy rather than an
+omission: an operator applies the schema explicitly. A boot that mutates the
+schema turns a rolling restart into a schema change, and a deployment that cannot
+reach its database cannot boot at all — which is the opposite of the property
+AGENTS.md asks every card to keep, that lever serves with no Postgres configured
+and no SMTP. `/readyz` is NOT that probe, and this file used to say it was: the
+handler pings the store and nothing else, so it answers whether the database is
+reachable, and a process running against an old schema pings happily and answers
+`{"ready":true}`. A probe that needs the schema to be CURRENT would need a
+`migrations.CheckStatus`-backed surface, which has no production caller yet —
+that is the next section's subject, and building it is a card, not a sentence.
+
+**The schema-version surface.** `migrations.CheckStatus` and `Status` (including
+`Status.String()`) exist, and today they have NO production caller: there is no
+`make migrate-status` target, no endpoint, and no startup log line that reports
+them. They are exercised by tests only, and they are the API a future
+`migrate-status` target, operator tooling, or a schema-currency `/readyz` variant
+would call — the surface a probe that needs the schema CURRENT would hang off, if
+one is ever built — recorded here so nobody reads their existence as a shipped
+feature. What an operator can do today is read
+the database directly: `psql` against `schema_migrations` (`SELECT name,
+applied_at FROM schema_migrations ORDER BY name;`, against `Names()` in
+`internal/store/migrations/` for what should be there). No target and no endpoint
+is added for it: stating the policy is not the same as building the surface, and
+building one is a feature and a card.
 
 ## Seams left open on purpose
 
 Nothing here claims to be implemented that is not. The seams still open are marked
 `UNIMPLEMENTED` at their definitions: `POST /v1/notifications/test`, and the
-device-token expiry sweep, which nothing runs — the three background sweepers
-`cmd/lever` owns and joins are the claim budget, the login budget and expired
-SESSION rows, and no sweeper touches `devices`.
+device-token expiry sweep, which nothing runs — the four background sweepers
+`cmd/lever` owns and joins are the claim budget, the login budget, expired
+SESSION rows and lapsed pairing codes, and no sweeper touches `devices`.
 
 The mint seam is closed. `POST /v1/pairing/code` is gone from `/v1` and answers
 the router's JSON 404; its real handler is `POST /mint` in `internal/web`,
@@ -267,11 +350,19 @@ worse than the flood it prevents.
 The resolver is one decision, and ADR 0004
 (`docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md`) is its record — including the
 topology it belongs to (a reverse proxy terminates TLS and lever never does) and the `prod`
-guard beside it. Two things the resolver does **not** close are open, not settled: an attacker
-on a *trusted* network path still controls what that proxy reports, and an IPv6 client rotating
-inside its own /64 gets a fresh bucket per request, because `internal/ratelimit` has no IPv6
-`/64` canonicalisation (`grep -rniE 'netip|ipv6|canonical|mask' internal/ratelimit/` returns
-nothing). Both are a filed gap, not a closed one.
+guard beside it. ONE thing the resolver does **not** close stays open, not settled: an
+attacker on a *trusted* network path still controls what that proxy reports — a filed gap, not
+a closed one. The resolver used to leave a second gap open too — an IPv6 client rotating inside
+its own /64 won a fresh bucket per request, because nothing between the resolver and the budgets
+masked the address — but that one is now CLOSED: both budgets key on
+`server.CanonicaliseClientAddress` (`internal/server/clientkey.go`), which masks an IPv6
+address to its /64 and leaves IPv4, v4-mapped and zoned addresses untouched, and
+`grep -rn 'CanonicaliseClientAddress' internal/server cmd/lever` finds the definition and its
+two consumers, `internal/server/claim_budget.go` and `cmd/lever/login_budget.go`. The
+canonicalisation deliberately lives in the consumers and not in `internal/ratelimit`, which
+stays a leaf that never resolves an address — so the old `internal/ratelimit` grep still
+returns nothing, and that is by design, not a leftover. The full record is the addendum to
+ADR 0004.
 
 `cmd/lever` also holds the one translation no other package can make: the store
 reports a device miss as `pgx.ErrNoRows`, which `auth` cannot name and cannot mirror,

@@ -1,3 +1,5 @@
+// Package web — the website's route table: the front door, the pages, and the mounted handler.
+//
 // The website's route table: the front door, the pages, and the one handler the
 // composition root mounts.
 //

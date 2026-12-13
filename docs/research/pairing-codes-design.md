@@ -7,6 +7,8 @@ task: tsk_363ee764-b5e2-40fb-b136-bb3147d92b75
 
 # Pairing codes end to end — approved design
 
+> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+
 Design for card `tsk_363ee764`. Grounded in
 [pairing-codes-device-login.md](pairing-codes-device-login.md), which owns the evidence and
 the citations; this document owns the decisions. Terminology is settled in

@@ -38,8 +38,16 @@ var migrationName = regexp.MustCompile(`^\d{4}_[a-z0-9_]+\.sql$`)
 // This is honest rather than convenient: a generated down for a schema holding
 // device credentials risks destroying data nobody can restore, so each future
 // card decides its own rollback — a reversible ALTER, or a forward-fixing
-// migration — instead of the runner guessing on its behalf. `make migrate-down`
-// calls Down and surfaces this error.
+// migration — instead of the runner guessing on its behalf. ARCHITECTURE.md,
+// section "Rolling back", states the policy and the three questions it answers.
+//
+// WHO REACHES THIS SENTINEL. Not `make migrate-down`: that target runs
+// `./bin/lever -migrate down`, and cmd/lever/main.go's runMigrations refuses
+// BEFORE the runner is reached — it returns this error before it even checks
+// whether a database is configured, so the refusal carries no database error.
+// migrations.Down has no production caller at all, so Down — and therefore this
+// error — is reached only by a caller that calls it directly.
+//
 // The name is settled: TestDownIsExplicitlyUnsupported asserts it and
 // ARCHITECTURE.md quotes it, so staticcheck's ST1012 preference for
 // ErrDownUnsupported is declined here rather than paid for with a breaking
@@ -261,8 +269,12 @@ func Down(context.Context, *pgxpool.Pool) error {
 	return DownUnsupported
 }
 
-// Status is the gap between the embedded files and the database, for the
-// startup log line and for `make migrate-status`.
+// Status is the gap between the embedded files and the database.
+//
+// It has NO production caller today: there is no `make migrate-status` target,
+// no endpoint and no startup log line that reports it. It is the API a future
+// migrate-status target or operator tooling would call, and it is exercised only
+// by tests. Do not read its existence as a shipped surface.
 type Status struct {
 	// Applied lists the recorded migrations.
 	Applied []string

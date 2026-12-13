@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-14
+amended: 2026-12-14
 superseded-by:
 ---
 
@@ -175,10 +176,13 @@ database is configured in any meaningful sense — `DatabaseURL` is optional by 
 cannot tell "prod with real storage" from "prod on a laptop", and it refuses the composition
 where the plaintext is reachable off-host instead of guessing.
 
-The guard also gates `lever -migrate up`, not just serving: `cmd/lever/main.go` calls
-`config.Load()` at `main.go:54` and only reaches the `-migrate` branch at `main.go:67`, so a
-prod-shaped environment that this guard refuses fails a migration run too, before any logger
-exists and with the error on stderr.
+The guard also gates `lever -migrate up`, not just serving: `main` in `cmd/lever/main.go`
+calls `config.Load()` first thing and only reaches the `-migrate` branch — `if *migrate != ""`,
+which wraps `runMigrations` — after the logger is built, so a prod-shaped environment that this
+guard refuses fails a migration run too, before any logger exists and with the error on stderr.
+(Both call sites are cited by symbol, not by line, because a line number is a fact about a file
+that moves — the same reasoning the previous pass recorded when it dropped the line-number
+citations from `applyStatementTimeout`'s doc in `internal/store/store.go`.)
 
 ## Consequences
 
@@ -216,6 +220,8 @@ exists and with the error on stderr.
   request — the SLAAC-rotation bypass this resolver does not close. It is a filed gap, not a
   closed one, and the grep that proves it is still open is
   `grep -rniE 'netip|ipv6|canonical|mask' internal/ratelimit/`, which returns nothing.
+  *(Superseded — the gap was closed later; see the Addendum. The bullet above is kept
+  verbatim as the record of what was true when this ADR landed.)*
 - **`docs/research/pairing-abuse-protection-design.md` is marked superseded on the two points
   this record overturns** — the pre-naming of `ClientIPFromXFFTrustedProxies`, and the journald
   `RateLimit=` deferral. Both notes are appended beside the original sentences, because that
@@ -240,3 +246,44 @@ none of the following exists or is intended:
   and `True-Client-IP` are not read, each names a single address rather than a chain, and a proxy
   configured to emit `Forwarded:` instead leaves every request attributed to the proxy's own
   address.
+
+## Addendum — 2026-12-14: the IPv6 `/64` gap is CLOSED
+
+The Consequences bullet "The IPv6 `/64` canonicalisation gap is left OPEN" is a stale factual
+claim, and it is corrected here rather than rewritten in place: this ADR's body records what
+was decided and what was true when it landed, and an accepted ADR's body is not edited. The
+DECISION stands unchanged — a reverse proxy terminates TLS, `LEVER_TRUSTED_PROXIES` is the
+only source of the client address, `prod` refuses the plaintext exposure — and nothing below
+reopens any of it. What changed is one fact the bullet recorded.
+
+**The gap was closed by `0705b27` ("feat: canonicalise an IPv6 client address to its /64
+before keying a budget"), extended by `59e6ce6` ("fix: a /64 budget key is a masked address,
+and a zoned address is not canonicalised").** The canonicalisation lives in
+`internal/server/clientkey.go` — `CanonicaliseClientAddress`, which masks an IPv6 address to
+its /64 and returns everything else unchanged — and in its two consumers:
+`internal/server/claim_budget.go`, which keys the claim budget on
+`CanonicaliseClientAddress(ClientIPFrom(...))`, and `cmd/lever/login_budget.go`, which
+canonicalises the login budget's key before the `Allow` call. `grep -rn
+'CanonicaliseClientAddress' internal/server cmd/lever` finds all three.
+
+**`internal/ratelimit` deliberately stays untouched**, and that is the part to read
+carefully, because the bullet's own grep is still true:
+`grep -rniE 'netip|ipv6|canonical|mask' internal/ratelimit/` still returns nothing. The grep
+proves the canonicalisation is not in that package, and it never could be: `ratelimit` is a
+leaf that never resolves an address — it partitions on whatever key it is handed — so the
+canonicalisation belongs in the consumers, which own both the resolver's answer and the
+request's context. A reader who acts on the bullet's stated reason would "fix" the gap in the
+wrong package. The key the budgets use is the `/64`-masked form; the audit records' `remote`
+field still carries the resolved address verbatim, because that field is a fact about the
+connection and the mask is a bucket decision — the doctrine `clientkey.go`'s "WHAT IT MUST
+NOT BE USED FOR" paragraph states.
+
+The scope limits are deliberate and stay visible: **IPv4 is untouched** (no SLAAC analogue,
+and masking it would only tighten the bound for no gain), **v4-mapped IPv6 is untouched**
+(a /64 mask of `::ffff:a.b.c.d` is `::/64`, which would pool every such client into one
+bucket), and a **zoned address is returned unchanged** (a zone names a local interface, not a
+route, so merging zones would hand a budget to whoever chose to present one). An unparseable
+address is returned unchanged, the fail-safe direction the resolver already promises.
+
+The same close is recorded in `ARCHITECTURE.md`'s seams section and in `README.md`'s budget
+paragraphs; this addendum is the durable record of why.

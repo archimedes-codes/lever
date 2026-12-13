@@ -76,6 +76,23 @@ func TestEmptyClaimVariablesKeepTheDefaults(t *testing.T) {
 	}
 }
 
+// THE FOUR LEVER_DATABASE_TIMEOUT TESTS THIS FILE USED TO HOLD — the zero-is-
+// unbounded pair, the negative rejection, the empty-keeps-the-default case and
+// Safe()'s render — moved to config_database_test.go, the file named for the
+// database keys. The move was not about length alone: those four are the statement
+// bound, and this file's subject is the claim BUDGET. The one row that stays is
+// TestClaimTimeoutZeroIsUnbounded above, because LEVER_CLAIM_TIMEOUT is genuinely
+// one of the three.
+//
+// THE CLAIM IS NOT THE DATABASE. The two keys read the same shape — accept zero as
+// "unbounded", refuse a negative — and a reader comparing them should know where
+// the difference starts: LEVER_DATABASE_TIMEOUT now ALSO refuses a positive
+// duration below 1ms, because store renders it as a whole number of milliseconds
+// and a sub-millisecond bound would render as "0", which PostgreSQL reads as
+// UNBOUNDED. TestClaimTimeoutZeroIsUnbounded above has no such floor and must not
+// grow one: ClaimTimeout is a Go context deadline, which carries nanoseconds, so
+// 500us there is a real bound and nothing truncates it.
+
 func TestSafeReportsTheClaimBudget(t *testing.T) {
 	// The point of putting the budget in Safe() is that an operator can see the
 	// effective budget in the startup line (design:279-281). None of the three is

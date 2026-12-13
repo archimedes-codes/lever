@@ -62,25 +62,20 @@ func mustGet(t *testing.T, url string) *http.Request {
 	return req
 }
 
-// mustPost builds a POST request with a body bound to the test context.
+// mustPost is gone, and the reason is recorded because its doc comment promised a
+// coverage that never arrived.
 //
-// It is a NEW helper rather than a reshaping of mustGet: mustGet returns an
-// *http.Request and about ten call sites share that signature, so giving it a
-// body would change every one of them to carry a nil. The shape differs from
-// mustGet by exactly the body and the method, which is the whole difference
-// between the two.
+// It was written for the login budget's pins — "flooding a route is a POST or a
+// repeated GET depending on the route" — but cmd/lever's POSTs are built where they
+// are asserted: pairing_test.go builds the pairing-code POST inline with
+// strings.NewReader, and verifier_test.go builds the notification POSTs with
+// httptest.NewRequest. So no route in this package is left unpinned by its absence,
+// and wiring the helper up would have meant rewriting tests that already say what
+// they send.
 //
-// It exists because flooding a route is a POST or a repeated GET depending on
-// the route, and the login budget's pins need one that is explicit about which.
-func mustPost(t *testing.T, url string, body []byte) *http.Request {
-	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		t.Fatalf("build POST %s: %v", url, err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	return req
-}
+// The half of it that was worth keeping is here instead: mustGet binds t.Context(),
+// so a request this package makes is cancellable by the test that makes it, and
+// that is the property the helper existed to protect.
 
 // do drives one request against url and returns the response and its body,
 // reading the body so the connection is reusable and the caller can assert on

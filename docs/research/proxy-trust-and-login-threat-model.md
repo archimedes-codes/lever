@@ -1,5 +1,7 @@
 # Proxy trust and the login threat model
 
+> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+
 Angle research feeding card `tsk_bdee67d5` (#12, TLS and deployment topology) **and** the
 OIDC human front-door card. Written to read from either side: #12 owns the topology, the
 OIDC card owns the login routes, and this report is the seam between them — the client

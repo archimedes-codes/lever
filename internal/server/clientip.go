@@ -1,3 +1,5 @@
+// Package server — resolving which address a request came from, and putting it on the context.
+//
 // Resolving which address a request came from, and putting that answer on the
 // request context.
 //

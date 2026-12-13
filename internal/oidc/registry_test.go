@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // testProvider builds a ProviderConfig for the fixture IdP.
@@ -48,7 +49,7 @@ func newFixtureRegistry(t *testing.T, logger *slog.Logger, providers ...Provider
 		fixtures[provider.Issuer] = newIdP(t, newRSAKeyPair(t, "rsa-"+provider.Label))
 	}
 
-	return NewWithDiscovery(providers, logger, func(ctx context.Context, issuer string) (*providerMetadata, error) {
+	return NewWithDiscovery(t.Context(), providers, logger, func(ctx context.Context, issuer string) (*providerMetadata, error) {
 		fixture, ok := fixtures[issuer]
 		if !ok {
 			return nil, fmt.Errorf("no fixture for issuer %q", issuer)
@@ -73,7 +74,7 @@ func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
 // the safe one: a deployment with no LEVER_OIDC_PROVIDERS must fail loudly at the
 // login route rather than fall back to a provider.
 func TestNewWithNoProvidersYieldsErrNotConfigured(t *testing.T) {
-	registry, err := New(nil, newQuietRegistry())
+	registry, err := New(t.Context(), nil, newQuietRegistry())
 	if err != nil {
 		t.Fatalf("New(nil): %v", err)
 	}
@@ -92,7 +93,7 @@ func TestNewWithNoProvidersYieldsErrNotConfigured(t *testing.T) {
 // startup rather than discovered at a login. internal/config rejects it first;
 // this re-checks it so the package is safe on its own.
 func TestNewRejectsADuplicateLabel(t *testing.T) {
-	_, err := New([]ProviderConfig{
+	_, err := New(t.Context(), []ProviderConfig{
 		testProvider("authentiK", fakeIssuer),
 		testProvider("authentiK", "https://other.test"),
 	}, newQuietRegistry())
@@ -114,7 +115,7 @@ func TestNewRejectsADuplicateLabel(t *testing.T) {
 // label dedupes in users' unique index rather than erroring, so a provider with no
 // label would silently share a namespace with every other providerless one.
 func TestNewRejectsAnEmptyLabel(t *testing.T) {
-	if _, err := New([]ProviderConfig{testProvider("", fakeIssuer)}, newQuietRegistry()); err == nil {
+	if _, err := New(t.Context(), []ProviderConfig{testProvider("", fakeIssuer)}, newQuietRegistry()); err == nil {
 		t.Fatal("New accepted a provider with an empty label")
 	}
 }
@@ -129,7 +130,7 @@ func TestNewRejectsAProviderWithNoIssuerOrClientID(t *testing.T) {
 		"empty":       {},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := New([]ProviderConfig{provider}, newQuietRegistry()); err == nil {
+			if _, err := New(t.Context(), []ProviderConfig{provider}, newQuietRegistry()); err == nil {
 				t.Fatalf("New accepted %+v", provider)
 			}
 		})
@@ -144,7 +145,7 @@ func TestNewReportsAnUnreachableIssuer(t *testing.T) {
 	issuer := fx.issuerURL()
 	fx.server.Close()
 
-	_, err := New([]ProviderConfig{testProvider("gone", issuer)}, newQuietRegistry())
+	_, err := New(t.Context(), []ProviderConfig{testProvider("gone", issuer)}, newQuietRegistry())
 	if err == nil {
 		t.Fatal("New succeeded against an unreachable issuer")
 	}
@@ -324,6 +325,78 @@ func TestNewNeverLogsAClientSecret(t *testing.T) {
 	}
 }
 
+// TestNewWithDiscoveryConsumesTheCallerContext pins the one promise the registry
+// makes in prose and made for nothing but prose until now: ctx is the CALLER's
+// cancellation scope over the boot-time discovery fetch, and a cancelled ctx stops
+// the constructor instead of letting it block on a provider that will never be
+// reachable.
+//
+// WHY A TEST HAD TO BE WRITTEN FOR THIS. Both registry.go's doc comments and
+// cmd/lever/web.go's call site say so, and `grep -n 'WithCancel\|Cancel()'
+// internal/oidc/*_test.go` found nothing — so a reviewer had to build a throwaway
+// probe to confirm the context is consumed at all. It is: an already-cancelled ctx
+// yields "oidc: discover corp: context canceled" wrapping context.Canceled, because
+// newFlow hands ctx straight to the discoveryFunc. But nothing in the suite said
+// so, and the base code carried `ctx := context.Background()` on a line that has
+// since been deleted, which makes "the parameter is shadowed or dropped" one edit
+// away from being true and invisible.
+//
+// The fake discovery BLOCKS on <-ctx.Done() rather than returning immediately, so
+// the test proves the context REACHED the fetch: a constructor that manufactured
+// its own context.Background() would hang here, and the watchdog below turns that
+// hang into a failure rather than a stuck suite. A double that answered without
+// looking at ctx at all would pass either way, which is the shape this avoids.
+func TestNewWithDiscoveryConsumesTheCallerContext(t *testing.T) {
+	fetched := make(chan struct{})
+	blocking := func(ctx context.Context, issuer string) (*providerMetadata, error) {
+		close(fetched)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewWithDiscovery(ctx, []ProviderConfig{testProvider("corp", "https://corp.test")},
+			newQuietRegistry(), blocking, testRedirectURI)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("NewWithDiscovery succeeded against an already-cancelled context: the " +
+				"cancellation promise in its doc comment is not being kept")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want one wrapping context.Canceled: the caller cancelled, so "+
+				"the fetch has to report the cancellation rather than swallow it", err)
+		}
+		// The label is named, which is what makes a boot failure actionable — and
+		// the error stays wrapped rather than replaced, so errors.Is above is not
+		// the only thread an operator has.
+		if !strings.Contains(err.Error(), "corp") {
+			t.Errorf("err = %v, want it to name the provider it was fetching for", err)
+		}
+	case <-fetched:
+		// The fetch was reached, so the context really is the one handed down; if
+		// the call has not returned yet by the time the next select runs, the
+		// watchdog below is what catches a constructor that ignored ctx.
+		select {
+		case err := <-done:
+			_ = err
+		case <-time.After(5 * time.Second):
+			t.Fatal("NewWithDiscovery did not return after its context was cancelled: the " +
+				"discovery fetch is not bounded by the caller's scope")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("NewWithDiscovery never reached the discovery fetch: the constructor is not " +
+			"running discovery at boot, or it never called the seam it was handed")
+	}
+}
+
 // TestVerifierSatisfiesTheVerifierInterface pins the interface the task text
 // specifies. A later task's HTTP layer branches on Verifier, so the method set is
 // asserted here rather than discovered at the call site.
@@ -340,9 +413,16 @@ func TestVerifierSatisfiesTheVerifierInterface(t *testing.T) {
 		t.Fatalf("Verifier: %v", err)
 	}
 
-	var _ Verifier = verifier
-	// The unused-parameter form keeps the assertion honest about the signature:
+	// The assignment is the compile-time assertion, and the type is left to be
+	// inferred (QF1011) rather than written out: `verifier` already has the type
+	// registry.Verifier returns, so naming Verifier here would assert nothing the
+	// assignment does not. What makes the assertion MEAN something is the signature
+	// check below, and Verifier has exactly one method — so there is no wider method
+	// set for the named form to pin.
+	//
+	// The unused-parameter form keeps that check honest about the signature:
 	// Exchange takes a context and an authorization code, and returns an Identity.
+	var _ = verifier
 	if _, ok := any(verifier).(interface {
 		Exchange(context.Context, string) (Identity, error)
 	}); !ok {

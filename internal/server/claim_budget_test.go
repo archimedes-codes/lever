@@ -10,6 +10,13 @@
 // client-address resolver's commit pushed this past AGENTS.md's 600-line
 // tripwire; the split is along the seam this header already described, and no
 // test moved across a package boundary.
+//
+// The IPv6 /64 bucket key is claim_budget_ipv6_test.go, which took
+// TestClaimBudgetKeysOneBucketPerIPv6Slash64 and the postClaimFrom helper that
+// only that test uses. It left because the file was already past the tripwire and
+// the commit that grew clientkey.go's documented behaviour was not the one to
+// append to it. postClaim stays here and keeps its signature: fifteen call sites
+// in this package depend on it.
 package server
 
 import (

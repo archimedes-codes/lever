@@ -1,3 +1,5 @@
+// Package web — the human session: the row a signed-in browser holds and the service that mints, reads and revokes it.
+//
 // The human session: the row a signed-in browser holds and the service that
 // mints, reads and revokes it.
 //

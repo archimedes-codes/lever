@@ -1,3 +1,5 @@
+// Package auth — the device-token scope vocabulary and the middleware's scope responses.
+//
 // The device-token scope vocabulary, and the response helpers the middleware
 // answers a scope decision with.
 //

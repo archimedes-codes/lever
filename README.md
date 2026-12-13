@@ -38,15 +38,13 @@ Three features, in build order:
   tests and the migration targets; SMTP only to send real mail. **With neither
   configured, lever boots, `/healthz` answers 200, and notifications are
   logged** — a property every card is expected to keep true.
-- `golangci-lint` v2 for `make lint` (config: `.golangci.yml`). If it is absent,
-  `make lint` fails with install instructions rather than passing silently.
-
-> Lint note for this machine: `golangci-lint` cannot type-check against the local
-> `go1.27.5-X:nodwarf5` toolchain — go/types here reads export data ≤ v4 and the
-> toolchain writes v5, so it reports `could not import` on every file including a
-> two-line `package main`. `make lint` therefore exits non-zero locally. The tree
-> is `0 issues` under a stock go1.27.0 build of the same linter version, which is
-> what CI uses.
+- `golangci-lint` **v2.15 or newer** for `make lint` (config: `.golangci.yml`). If
+  it is absent, `make lint` fails with install instructions rather than passing
+  silently. The floor is not a preference: a release older than v2.15 cannot
+  decode the export data go.mod's toolchain writes, so it type-checks nothing and
+  reports only `typecheck` errors on stdlib imports — a green-looking gate that
+  linted nothing. `.github/workflows/ci.yml` pins v2.15, so the gate is
+  reproducible from a stock release; no hand-built linter binary is needed.
 
 ## Run it
 
@@ -60,8 +58,17 @@ Then:
 
 ```bash
 curl -s localhost:8080/healthz     # {"status":"ok"}
+curl -s localhost:8080/readyz      # {"ready":true,"store":"postgres"}
 curl -s localhost:8080/v1/version  # {"version":"…","commit":"…"}
 ```
+
+`/healthz` is LIVENESS and `/readyz` is READINESS, and the two answer different
+questions: the first is a static `{"status":"ok"}` that touches nothing and never
+fails, and the second pings the store and answers **200**
+`{"ready":true,"store":"postgres"}` when it does or **503**
+`{"ready":false,"store":"disabled"}` when it does not — including when no
+`LEVER_DATABASE_URL` is set at all, which is a supported configuration and still
+a legitimate "no". Neither route carries a limit, a budget or auth.
 
 `/v1/version` reports the `git describe` value and short SHA the binary was built
 with, injected through `-ldflags -X`. A plain `go build ./cmd/lever` stamps
@@ -112,11 +119,13 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 | `LEVER_CLAIM_INTERVAL` | `2m` | Minimum gap between claim attempts once the burst is spent. Zero ⇒ the attempt budget is disabled. |
 | `LEVER_CLAIM_TIMEOUT` | `5s` | Per-request deadline on the claim route's database work. Any Go duration. Zero ⇒ unbounded. |
 | `LEVER_DATABASE_URL` | *(unset)* | PostgreSQL connection string (`postgres://` or `postgresql://`). Unset ⇒ the store is `disabled`, lever still serves. |
+| `LEVER_DATABASE_TIMEOUT` | `5s` | Ceiling on one database statement, set on every pooled connection as PostgreSQL's `statement_timeout`, so the SERVER enforces it — it also bounds work a Go context deadline cannot reach (a pool acquire, a ping stalled on a half-open connection). Any Go duration. Zero ⇒ unbounded, PostgreSQL's own default. A positive value must be at least `1ms` — a sub-millisecond value is REFUSED AT STARTUP, because PostgreSQL's `statement_timeout` is a whole number of milliseconds and `500us` would be stored as `0`, which PostgreSQL reads as unbounded: the bound an operator asked for is the one they would not get. |
 | `LEVER_ENV` | `dev` | `dev` or `prod`. `prod` refuses to start when no reverse proxy is declared and the listener is not loopback-bound — see `LEVER_TRUSTED_PROXIES`. |
 | `LEVER_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
 | `LEVER_LOGIN_BURST` | `20` | Login initiations one client address may make before `LEVER_LOGIN_INTERVAL` governs. Zero ⇒ the login budget is disabled. The budget is on initiation, not on the callback. |
 | `LEVER_LOGIN_INTERVAL` | `1m` | Minimum gap between refilled login attempts once the burst is spent. Any Go duration. Zero ⇒ the login budget is disabled. |
 | `LEVER_OIDC_PROVIDERS` | *(unset)* | Semicolon-separated `label\|name\|issuer\|clientID\|clientSecret` groups. Unset ⇒ OIDC is unconfigured and lever serves with no front door. `label` scopes subjects and must be unique; one label per trust root. Every `issuer` must be `https` except under `LEVER_ENV=dev`. |
+| `LEVER_PAIRING_SWEEP_INTERVAL` | `24h` | How often lapsed, unclaimed pairing codes are deleted. Any Go duration; must be greater than zero, because a sweep that never runs leaves expired rows behind forever. |
 | `LEVER_SESSION_SWEEP_INTERVAL` | `1h` | How often expired session rows are deleted. Any Go duration; must be greater than zero. |
 | `LEVER_SESSION_TTL` | `24h` | How long a signed-in browser's session lives. Any Go duration; must be greater than zero. |
 | `LEVER_SHUTDOWN_TIMEOUT` | `10s` | Ceiling on graceful HTTP shutdown. Any Go duration. |
@@ -136,6 +145,13 @@ Every request is logged as one JSON record — `method`, `path` (never the query
 string, so a token in a URL cannot reach the log), `status`, `duration`,
 `duration_ms`, `request_id`, `bytes`, `remote`, `route` — and the id is echoed
 back in `X-Request-ID`, honouring a caller-supplied one.
+
+The logs are not the only operational surface: `/healthz` and `/readyz` split the
+question in two, and neither route carries a limit, a budget or auth, because a
+probe that can be refused cannot see an outage. `/healthz` is LIVENESS — static,
+touches nothing, never fails — so an uptime monitor deciding whether the process
+is alive polls it. `/readyz` is READINESS and MAY answer 503 when the store does
+not answer, so a probe deciding whether to route traffic here polls that one.
 
 A rejected claim writes a second record: one `WARN` with `msg "claim rejected"`
 and five fields — `reason` (`over_budget`, `bad_request`, `code_consumed`,
@@ -172,14 +188,28 @@ Its key is the client address, and that address is the one the resolver in
 `X-Forwarded-For` believed only when the peer is a configured trusted proxy.
 The address is still an unverified claim about a network path — a rate bound, not
 an identity — but it is no longer renameable by anyone who is not a proxy lever
-trusts. The login budget (`LEVER_LOGIN_BURST`/`LEVER_LOGIN_INTERVAL`) is the
-second instance, mounted on the website's `/auth/login` leaf alone; the callback
+trusts. An IPv6 client's key is then masked to its `/64` before it reaches the
+bucket — `internal/server`'s `clientkey.go` does the masking — because one IPv6
+host mints unbounded addresses inside its `/64` (SLAAC privacy addresses, renewed
+every day or so) and would otherwise win a fresh bucket per request; the same
+`/64` key applies to the login budget. IPv4, v4-mapped and zoned addresses are
+deliberately left untouched. The login budget (`LEVER_LOGIN_BURST`/`LEVER_LOGIN_INTERVAL`)
+is the second instance, mounted on the website's `/auth/login` leaf alone; the callback
 carries none.
+
+So tuning `LEVER_CLAIM_BURST` against an IPv6 client means tuning it against that
+client's whole `/64`, not one address: every address the host presents inside the
+`/64` spends from the same bucket. That is the intended bound — it is the tightest
+one SLAAC cannot rotate out of — but it is the granularity the variable actually
+controls.
 
 That same resolved address is the `remote` field of both log records above: the
 TCP peer's `host:port` by default, or one `X-Forwarded-For` hop when a declared
 proxy sent the request. It keeps the port — the granularity an address-keyed
-budget partitions on — rather than being stripped to a bare address.
+budget partitions on — rather than being stripped to a bare address. Both
+rejection records follow that rule and carry the RESOLVED address, port
+included, even when the budget keyed on the `/64` mask — the mask is a key,
+never a fact an operator searches a log by.
 
 ## Project layout
 
@@ -191,7 +221,8 @@ cmd/lever/              main: config → store → notifier → router → serve
                         the user-store mapping — plus
                         buildOIDC/buildUsers/buildSessions/buildWeb), login_budget.go (the
                         second attempt budget and the middleware that renders it)
-                        and sweepers.go (the session sweeper, and the one function
+                        and sweepers.go (the session sweeper, the
+                        pairing-code sweeper, and the one function
                         that owns and joins every background goroutine).
 internal/config/        LEVER_* environment parsing and validation. A leaf: it
                         imports nothing of ours, everything may import it.
@@ -200,7 +231,8 @@ internal/server/        The HTTP edge. server.go (Server, Deps, New, Start,
                         website's mount at "/"), middleware.go (request id, slog
                         request log, panic recovery), respond.go (the JSON
                         response helper and the Retry-After cap),
-                        handlers_health.go, handlers_seams.go,
+                        handlers_health.go, handlers_readiness.go (the /readyz
+                        ping and the readiness body), handlers_seams.go,
                         handlers_pairing.go (the claim route, its status taxonomy
                         and its per-request deadline), handlers_devices.go (the
                         two self-management routes), clientip.go (the client
@@ -250,7 +282,9 @@ import, and the website reaching the router as a plain `http.Handler` on
 `server.Deps` rather than an import. Handlers never
 import `pgx`. The rules, the full graph, how to add an endpoint / a route-scoped
 middleware / a channel /
-a migration, and the rollback story are in **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+a migration, and the additive-only migration policy — what "no down migrations"
+means, and why nothing unwinds the schema — are in
+**[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ## Working in this repo
 

@@ -102,8 +102,8 @@ const claimedCodeSQL = `SELECT device_name, COALESCE(user_id, '') FROM pairing_c
 // deviceSQL creates the device the claim earned. The id is generated IN the
 // transaction, not in Go: gen_random_uuid()::text is core since PG 13, ::text
 // sidesteps pgx's uuid scan target, and a rolled-back claim leaves no orphan id.
-// created_at is DEFAULT now() (0001_init.sql:30), so it is deliberately absent
-// here.
+// created_at is `NOT NULL DEFAULT now()` on devices' own column in 0001_init.sql,
+// so it is deliberately absent here.
 //
 // user_id is $2, copied from the claim's RETURNING user_id, and it may be NULL —
 // toNullableText maps "" to nil. token_hash is $3, the EXACTLY-ONCE hash of the
@@ -138,6 +138,37 @@ const claimStateSQL = `SELECT consumed_at, expires_at FROM pairing_codes WHERE c
 // The device-lookup subject is not in this file: the two active-device lookups,
 // the revoke and the throttled last_used_at stamp are in store_device_lookup.go.
 // What is left below is the pairing pair and the claim transaction.
+//
+// THE SWEEP IS ALSO HERE, as deleteExpiredPairingCodesSQL and
+// (*PG).DeleteExpiredPairingCodes at the foot of the file: it is the claim's
+// expiry predicate read from the other side, so the two statements sit in the one
+// file that can show them to each other. store_pairing_sweep_test.go is the
+// sweep's TEST file, split out because store_pairing_test.go is past AGENTS.md's
+// tripwire.
+
+// deleteExpiredPairingCodesSQL removes every pairing code that can never be
+// claimed again. Consumed rows are NOT touched: stamp-and-keep (0001_init.sql)
+// makes a consumed row the audit trail that tells a replay from a fresh
+// claim, and migrations_test.go's TestReadBaseline pins that policy.
+//
+// The predicate is the exact NEGATION of claimSQL's expiry arm. claimSQL
+// requires `expires_at > now()`; this deletes `expires_at <= now() AND
+// consumed_at IS NULL`. It uses now(), the DATABASE's clock, for the same
+// reason claimSQL does: the app clock and the DB clock must not disagree about
+// whether a row is still claimable.
+//
+// pairing_codes_live_idx is the index this range scan reads, and its WHERE
+// consumed_at IS NULL is what makes the sweep's own consumed_at arm free rather
+// than a filter over already-found rows. The index is named rather than cited by
+// migration line: a line number into 0001_init.sql is a fact about a file that
+// moves, and the name is the fact that stays true.
+//
+// No LIMIT: the count is a report about everything that lapsed, and a bounded
+// sweep would report a number that stops changing however far behind the table
+// falls — the reason deleteExpiredSessionsSQL gives the same of itself.
+const deleteExpiredPairingCodesSQL = `DELETE FROM pairing_codes
+ WHERE expires_at <= now()
+   AND consumed_at IS NULL`
 
 // InsertPairingCode stores a pre-hashed pairing code, the user it was minted
 // for, the device name it will create and its expiry.
@@ -206,9 +237,10 @@ func (p *PG) ClaimPairingCode(ctx context.Context, codeHash string) (deviceID, t
 // conditional UPDATE, one device INSERT.
 //
 // READ-COMMITTED IS A STATED CHOICE, not an inherited accident. pgx's Pool.Begin
-// passes an empty pgx.TxOptions{}, whose zero IsoLevel IS read-committed
-// (pgxpool/pool.go:859-861), so this is the level lever runs at — and it is the
-// right one:
+// passes an empty pgx.TxOptions{}, whose zero-value IsoLevel IS pgx.ReadCommitted
+// — the constant is the zero value of TxIsoLevel, and the call is
+// `p.BeginTx(ctx, pgx.TxOptions{})` inside pgxpool's Begin — so this is the level
+// lever runs at, and it is the right one:
 //
 //   - The conditional UPDATE is the mechanism. Under read-committed PostgreSQL
 //     re-evaluates the WHERE clause against the newest committed tuple version
@@ -228,15 +260,14 @@ func (p *PG) ClaimPairingCode(ctx context.Context, codeHash string) (deviceID, t
 // The stamp and the INSERT MUST share this transaction. Read-committed is
 // per-statement by default, so without an explicit BEGIN a crash between them
 // would burn the code without creating the device. The in-tree pattern is
-// migrations.applyOne (internal/store/migrations/runner.go:213-238) — pool.Begin,
-// defer Rollback, Exec, Commit.
+// migrations.applyOne — pool.Begin, defer Rollback, Exec, Commit.
 //
 // Two parameterised calls, not one SQL blob: applyOne's multi-statement trick
-// rides the SIMPLE query protocol, which cannot carry parameters
-// (runner.go:223-226 — "pgx sends a statement with no arguments over the simple
-// query protocol, which is the only PostgreSQL protocol that accepts a
-// multi-statement string"). A parameterised claim is the extended protocol, so
-// the file-as-script trick does not apply here.
+// rides the SIMPLE query protocol, which cannot carry parameters (its own comment:
+// "pgx sends a statement with no arguments over the simple query protocol, which
+// is the only PostgreSQL protocol that accepts a multi-statement string"). A
+// parameterised claim is the extended protocol, so the file-as-script trick does
+// not apply here.
 //
 // No BEGIN/COMMIT text appears in the SQL: pgx manages the transaction block,
 // and writing them by hand inside a managed transaction is how you end up with
@@ -337,8 +368,8 @@ func (p *PG) classifyFailedClaim(ctx context.Context, tx pgx.Tx, codeHash string
 // and collapsing them would put ErrCodeNotFound back inside ErrCodeUnknown,
 // which is the ambiguity this function exists to remove.
 //
-// consumed_at is nullable (0001_init.sql:52) so it scans into *time.Time;
-// expires_at is NOT NULL (0001_init.sql:51) so it scans into time.Time. pgx
+// consumed_at is nullable on pairing_codes in 0001_init.sql so it scans into
+// *time.Time; expires_at is `NOT NULL` there so it scans into time.Time. pgx
 // refuses a NULL into a non-nullable target ("cannot scan NULL into *string"),
 // which is why the two differ. When found is false both timestamp arguments are
 // ignored — the caller passes zero values — so the caller must not scan into a
@@ -390,6 +421,48 @@ func mintDeviceToken() (string, error) {
 	// RawURLEncoding: no padding, and '-'/'_' instead of '+'/'/' so the value
 	// survives URLs, shell quoting and copy-paste from a terminal.
 	return deviceTokenPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+// DeleteExpiredPairingCodes removes every pairing code that has lapsed without
+// being claimed, and returns how many it removed.
+//
+// It is hygiene, never correctness: claimSQL's WHERE clause already refuses an
+// expired row, so a code that outlived the sweeper by an hour is unusable and
+// merely occupying a row that pairing_codes_live_idx still scans. What this
+// closes is the other half of that — the table never shrank, and every code ever
+// minted is in it forever.
+//
+// The `now` parameter is ACCEPTED AND DISCARDED, exactly as
+// DeleteExpiredSessions' is. The interface it satisfies declares it so a
+// caller can state when it swept; the SQL deliberately uses the database's
+// clock so the two clocks cannot disagree. Do not "fix" this by threading now
+// into the statement — it would make this the only sweep in the tree with two
+// clocks.
+//
+// Unbounded rather than LIMITed, for the reason store_sessions.go's
+// DeleteExpiredSessions gives: a bounded sweep reports a number that stops
+// changing however far behind the table falls.
+//
+// The method is on *PG and NOT on the Store interface, so Disabled gains no
+// stub and "the server boots with no Postgres" holds by construction. It is
+// reached from cmd/lever through the pairingSweeper capability interface, which
+// is why it is not on auth.PairingStore either: the sweep is not part of the
+// mint-and-claim seam.
+//
+// No code, no code hash and no row content is named in this error or anywhere
+// else in this method — the statement binds nothing, so there is nothing to log.
+//
+// Returns ErrDisabled when no pool exists.
+func (p *PG) DeleteExpiredPairingCodes(ctx context.Context, _ time.Time) (int, error) {
+	if p.pool == nil {
+		return 0, fmt.Errorf("store: delete expired pairing codes: %w", ErrDisabled)
+	}
+
+	tag, err := p.pool.Exec(ctx, deleteExpiredPairingCodesSQL)
+	if err != nil {
+		return 0, fmt.Errorf("store: delete expired pairing codes: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
 }
 
 // hashToken is store's LOCAL copy of auth.HashToken: SHA-256 over the input,

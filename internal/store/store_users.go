@@ -1,3 +1,5 @@
+// Package store — the users writer, and the two ownership-scoped device queries.
+//
 // The users writer: *PG's implementation of the users persistence this package
 // owns, plus the two methods
 // the website's web.DeviceLister needs — DevicesForUser and

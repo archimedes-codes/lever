@@ -124,7 +124,12 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	devices := buildDevices(st, logger)
 	sessions := buildSessions(st, cfg, logger)
 
-	registry, err := buildOIDC(cfg, logger)
+	// The boot context is threaded into the registry builder and consumed
+	// there: buildOIDC hands it to oidc.New, which bounds the discovery fetch
+	// every provider performs at boot. Cancelling it cancels that fetch, so a
+	// shutdown during boot stops the outbound HTTPS instead of running it to
+	// completion against a dead process.
+	registry, err := buildOIDC(ctx, cfg, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -438,30 +443,67 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		"store", a.store.Driver(),
 	)
 
-	// The background sweepers are started here and joined on the way out:
-	// cmd/lever owns the two budgets it built and the session service it built
-	// over the store, exactly as run owns the store above. srv.Start is the
-	// blocking call, so the defer is what makes the join happen on every return
-	// path rather than only the clean one — and it runs before
-	// `defer a.store.Close()`, in reverse order, which is the order that matters:
-	// a sweeper still holding a pool reference while the pool closes would be a
-	// use-after-close rather than a leak.
+	// The background sweepers are started here and joined on the way out: cmd/lever
+	// owns the two budgets it built and the session service it built over the store,
+	// exactly as run owns the store above. srv.Start is the blocking call, so the
+	// defer is what makes the join happen on every return path rather than only the
+	// clean one — and it runs before `defer a.store.Close()`, in reverse order, which
+	// is the order that matters: a sweeper still holding a pool reference while the
+	// pool closes would be a use-after-close rather than a leak.
 	//
-	// THREE goroutines, ONE function. The claim budget's, the login budget's and
-	// the session sweeper's are all owned here, because internal/server must never
-	// start one: it holds a nil-able reference to each, and "whoever opened it
-	// owns it" is the rule that put the limiter's sweeper in this package.
+	// FOUR goroutines, ONE function. The claim budget's, the login budget's, the
+	// session sweeper's and the pairing-code sweeper's are all owned here, because
+	// internal/server must never start one: it holds a nil-able reference to each,
+	// and "whoever opened it owns it" is the rule that put the limiter's sweeper in
+	// this package.
 	//
 	// The session service is reached through the capability interface
 	// sessionSweeper rather than through *web.SessionService, so the dependency is
-	// on the METHOD — the same move the sweeper interface makes for Run.
-	var sessionService sessionSweeper
+	// on the METHOD — the same move the sweeper interface makes for Run. The
+	// pairing sweeper is reached the same way, through pairingSweeper rather than
+	// through *store.PG.
+	//
+	// The two capability interfaces below are filled through pairingSweeperFor and
+	// the a.sessions check rather than by assigning the concrete types into
+	// interface fields directly.
+	//
+	// THE TYPED-NIL GUARD IS DEFENSIVE, NOT LOAD-BEARING TODAY — and saying so is
+	// the point of this paragraph, because the previous version called it
+	// "LOAD-BEARING" and sent the next reader looking for a configuration that does
+	// not exist. The failure it defends against is real: a.store is a store.Store,
+	// so assigning its nil *store.PG to an interface field directly would make the
+	// field NON-nil while holding a nil pointer, and runBackgroundSweepers would
+	// start a goroutine that sweeps a nil pool — "the server boots with no
+	// Postgres" would fail on a goroutine rather than on a route.
+	//
+	// WHAT MAKES IT UNREACHABLE TODAY: store.Open is the ONLY constructor of a
+	// store.Store in the tree. It returns *Disabled when LEVER_DATABASE_URL is
+	// unset and otherwise a *PG whose pgxpool.NewWithConfig would already have
+	// failed on an unusable config, and *PG's pool field is unexported with no
+	// setter — so there is no *PG anywhere in the program with a nil pool. The
+	// assertion's failure arm therefore never fires in production, and its success
+	// arm is what every configured-database boot takes.
+	//
+	// It stays anyway, because it costs one type assertion and the day a second
+	// Store implementation appears the alternative is a nil-pointer sweep. What
+	// changed is the comment: a guard that claims to be load-bearing invites the
+	// next reader to go find the configuration that reaches it, and there isn't
+	// one. TestThePairingSweeperTypedNilGuardKeepsADisabledStoreOutOfTheInterface
+	// pins the CONVERSION, which is the part a future Store implementation would
+	// actually exercise.
+	var (
+		sessionService sessionSweeper
+		pairingSweep   pairingSweeper
+	)
 	if a.sessions != nil {
 		sessionService = a.sessions
 	}
+	pairingSweep = pairingSweeperFor(a.store)
 	defer runBackgroundSweepers(ctx, backgroundSweepers{
 		sessions:        sessionService,
 		sessionInterval: cfg.SessionSweepInterval,
+		pairing:         pairingSweep,
+		pairingInterval: cfg.PairingSweepInterval,
 		claim:           a.deps.Limiter,
 		login:           a.loginLimiter,
 		logger:          logger,

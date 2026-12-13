@@ -140,8 +140,14 @@ func TestMountedWebsiteKeepsTheJSONErrorPins(t *testing.T) {
 // conditional on the child having NO handler of its own — so both error pages
 // come from the website, not from lever's JSON edge.
 //
-// MEASURED against the pinned chi v5.2.3 and a real internal/server router,
-// mounting a child that declares both handlers:
+// MEASURED against a real internal/server router and a chi pin at or after the
+// version this package routes on, mounting a child that declares both handlers.
+// The citation is the behaviour, not the release: chi's propagation into a child
+// is conditional on the child having NO handler of its own, and that is the
+// property the table below records. Naming a pin here would rot on the next bump
+// — this paragraph used to name one, and the pin moved — so scope_resolver.go's
+// convention holds: symbols and behaviours, with ARCHITECTURE.md citing the
+// version once.
 //
 //	GET  /nope         -> 404 text/html   (the CHILD's NotFound)
 //	POST /healthz      -> 405 text/html   (the CHILD's MethodNotAllowed)

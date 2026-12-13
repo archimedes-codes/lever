@@ -101,7 +101,19 @@ type claims struct {
 }
 
 // newIDTokenVerifier builds the verifier for one provider.
-func newIDTokenVerifier(ctx context.Context, issuer, clientID string, metadata *providerMetadata, client *http.Client) (*idTokenVerifier, error) {
+//
+// It takes no context, and that is a fact about this function rather than an
+// oversight to be silenced: building a verifier performs NO I/O. Discovery already
+// happened — newFlow fetched the metadata document and passed it in as metadata —
+// and the JWKS key set it hands the verifier is deliberately lazy, fetching on the
+// first verification rather than at construction, because a boot must not depend on
+// a remote party answering. So there is nothing here for a context to bound, and
+// the one it used to take was dropped rather than threaded through a function that
+// could not use it.
+//
+// If a future change makes construction fetch — a key-set warm-up, say — the context
+// comes back WITH that fetch, and this comment comes with it.
+func newIDTokenVerifier(issuer, clientID string, metadata *providerMetadata, client *http.Client) (*idTokenVerifier, error) {
 	if issuer == "" || clientID == "" {
 		return nil, fmt.Errorf("oidc: verifier: %w", ErrNotConfigured)
 	}

@@ -6,6 +6,10 @@
 # module files and the source.
 /bin/
 /dist/
+# A bare `go build ./cmd/lever` drops the binary at the repository root, so a
+# stray one would otherwise ride into the build context exactly like the two
+# directories above.
+/lever
 /coverage.out
 /coverage.html
 *.cover

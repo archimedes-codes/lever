@@ -1,3 +1,5 @@
+// Package server — rendering the attempt budget's decision as a response.
+//
 // Rendering the attempt budget's decision as a response.
 //
 // This is the one middleware in internal/server mounted on ONE route, which is
@@ -50,11 +52,13 @@ const (
 // claimRoute is the route field of every claim-rejected record.
 //
 // A constant, and deliberately NOT chi.RouteContext(r.Context()).RoutePattern() —
-// which chi v5.2.3 does export and which this package's request logger already
-// calls on every request. The constant wins because this middleware mounts on
-// this route and no other: the mount site is then pinned at compile time and
-// cannot drift without an edit review sees, whereas the lookup returns the same
-// value and adds a runtime dependency on chi's routing internals for no gain.
+// which chi's RouteContext does export (see scope_resolver.go, which calls it and
+// records what it returns before a route is dispatched, re-verified against the
+// current pin by symbol rather than by line number). The constant wins because
+// this middleware mounts on this route and no other: the mount site is then
+// pinned at compile time and cannot drift without an edit review sees, whereas
+// the lookup returns the same value and adds a runtime dependency on chi's
+// routing internals for no gain.
 const claimRoute = "POST /v1/pairing/claim"
 
 // claimBudget bounds POST /v1/pairing/claim's attempt rate for one client
@@ -65,13 +69,14 @@ const claimRoute = "POST /v1/pairing/claim"
 // makes a scanning script visible. It does not protect against guessing a code:
 // pairing codes are 256 bits, so guessing is dead at every constructible rate.
 //
-// Its key is the client address ClientIPFrom resolved, which is the TCP peer
-// unless an operator has configured a trusted proxy in LEVER_TRUSTED_PROXIES.
-// With no allowlist — the default — an X-Forwarded-For header cannot rename it,
-// so the budget cannot be evaded by sending one. Behind a configured proxy the
-// key is the rightmost untrusted entry of the chain, which is the address that
-// proxy connected from; see clientip.go for the walk and for why it runs
-// right-to-left.
+// Its key is CanonicaliseClientAddress applied to the client address ClientIPFrom
+// resolved, which is the TCP peer unless an operator has configured a trusted
+// proxy in LEVER_TRUSTED_PROXIES. With no allowlist — the default — an
+// X-Forwarded-For header cannot rename it, so the budget cannot be evaded by
+// sending one. Behind a configured proxy the resolved address is the rightmost
+// untrusted entry of the chain, which is the address that proxy connected from;
+// see clientip.go for the walk and for why it runs right-to-left, and clientkey.go
+// for why the KEY is then masked to a /64 when the address is IPv6.
 //
 // A nil Deps.Limiter is a configuration answer and returns next untouched, so a
 // deployment with no budget pays nothing on this route.
@@ -91,7 +96,35 @@ func (s *Server) claimBudget(next http.Handler) http.Handler {
 		// route an unauthenticated client can reach with no session and no
 		// device token, which is the opposite of what an abuse budget
 		// is for. TestClaimBudgetNeverSweeps pins this.
-		decision, err := s.deps.Limiter.Allow(r.Context(), ClientIPFrom(r.Context()), time.Now())
+		//
+		// TWO values live in these few lines, and telling them apart is the whole
+		// of the code below — the same split cmd/lever's login budget makes, and
+		// the rule clientkey.go's doc states for both budgets: the RESOLVED
+		// address, which is a fact about the connection and goes in the audit
+		// record, and the KEY, which is a bucket decision and goes to the
+		// limiter. They are the same string only by accident of address family.
+		//
+		// No empty-address fallback here, where the login budget has one.
+		// ClientIPFrom returns "" only when the resolver never ran, which happens
+		// to a handler called directly rather than through the router; this
+		// middleware is mounted on a router route, so every request that reaches
+		// it has an address. resolveClientIP's own fallback is r.RemoteAddr
+		// verbatim, port included, so the value is never an absent one. Adding the
+		// login budget's r.RemoteAddr arm here would be a second spelling of a
+		// branch that cannot be taken.
+		resolved := ClientIPFrom(r.Context())
+
+		// The KEY, derived from the resolved address and never logged: an IPv6
+		// address masked to its /64, everything else untouched. Without it an
+		// SLAAC host wins a fresh budget per request, because it presents a new
+		// address inside its /64 every time. An IPv4 address comes back byte for
+		// byte, port included, so what an IPv4 client spends from is unchanged.
+		//
+		// The mask is a bound and NOTHING else. It is not what claimRejected
+		// reports, and the next line does not overwrite resolved with it.
+		key := CanonicaliseClientAddress(resolved)
+
+		decision, err := s.deps.Limiter.Allow(r.Context(), key, time.Now())
 		if err != nil {
 			// Fail OPEN. A limiter that cannot decide must not deny a
 			// legitimate client the credential it is pairing with; the
@@ -164,11 +197,29 @@ func (s *Server) claimRejected(r *http.Request, reason string, status int) {
 		// The constant claimRoute: see its doc comment for why it is not a
 		// RoutePattern() lookup.
 		"route", claimRoute,
-		// The address the budget keyed on, read from the same context the
-		// Allow call above used, so the record and the bucket cannot disagree.
+		// The address the budget acted on, read from the same context the Allow
+		// call above used, so the record names the same request the bucket was
+		// keyed on rather than two addresses that could drift apart. It is re-read
+		// from the context rather than passed the middleware's `resolved`
+		// because this helper has five other callers in handlers_pairing.go, whose
+		// arms are inside the handler and have no key to pass; ClientIPFrom's
+		// answer is the same string for every one of them.
 		// It is not r.RemoteAddr: the two differ whenever a trusted proxy is
 		// configured, and this record has to name the address the budget acted
 		// on rather than the connection's own.
+		//
+		// It is the RESOLVED address and not the canonicalised KEY the Allow
+		// call used, which is why the middleware binds it to its own variable
+		// instead of reusing `key` here: the two differ for an IPv6 client, whose
+		// /64 mask is a bucket decision rather than a fact about the connection.
+		// An operator searching this record for an address wants that address.
+		//
+		// So the field names the ADDRESS, not the bucket: where the two agree —
+		// every IPv4 client, since CanonicaliseClientAddress returns IPv4 byte
+		// for byte — one string carries both roles and cannot be read as evidence
+		// that it is a KEY. Where they differ, this is the one the record shows.
+		// TestClaimBudgetRecordsTheResolvedAddressAndNotTheKey pins that for the
+		// one client family where the two are not the same string.
 		//
 		// The field keeps the name "remote" for the reason requestLogger states
 		// where it writes the same field: it is a wire contract two tests pin and

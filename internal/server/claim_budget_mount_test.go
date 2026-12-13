@@ -60,9 +60,17 @@ func TestClaimBudgetNeverTouchesTheMintRoute(t *testing.T) {
 }
 
 // TestHealthzIsNeverRateLimited guards the buildMiddlewareChain-gains-nothing
-// rule: /healthz is outside every limit, because an operator must be able to ask
-// "is it up" when the answer is "no". A budget accidentally mounted on the global
-// chain would make the health check itself refusably rate limited.
+// rule: /healthz and /readyz are outside every limit, because an operator must be
+// able to ask "is it up" when the answer is "no". A budget accidentally mounted on
+// the global chain would make the health check itself refusably rate limited.
+//
+// THE TWO MONITORING ROUTES ARE PINNED TOGETHER BECAUSE THEY SHARE ONE PROPERTY
+// AND NOT ONE STATUS. /healthz may never fail; /readyz may answer 503 for a store
+// that will not answer. So this test asserts the ABSENCE OF Retry-After on both
+// rather than the absence of a 503 on /readyz: a 503 from the store is the
+// endpoint telling the truth about the database, which is not a refusal by a
+// limit, and pinning it away would either break the readiness contract or force
+// the handler to lie. What must never happen is a limit speaking on either route.
 func TestHealthzIsNeverRateLimited(t *testing.T) {
 	deps := testDeps()
 	fake := &fakeLimiter{
@@ -91,5 +99,35 @@ func TestHealthzIsNeverRateLimited(t *testing.T) {
 	if got := rec.Result().Header.Get("Retry-After"); got != "" {
 		t.Errorf("GET /healthz answered Retry-After %q; nothing that can refuse a "+
 			"request belongs on the health check", got)
+	}
+
+	// /readyz under the same refusals. The status arm is the load-bearing one and
+	// the header arm is the refinement, which is the reverse of how the comment
+	// here used to read ("the only assertion this half makes is the one the
+	// property is about: no Retry-After").
+	//
+	// A limit's refusal is a 429 — that is what claimBudget answers and what
+	// cmd/lever's login budget answers too — so the {200, 503} arm below already
+	// excludes every status a limit can choose, INCLUDING a refusal that carries no
+	// wait. respondRetryAfter and writeRetryAfter both OMIT Retry-After at zero, so
+	// a zero-delay refusal is invisible to the header check and only the status
+	// arm can see it. The header arm still earns its place: it catches a refusal
+	// that DOES carry a wait, which is the case where a limit spoke and said when
+	// to come back. Mounting s.claimBudget on /readyz reddens this test, via the
+	// status arm, and that is the property.
+	//
+	// The 503 that arrives here is the disabled store telling the truth about the
+	// database, which is not a refusal by a limit, and pinning it away would either
+	// break the readiness contract or force the handler to lie.
+	ready := serve(srv, http.MethodGet, "/readyz")
+	if got := ready.Result().Header.Get("Retry-After"); got != "" {
+		t.Errorf("GET /readyz answered Retry-After %q; a readiness probe that gets "+
+			"refused cannot see the outage it was watching for (body %q)",
+			got, ready.Body.String())
+	}
+	if ready.Code != http.StatusServiceUnavailable && ready.Code != http.StatusOK {
+		t.Errorf("GET /readyz while the claim route is being refused = %d, want 200 or 503 "+
+			"(the store's answer), never 429 or any other status a limit chose (body %q)",
+			ready.Code, ready.Body.String())
 	}
 }

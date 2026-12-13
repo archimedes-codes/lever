@@ -1,16 +1,25 @@
-// Package auth is the device pairing and authentication seam.
+// Package auth — the device pairing and authentication primitives.
 //
 // Lever has no passwords. An Archimedes client pastes a one-time pairing code
 // that lever mints and claims it exactly once for a long-lived device token,
 // then presents that token as a bearer credential on later API calls.
 //
-// This package holds the minting and hashing primitives, the sentinel errors
-// that say *why* a claim failed, the middleware that authenticates a request,
-// and PairingService, which turns a minted code into a device over the
-// PairingStore seam. auth imports nothing of ours: PairingStore and
-// TokenVerifier are declared here, in the consuming package, so the persistence
-// implementation can satisfy PairingStore and *PairingService can satisfy
-// TokenVerifier without either side importing the other.
+// This file holds the credential primitives and the boundary's vocabulary: the
+// minting and hashing functions (NewPairingCode, NewDeviceToken, HashToken,
+// TokenMatches), the token prefixes, the sentinel errors that say *why* a claim
+// failed, Device and DeviceFrom, the context key, RequireDeviceToken and its
+// bearer-token parsing, and the PairingStore and TokenVerifier interfaces.
+//
+// PairingService and its methods live in service.go, which is the orchestrator
+// over PairingStore. The split is described at the top of that file; this file
+// keeps PairingStore beside TokenVerifier and the sentinels because those three
+// are one subject — the boundary's vocabulary — and it is not to be moved for
+// symmetry.
+//
+// auth imports nothing of ours: PairingStore and TokenVerifier are declared
+// here, in the consuming package, so the persistence implementation can satisfy
+// PairingStore and *PairingService can satisfy TokenVerifier without either side
+// importing the other.
 package auth
 
 import (
@@ -22,12 +31,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
 
 // Token prefixes. They are cosmetic but they make a leaked secret
@@ -436,214 +442,4 @@ type PairingStore interface {
 	// RevokeDevice sets revoked_at on a device so its token stops working. The
 	// row stays: audit history survives revocation.
 	RevokeDevice(ctx context.Context, deviceID string) error
-}
-
-// PairingService mints pairing codes, claims them for devices, revokes devices,
-// and verifies device tokens.
-//
-// It is the orchestrating layer over PairingStore: it mints the entropy
-// (NewPairingCode), hashes before anything crosses into the store
-// (HashToken), owns the TTL (PairingCodeTTL), bounds and sanitises the device
-// name (MaxDeviceNameLength), and turns whatever the store reports back into the
-// sentinel errors a caller branches on. It owns no SQL and no HTTP status code.
-//
-// No secret is ever logged and never interpolated into an error: a pairing code
-// and a device token are shown once and only their hashes are stored, so a log
-// line carrying one is a leak at any level, debug included.
-type PairingService struct {
-	store  PairingStore
-	logger *slog.Logger
-}
-
-// NewPairingService builds the pairing service over its store. A nil logger
-// falls back to slog.Default.
-func NewPairingService(store PairingStore, logger *slog.Logger) *PairingService {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	return &PairingService{store: store, logger: logger}
-}
-
-// sanitizeDeviceName bounds and cleans a caller-supplied device name.
-//
-// It returns an error rather than truncating, because a caller that sends a
-// 40 KB name should hear "too long" instead of getting a device quietly named
-// after the first hundred characters. Every control character is stripped and
-// the result is trimmed, so no CR, LF or delimiter can reach the store or a log
-// record. The bound follows server's maxRequestIDLen, which bounds header text
-// for the same reason; auth cannot import it, so it has its own.
-//
-// The error messages name the bound and never the name, so a rejected request
-// cannot smuggle its own text back through a log line.
-func sanitizeDeviceName(name string) (string, error) {
-	if utf8.RuneCountInString(name) > MaxDeviceNameLength {
-		return "", fmt.Errorf("auth: device name is longer than %d characters", MaxDeviceNameLength)
-	}
-
-	var b strings.Builder
-	b.Grow(len(name))
-	for _, r := range name {
-		if unicode.IsControl(r) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-
-	clean := strings.TrimSpace(b.String())
-	if clean == "" {
-		return "", errors.New("auth: device name is empty")
-	}
-	return clean, nil
-}
-
-// MintPairingCode creates a one-time pairing code for a new device named
-// deviceName, owned by userID, and returns the plaintext code to display in
-// Archimedes. Only its HashToken form is ever stored; the code is claimable for
-// PairingCodeTTL and yields exactly one device.
-//
-// ARGUMENT ORDER IS BINDING: (ctx, userID, deviceName string). userID goes
-// second, immediately after ctx, to match PairingStore.InsertPairingCode's
-// binding order — every parameter after ctx is a string, so a reordering here
-// would NOT fail to compile: the store would receive the device name where the
-// owner belongs and "" where the code hash belongs. Do not "tidy" this into
-// alphabetical or by-importance order; the order is an interface fact.
-//
-// userID is "" for "no owner", which is a supported state and what an
-// operator-run mintpair passes: the claim copies "" onto the device it creates
-// and both owner columns are nullable (0002_users_and_owner.sql). A human
-// session passes the id UserService.Provision returned.
-//
-// deviceName is supplied here, by the trusted caller, because the claim path has
-// no other way to receive it: claiming cannot override it. It is capped at
-// MaxDeviceNameLength runes and stripped of control characters before it reaches
-// the store or a log record, and the error paths never echo it back.
-//
-// The returned code is the only copy that exists. It is shown once, is never
-// logged, and cannot be recovered from the database.
-func (s *PairingService) MintPairingCode(ctx context.Context, userID, deviceName string) (string, error) {
-	if s.store == nil {
-		return "", fmt.Errorf("auth: mint pairing code: %w", ErrStoreUnavailable)
-	}
-
-	name, err := sanitizeDeviceName(deviceName)
-	if err != nil {
-		return "", fmt.Errorf("auth: device name: %w", err)
-	}
-
-	code, err := NewPairingCode()
-	if err != nil {
-		return "", fmt.Errorf("auth: mint pairing code: %w", err)
-	}
-
-	// Before this card "" was the only value that ever reached here: nothing
-	// populated users (ADR 0001). A human session supplies a real id; an
-	// operator-run mintpair still passes "", and the claim copies "" onto an
-	// unowned device, which is why both owner columns stay nullable.
-	// Passing the plaintext nowhere but the hasher is the point.
-	if err := s.store.InsertPairingCode(
-		ctx, userID, HashToken(code), name, time.Now().Add(PairingCodeTTL),
-	); err != nil {
-		return "", fmt.Errorf("auth: store pairing code: %w", err)
-	}
-
-	s.logger.Debug("minted pairing code", "device_name", name, "ttl", PairingCodeTTL.String())
-	return code, nil
-}
-
-// ClaimPairingCode claims a pairing code presented by a client, creating the
-// device and returning its long-lived device token. The code is single use: a
-// second claim of the same code fails, and the token is shown once — only its
-// hash is stored, so it can never be re-displayed.
-//
-// The device is named after the name the code was minted with. The presented
-// code cannot carry a name, a length or an owner: those were fixed at mint time
-// by the trusted caller.
-//
-// The returned string is the DEVICE TOKEN and nothing else. The store's claim
-// also produces a device id, and it is deliberately not forwarded: the design's
-// error table specifies "201 + token" and RFC 8628 §3.3's token response carries
-// no device identifier. Do not widen this signature to return it.
-//
-// A failed claim returns the store's error wrapped with %w and NOTHING else.
-// The persistence package cannot import auth, so that error carries the store's
-// own claim sentinel rather than an ErrCode* declared here, and re-labelling it
-// would need an import the dependency rule forbids. Do not branch on their
-// identity here either: pass the wrapped value through unchanged, because
-// errors.Is matches by identity and the store's value is the only thing the HTTP
-// layer — the one package that imports both — can classify. Callers that hold an
-// error from a fake or a test store will see the ErrCode* above; that is the
-// documented taxonomy, not the real path.
-//
-// Nothing in this method logs or errors with the presented code, and nothing in
-// it re-hashes the returned token.
-func (s *PairingService) ClaimPairingCode(ctx context.Context, code string) (string, error) {
-	if s.store == nil {
-		return "", fmt.Errorf("auth: claim pairing code: %w", ErrStoreUnavailable)
-	}
-
-	// HashToken appears on the claim path exactly once, here, to compute the
-	// LOOKUP KEY for the presented pairing code. It must never appear on the
-	// token that comes back: the store minted that token inside the claim
-	// transaction and already stored its hash, so hashing it again would write
-	// sha256(sha256(token)) while returning token, and every device ever
-	// issued would then fail DeviceByTokenHash forever.
-	deviceID, token, err := s.store.ClaimPairingCode(ctx, HashToken(code))
-	if err != nil {
-		// %w and nothing else, and no substitution: the store's wrapped
-		// sentinel is the only thing the HTTP layer's chain can match on,
-		// and the code itself is never in this message.
-		return "", fmt.Errorf("auth: claim pairing code: %w", err)
-	}
-
-	// deviceID is logged and otherwise dropped. It is identity, not a
-	// credential, and the settled response shape keeps it out of the response.
-	s.logger.Debug("claimed pairing code", "device_id", deviceID)
-	return token, nil
-}
-
-// RevokeDevice invalidates a device's token. The device row stays so audit
-// history survives; its token stops authenticating immediately.
-func (s *PairingService) RevokeDevice(ctx context.Context, deviceID string) error {
-	if s.store == nil {
-		return fmt.Errorf("auth: revoke device: %w", ErrStoreUnavailable)
-	}
-	if err := s.store.RevokeDevice(ctx, deviceID); err != nil {
-		return fmt.Errorf("auth: revoke %s: %w", deviceID, err)
-	}
-
-	s.logger.Debug("revoked device", "device_id", deviceID)
-	return nil
-}
-
-// VerifyDeviceToken satisfies TokenVerifier, so a *PairingService can be handed
-// straight to RequireDeviceToken: it resolves a raw bearer token to the device
-// that holds it.
-//
-// The token is hashed here and only its hash crosses into the store. A device
-// the store will not return — unknown or revoked — is ErrInvalidToken, which the
-// middleware reports as a 401 and deliberately does not distinguish. Any other
-// error means the check could not be performed and is reported as a service
-// failure, never as an invalid token.
-//
-// The constant-time compare lives in VerifyDeviceTokenWithScope, not here, and
-// it is DEAD ON EVERY INPUT as written — it re-hashes the token it just hashed
-// and compares the two, so it is true by construction and no test can reach the
-// branch. It stays because the settled contract on this method calls for the
-// idiom, not because it can fail; the honest account is recorded at that call
-// site. Do not cite it as a second verification of the store's result. Device
-// deliberately carries no hash field — it is identity only, so it is safe to log
-// — which is why any hash on that path is recomputed rather than read off the
-// Device.
-//
-// It delegates to VerifyDeviceTokenWithScope rather than reading DeviceByTokenHash
-// directly, because this is the method the middleware calls and the middleware
-// decides 403 from Device.Scope. A Device assembled here WITHOUT a scope carries
-// "", which covers nothing, so every real device would be refused on every
-// protected route — a lockout that no unit test of the middleware would catch,
-// since its fakes hand back a scope. DeviceByTokenHash is therefore unreachable
-// from this package today; it stays on the interface because its two-string shape
-// is what keeps internal/store from importing auth and it is pinned by an
-// assertion on *store.PG.
-func (s *PairingService) VerifyDeviceToken(ctx context.Context, token string) (Device, error) {
-	return s.VerifyDeviceTokenWithScope(ctx, token)
 }

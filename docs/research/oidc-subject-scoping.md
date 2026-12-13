@@ -1,5 +1,7 @@
 # Subject scoping — pluggable issuers colliding on a globally `UNIQUE` column
 
+> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+
 Investigated in the worktree `/home/daniel/Coding/Archimedes/lever-feature-oidc-human-front-door`
 at `main`, HEAD `0bbb940`. The question this settles: the `users` table is about to become the
 place where a pluggable set of OIDC issuers (Google, GitHub, a stranger's own Authentik) writes

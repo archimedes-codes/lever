@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +29,18 @@ import (
 // disconnected, because LEVER_DATABASE_URL is unset. It is a real answer, not
 // a bug: the routes that need a database report 503 with it.
 var ErrDisabled = errors.New("store: database is disabled, set LEVER_DATABASE_URL to enable it")
+
+// errNegativeTimeout means a statement timeout was handed to the pool builder as
+// a negative duration. It is a PROGRAMMING error, not a state an operator can
+// reach: config.Load rejects a negative LEVER_DATABASE_TIMEOUT at startup, so
+// the only way to get here is a future caller of openPool that skips it.
+//
+// It is returned rather than panicked on because AGENTS.md forbids panic outside
+// main, and because the alternative is worse than an error: a negative
+// statement_timeout is one PostgreSQL rejects per connection, at an
+// unpredictable moment, on whatever request happens to open the first pool
+// connection.
+var errNegativeTimeout = errors.New("store: statement timeout must not be negative")
 
 // Store is the persistence seam the feature packages depend on.
 //
@@ -71,7 +84,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (Store, e
 		return NewDisabled(), nil
 	}
 
-	pool, err := openPool(ctx, cfg.DatabaseURL)
+	pool, err := openPool(ctx, cfg.DatabaseURL, cfg.DatabaseTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -84,9 +97,36 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (Store, e
 	return &PG{pool: pool, logger: logger}, nil
 }
 
-// poolConfig returns the pool tuning lever uses. The values are chosen so a
-// dead or slow database fails a request in about a second instead of stacking
-// goroutines behind the driver's default 30-second connect timeout.
+// poolConfig returns the pool tuning lever uses: how many connections may exist,
+// when they are recycled, and how idle ones are checked. It is a TUNING SOURCE,
+// not the config handed to pgxpool — openPool copies five fields out of it onto a
+// config built by ParseConfig, and that is the only thing it is for. It declares
+// no query-execution timeout and must not start to: see the note below.
+//
+// What each value buys:
+//
+//   - MaxConns = 10 bounds how much load lever moves onto Postgres. lever is a
+//     small control-plane service, so a higher ceiling only relocates an overload
+//     from lever's goroutines to the database's.
+//   - MinConns = 0 is what lets lever boot with no database: the pool opens
+//     empty and connects lazily, so `make run` with LEVER_DATABASE_URL unset still
+//     serves /healthz.
+//   - MaxConnLifetime / MaxConnIdleTime recycle connections, so a stale
+//     server-side session does not live forever behind a load balancer or a
+//     connection reset that never reached lever.
+//   - HealthCheckPeriod checks *IDLE* connections. It bounds nothing in flight,
+//     and it is not a request timeout of any kind.
+//
+// NONE OF THE FOUR bounds a slow query. A database that accepts connections and
+// then stalls hands out a connection from an idle pool and Bind/Execute waits for
+// it; MaxConns=10 such queries pin every connection and every later request waits
+// on the pool. The bound on that is PostgreSQL's own `statement_timeout`, set per
+// session in openPool from LEVER_DATABASE_TIMEOUT (config.DatabaseTimeout) — the
+// server enforces it, so it also covers the work a Go context deadline cannot
+// reach. pgxpool has no query-execution timeout of its own: its only timeout fields
+// are PingTimeout (the idle-connection ping at acquire time) and ConnectTimeout
+// (on ConnConfig), and lever sets neither — an unset ConnectTimeout is clamped to
+// 2 minutes by pgxpool itself.
 func poolConfig() *pgxpool.Config {
 	return &pgxpool.Config{
 		// MaxConns is modest on purpose: lever is a small control-plane service,
@@ -99,12 +139,14 @@ func poolConfig() *pgxpool.Config {
 	}
 }
 
-// openPool parses the connection string, applies the pool tuning, connects and
-// pings, so a bad URL or an unreachable host fails here rather than on the
-// first user request.
+// openPool parses the connection string, applies the pool tuning, bounds every
+// statement, connects and pings, so a bad URL or an unreachable host fails here
+// rather than on the first user request.
 //
-// The connection string is never included in an error: it holds a password.
-func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+// statementTimeout is cfg.DatabaseTimeout: zero means "set nothing" and leaves
+// PostgreSQL's own unbounded default standing. The connection string is never
+// included in an error: it holds a password.
+func openPool(ctx context.Context, databaseURL string, statementTimeout time.Duration) (*pgxpool.Pool, error) {
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("store: parse database url: %w", redactURLErr(err))
@@ -117,6 +159,12 @@ func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	poolCfg.MaxConnIdleTime = tuning.MaxConnIdleTime
 	poolCfg.HealthCheckPeriod = tuning.HealthCheckPeriod
 
+	// The per-session statement bound, set after the tuning and before the pool
+	// is built so it is part of the config every connection is created from.
+	if err := applyStatementTimeout(poolCfg, statementTimeout); err != nil {
+		return nil, fmt.Errorf("store: apply pool tuning: %w", err)
+	}
+
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, fmt.Errorf("store: create database pool: %w", redactURLErr(err))
@@ -127,6 +175,74 @@ func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 		return nil, fmt.Errorf("store: ping database: %w", redactURLErr(err))
 	}
 	return pool, nil
+}
+
+// applyStatementTimeout sets statement_timeout on a parsed pool config. It is a
+// FUNCTION rather than a block inside openPool for one reason: openPool needs a
+// real database and therefore an integration test, while this decision does not,
+// and the rendering (5s -> "5000") is exactly the kind of thing that goes wrong
+// silently. openPool calls it between the five tuning assignments and
+// pgxpool.NewWithConfig.
+//
+// WHY A RUNTIME PARAM AT ALL, and why it works. statement_timeout is a PostgreSQL
+// SESSION default, and pgx sends every entry of ConnConfig.RuntimeParams in the
+// startup packet, when it assembles the pgproto3.StartupMessage from the
+// ConnConfig. statement_timeout is NOT on the notRuntimeParams deny-list that
+// pgconn's ParseConfig filters URL parameters through, so it survives ParseConfig
+// and reaches the server as a session default on every new connection — which is
+// why this bounds a query at all. A Go-side deadline could not: it cannot bound a
+// pool acquire, and a ping stalled on a half-open connection has no query to cancel.
+//
+// The value is in MILLISECONDS because that is what PostgreSQL's statement_timeout
+// accepts as a bare number. A negative duration is refused with errNegativeTimeout
+// — config.Load already rejects one, so reaching that arm is a programming error,
+// and this returns rather than panics because AGENTS.md forbids panic outside main.
+// Zero sets NOTHING, so PostgreSQL's own unbounded default stands.
+//
+// WHY THERE IS NO FLOOR HERE, and where the floor lives instead. Milliseconds()
+// TRUNCATES, so a positive duration below 1ms would render as "0" — and PostgreSQL
+// reads statement_timeout = 0 as UNBOUNDED, so an operator who typed 500us would
+// get no bound while config.Safe() reported "LEVER_DATABASE_TIMEOUT: 500us" on the
+// boot line as though it were set. That is refused in config.Load's validator
+// (keyDatabaseTimeout: a positive duration must be at least 1ms) rather than clamped
+// here, and deliberately so. A clamp would substitute a different value for the one
+// that was typed, inside the layer whose only job is to RENDER a duration — which
+// is the decision this function's own doc argues against by keeping the function
+// separate from openPool in the first place. Refusing at the boundary tells the
+// operator their setting was not applied; clamping here would hide it.
+//
+// So this function keeps ONE precondition, stated here because it is not visible
+// from the body: d is either exactly 0 (the early return above) or at least 1ms.
+// The floor is config's to enforce; nothing clamps, and nothing should start to.
+//
+// The nil-ConnConfig check is not defensive noise: a *pgxpool.Config built as a
+// bare literal has a nil ConnConfig — poolConfig() returns exactly such a literal
+// — so the guard only ever passes on a ParseConfig result. It builds its own
+// message rather than a sentinel because there is no second caller that could
+// branch on it: openPool is the only caller and it only wraps. Same for the nil
+// Config and the nil RuntimeParams map: pgx's ParseConfig always initialises the
+// map — its Config literal carries RuntimeParams: make(map[string]string) — but a
+// hand-built literal does not, and writing into a nil map is a panic in a
+// goroutine that is serving a request.
+func applyStatementTimeout(cfg *pgxpool.Config, d time.Duration) error {
+	if d < 0 {
+		return errNegativeTimeout
+	}
+	if d == 0 {
+		return nil
+	}
+	if cfg == nil {
+		return errors.New("store: apply statement timeout: pool config is missing")
+	}
+	if cfg.ConnConfig == nil {
+		return errors.New("store: apply statement timeout: driver config is missing")
+	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		return errors.New("store: apply statement timeout: runtime params are missing")
+	}
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] =
+		strconv.FormatInt(d.Milliseconds(), 10)
+	return nil
 }
 
 // PG is the PostgreSQL Store over a pgxpool.

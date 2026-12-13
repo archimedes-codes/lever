@@ -187,6 +187,14 @@ func TestRouterServesAllRegisteredGroups(t *testing.T) {
 		want         int
 	}{
 		{http.MethodGet, "/healthz", http.StatusOK},
+		// THE 503 ON THIS ROW IS THE DISABLED STORE ANSWERING HONESTLY, AND IT IS
+		// NOT A DEFECT TO FIX. /readyz asks "can this process serve the requests
+		// that need a database"; testDeps() supplies store.NewDisabled(), whose
+		// Ping always fails, so the honest answer is no. "Tidying" this to 200
+		// would collapse readiness back into liveness, which is the one thing the
+		// route exists to keep distinct from /healthz. handlers_readiness_test.go
+		// pins the 200 arm over a store that answers and the 503 body's shape.
+		{http.MethodGet, "/readyz", http.StatusServiceUnavailable},
 		{http.MethodGet, "/v1/version", http.StatusOK},
 		// Moved out of /v1 by the website card: the mint route's real handler
 		// is in internal/web now, so this path is unmatched and answers 404.

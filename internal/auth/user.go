@@ -1,3 +1,5 @@
+// Package auth — the users seam: User, UserStore and UserService.
+//
 // The users seam: the User type, the UserStore interface, and UserService,
 // which provisions a user from a federated subject and reads one back.
 //

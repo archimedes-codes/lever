@@ -218,13 +218,27 @@ func TestDeviceServiceWithNoReaderFailsLoudly(t *testing.T) {
 // than a nil dereference on the first successful read, matching
 // NewPairingService's documented fallback.
 func TestNewDeviceServiceDefaultsTheLogger(t *testing.T) {
-	svc, fake := newTestDeviceService(nil)
+	// The first construction is the one whose logger is NOT nil, and the point of
+	// the test is that the second one differs from it only in the logger — so the
+	// first service is the control the second is read against, not a value to
+	// discard. Both are asked for the same device, and the nil-logger service has
+	// to return the same row.
+	baseline, fake := newTestDeviceService(nil)
+
 	// Rebuild over the same fake with no logger at all: the guard is the
 	// constructor's, and only a call that reaches the Debug line proves it.
-	svc = NewDeviceService(fake, nil)
+	svc := NewDeviceService(fake, nil)
 
-	if _, err := svc.Current(t.Context(), "device-6"); err != nil {
+	want, err := baseline.Current(t.Context(), "device-6")
+	if err != nil {
+		t.Fatalf("Current() with the default logger returned an unexpected error: %v", err)
+	}
+	got, err := svc.Current(t.Context(), "device-6")
+	if err != nil {
 		t.Fatalf("Current() with a nil logger returned an unexpected error: %v", err)
+	}
+	if got != want {
+		t.Errorf("Current() with a nil logger = %+v, want the row the logged service returned %+v", got, want)
 	}
 }
 

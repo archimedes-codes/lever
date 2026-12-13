@@ -1,3 +1,5 @@
+// Package web — the response contract for HTML, stated once.
+//
 // The response contract for HTML, stated once: the embedded template tree, the
 // one Content-Type this package writes, the security headers every response
 // carries, and the minimal HTML bodies the fixed messages answer with.

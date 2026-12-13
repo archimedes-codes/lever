@@ -1,3 +1,5 @@
+// Package server — the requirement table for device-token-authenticated routes, and the one callback that reads it.
+//
 // The requirement table for device-token-authenticated routes, and the one
 // callback that reads it.
 //

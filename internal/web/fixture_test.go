@@ -142,7 +142,10 @@ func newFakeOIDP(t *testing.T) *fakeOIDP {
 			fx.mu.Lock()
 			fx.tokenRequests++
 			fx.mu.Unlock()
-			fx.serveToken(t, w, r)
+			// The request's own context bounds the endpoint's work: the fixture's
+			// discovery fetch inside serveToken is cancelled with the request
+			// rather than outliving it against a closed server.
+			fx.serveToken(r.Context(), t, w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -157,14 +160,18 @@ func newFakeOIDP(t *testing.T) *fakeOIDP {
 // ISSUER the flow was configured with — the fixture reads it off the discovery
 // document it serves, so the signed token always matches whatever issuer the
 // test configured, which is the loopback URL fixtureRegistry uses.
-func (fx *fakeOIDP) serveToken(t *testing.T, w http.ResponseWriter, r *http.Request) {
+//
+// ctx bounds the work the endpoint performs; the caller passes the token
+// endpoint request's own context (r.Context()), so the fixture's discovery fetch
+// dies with the request instead of outliving it.
+func (fx *fakeOIDP) serveToken(ctx context.Context, t *testing.T, w http.ResponseWriter, r *http.Request) {
 	switch r.FormValue("code") {
 	case fixtureAuthCode:
 		// The nonce comes from the test's recorded flow nonce, not from the
 		// /authorize hit: the fixture's server closure cannot see the flow's
 		// issued values, and the ID token must carry the nonce the flow minted
 		// or the real verifier refuses it — which is the point of the check.
-		token := fx.signIDToken(t, fixtureSubject, fixtureNonceValue(), fx.issuerFor(t))
+		token := fx.signIDToken(t, fixtureSubject, fixtureNonceValue(), fx.issuerFor(ctx, t))
 		writeFixtureJSON(w, map[string]any{
 			"token_type":   "Bearer",
 			"access_token": "access-token-never-logged",
@@ -187,9 +194,13 @@ func (fx *fakeOIDP) serveToken(t *testing.T, w http.ResponseWriter, r *http.Requ
 
 // issuerFor reads the issuer back out of the fixture's own discovery document,
 // so the signed token's `iss` always equals the configured issuer.
-func (fx *fakeOIDP) issuerFor(t *testing.T) string {
+//
+// ctx bounds the loopback fetch this performs; it is the request's own context,
+// so a test that times out or fails cancels the fetch instead of leaving it
+// running against a server the test has already closed.
+func (fx *fakeOIDP) issuerFor(ctx context.Context, t *testing.T) string {
 	t.Helper()
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, fx.server.URL+oidcDiscoveryPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fx.server.URL+oidcDiscoveryPath, nil)
 	if err != nil {
 		t.Fatalf("build discovery request: %v", err)
 	}
@@ -207,12 +218,22 @@ func (fx *fakeOIDP) issuerFor(t *testing.T) string {
 	return document.Issuer
 }
 
-// lastNonce returns the nonce of the most recent /authorize hit.
-func (fx *fakeOIDP) lastNonce() string {
-	fx.mu.Lock()
-	defer fx.mu.Unlock()
-	return fx.lastAuth.nonce
-}
+// lastNonce is gone, and the reason is worth recording because the field it read is
+// still here.
+//
+// The fixture's /authorize endpoint records the state and nonce the flow put on the
+// request (lastAuth, above), and this accessor was the only reader. Nothing can
+// assert on it without tautology: every test that completes a callback reads the
+// nonce out of the pre-login cookie with pendingNonceFrom and hands it to
+// fixtureSetNonce, so the cookie value and the authorize parameter are the SAME
+// string by construction — comparing them proves that a string equals itself. The
+// one place the recorded value would have been non-redundant is the IdP's own
+// signature check, and that check needs the flow to have FETCHED the authorize
+// endpoint, which no flow does: AuthorizeURL builds a URL and returns it, and the
+// browser is the party that goes there.
+//
+// So the recorded state and nonce stay as the record of what the flow sent — the
+// fixture's own doc names them — and the accessor that pinned nothing is deleted.
 
 // signIDToken mints a valid RS256 ID token for the subject and nonce.
 func (fx *fakeOIDP) signIDToken(t *testing.T, subject, nonce, issuer string) string {
@@ -276,7 +297,7 @@ func writeFixtureJSON(w http.ResponseWriter, v any) {
 func fixtureRegistry(t *testing.T) *oidc.Registry {
 	t.Helper()
 	fx := newFakeOIDP(t)
-	registry, err := oidc.New([]oidc.ProviderConfig{{
+	registry, err := oidc.New(t.Context(), []oidc.ProviderConfig{{
 		Label:    fixtureLabel,
 		Name:     fixtureProviderName,
 		Issuer:   fx.server.URL,

@@ -5,6 +5,8 @@ verified-by: web research — 3 parallel angles, ~40 sources, 2026-12-06
 task: tsk_363ee764-b5e2-40fb-b136-bb3147d92b75
 ---
 
+> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+
 # Pairing codes end to end: what the option set actually looks like
 
 Research for card `tsk_363ee764` — "Pairing codes end to end: mint via CLI, claim over HTTP

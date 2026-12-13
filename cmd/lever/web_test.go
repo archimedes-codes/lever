@@ -48,7 +48,7 @@ import (
 // /auth/login answers 503 from inside the router — a real route whose
 // collaborator is missing, which is a different fact from an unmounted one.
 func TestBuildOIDCWithoutProvidersIsNilNotAnError(t *testing.T) {
-	registry, err := buildOIDC(&config.Config{}, quietLogger())
+	registry, err := buildOIDC(t.Context(), &config.Config{}, quietLogger())
 	if err != nil {
 		t.Fatalf("buildOIDC() with no providers returned an error: %v, want nil", err)
 	}
@@ -111,7 +111,7 @@ func writeJSONResponse(w http.ResponseWriter, body any) {
 // only Exchange — so if that ever changes, web.NewRegistryFlows is redundant and
 // this assertion is where a reader learns it.
 func TestBuildOIDCMapsConfigurationOntoProviders(t *testing.T) {
-	registry, err := buildOIDC(&config.Config{
+	registry, err := buildOIDC(t.Context(), &config.Config{
 		OIDCProviders: []config.OIDCProvider{{
 			Label:        "corp",
 			Name:         "Corp IdP",
@@ -142,11 +142,13 @@ func TestBuildOIDCMapsConfigurationOntoProviders(t *testing.T) {
 	// with those methods would satisfy it. What the adapter actually depends on is
 	// that the registry cannot hand the website a value whose static type begins a
 	// flow, and that is what this pins.
+	//
+	// The type is left to be inferred rather than written out (QF1011): if the
+	// inferred type ever widened, the signature check below would stop compiling.
 	verifier, err := registry.Verifier("corp")
 	if err != nil {
 		t.Fatalf("registry.Verifier(corp): %v", err)
 	}
-	var _ oidc.Verifier = verifier
 	if _, begins := any(verifier).(interface {
 		Begin(context.Context) (oidc.PendingFlow, error)
 	}); !begins {
@@ -159,7 +161,7 @@ func TestBuildOIDCMapsConfigurationOntoProviders(t *testing.T) {
 // a provider whose discovery document cannot be fetched fails at STARTUP rather
 // than at the first login, and the error must not carry the client secret.
 func TestBuildOIDCFailsOnAnUnreachableIssuer(t *testing.T) {
-	_, err := buildOIDC(&config.Config{
+	_, err := buildOIDC(t.Context(), &config.Config{
 		OIDCProviders: []config.OIDCProvider{{
 			Label:        "corp",
 			Issuer:       "http://127.0.0.1:1",
@@ -305,7 +307,7 @@ func TestBuildLoginLimiterIsKeyedOnTheResolvedClientAddress(t *testing.T) {
 // error would let a caller tell them apart, and the login page's fixed 503
 // message exists precisely because it cannot.
 func TestWebRegistryFlowsAnswersTheRegistrysOwnSentinel(t *testing.T) {
-	registry, err := oidc.New(nil, quietLogger())
+	registry, err := oidc.New(t.Context(), nil, quietLogger())
 	if err != nil {
 		t.Fatalf("oidc.New(nil): %v", err)
 	}
@@ -520,11 +522,13 @@ func TestAppBootsWithNoDatabaseAndNoOIDCAndServesNoLoginPage(t *testing.T) {
 	client := &http.Client{Timeout: 2 * time.Second}
 
 	resp, _ := do(t, client, mustGet(t, base+"/healthz"))
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("GET /healthz = %d, want 200", resp.StatusCode)
 	}
 
 	loginResp, loginBody := do(t, client, mustGet(t, base+"/auth/login"))
+	defer func() { _ = loginResp.Body.Close() }()
 	if loginResp.StatusCode == http.StatusOK {
 		t.Errorf("GET /auth/login = 200 with nothing configured, and the body is:\n%s", loginBody)
 	}
@@ -535,6 +539,7 @@ func TestAppBootsWithNoDatabaseAndNoOIDCAndServesNoLoginPage(t *testing.T) {
 	// The JSON 404 pin still holds with the website unmounted, which is the
 	// acceptance criterion the mount is measured against.
 	unknown, unknownBody := do(t, client, mustGet(t, base+"/nope"))
+	defer func() { _ = unknown.Body.Close() }()
 	if unknown.StatusCode != http.StatusNotFound {
 		t.Errorf("GET /nope = %d, want 404", unknown.StatusCode)
 	}
@@ -552,6 +557,10 @@ func TestAppBootsWithNoDatabaseAndNoOIDCAndServesNoLoginPage(t *testing.T) {
 		t.Fatalf("build POST /healthz: %v", err)
 	}
 	postResp, _ := do(t, client, postReq)
+	// The fourth response in this test, closed with the other three even though
+	// bodyclose does not report it — it already reads the body to the end — so a
+	// future reader does not have to work out which of the four is the exception.
+	defer func() { _ = postResp.Body.Close() }()
 	if postResp.StatusCode != http.StatusMethodNotAllowed {
 		t.Errorf("POST /healthz = %d, want 405", postResp.StatusCode)
 	}

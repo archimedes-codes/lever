@@ -75,10 +75,17 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		ClaimBurst:           5,
 		ClaimInterval:        2 * time.Minute,
 		ClaimTimeout:         5 * time.Second,
+		DatabaseTimeout:      5 * time.Second,
 		LoginBurst:           20,
 		LoginInterval:        time.Minute,
 		SessionTTL:           24 * time.Hour,
 		SessionSweepInterval: time.Hour,
+		// A day, not the session sweeper's hour: a pairing code lives for
+		// auth.PairingCodeTTL (10 minutes), so an hourly sweep would spend a query
+		// an hour deleting rows a deployment mints hourly never has. Daily keeps
+		// pairing_codes bounded — the point of the sweep — at a cadence a small
+		// control plane can afford. See Config.PairingSweepInterval.
+		PairingSweepInterval: 24 * time.Hour,
 	}
 
 	l := &loader{lookup: lookup}
@@ -187,6 +194,44 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		cfg.ClaimTimeout = d
 		return nil
 	})
+	// LEVER_DATABASE_TIMEOUT is parsed inline like every other duration key in
+	// this package: there is no shared duration helper here, and inventing one for
+	// this key alone would leave the other four reading differently for no reason.
+	// Zero is ACCEPTED, unlike keyShutdownTimeout's, because zero means "set no
+	// statement_timeout" and PostgreSQL's own default is unbounded too.
+	//
+	// THE FLOOR ABOVE ZERO IS THE ONE THING A VALIDATOR HERE MUST DO, and it is the
+	// only place the rule can live. PostgreSQL's statement_timeout takes a bare
+	// integer of MILLISECONDS, and store.applyStatementTimeout renders it with
+	// time.Duration.Milliseconds — which TRUNCATES. So a positive duration below
+	// 1ms renders as "0", and PostgreSQL reads statement_timeout = 0 as UNBOUNDED:
+	// the operator who typed a bound gets no bound at all, while config.Safe() puts
+	// "LEVER_DATABASE_TIMEOUT": "500us" on the boot line as though it were set. The
+	// one value that genuinely means "unbounded" is a LITERAL zero, so that is the
+	// only positive-less value accepted.
+	//
+	// The rule sits here rather than as a clamp inside applyStatementTimeout
+	// deliberately. A clamp would turn a typed value into a different value at the
+	// rendering layer, which is the decision that function's own doc argues against;
+	// refusing at the boundary tells the operator their setting was not applied
+	// instead of quietly substituting one.
+	l.field(keyDatabaseTimeout, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 5s or 30s")
+		}
+		if d < 0 {
+			return fmt.Errorf("must not be negative")
+		}
+		if d > 0 && d < time.Millisecond {
+			return fmt.Errorf("must be at least 1ms, or 0 to leave statements unbounded: " +
+				"a sub-millisecond value is stored as a whole number of milliseconds, so " +
+				"500us becomes 0 — and PostgreSQL reads statement_timeout = 0 as unbounded, " +
+				"so the bound an operator asked for is the one they do not get")
+		}
+		cfg.DatabaseTimeout = d
+		return nil
+	})
 
 	// The OIDC front door. The list parsers are in config_oidc.go; these are their
 	// registration sites, and they stay here so load() reads as one list of every
@@ -255,6 +300,24 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 			return fmt.Errorf("must be greater than zero")
 		}
 		cfg.SessionSweepInterval = d
+		return nil
+	})
+	// THE keySessionSweepInterval SHAPE, `d <= 0` rather than the claim-timeout
+	// shape's `d < 0`, and the difference is the whole point of the key: zero here
+	// means the sweep never runs and pairing_codes grows forever, which is the
+	// defect LEVER_PAIRING_SWEEP_INTERVAL exists to close. LEVER_DATABASE_TIMEOUT
+	// accepts 0 because zero there means "unbounded statement", a configuration
+	// PostgreSQL itself defaults to; zero here means "never", which no deployment
+	// wants and no default offers.
+	l.field(keyPairingSweepInterval, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 24h or 6h")
+		}
+		if d <= 0 {
+			return fmt.Errorf("must be greater than zero")
+		}
+		cfg.PairingSweepInterval = d
 		return nil
 	})
 

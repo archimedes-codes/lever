@@ -122,6 +122,101 @@ func TestSweepEvictsNothingWhenTheBudgetIsDisabled(t *testing.T) {
 	}
 }
 
+// TestADenialRestampsLastSeenSoTheEntryCannotAgeOutEarly is the white-box half of
+// the lastSeen guard, and it asserts the FIELD rather than the sweep's return.
+//
+// WHY THE GUARD EXISTS. Sweep deletes an entry idle for a full refill and the
+// next attempt from that address gets a fresh, full bucket — which is lossless
+// for an address that was merely idle, and a budget reset for one that was
+// refused. Stamping lastSeen only on the allowed path would let a permanently
+// over-budget address age out and start again from burst, which is exactly the
+// failure the budget exists to prevent. Allow therefore stamps unconditionally,
+// denied attempts included.
+//
+// WHY IT IS HARD TO SEE. Allow re-anchors lastSeen to now on EVERY call, so a
+// denial moves the entry's clock LATER, and no sweep clock can tell "timed from
+// the last denial" from "timed from a later allowance": at a now inside the
+// threshold, Sweep returns 0 whether or not lastSeen moved. That is why the
+// assertion below reads the field and not Sweep's count — a test written against
+// the count passes with the guard deleted, which is the non-discriminating test
+// the original implementer found and deleted rather than shipped. The mutation
+// was observed: moving `e.lastSeen = now` into the allowed branch (or dropping
+// it) turns this red.
+//
+// WHY IT REACHES AN UNEXPORTED FIELD. The value is unexported, there is no
+// accessor, and none was added: all three test files in this package are already
+// in the internal package clause, as is every _test.go in the tree, so the field
+// is reachable from here with no exported-for-test hook. The alternative would
+// have been an accessor whose only caller is a test — a second name for one
+// field, in the one package where the convention already permits reading it
+// directly. Do not delete this test as "untestable in principle"; it is
+// testable, and the directness is the convention.
+//
+// What the test PINS is the mechanism (lastSeen moves on a denial). The REASON is
+// above and in Allow: an over-budget address must still age out, or it is
+// budget-free forever.
+func TestADenialRestampsLastSeenSoTheEntryCannotAgeOutEarly(t *testing.T) {
+	// Burst 1 over an hour: the first attempt is allowed and spends the bucket,
+	// and the second — a minute later, a fraction of the refill — is refused.
+	l := New(config.AttemptBudget{Burst: 1, Interval: time.Hour})
+
+	first, err := l.Allow(t.Context(), testKey, testNow)
+	if err != nil {
+		t.Fatalf("Allow(%s, +0) = %v, want a nil error", testKey, err)
+	}
+	if !first.Allowed {
+		t.Fatalf("Allow(%s, +0) = %+v, want Allowed: the burst is full at testNow", testKey, first)
+	}
+
+	// The entry exists now, and this package is in-package, so its field is
+	// read directly rather than through a hook. See the comment above.
+	m, ok := l.(*Memory)
+	if !ok {
+		t.Fatalf("New() returned %T, want *Memory: the entry is reached by pointer", l)
+	}
+	stamped, exists := m.entries[testKey]
+	if !exists {
+		t.Fatalf("Allow(%s, +0) created no entry: the budget cannot be observed", testKey)
+	}
+	if got := stamped.lastSeen; !got.Equal(testNow) {
+		t.Fatalf("lastSeen after the allowed call is %v, want %v: the setup does not drive "+
+			"the clock this test claims to", got, testNow)
+	}
+
+	later := testNow.Add(time.Minute)
+	second, err := l.Allow(t.Context(), testKey, later)
+	if err != nil {
+		t.Fatalf("Allow(%s, +1m) = %v, want a nil error", testKey, err)
+	}
+	if second.Allowed {
+		t.Fatalf("Allow(%s, +1m) = %+v, want a denial: the burst is 1 and the interval is "+
+			"an hour, so the bucket is spent and this test has no denial to assert about",
+			testKey, second)
+	}
+
+	// THE assertion, and the one that discriminates. Had lastSeen been stamped
+	// only on the allowed path it would still read testNow here and this would
+	// fail; the entry's clock must have moved to the denial's instant.
+	if got := stamped.lastSeen; !got.Equal(later) {
+		t.Errorf("lastSeen after the denial is %v, want %v: a denial must re-stamp lastSeen, "+
+			"or an address that stays over budget ages out into a fresh full bucket instead "+
+			"of being refused forever", got, later)
+	}
+
+	// The mechanism above is what makes this true, and saying it keeps the field
+	// assertion from reading as an internal detail with no consequence: the entry
+	// is timed from the LAST touch, denial included, so a sweep clock cannot
+	// mistake a quiet address that was refused for an idle one that earned a
+	// fresh bucket. This is the sweep clock one refill after the DENIAL: the
+	// entry has been idle a minute and holds no budget worth resetting, so it
+	// stays. It reads zero here for either implementation, which is why it
+	// supports the field assertion above rather than standing in for it.
+	if evicted := l.Sweep(later.Add(time.Hour)); evicted != 0 {
+		t.Errorf("Sweep(+1m + 1 interval) evicted %d entries, want 0: the entry was denied a "+
+			"minute before this sweep, so it is idle for one minute, not for a refill", evicted)
+	}
+}
+
 // TestSweepThresholdStaysPositiveForEveryConstructibleBurst is layer two of the
 // fail-open fix, and it is the layer that does not depend on what the config
 // validator happens to allow.

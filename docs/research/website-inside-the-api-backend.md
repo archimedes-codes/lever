@@ -1,5 +1,7 @@
 # The Go-served website inside lever's API backend
 
+> **Citation banner (added 2026-12-14):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
+
 Research angle for the OIDC human front door card (`tsk_f66fe848`). Reports evidence with
 confidence labels — **[VF]** verified fact (source read or measurement run), **[RI]** reasonable
 inference, **[S]** speculation — and does not decide anything across angles.

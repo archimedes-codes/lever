@@ -116,8 +116,11 @@ lint: ## Run golangci-lint (install it first; this fails loudly if absent).
 	@echo "==> golangci-lint run ./..."
 	@command -v golangci-lint >/dev/null 2>&1 || { \
 		echo "golangci-lint is not installed, and 'lint' cannot pass without it."; \
-		echo "Install it (v2) from https://golangci-lint.run/welcome/install/ , e.g.:"; \
+		echo "Install it (v2.15 or newer — the release whose analysis core can"; \
+		echo "decode this toolchain's export data; older v2 releases lint nothing)"; \
+		echo "from https://golangci-lint.run/welcome/install/ , e.g.:"; \
 		echo "  curl -sSfL https://raw.githubusercontent.com/golangci-lint/golangci-lint/master/install.sh | sh -s -- -b \$$(go env GOPATH)/bin"; \
+		echo "  go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0"; \
 		echo "  (on Fedora/RHEL: dnf install golangci-lint)"; \
 		exit 127; \
 	}

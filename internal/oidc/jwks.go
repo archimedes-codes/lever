@@ -233,19 +233,11 @@ func decodeJWK(raw map[string]any) (jwk, error) {
 		if crv != "P-256" {
 			return jwk{}, fmt.Errorf("oidc: ec jwk on curve %q, want P-256", crv)
 		}
-		x, err := base64.RawURLEncoding.DecodeString(mustString(raw["x"]))
+		public, err := decodeECJWK(mustString(raw["x"]), mustString(raw["y"]))
 		if err != nil {
-			return jwk{}, fmt.Errorf("oidc: decode jwk x: %w", err)
+			return jwk{}, err
 		}
-		y, err := base64.RawURLEncoding.DecodeString(mustString(raw["y"]))
-		if err != nil {
-			return jwk{}, fmt.Errorf("oidc: decode jwk y: %w", err)
-		}
-		return jwk{kid: kid, alg: alg, public: &ecdsa.PublicKey{
-			Curve: elliptic.P256(),
-			X:     new(big.Int).SetBytes(x),
-			Y:     new(big.Int).SetBytes(y),
-		}}, nil
+		return jwk{kid: kid, alg: alg, public: public}, nil
 
 	default:
 		return jwk{}, fmt.Errorf("oidc: jwk key type %q is not supported", kty)
@@ -256,4 +248,88 @@ func decodeJWK(raw map[string]any) (jwk, error) {
 func mustString(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+// p256CoordinateBytes is the width of one P-256 coordinate, and so the width
+// RFC 7515 §3.1.1's "x" and "y" members hold.
+const p256CoordinateBytes = 32
+
+// decodeECJWK builds a P-256 verification key from a JWK's base64url `x` and `y`.
+//
+// The key is assembled from an ENCODING, not from the coordinates. The JWK's two
+// members are concatenated into the SEC 1 §2.3.3 uncompressed point (0x04 ‖ x ‖ y,
+// exactly the 65-byte form crypto/x509's SubjectPublicKeyInfo wraps) and handed to
+// ecdsa.ParseUncompressedPublicKey, which returns a *ecdsa.PublicKey whose X, Y
+// and Curve are the stdlib's own — and which refuses a point that is not on the
+// curve or is the point at infinity.
+//
+// That refusal is the reason for the change. The previous form — assigning X and
+// Y from new(big.Int).SetBytes over whatever bytes the document carried — accepted
+// a published point that is not on P-256, which Go deprecated precisely because
+// "modifying the raw coordinates can produce invalid keys". Such a key cannot
+// verify a token anyway, but it reached the verifier from a remote party's document
+// unvalidated, and the supported path is what says so at decode time. decodeJWK's
+// caller skips an unusable key, so a bad point now produces the shape every
+// unusable key already had — and this is a parse path fed by a network response, so
+// a malformed member is REFUSED rather than acted on.
+//
+// The one behaviour this adds on purpose is coordinate normalisation: a provider
+// may publish a coordinate with its leading zero byte absent, which is a legal
+// RFC 7515 JWK because base64url carries no length, and which the strict point
+// parser rejects as a short encoding. Left-padded to the curve's width it is the
+// same integer the old code produced, so the supported path now accepts the key
+// with the SAME value it verified against before.
+func decodeECJWK(xB64, yB64 string) (*ecdsa.PublicKey, error) {
+	x, err := base64.RawURLEncoding.DecodeString(xB64)
+	if err != nil {
+		return nil, fmt.Errorf("oidc: decode jwk x: %w", err)
+	}
+	y, err := base64.RawURLEncoding.DecodeString(yB64)
+	if err != nil {
+		return nil, fmt.Errorf("oidc: decode jwk y: %w", err)
+	}
+	// A coordinate wider than the curve is not a point on it, and the point
+	// below is assembled at a fixed width: refusing here is what keeps a
+	// document's own length from deciding how this package slices.
+	if len(x) > p256CoordinateBytes || len(y) > p256CoordinateBytes {
+		return nil, fmt.Errorf("oidc: jwk ec coordinate is wider than P-256 (%d and %d bytes, want at most %d)",
+			len(x), len(y), p256CoordinateBytes)
+	}
+
+	point := make([]byte, 0, 1+2*p256CoordinateBytes)
+	point = append(point, 4)
+	point = append(point, padCoordinate(x)...)
+	point = append(point, padCoordinate(y)...)
+
+	// The point encoding's own error is rendered with %s and the "oidc: " prefix
+	// is kept, so what the caller logs reads as this package's fact about this
+	// document rather than as a bare stdlib message. It is deliberately NOT
+	// %w-wrapped, and not by oversight: nothing in this package branches on a
+	// point that is not on the curve. decodeJWK's caller skips an unusable key
+	// rather than classifying why, so there is no errors.Is to preserve and
+	// wrapping would only widen the match surface of an error no caller inspects.
+	// The sentinels a caller DOES branch on — ErrUnusableAlgorithm,
+	// ErrUnusableIssuer, ErrNotConfigured — are %w-wrapped everywhere else in
+	// this package.
+	public, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), point)
+	if err != nil {
+		return nil, fmt.Errorf("oidc: jwk ec public key: %s", err) //nolint:errorlint // reported, not matched: no caller branches on an off-curve point
+	}
+	return public, nil
+}
+
+// padCoordinate left-pads one JWK coordinate to the curve's width, returning it
+// untouched when it is already that width. decodeECJWK has already refused a
+// coordinate WIDER than the curve, so this never has to invent bytes.
+//
+// It is length normalisation and nothing else: the value is the integer the bytes
+// spell, leading zeros are not part of it, and the point the padded bytes describe
+// is the same point.
+func padCoordinate(coordinate []byte) []byte {
+	if len(coordinate) == p256CoordinateBytes {
+		return coordinate
+	}
+	padded := make([]byte, p256CoordinateBytes)
+	copy(padded[p256CoordinateBytes-len(coordinate):], coordinate)
+	return padded
 }

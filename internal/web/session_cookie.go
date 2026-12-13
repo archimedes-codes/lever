@@ -1,3 +1,5 @@
+// Package web — the cookies this package writes, built in exactly one place each.
+//
 // The cookies this package writes, built in exactly one place each.
 //
 // WHY THIS IS A SEPARATE FILE. session.go holds the human session — the row, the

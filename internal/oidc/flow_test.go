@@ -198,6 +198,12 @@ func TestAuthorizeURLCarriesEveryParameter(t *testing.T) {
 // TestAuthorizeURLIsBuiltFromTheConfiguredIssuer checks the URL goes to the
 // provider the operator configured, and not to anything a token or a callback
 // proposed.
+//
+// It also pins the two query parameters the flow puts on that URL. They are what
+// the browser carries to the provider, and TestCompleteReturnsTheLabelledIdentity
+// signs its ID token with pending.Nonce — so a token that verifies is proof the
+// nonce the flow minted is the nonce the URL carried and the nonce the token came
+// back with, which is the whole of the nonce control.
 func TestAuthorizeURLIsBuiltFromTheConfiguredIssuer(t *testing.T) {
 	fx := newIdP(t, newRSAKeyPair(t, "rsa-1"))
 	f := fx.newFlow(t, "lever-test", testClientID, "test-client-secret")
@@ -213,6 +219,17 @@ func TestAuthorizeURLIsBuiltFromTheConfiguredIssuer(t *testing.T) {
 	if !strings.HasPrefix(rawURL, fx.authURL()+"?") {
 		t.Errorf("authorize URL %q does not start at the configured authorization endpoint %q", rawURL, fx.authURL())
 	}
+
+	query, err := url.ParseQuery(strings.TrimPrefix(rawURL, fx.authURL()+"?"))
+	if err != nil {
+		t.Fatalf("parse the authorize URL's query: %v", err)
+	}
+	if got := query.Get("nonce"); got != pending.Nonce {
+		t.Errorf("authorize nonce = %q, want the flow's own %q", got, pending.Nonce)
+	}
+	if got := query.Get("state"); got != pending.State {
+		t.Errorf("authorize state = %q, want the flow's own %q", got, pending.State)
+	}
 }
 
 // TestCompleteReturnsTheLabelledIdentity is the happy path for the callback half,
@@ -225,7 +242,9 @@ func TestCompleteReturnsTheLabelledIdentity(t *testing.T) {
 	f := fx.newFlow(t, "lever-test", testClientID, "test-client-secret")
 
 	// The token has to carry the nonce the flow minted, so it is signed after
-	// Begin rather than before.
+	// Begin rather than before. TestAuthorizeURLIsBuiltFromTheConfiguredIssuer pins
+	// that the nonce in pending.Nonce is the one the flow put on the authorize
+	// request, so signing with it here verifies the whole chain.
 	fx.setToken("")
 	pending, err := f.Begin(context.Background())
 	if err != nil {

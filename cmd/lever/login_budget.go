@@ -55,8 +55,10 @@ import (
 //
 // Its key is the client address internal/server's resolver put on the request
 // context — the TCP peer, unless LEVER_TRUSTED_PROXIES names a proxy whose
-// X-Forwarded-For lever believes — so with no allowlist configured the default,
-// the budget cannot be evaded by sending a header.
+// X-Forwarded-For lever believes — masked to its /64 when that address is IPv6 by
+// server.CanonicaliseClientAddress, so with no allowlist configured the default,
+// the budget cannot be evaded by sending a header and cannot be evaded by a host
+// minting a fresh SLAAC address per request either.
 func buildLoginLimiter(cfg *config.Config, logger *slog.Logger) ratelimit.Limiter {
 	budget := config.AttemptBudget{Burst: cfg.LoginBurst, Interval: cfg.LoginInterval}
 	if budget.Burst == 0 || budget.Interval == 0 {
@@ -107,18 +109,42 @@ func loginBudgetMiddleware(limiter ratelimit.Limiter, logger *slog.Logger) func(
 				return
 			}
 
-			// The key is the client address internal/server's resolver put on the
-			// context: the TCP peer unless a configured proxy says otherwise. The
-			// empty string means the resolver never ran, which happens only to a
-			// handler called directly rather than through the router — and an empty
-			// key would put every such request in ONE bucket, so it is refused
-			// rather than budgeted.
-			address := server.ClientIPFrom(r.Context())
-			if address == "" {
-				address = r.RemoteAddr
+			// Two values live in these few lines, and telling them apart is the
+			// whole of the code below: the RESOLVED address, which is a fact
+			// about the connection and goes in the audit record, and the KEY,
+			// which is a bucket decision and goes to the limiter. They are the
+			// same string only by accident of address family.
+			resolved := server.ClientIPFrom(r.Context())
+			if resolved == "" {
+				// The empty string means the resolver never ran, which happens
+				// only to a handler called directly rather than through the
+				// router — and an empty KEY would put every such request in ONE
+				// bucket, so it is not budgeted as if it were an address:
+				// r.RemoteAddr stands in for it, and it is a real address in
+				// every request that arrived through a router.
+				//
+				// The fallback stays exactly where it was and stays BEFORE the
+				// canonicalisation below. CanonicaliseClientAddress("") is ""
+				// too, so the order changes nothing today, but keeping the
+				// absent-address case ahead of the key arithmetic means no
+				// reader has to derive that an empty address is never turned
+				// into one.
+				resolved = r.RemoteAddr
 			}
 
-			decision, err := limiter.Allow(r.Context(), address, time.Now())
+			// The KEY, derived from the resolved address and never logged: an
+			// IPv6 address masked to its /64, everything else untouched —
+			// server.CanonicaliseClientAddress. Without it a host with SLAAC
+			// privacy addresses wins a fresh login budget per request, because
+			// it presents a new address inside its /64 every time. An IPv4
+			// address comes back byte for byte, port included, so the key an
+			// IPv4 client spends from is exactly what it was before.
+			//
+			// The mask is a bound and NOTHING else. It is not what this record
+			// reports, and the next line does not overwrite resolved with it.
+			key := server.CanonicaliseClientAddress(resolved)
+
+			decision, err := limiter.Allow(r.Context(), key, time.Now())
 			if err != nil {
 				logger.Error("login: attempt budget unavailable", "error", err)
 				next.ServeHTTP(w, r)
@@ -129,15 +155,38 @@ func loginBudgetMiddleware(limiter ratelimit.Limiter, logger *slog.Logger) func(
 				return
 			}
 
-			// The record BEFORE the response, and it carries the address the budget
-			// keyed on rather than r.RemoteAddr: the two differ whenever a trusted
-			// proxy is configured, and the record has to name the address the budget
-			// acted on.
+			// The record BEFORE the response, and it carries the RESOLVED
+			// address rather than the key the Allow call above used.
+			//
+			// The two differ, and they differ in a way this file used to get
+			// wrong by logging the key. The resolved address is the TCP peer
+			// unless a configured proxy says otherwise, port included for IPv4
+			// (clientip.go's doc comment: stripping the port would collapse
+			// every client behind one NAT onto a single value); the key is that
+			// address masked to its /64 when it is IPv6, and for an IPv4 client
+			// it is the same string only because CanonicaliseClientAddress
+			// returns IPv4 byte for byte.
+			//
+			// So the key would have undid the port policy for exactly the IPv4
+			// clients that never configure a proxy — the log line saying
+			// "192.0.2.1" where every other record in the tree says
+			// "192.0.2.1:1234" — and would have reported a bucket decision as
+			// though it were a fact about the connection. internal/server's
+			// clientkey.go states that as a rule about its own return value
+			// ("WHAT IT MUST NOT BE USED FOR: the request log's 'remote' field
+			// and the claim-rejected audit record's 'remote' field … Do not
+			// 'unify' them"), and this is the login route's half of that rule:
+			// one variable per role, and the audit record reads the fact.
+			//
+			// It is also what makes the field joinable. The first time someone
+			// correlates a login 429 with a request-log line or with a
+			// claim-rejected record for the same client, both of those carry
+			// ClientIPFrom's answer verbatim, and so does this one.
 			logger.Warn(loginRejectedMsg,
 				"reason", loginRejectedOverBudget,
 				"status", http.StatusTooManyRequests,
 				"route", loginRoute,
-				"remote", address,
+				"remote", resolved,
 				"request_id", server.RequestIDFrom(r.Context()),
 			)
 

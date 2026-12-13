@@ -1,3 +1,5 @@
+// Package auth — the self-management seam: DeviceReader and DeviceService.
+//
 // The self-management seam: the single-method DeviceReader a device reads its
 // own row through, and DeviceService, which answers the management routes over it.
 //
