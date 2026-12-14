@@ -20,6 +20,25 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # 20 minutes, and the number is a budget rather than a measurement of this job.
+    # Measured on the box that wrote this, warm cache: `go test -count=1 ./...` is
+    # 11.4 s, `go test -race -count=1 ./...` is 13.8 s, and a fully warm `make ci`
+    # is 1.1 s — so the whole gate is SECONDS warm, and 20 is four orders of
+    # magnitude of headroom on purpose. An earlier draft of this comment quoted
+    # "~3.5 min" for `make ci`; that was a cold-cache observation presented as a
+    # property of the box, and it does not reproduce. The budget exists for the
+    # things a warm cache never exercises: a cold module download, a cold
+    # golangci-lint analysis (two passes over 290 files, one of them under the
+    # integration tag), and a cold runner pulling `postgres:16-alpine` before the
+    # service is healthy. Either figure — seconds warm, at most a few minutes cold
+    # — leaves 20 at least two orders of magnitude out, which is the point: a hang
+    # dies in 20 minutes instead of burning GitHub's 360-minute default.
+    #
+    # This is a fulcrum convention, NOT a house one: fulcrum sets `timeout-minutes`
+    # on every job (`fulcrum/.github/workflows/ci.yml:24` = 25, `:221` = 10);
+    # archimedes and pi-archimedes set it nowhere. Do not cite the siblings as
+    # agreeing — only fulcrum does.
+    timeout-minutes: 20
 
     # A real PostgreSQL 16 for the `//go:build integration` tests. Those tests
     # also skip when LEVER_DATABASE_URL is unset, so the service is what makes
@@ -52,6 +71,41 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      # This card's subject is a gate that has never been observed to run. A step
+      # that proves the gofmt gate CAN FAIL is the cheapest evidence it is wired
+      # to anything — the same --self-test-before-the-live-check pairing
+      # archimedes and fulcrum use ("ORDER IS LOAD-BEARING",
+      # fulcrum/ci.yml:226-232).
+      #
+      # The probe is safe to leave behind if cleanup fails, which was measured
+      # rather than assumed: with the file present, `go build ./...`, `go vet ./...`
+      # and `go test -count=1 ./...` all still exit 0 (the probe package reports
+      # `[no test files]`). `internal/` holds no .go file of its own today, so
+      # `package internal` collides with nothing.
+      - name: self-test — the gofmt gate can fail
+        run: |
+          set -euo pipefail
+          probe="internal/selftest_gofmt_probe.go"
+          mkdir -p internal
+          printf 'package internal\n\nfunc Bad() {}\n' > "$probe"
+          # A deliberate gofmt violation: a misindented line, which is what
+          # `gofmt -l` reports. Verified to be reported before this step was written.
+          printf 'func  Bad2( ) {\n}\n' >> "$probe"
+          if gofmt -l . | grep -q "$probe"; then
+            echo "self-test passed: gofmt named the planted file"
+          else
+            echo "SELF-TEST FAILED: gofmt did not name the planted file, so the"
+            echo "gofmt gate is not wired to anything and a green run means nothing"
+            rm -f "$probe"
+            exit 1
+          fi
+          rm -f "$probe"
+          if [ -n "$(gofmt -l .)" ]; then
+            echo "SELF-TEST FAILED: the probe was removed but gofmt still reports:"
+            gofmt -l .
+            exit 1
+          fi
 
       - name: gofmt check
         run: |
@@ -102,8 +156,26 @@ jobs:
       # choice: v2.15 is the first release whose embedded analysis core can
       # decode the export data go.mod's toolchain writes, and anything older
       # type-checks nothing and so reports nothing.
+      #
+      # TWO INVOCATIONS, and they must stay two. Neither run passes a build tag by
+      # default, so the first inspects only untagged files and the 22 of the
+      # module's 290 Go files carrying `//go:build integration` are never looked at
+      # — a 268-of-290 gate that goes green while the integration tests sit
+      # unlinted. The second adds the tag; it does not replace the first. Both must
+      # live in `make lint` too or the local gate and CI drift, which is the drift
+      # this step exists to close.
+      #
+      # The two cannot share one `args:`: the action takes one flag set per
+      # invocation, so a combined `./... --build-tags integration ./...` would be
+      # one run with a stray positional argument, not two runs.
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15
           args: ./...
+
+      - name: golangci-lint (integration tag)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15
+          args: --build-tags integration ./...

@@ -125,6 +125,11 @@ lint: ## Run golangci-lint (install it first; this fails loudly if absent).
 		exit 127; \
 	}
 	golangci-lint run ./...
+	# The integration-tagged files are 22 of the module's 290 Go files. Linting only
+	# untagged files is a 268-of-290 gate that reports green while the integration
+	# tests go unlinted, which is the quiet-failure shape this file's header warns
+	# about. Both invocations run: the second adds the tag, it does not replace.
+	golangci-lint run --build-tags integration ./...
 
 .PHONY: ci
 ci: ## The gate: fmt-check -> vet -> lint -> test-race.
