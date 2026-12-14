@@ -5,10 +5,11 @@
 // decoded below and handed to settings.New, and it is never logged.
 //
 // WHY IT IS A FILE OF ITS OWN. AGENTS.md's rule is one subject per file, named for
-// its subject, and the subject here is the settings cipher. main.go is 581 lines
-// and cmd/lever/web.go:4-7 already calls it "close to AGENTS.md's 600-line
-// breakpoint", so a feature that will grow (the pairing half arrives one wave
-// later, in buildSettingsService) gets its own file rather than more lines in the
+// its subject, and the subject here is the settings cipher. main.go is the
+// composition root, and it already sits close to AGENTS.md's 600-line
+// tripwire — cmd/lever/web.go:4-7 makes the same point about the same file — so a
+// feature that will grow (the pairing half arrives one wave later, in
+// buildSettingsService) gets its own file rather than more lines in the
 // composition root. buildOIDC, buildWeb and buildUsers took the same path out of
 // web.go for the same reason.
 //
@@ -52,14 +53,39 @@ import (
 // exporting them would put an AES key length in config's public API, and the
 // decode rule itself no longer lives here.
 //
-// WHAT STILL READS THEM: the tests, and only the tests. TestBuildSettingsDecodes
-// EitherSpellingOfTheKey in this package and
-// TestConfigAndSettingsAgreeOnEveryMasterKeyShape in internal/config both build
-// their fixtures by LENGTH — a raw value is settingsMasterKeyLen characters and a
-// base64 one is settingsMasterKeyBase64Len — so a fixture that drifted out of the
-// shape the rule accepts fails loudly instead of quietly testing nothing. No
-// production code in this package reads them any more; decodeMasterKey delegates
-// the whole rule.
+// WHAT STILL READS THEM: the tests, and only the tests. ONE of them fails loudly
+// on drift: TestBuildSettingsDecodesEitherSpellingOfTheKey in pairing_test.go
+// asserts its two fixtures' LENGTHS against settingsMasterKeyLen and
+// settingsMasterKeyBase64Len before it decodes either, so a fixture that drifted
+// out of the shape the rule accepts fails there instead of quietly testing
+// nothing. TestConfigAndSettingsAgreeOnEveryMasterKeyShape does NOT — its two
+// accepted values are hard-coded literals, not values built from any length, and
+// its loop asserts that the two rules AGREE about each value, the decoded byte
+// count and the decoded bytes, but no fixture length. A fixture drifted to 33
+// characters would leave that test green: config_settings_test.go already
+// EXPECTS both rules to refuse 33, so agreement is satisfied and nothing moved.
+// Only that test's REJECTED-shape rows are built by length, and catching a moved
+// rule is trivial next to catching a drifted fixture.
+//
+// SO NOTHING HERE IS A PACKAGE-WIDE GUARANTEE. Literal-lengthed master-key
+// fixtures live outside every test above — internal/server's
+// settings_fake_store_test.go and this package's settings_e2e_test.go each hold
+// one and neither ever passes it through DecodeMasterKey — and nothing in the
+// tree pins these two constants against internal/settings' own dekLength and
+// base64 length. TestConfigAndSettingsAgreeOnTheLengthConstants pins
+// config-vs-settings, not this package-vs-settings. The duplication is
+// DELIBERATE, for the reason above; what it leaves unheld is that
+// settingsMasterKeyLen could move here and internal/settings would still decode
+// to its own number, with nothing in the tree to say about it.
+//
+// The re-wrap fixtures build nothing from these constants either, which is
+// exactly the gap that let two of them ship at 33 characters.
+// TestRewrapFixtureMasterKeysDecode in rewrap_test.go is the guard over them —
+// untagged, so 'make ci' runs it, and it checks their length against
+// settingsMasterKeyLen directly rather than constructing a value from it. Its
+// reach stops at that one file: it says nothing about internal/config, nothing
+// about internal/server. No production code in this package reads them any more;
+// decodeMasterKey delegates the whole rule.
 const (
 	// settingsMasterKeyLen is a raw key: 32 bytes is AES-256's key size.
 	settingsMasterKeyLen = 32
@@ -165,8 +191,9 @@ func buildSettingsService(st store.Store, cfg *config.Config) *server.SettingsSe
 
 // decodeMasterKey turns the configured value into the 32 bytes the cipher uses.
 //
-// IT IS A THIN CALLER, and it used to be the rule. The branch — 32 characters is
-// raw bytes, 44 is base64 that must decode to exactly 32 — lives in
+// IT IS A THIN CALLER, and it used to be the rule. The branch — a
+// settingsMasterKeyLen-character value is raw bytes, settingsMasterKeyBase64Len
+// is base64 that must decode to exactly settingsMasterKeyLen bytes — lives in
 // settings.DecodeMasterKey now, because internal/settings is the package that
 // owns "what a master key is" and the rule was implemented in three places with
 // only two of them agreeing on why. The drift that would cost is silent and

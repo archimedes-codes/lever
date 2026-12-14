@@ -22,10 +22,11 @@
 // are a 32-byte key and a whole JSON document, and stdout is asserted EMPTY
 // rather than scanned — so a length floor would only weaken the assertion.
 //
-// The shared fixtures (the three test keys, the test document) and the
+// The shared fixtures — the master keys, the test document — and the
 // row-walk helpers (the fakes, rewrapRowRow, rewrapSealUnder, rewrapDecodeBlob)
-// live here: every user of them except rewrapSetEnv is in this file, and
-// rewrap_keys_test.go sees them anyway — same package.
+// live here, and rewrap_keys_test.go reaches them all because it is the same
+// package. rewrapSetEnv is the one shared helper the other direction: it is
+// DEFINED there, in rewrap_keys_test.go, and every caller of it is there too.
 
 package main
 
@@ -44,7 +45,7 @@ import (
 	"github.com/archimedes-codes/lever/internal/store"
 )
 
-// The three master keys the rewrap unit tests use, as raw 32-character
+// The master keys the rewrap unit tests use, as raw 32-character
 // values (settings.DecodeMasterKey's raw spelling). They are test fixtures,
 // not secrets, and they are deliberately NOT the base64 spelling so the
 // length-based decode rule is exercised on the raw side. They live here and
@@ -55,9 +56,84 @@ const (
 	testRewrapNewKey = "new-key-000000000000000000000000" // 32 chars: the raw spelling
 )
 
+// The two master keys the end-to-end row walk uses (rewrap_rows_test.go, which
+// carries //go:build integration). Raw 32 characters, same spelling as above
+// and for the same reason: the base64 arm is pinned untagged and
+// database-free by pairing_test.go's TestBuildSettingsDecodesEitherSpellingOfTheKey.
+// They live HERE rather than in that tagged file so the untagged
+// TestRewrapFixtureMasterKeysDecode guards them: a const in this untagged file
+// is visible to a tagged file of the same package when the tag is on, so
+// rewrap_rows_test.go still compiles unchanged — and an untagged test can name
+// them, which it cannot do while they sit behind a build constraint.
+const (
+	rewrapRowsOldKey = "rows-old-key-0000000000000000000" // 32 chars: 13 + 19 zeros
+	rewrapRowsNewKey = "rows-new-key-0000000000000000000" // 32 chars: 13 + 19 zeros
+)
+
 // testRewrapDoc is the plaintext document: a whole JSON object, so a fragment
 // of FOUR OR MORE bytes ("true", the key names) is a meaningful leak needle.
 const testRewrapDoc = `{"theme":"dark","beta":true}`
+
+// TestRewrapFixtureMasterKeysDecode guards the four fixture master keys against the
+// defect that made the end-to-end row walk unrunnable: both rewrapRows* values
+// were 33 characters, settings.DecodeMasterKey accepts 32 or 44, and the only test
+// that named them carried //go:build integration — so nothing that ever ran could
+// see them. This test is deliberately UNTAGGED. The repo has no git remote, so
+// .github/workflows/ci.yml can never be triggered by anything, and the only gate
+// this repository actually runs is local 'make ci' — which passes no build tag. A
+// guard behind a tag is a guard nobody runs.
+//
+// The message reports actual-vs-expected lengths, after the precedent at
+// pairing_test.go's TestBuildSettingsDecodesEitherSpellingOfTheKey: a guard that
+// only said "does not decode" would make the next reader recount by hand, which
+// is the mistake being guarded against.
+//
+// SCOPE: these four constants and nothing else. It does not scan the source for
+// other key-shaped fixtures — that closes the whole class, registry-free, and
+// needs a narrow predicate worth its own card. Nor does it assert the base64
+// arm: that is pairing_test.go's assertion, needs no database, and duplicating
+// it here would put the same claim in two files. Nor does it pin
+// settingsMasterKeyLen itself against internal/settings' dekLength — that
+// duplication is deliberate (settings.go records why) and nothing in the tree
+// holds the two copies in step, so this guard is only as current as its own
+// constant, and pinning them is a separate card.
+//
+// WHAT WOULD FAIL THIS ON A CORRECT TREE: a settingsMasterKeyLen change (that
+// wants a real design change, not a fixture edit), or a fixture edited by hand
+// without recounting — which is the defect, and the guard working.
+func TestRewrapFixtureMasterKeysDecode(t *testing.T) {
+	fixtures := []struct {
+		name  string
+		value string
+	}{
+		{"testRewrapOldKey", testRewrapOldKey},
+		{"testRewrapNewKey", testRewrapNewKey},
+		{"rewrapRowsOldKey", rewrapRowsOldKey},
+		{"rewrapRowsNewKey", rewrapRowsNewKey},
+	}
+	// t.Errorf rather than t.Fatalf, so a second drifted constant is reported
+	// in the same run: a Fatal on the first hides the second and the fixer has
+	// to re-run to learn it. This package's Fatalf-not-Skip convention is about
+	// a MISSING database URL, a precondition that invalidates a whole test body
+	// — a different situation from one bad value in a four-row table.
+	for _, f := range fixtures {
+		if len(f.value) != settingsMasterKeyLen {
+			t.Errorf("fixture %s is %d characters, want %d: the fixtures have drifted out "+
+				"of the shape settings.DecodeMasterKey accepts (%d raw, or %d base64), so "+
+				"the tests that use it would be exercising neither branch",
+				f.name, len(f.value), settingsMasterKeyLen,
+				settingsMasterKeyLen, settingsMasterKeyBase64Len)
+			continue
+		}
+		if decodeMasterKey(f.value) == nil {
+			t.Errorf("fixture %s is %d characters but still does not decode: a valid base64 "+
+				"spelling of %d bytes is %d characters, so a %d-character value should have "+
+				"decoded as raw — report this as a bug in the fixture, not in the rule",
+				f.name, len(f.value), settingsMasterKeyLen,
+				settingsMasterKeyBase64Len, len(f.value))
+		}
+	}
+}
 
 // rewrapFakeWriter is the test double for settingsRowWriter, in three modes.
 // The mode is what the test is exercising: success records the write,

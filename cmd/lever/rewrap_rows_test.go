@@ -50,13 +50,6 @@ func rewrapFixtureKey(t *testing.T, value string) ([]byte, error) {
 	return key, nil
 }
 
-// The two master keys for the end-to-end run, as raw 32-character values
-// (settings.DecodeMasterKey's raw spelling). Test fixtures, not secrets.
-const (
-	rewrapRowsOldKey = "rows-old-key-00000000000000000000" // 32 chars
-	rewrapRowsNewKey = "rows-new-key-00000000000000000000" // 32 chars
-)
-
 // rewrapRowsDoc is the per-user plaintext document. It carries the user id so
 // a cross-user mix-up (the AAD binds user_id, so it cannot actually happen)
 // would show up as a plaintext mismatch rather than a decrypt error.
@@ -102,15 +95,28 @@ func TestRewrapWalkMovesEveryRowUnderTheNewKeyAgainstALiveDatabase(t *testing.T)
 	docs := make([]string, 0, userCount)
 	for i := range userCount {
 		userID := "rewrap-rows-user-" + string(rune('a'+i))
-		// The subject carries two collision guards, one for each axis: userID
-		// carries the loop index, so WITHIN one run no two fixture users share
-		// a subject (it guards ROWS), and the clock term breaks collisions
-		// BETWEEN runs (it guards RUNS). t.Name() is constant across this loop
-		// and guards nothing here. Together they keep two runs of this test, or
-		// two tests in one run, from colliding on users_subject_idx's unique
-		// (oidc_issuer_label, oidc_subject) pair
-		// (0004_users_provisioning_and_sessions.sql) — the same shape
-		// internal/store's provisionSettingsUser uses.
+		// THE GUARD IS THE SCHEMA DROP, and it is not in this line's subject.
+		// buildMigratedLiveApp runs DROP SCHEMA IF EXISTS … CASCADE; CREATE
+		// SCHEMA … on every call (devices_test.go) and drops the schema again in
+		// t.Cleanup, so between repetitions of -count the users table does not
+		// exist and migrations.Up re-creates it. Nothing survives a run, so no
+		// row can outlive its run to collide with the next one.
+		//
+		// What is left in this Sprintf guards only ROWS: userID is the local
+		// derived from the loop index just above, and the subject embeds that
+		// local, so the three subjects are distinct by construction of userID —
+		// not because an index is somehow inside the string. The clock term is
+		// the only one that would guard BETWEEN runs, and given the drop above
+		// it is redundant; it stays as defence in depth, not as load-bearing.
+		// t.Name() is constant across this loop and across -count repetitions,
+		// and guards nothing here.
+		//
+		// The constraint they would be defending is real: users_subject_idx is
+		// CREATE UNIQUE INDEX … ON users (oidc_issuer_label, oidc_subject)
+		// (0004_users_provisioning_and_sessions.sql:114, replacing the inline
+		// UNIQUE at 0002_users_and_owner.sql that 0004:99 drops), and this
+		// caller passes the label "rewrap-rows-test" to UpsertUser just below —
+		// not anything from internal/store.
 		subject := fmt.Sprintf("subject-%s-%s-%d", userID, t.Name(), time.Now().UnixNano())
 		user, err := pg.UpsertUser(ctx, "rewrap-rows-test", subject, nil, false)
 		if err != nil {
