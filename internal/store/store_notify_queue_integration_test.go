@@ -521,8 +521,6 @@ func TestPurgeNotificationsRemovesFinalisedRowsOlderThanTheCutoffAndLeavesPendin
 	// store_pairing_sweep_integration_test.go refuses.
 	// The loop is the CLAIM half of the pair: every store method stamps now(), so both
 	// rows must be claimed before the direct SQL below backdates them. It ranges over
-	// The loop is the CLAIM half of the pair: every store method stamps now(), so both
-	// rows must be claimed before the direct SQL below backdates them. It ranges over
 	// the slice rather than naming a count because the two ids are the two rows the
 	// backdate and the purge assertion both depend on.
 	//

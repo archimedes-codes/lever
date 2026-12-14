@@ -187,16 +187,25 @@ RETURNING q.id, q.user_id, q.kind, q.attempts`
 //
 // THE PLACEHOLDERS ARE $1, $2, $3 AND THE NUMBERING IS LOAD-BEARING. pgx binds
 // positional arguments by ORDER, so the i-th argument becomes $i whatever digits the
-// text happens to use: a statement that skips a number asks for an argument nobody
-// passes, and PostgreSQL refuses it with SQLSTATE 42P18 ("could not determine data
-// type of parameter $2") rather than binding NULL. This statement shipped as
+// text happens to use: a statement that skips a number asks PostgreSQL to type a
+// parameter no caller supplies, and the server REJECTS the statement with SQLSTATE
+// 42P18 ("could not determine data type of parameter $2"). This statement shipped as
 // $1/$3/$4 — the numbering of a five-argument draft, kept after `attempts` was dropped
-// from the SET list — so EVERY reschedule failed and the retry policy never reached
-// the row. Found by running the integration suite against a real PostgreSQL for the
-// first time; no no-database test can see it, because a placeholder's arity is a
-// property of the SERVER's parser and not of the string.
-// TestStoreStatementsUseContiguousPlaceholders is the guard, and it reads the SQL text,
-// which is why it runs without a database.
+// from the SET list — so EVERY reschedule failed.
+//
+// THE POLICY RAN; ITS EFFECT DID NOT. QueueNext computes the retry decision in Go
+// BEFORE this statement is reached, so QueueMaxAttempts, QueueBackoffBase, the full
+// jitter and the Retry-After floor were all evaluated and unit-tested. What never
+// happened is their effect on the row: a row that failed once was logged and abandoned,
+// so the computed backoff was thrown away and the notification was gone. That is the
+// distinction worth carrying, because "the retry code ran" and "retry worked" are the
+// same sentence in a journal that only ever logs the failure.
+//
+// Found by running the integration suite against a real PostgreSQL for the first time;
+// no no-database test can see it, because a placeholder's arity is a property of the
+// SERVER's parser and not of the string.
+// TestStoreStatementsUseContiguousPlaceholders is the guard; it reads this package's Go
+// source with go/parser, which is why it needs no database.
 //
 // `last_error_class` IS A CLASS AND NEVER err.Error(), and the citation is
 // 0009's section 2 plus notifications_log_test.go's own reason: `url.Error.Error()`

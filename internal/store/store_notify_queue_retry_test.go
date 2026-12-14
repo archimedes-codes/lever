@@ -15,8 +15,9 @@
 //     `migrate up` could not create notification_queue AT ALL and lever did not boot
 //     against a real database;
 //   - rescheduleNotificationSQL numbered its placeholders $1/$3/$4, so every reschedule
-//     failed with SQLSTATE 42P18 and the whole retry policy was unreachable in production
-//     while every unit test over it stayed green.
+//     failed with SQLSTATE 42P18. The retry POLICY ran and was unit-tested; what never
+//     happened was its effect on the row — a row that failed once was logged and
+//     abandoned, so the computed backoff was thrown away and the notification was gone.
 // Both are fixed, and both now have a guard that runs WITHOUT a database. Neither was
 // findable by reading: the first is a syntax error only a server reports, the second is a
 // binding rule that lives in the server's parser rather than in the string.

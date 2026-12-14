@@ -171,10 +171,26 @@ migrate-down: ## Refuse to unwind migrations, with the reason (there are no down
 # `make verify-integration` rather than reading `ok`.
 
 # CONTAINER_RUNTIME is the first of docker/podman that is on PATH. Override it:
-# `make db-up CONTAINER_RUNTIME=podman`. It is exported-usable and every target
-# below goes through it, so adding a third runtime means editing one line.
-CONTAINER_RUNTIME ?= $(shell command -v docker >/dev/null 2>&1 && echo docker || \
-                         command -v podman >/dev/null 2>&1 && echo podman || echo none)
+# `make db-up CONTAINER_RUNTIME=podman`. Every target below goes through it, so a
+# third runtime means editing one line.
+#
+# THE PROBES ARE BRACED, AND THAT IS NOT DECORATION. `&&` and `||` have EQUAL
+# precedence in shell and associate left, so an unbraced `A && echo a || B && echo b ||
+# echo none` parses as `((A && echo a) || B) && echo b) || echo none`: on a machine
+# with BOTH runtimes it prints TWO words, and `make db-up` then runs `docker podman
+# run ...` and fails with the runtime's own "unknown command podman". That is a live
+# case, not a hypothetical — podman-docker installs a `docker` shim and Docker Desktop
+# on Fedora does too, which is exactly the audience the README section below serves.
+# Verified both ways before and after: braced, it yields one word on a PATH holding
+# both; unbraced it yielded "docker\npodman".
+CONTAINER_RUNTIME ?= $(shell { command -v docker >/dev/null 2>&1 && echo docker; } || \
+                              { command -v podman  >/dev/null 2>&1 && echo podman; } || \
+                              echo none)
+
+# PG_IMAGE is spelled once because db-up's echo used to print the short name while the
+# recipe pulled the fully-qualified one, and a reader diffing the two could not tell
+# whether that was deliberate.
+PG_IMAGE := docker.io/library/postgres:16-alpine
 
 .PHONY: db-up
 db-up: ## Start a throwaway PostgreSQL 16 for the integration tests.
@@ -184,7 +200,7 @@ db-up: ## Start a throwaway PostgreSQL 16 for the integration tests.
 		echo "passing in 'go test ./...' output — so run them against a real Postgres"; \
 		echo "before trusting anything that depends on it."; \
 		exit 1; }
-	@echo "==> $(CONTAINER_RUNTIME) run postgres:16-alpine on :5432 (user/pass/db: lever)"
+	@echo "==> $(CONTAINER_RUNTIME) run $(PG_IMAGE) on :5432 (user/pass/db: lever)"
 	# Idempotency: --rm only cleans up on exit, so a container stopped some
 	# other way still holds the name "lever-pg" and the run below would
 	# fail with a name conflict. Remove any stale container first; tolerate the
@@ -192,7 +208,7 @@ db-up: ## Start a throwaway PostgreSQL 16 for the integration tests.
 	-$(CONTAINER_RUNTIME) rm -f lever-pg >/dev/null 2>&1
 	$(CONTAINER_RUNTIME) run -d --name lever-pg --rm \
 		-e POSTGRES_USER=lever -e POSTGRES_PASSWORD=lever -e POSTGRES_DB=lever \
-		-p 5432:5432 docker.io/library/postgres:16-alpine
+		-p 5432:5432 $(PG_IMAGE)
 	@echo "    then: make test-integration  (DATABASE_URL defaults to this container)"
 
 .PHONY: db-down
@@ -205,23 +221,31 @@ db-down: ## Stop the throwaway PostgreSQL started by db-up.
 .PHONY: verify-integration
 verify-integration: ## Run the integration tests and prove they actually ran.
 	@echo "==> go test -tags integration -count=1 -v ./... (counting PASSes, not trusting 'ok')"
-	@LEVER_DATABASE_URL='$(DATABASE_URL)' go test -tags integration -count=1 -v ./... \
-		> /tmp/lever-integration.log 2>&1; \
+	@log=$$(mktemp -t lever-integration.XXXXXX); \
+	LEVER_DATABASE_URL='$(DATABASE_URL)' go test -tags integration -count=1 -v ./... \
+		> $$log 2>&1; \
 		status=$$?; \
-		passed=$$(grep -c -- '--- PASS' /tmp/lever-integration.log || true); \
-		failed=$$(grep -c -- '--- FAIL' /tmp/lever-integration.log || true); \
-		skipped=$$(grep -c -- '--- SKIP' /tmp/lever-integration.log || true); \
-		echo "    $$passed PASS, $$failed FAIL, $$skipped SKIP  (log: /tmp/lever-integration.log)"; \
+		passed=$$(grep -c -- '--- PASS' $$log || true); \
+		failed=$$(grep -c -- '--- FAIL' $$log || true); \
+		skipped=$$(grep -c -- '--- SKIP' $$log || true); \
+		echo "    $$passed PASS, $$failed FAIL, $$skipped SKIP  (log: $$log)"; \
 		if [ "$$skipped" -gt 0 ]; then \
 			echo "    $$skipped test(s) SKIPPED — a database was expected and not found."; \
 			echo "    A skip is not a pass. Run 'make db-up' first."; \
 		fi; \
-		if [ "$$failed" -gt 0 ]; then grep -- '--- FAIL' /tmp/lever-integration.log; fi; \
+		if [ "$$failed" -gt 0 ]; then grep -- '--- FAIL' $$log; fi; \
 		exit $$status
 
 # ---- Container --------------------------------------------------------------
 
+# docker-build goes through $(CONTAINER_RUNTIME) for the same reason db-up does: building
+# the image is proof too, and a target that hard-codes one runtime fails on a podman-only
+# box for a reason the reader cannot see from the error. The TARGET keeps its name —
+# renaming it would break the README's deploy section and anyone's muscle memory for a
+# word that means "build the container image".
 .PHONY: docker-build
-docker-build: ## Build the container image (needs a docker daemon).
-	@echo "==> docker build -t lever:$(VERSION) ."
-	docker build -t lever:$(VERSION) -t lever:latest .
+docker-build: ## Build the container image (uses docker or podman, whichever is present).
+	@test "$(CONTAINER_RUNTIME)" != none || { echo "no container runtime found: need docker or podman on PATH."; exit 1; }
+	@echo "==> $(CONTAINER_RUNTIME) build -t lever:$(VERSION) -t lever:latest ."
+	$(CONTAINER_RUNTIME) build -t lever:$(VERSION) -t lever:latest .
+

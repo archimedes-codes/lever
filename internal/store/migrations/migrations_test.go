@@ -443,12 +443,86 @@ func TestNoMigrationUsesGoStyleComments(t *testing.T) {
 		for i, line := range strings.Split(m.SQL, "\n") {
 			lineNo := i + 1
 
-			if i := strings.Index(line, "//"); i >= 0 {
+			// A `//` inside a single-quoted literal is DATA, not a comment, and a
+			// migration that defaults a column to 'https://example.com' is correct
+			// SQL. Skipping quoted spans is what keeps this guard from crying wolf
+			// on a file it should pass — the failure mode the second paragraph
+			// below is about.
+			if i := indexOutsideLiterals(line, "//"); i >= 0 {
 				t.Errorf("%s:%d uses a Go-style `//` comment, which PostgreSQL cannot "+
 					"parse: the file is sent to the server verbatim and the migration "+
 					"fails with SQLSTATE 42601, taking its whole transaction with it.\n"+
 					"    %s\nuse `--`", m.Name, lineNo, strings.TrimSpace(line))
 			}
 		}
+	}
+}
+
+// indexOutsideLiterals returns the offset of the first occurrence of needle in line that
+// is neither inside a single-quoted SQL literal nor inside a `--` comment, or -1.
+//
+// BOTH skips are needed, and the second is the one that is easy to miss. A `//` inside a
+// quoted literal is DATA — a column defaulted to 'https://example.com' is correct SQL. A
+// `//` inside a `--` comment is already a comment, so flagging it reports the same defect
+// twice and points at the wrong fix. This tree writes prose comments constantly
+// ("3 x 20s + 2.25s"), so a comment carrying a `//` is a realistic false positive for a
+// guard whose whole value is not crying wolf on a correct file.
+//
+// It tracks the doubled-quote escape (” inside a literal is one quote, per SQL) so a
+// literal containing an escaped quote does not throw the scan out of phase. This is not a
+// SQL lexer and does not claim to be one: it answers the one question the guard asks,
+// which is "is this `//` live code, or is it data or already-commented?".
+func indexOutsideLiterals(line, needle string) int {
+	inQuote := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+
+		if ch == '\'' {
+			// A doubled quote inside a literal is an escaped quote, not a close.
+			if inQuote && i+1 < len(line) && line[i+1] == '\'' {
+				i++
+				continue
+			}
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		if strings.HasPrefix(line[i:], "--") {
+			return -1 // the rest of the line is a comment; nothing after it is code
+		}
+		if strings.HasPrefix(line[i:], needle) {
+			return i
+		}
+	}
+	return -1
+}
+
+// TestIndexOutsideLiterals pins the scan the `//` guard uses, because a guard that cries
+// wolf on a CORRECT file gets weakened or deleted by the next reader — the reason the
+// stranded-SQL assertion was thrown away from TestNoMigrationUsesGoStyleComments.
+func TestIndexOutsideLiterals(t *testing.T) {
+	tests := []struct {
+		name   string
+		line   string
+		needle string
+		want   int
+	}{
+		{"a bare // is found", "foo // bar", "//", 4},
+		{"a URL in a literal is NOT a comment", "DEFAULT 'https://example.com'", "//", -1},
+		{"a // inside a -- comment is already commented", "x -- see 3 // 4 below", "//", -1},
+		{"a doubled quote does not desync the scan", `DEFAULT 'it''s // fine' // real`, "//", 24},
+		{"a bare // after a literal IS a comment", `DEFAULT 'x' // nope`, "//", 12},
+		{"no needle at all", "SELECT 1", "//", -1},
+		{"needle at offset 0", "// leading", "//", 0},
+		{"an unterminated literal hides the rest", "DEFAULT 'https://x", "//", -1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := indexOutsideLiterals(tc.line, tc.needle); got != tc.want {
+				t.Errorf("indexOutsideLiterals(%q, %q) = %d, want %d", tc.line, tc.needle, got, tc.want)
+			}
+		})
 	}
 }

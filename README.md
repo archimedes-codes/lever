@@ -384,8 +384,9 @@ plans live on the task board, never in the repo.
 
 - Container: `Dockerfile` + `.dockerignore` (multi-stage, `CGO_ENABLED=0`,
   `-trimpath`, `-ldflags` build args, distroless `nonroot`, `EXPOSE 8080`).
-  Built and run by hand with `make docker-build` and `docker run` on a machine
-  with a Docker daemon: it serves `/healthz`, runs as uid 65532, and exits on
+  Built and run by hand with `make docker-build` and a container run on a machine
+  with a container runtime — `make docker-build` uses docker or podman, whichever is
+  present, like `make db-up`. It serves `/healthz`, runs as uid 65532, and exits on
   SIGTERM without escalation. CI does not build the image; `make docker-build`
   is the local proof.
 - systemd: `lever.service`, with hardening and install instructions at the top.

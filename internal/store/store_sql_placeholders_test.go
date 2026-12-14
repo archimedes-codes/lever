@@ -17,16 +17,37 @@
 // cast so the parameter's type is inferable" — the $2::interval in the claim — which is
 // the same class of bug seen from the far side, and still did not cover this one.
 //
-// THE CHECK IS PURE TEXT ANALYSIS, so it needs no database and runs in the default
-// suite. It parses the package's own .go files rather than listing statement names, so
-// a NEW statement is covered the moment it is declared and cannot be forgotten in a
-// registry the way a hand-maintained list can.
+// THE CHECK IS AN AST WALK, so it needs no database and runs in the default suite. It
+// parses the package's own .go files rather than listing statement names, so a new
+// statement cannot be forgotten in a registry the way a hand-maintained list can.
+//
+// WHAT IT COVERS, stated narrowly because the wide version of this sentence is false.
+// It sees a statement declared as `const NAME = "a string literal"`. It does NOT see:
+//   - a statement declared with `var` rather than `const`;
+//   - one built by concatenation, `+`, `fmt.Sprintf` or a function call — none of those
+//     is a BasicLit, so the walk skips it silently;
+//   - one assembled at runtime in a helper;
+//   - one in ANOTHER package (migrations/runner.go's own INSERT, for instance, is out of
+//     reach by construction).
+// All four are fine today — no statement in this package is declared that way — and the
+// reason they are written down is that the next card should not read "covered the moment
+// it is declared" into this file's name. Declaring the queue's SQL as a `var` would take
+// it off the guard's list without failing anything.
+//
+// It also checks that the SET OF NUMBERS is contiguous, and de-duplicates first, so a
+// repeated placeholder ($1 used twice) passes here. pgx rejects that at Bind time, so it
+// is a loud failure rather than a silent one.
 //
 // WHAT IT DELIBERATELY DOES NOT CHECK: that the ARGUMENT COUNT matches. Counting the
 // arguments at each call site means resolving the call expression, and a wrong count
 // fails loudly on the first execution — whereas a GAP fails in a way a green test suite
 // happily hides, because the statement is only parsed when it runs. The gap is the one
 // worth spending a parser on.
+//
+// This file has no mirrored production file, which is the one departure from
+// AGENTS.md's "tests mirror their production file" rule and is deliberate: the subject is
+// every statement in the package at once, and pinning it to one file would imply it was
+// about that file.
 
 package store
 

@@ -24,6 +24,14 @@ import (
 //
 // Nothing here carries //go:build integration and nothing needs an environment
 // variable: the store is in memory and the sleeps are counted rather than waited.
+//
+// THE STORE-FAILURE HALF MOVED OUT, and the reason is AGENTS.md's file-size rule rather
+// than a taste call: this file crossed the 600-line breakpoint in the same commit that
+// added a test about a store failing mid-pass, and the rule is that the split happens in
+// the commit that grows the file, not in a follow-up. queue_store_failure_test.go now
+// holds the two tests whose subject is a store error rather than a row's outcome.
+// Nothing was weakened by the move — every assertion is in one of the two files and the
+// set of test functions is the original set plus the one that prompted the split.
 
 // TestDrainOneCompletesASuccessfulRow is rule 3: a send that succeeds completes the
 // row, and the message it sent carries the resolved address and the prose pair.
@@ -294,77 +302,6 @@ func TestDrainOnePurgesAfterEveryBatch(t *testing.T) {
 // row is ever PARKED because the database blinked, because a parked row is gone and a
 // row whose lease merely expired comes back.
 //
-// The two halves of rule 6 differ in what they RETURN, and both are asserted below:
-// the claim and the purge failed before or after any row was touched, so their error
-// is returned; the completion, the reschedule and the park failed while a row was
-// being worked, so their error is logged and the batch continues. Parking one because
-// the database blinked would lose a notification the lease was going to rescue.
-func TestDrainOneStoreErrorEndsThePassWithoutParking(t *testing.T) {
-	t.Run("the claim fails", func(t *testing.T) {
-		store := &fakeQueueStore{claimErr: errors.New("pq: could not connect")}
-		q := newTestQueue(store, &fakeQueueAddress{}, &recordingNotifier{})
-		worked, err := q.DrainOne(context.Background())
-		if err == nil {
-			t.Fatal("a failing claim returned no error")
-		}
-		if worked != 0 {
-			t.Errorf("worked = %d, want 0", worked)
-		}
-		if _, parked, _ := store.snapshot(); len(parked) != 0 {
-			t.Errorf("parked = %+v, want nothing", parked)
-		}
-	})
-
-	t.Run("the completion fails", func(t *testing.T) {
-		store := &fakeQueueStore{
-			rows:        []any{queueRow("row-1", "user-1", "question", 1)},
-			completeErr: errors.New("pq: connection reset"),
-		}
-		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
-		q := newTestQueue(store, address, &recordingNotifier{})
-		if _, err := q.DrainOne(context.Background()); err != nil {
-			t.Fatalf("a failing completion should not fail the pass: %v", err)
-		}
-		if _, parked, _ := store.snapshot(); len(parked) != 0 {
-			t.Errorf("parked = %+v, want nothing — the lease rescues the row", parked)
-		}
-	})
-
-	t.Run("the reschedule fails", func(t *testing.T) {
-		store := &fakeQueueStore{
-			rows:       []any{queueRow("row-1", "user-1", "question", 1)},
-			reschedule: errors.New("pq: connection reset"),
-		}
-		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
-		inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP5xx}}}
-		q := newTestQueue(store, address, inner)
-		if _, err := q.DrainOne(context.Background()); err != nil {
-			t.Fatalf("a failing reschedule should not fail the pass: %v", err)
-		}
-		if _, parked, _ := store.snapshot(); len(parked) != 0 {
-			t.Errorf("parked = %+v, want nothing", parked)
-		}
-	})
-
-	t.Run("the purge fails", func(t *testing.T) {
-		store := &fakeQueueStore{purgeErr: errors.New("pq: connection reset")}
-		q := newTestQueue(store, &fakeQueueAddress{}, &recordingNotifier{})
-		if _, err := q.DrainOne(context.Background()); err == nil {
-			t.Fatal("a failing purge returned no error")
-		}
-	})
-
-	t.Run("the park fails", func(t *testing.T) {
-		store := &fakeQueueStore{
-			rows:    []any{queueRow("row-1", "user-1", "sms", 1)},
-			parkErr: errors.New("pq: connection reset"),
-		}
-		q := newTestQueue(store, &fakeQueueAddress{}, &recordingNotifier{})
-		if _, err := q.DrainOne(context.Background()); err != nil {
-			t.Fatalf("a failing park should not fail the pass: %v", err)
-		}
-	})
-}
 
 // TestDrainOneRejectsARowThatIsNotAQueueRow is rule 1's store-error half: an element
 // that is not this queue's shape ends the pass rather than parking a row for it —
