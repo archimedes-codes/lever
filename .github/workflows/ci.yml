@@ -19,6 +19,23 @@ concurrency:
 
 jobs:
   test:
+    # The required status check is resolved by the check-run's NAME, which for a
+    # GitHub Actions job is this `name:` when present and the JOB ID when absent.
+    # It was absent, so the first run — observed 2026-12-14, run 49371555933 —
+    # published its check as `test` while the ruleset required `CI`: a required
+    # context that never appears, which blocks every merge rather than gating it.
+    # The workflow's own `name: CI` at line 1 is NOT what a check is called; that
+    # was the assumption this corrects.
+    #
+    # Both siblings name their jobs explicitly for this reason (`archimedes`'
+    # `Lint, test, and build (${{ matrix.os }})` and fulcrum's `Lint and test
+    # (…)`, each guarded in-workflow by a step that fails if the name template
+    # moves — `archimedes/.github/workflows/ci.yml:538-566`).
+    #
+    # lever does NOT commit that shape guard: one job, one name, no matrix to
+    # interpolate, so the rename it guards against is a single literal in this
+    # file. The evidence here is the observed check-run name instead of a grep.
+    name: CI
     runs-on: ubuntu-latest
     # 20 minutes, and the number is a budget rather than a measurement of this job.
     # Measured on the box that wrote this, warm cache: `go test -count=1 ./...` is
