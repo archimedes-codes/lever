@@ -157,14 +157,16 @@ A worktree is a tool for running work concurrently, and a merged feature branch 
 (`origin` = `github.com/archimedes-codes/lever`, recorded in
 [`docs/decisions/0011`](docs/decisions/0011-ci-runs-on-a-public-github-remote-and-blocks-merges.md))
 it also accumulates on `github.com`, where no local prune will ever reach it.
-`git branch --no-merged main` lists **three** here as at `054e7cb` on 2026-12-15 —
-`feature/43-ci-gate-never-runs` (one commit, the research doc that landed as `54caa81`),
-`feature/ci-gate-addressable-task4` and `feature/ci-required-check-name` (the same one commit
-between them, carried as PR #1) — and none of the three is unfinished work waiting to be
-shipped. Squash-merging produces a new commit that is not an ancestor of the branch tip, so git
+`git branch --no-merged main` lists **nothing** here as at `d51a2e7` on 2026-12-15 — every
+feature branch this repo has ever carried has been pruned in the commit that landed it, and the
+`archive/*` tags are what makes a prune reversible. The list was **three** earlier the same day,
+mid-run: `feature/43-ci-gate-never-runs` (one commit, the research doc that landed as `54caa81`)
+plus two branches carrying one commit between them. None of the three was unfinished work waiting to
+be shipped. Squash-merging produces a new commit that is not an ancestor of the branch tip, so git
 reports a merged branch as unmerged, and a card that greps that list starts from a false premise.
-(The count is dated on purpose. This paragraph used to say "eight" with no date, and an undated
-figure is what let it sit next to a remote claim that had quietly stopped being true.)
+(The count is dated on purpose, and dated *to a commit* rather than to a morning: this paragraph used
+to say "eight" with no date at all, and an undated figure is what let it sit next to a remote claim
+that had quietly stopped being true.)
 
 The rule: **prune a feature branch and its worktree in the commit that lands it**, not in a
 later hygiene card. The order is `git worktree remove <dir>` (then `git worktree prune`)
