@@ -101,7 +101,7 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 
 | Package | Owns | Deliberately does not own |
 | --- | --- | --- |
-| `cmd/lever` | Composition root; `-migrate`; signal handling; process exit; the website's adapters, the login budget's middleware and the four background sweepers (the claim budget, the login budget, expired SESSION rows and lapsed pairing codes). | Any handler or SQL statement. |
+| `cmd/lever` | Composition root; `-migrate`; signal handling; process exit; the website's adapters, the login budget's middleware and the **five** background sweepers (the claim budget, the login budget, expired SESSION rows, lapsed pairing codes and the notification queue's worker). | Any handler or SQL statement. |
 | `internal/config` | `LEVER_*` parsing, validation, `Safe()` masking. | Defaults for other packages. |
 | `internal/server` | The chi router, middleware, handlers (including the two device self-management routes), JSON responses. | Business rules; persistence. |
 | `internal/web` | The website: HTML views, the human session, CSRF, and the human routes — login, the per-provider start, the callback, logout, the devices page, the mint form (`POST /mint`, the mint route's home), the settings view and reset, and the total-sync browser surface (`GET /sync`, `GET /sync/export`, the one same-origin `.js` asset). Imports `config` and `oidc` only. | `/v1`: every JSON route stays in `internal/server`, and the website never names `store` or `auth` — its seams are declared here and adapted in `cmd/lever`. |
@@ -110,7 +110,7 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 | `internal/sync` | The end-to-end encryption seam: the vault key's PBKDF2-HMAC-SHA-256 derivation from a user-supplied password, the record seal (AES-256-GCM with `user_id` and `record_id` bound into the AAD), the two byte layouts that make browser and server agree on the wire format, and the two sentinels (`ErrShortPassword`, `ErrUnopenable`). Pure: every import is the standard library, so the direct-dependency count does not move. | HTTP: it renders no status and knows nothing of `chi`. It also holds no route and touches no `Store` — the five `/v1/sync` handlers move opaque bytes and never call `Seal` or `Open`, because the records are sealed client-side (ADR 0007). |
 | `internal/auth` | Codes, tokens, hashing, `RequireDeviceToken`, `TokenVerifier`, the device self-read service, and `UserService.Provision` — the writer that populates `users`. | The router: it returns middleware, not routes. |
 | `internal/ratelimit` | The attempt budgets — the claim one and the login one, both from `config.AttemptBudget`: bucket parameters, the per-address key, `Decision`. | HTTP. It never writes a response and renders no status. |
-| `internal/notify` | The `Notifier` seam and one file per channel. | Who decides to notify, or when. |
+| `internal/notify` | The `Notifier` seam, one file per channel, the fan-out, and the queue's POLICY and PASS (`queue.go`, `queue_loop.go`), the channel set (`channelconfig.go`) and the two fixed prose pairs (`prose.go`). | Who decides to notify. **It avoids "when" ENTIRELY:** `Queue.DrainOne` owns how long ONE pass works and nothing about when the next starts — `Queue.Run`, which owned an idle tick, was deleted for having no production caller — so all of "when" stays in `cmd/lever`: the goroutine, the interval from `LEVER_NOTIFY_QUEUE_INTERVAL`, the join, and the final drain bounded by `LEVER_SHUTDOWN_TIMEOUT`. |
 | `internal/store` | The `Store` seam, `PG` (including the device self-read, the users rows and the sessions rows), `Disabled`. Its `migrations/` subpackage owns the embedded schema and runner. | HTTP status codes. |
 
 `server.Deps` is the injection point: `Store` (required), `Notifier` (defaults
@@ -119,7 +119,11 @@ notifier answers a deployment with no SMTP), `NotifierAddress` (the collaborator
 the real notification route reaches to resolve its owner's verified address, an
 interface on `SettingsStore`'s and `SyncStore`'s reasoning, nil with no database ⇒
 `POST /v1/notifications` answers 503 while the `/test` probe still works because it
-takes its address from the request), `Pairing`, `Devices` and `Verifier` (the three nil together
+takes its address from the request), `NotificationQueue` (the ONE-METHOD collaborator
+the real notification route writes a `notification_queue` row through instead of
+sending — the `*store.PG` with no adapter, nil with no database ⇒ the route falls back
+to the synchronous send and answers 204, which is the pre-queue behaviour kept
+testable rather than deleted), `Pairing`, `Devices` and `Verifier` (the three nil together
 when `LEVER_DATABASE_URL` is unset ⇒ `POST /v1/pairing/claim` and the two
 `/v1/devices/current` routes answer 503 and protected routes answer 503 with a
 bearer token), `Settings` (the collaborator the two `/v1/settings` routes reach,
@@ -250,29 +254,59 @@ card extending it adds a line per route.
 
 1. New file named for the channel — `slack.go`, `discord.go`, `pushover.go` —
    with a type implementing `Send`. Never add a channel to `email.go`.
-2. Validate with `msg.Validate()` first and return `ErrNotConfigured` when the
-   settings are missing: a caller must never mistake "channel off" for
-   "delivered".
+2. Validate with `msg.Validate()` first, then answer **the right one of two
+   sentinels** when something is missing, because "this channel is off" and "this
+   notifier cannot deliver anything" are DIFFERENT ANSWERS once there is a fan-out:
+   - `ErrChannelDisabled` when THIS CHANNEL's credential is empty — a fan-out
+     (`fanout.go`) skips it and the other channels still answer. It maps to
+     `CauseChannelDisabled`, which `QueueNext` rule 3 parks on attempt 1.
+   - `ErrNotConfigured` when the notifier as a whole cannot deliver — no SMTP host
+     and no From, a destination that is not the pinned host — which parks a queued
+     row as `CauseConfig`.
+
+   The instruction used to say only the second, and it predates the fan-out: collapsing
+   the two would mean a deployment with Discord configured and Slack not parks every
+   notification instead of sending the Discord one. `errors.go` is the record of the
+   two, and `classifySentinel` is the one place the mapping to a `Cause` lives.
 3. Map `Message.Kind` onto whatever the transport offers; keep channel-specific
    fields in the implementation, not in `Message`.
-4. Wire the choice in `cmd/lever/main.go:buildNotifier`, and mirror the test file
-   naming (`slack.go` → `slack_test.go`).
+4. Add the credential to `internal/config` (a `LEVER_` variable, masked by `Safe()`)
+   and to `notify.ChannelConfig` in `internal/notify/channelconfig.go`, append the
+   constructor to `buildChannels` — which is what `buildNotifier`'s ONE call into
+   `notify.ChannelChannels` reaches — and mirror the test file naming
+   (`slack.go` → `slack_test.go`). The channel is then in the fan-out and in the
+   queue's delivery path together, because both are built from that one set.
 
-`Send` runs on request goroutines, so an implementation must be concurrency-safe.
+`Send` runs on REQUEST goroutines on the synchronous fallback path AND on the
+notification worker's goroutine on the queued path, so an implementation must be
+concurrency-safe either way — one worker with one in-flight send per channel is the
+bound the second path puts on it, and no channel may keep per-send state of its own.
 
 WHAT THE ROUTE DOES AND DOES NOT DECIDE, and it is worth reading before adding a
 channel, because the two routes are the only production callers `Send` has ever had.
 `POST /v1/notifications` takes `{"kind":…}` and nothing else: the recipient is the
 authenticated device's OWNER, resolved by `store.PG.NotifyAddress`, which filters on
 `email_verified` and on `email IS NOT NULL` — so a human whose provider sends nothing
-or sends an unverified address gets a **204 and no send at all**, which is ADR 0008's
-stated cost rather than a defect. The subject and body are lever's own, chosen by a
-`switch` over `Message.Kind` returning two fixed-literal pairs, so nothing a device
-sends can reach the mail. `POST /v1/notifications/test` is the operator probe and is
+or sends an unverified address gets a **204 and NOTHING QUEUED**, which is ADR 0008's
+stated cost rather than a defect. A human WITH a verified address gets a **202**: the
+owner id is written to `notification_queue` and the ADDRESS IS DISCARDED, because it is
+resolved at DELIVERY instead (ADR 0009's section 2 — a `to` column would void the
+at-rest property for one column). The subject and body are lever's own, chosen by a
+`switch` over `Message.Kind` returning two fixed-literal pairs that live in
+`internal/notify/prose.go`, so nothing a device sends can reach the mail.
+`POST /v1/notifications/test` is the operator probe and is
 the one route that takes an address in its request, so a channel can be checked
-without a provisioned human. A new channel therefore needs **no handler change**: it
-needs `buildNotifier` to be able to select it, and the retry decorator
-(`notify.Retry`) to be applied to it the way the email branch is.
+without a provisioned human — and it ALWAYS sends synchronously, because a probe has
+no owner to queue.
+
+A new channel therefore needs **no handler change**, and the sentence is still true
+with a queue in the path — but it is true for a sharper reason than it was, so read it
+as a claim about WHERE the composition lives rather than about how much work a channel
+is. `submitNotification` composes prose and calls `Notifier` on the synchronous path
+only; the queued path writes a row and never touches a notifier, and the worker
+delivers through `notify.Fanout` over the SAME channel set the fallback uses. So a new
+channel is reached by both paths from one credential and one constructor call, and the
+handler is untouched by either.
 
 ## Adding a migration
 
@@ -371,10 +405,19 @@ building one is a feature and a card.
 ## Seams left open on purpose
 
 Nothing here claims to be implemented that is not. **ONE seam is left open, and it
-is not an HTTP route**: the device-token expiry sweep, which nothing runs — the four
-background sweepers `cmd/lever` owns and joins are the claim budget, the login
-budget, expired SESSION rows and lapsed pairing codes, and no sweeper touches
-`devices`.
+is not an HTTP route**: the device-token expiry sweep, which nothing runs — the
+**five** background sweepers `cmd/lever` owns and joins are the claim budget, the
+login budget, expired SESSION rows, lapsed pairing codes and the notification
+queue's worker, and no sweeper touches `devices`.
+
+The queue's worker joined that set on the card that landed it (ADR 0009), so the count
+in this paragraph moved from four to five and the rule it illustrates did not: every
+goroutine `cmd/lever` starts is started in `cmd/lever` and joined by
+`runBackgroundSweepers`, and `internal/server` starts none — it holds nil-able
+references, and a sweeper started there would outlive the store it sweeps, which is a
+use-after-close rather than a leak and no health check shows it. What the queue's
+worker adds is a goroutine that HOLDS POOL REFERENCES across a send, which is why it is
+joined FIRST of the five rather than last.
 
 **NOTHING UNDER `/v1` IS A SEAM ANY MORE, AND THE 501 CONVENTION HAS NO MEMBERS
 LEFT.** `POST /v1/notifications/test` and `POST /v1/notifications` are both

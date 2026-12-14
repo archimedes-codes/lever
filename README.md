@@ -37,12 +37,19 @@ Three features, in build order:
    is the owning human's OIDC email of record, gated on `email_verified`
    (ADR 0008), so nothing a device sends can choose a recipient or write the mail's
    prose — the subject and body are lever's own fixed pairs. A human with no verified
-   address gets a **`204` and no send**, which is the silent no-op that provider
+   address gets a **`204` and nothing queued**, which is the silent no-op that provider
    default (authentik ≥ 2025.10 sends `email_verified=False`) lands in rather than an
-   outage. `POST /v1/notifications/test` is the operator probe: it takes an address in
-   its body, so SMTP settings can be checked without a provisioned human. Email
-   first; Discord, Slack and Pushover follow as further `notify.Notifier`
-   implementations.
+   outage. **A human WITH a verified address gets a `202`**: the notification is written
+   to `notification_queue` and a background worker delivers it, so the `202` means
+   "lever holds it and will try" and not "it was sent" (ADR 0009).
+   `POST /v1/notifications/test` is the operator probe: it takes an address in
+   its body and always sends synchronously, because a probe has no owner to queue.
+   It is NOT an SMTP check — the address is handed to the whole notifier, which is a
+   fan-out over every configured channel, so the `to` reaches email only and a 204
+   can come back from Discord. Email is the channel that can address a human;
+   Discord, Slack and Pushover are further `notify.Notifier` implementations,
+   deployment-scoped rather than per-user, and every configured channel receives
+   every notification (a fan-out, no per-kind routing).
 
 ## Requirements
 
@@ -159,6 +166,11 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 | `LEVER_LOGIN_INTERVAL` | `1m` | Minimum gap between refilled login attempts once the burst is spent. Any Go duration. Zero ⇒ the login budget is disabled. |
 | `LEVER_OIDC_PROVIDERS` | *(unset)* | Semicolon-separated `label\|name\|issuer\|clientID\|clientSecret` groups. Unset ⇒ OIDC is unconfigured and lever serves with no front door. `label` scopes subjects and must be unique; one label per trust root. Every `issuer` must be `https` except under `LEVER_ENV=dev`. |
 | `LEVER_PAIRING_SWEEP_INTERVAL` | `24h` | How often lapsed, unclaimed pairing codes are deleted. Any Go duration; must be greater than zero, because a sweep that never runs leaves expired rows behind forever. |
+| `LEVER_NOTIFY_QUEUE_INTERVAL` | `5s` | How often the notification worker asks `notification_queue` for a batch. Any Go duration; must be **greater than zero** — zero means the queue never drains, every row sits pending forever, and `POST /v1/notifications` still answers `202` for a notification nothing will send. It is a latency floor rather than a throughput setting: every other number in the delivery path is a constant beside its use in `internal/notify`. See `docs/decisions/0009-notification-queue-and-deployment-scoped-channels.md`. |
+| `LEVER_DISCORD_WEBHOOK` | *(unset)* | The Discord incoming-webhook URL, **whole** — the webhook id and the token are both path segments of one credential. Unset ⇒ the channel is off and a fan-out skips it. Never logged: the URL is a bearer credential in URL form. |
+| `LEVER_SLACK_WEBHOOK` | *(unset)* | The Slack incoming-webhook URL. Unset ⇒ the channel is off. Never logged, for the same reason. |
+| `LEVER_PUSHOVER_TOKEN` | *(unset)* | Pushover's application token. Unset ⇒ the channel is off. |
+| `LEVER_PUSHOVER_USER` | *(unset)* | Pushover's user key. **Both** Pushover variables are required; one without the other is a channel that cannot deliver. Never logged — it names a human. |
 | `LEVER_SESSION_SWEEP_INTERVAL` | `1h` | How often expired session rows are deleted. Any Go duration; must be greater than zero. |
 | `LEVER_SESSION_TTL` | `24h` | How long a signed-in browser's session lives. Any Go duration; must be greater than zero. |
 | `LEVER_SETTINGS_MASTER_KEY` | *(unset)* | The master key the per-user data-encryption keys are derived from, so `user_settings.settings` reaches Postgres as AES-256-GCM ciphertext and never as plaintext. Either a raw 32-byte value or its 44-character base64 encoding (`openssl rand -base64 32`); anything else is a startup error. There is **no default** — a default key would be a hardcoded secret. Unset ⇒ settings sync is un-configured and `GET`/`PUT /v1/settings` answer `503`. Never logged and never echoed in an error. **Losing it loses every user's settings document permanently**: there is no re-wrap tool and no recovery path, so back it up somewhere that is not this host. Note what it does and does not buy — a storage-layer leak (a dump, a snapshot, a replica, a stolen disk) yields ciphertext, but anything that reads the lever *process* (its memory, its environment — `systemctl show lever` prints `EnvironmentFile` contents — or its logs after a bug) yields the plaintext. |
@@ -172,8 +184,13 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 | `LEVER_SMTP_FROM` | *(unset)* | From address. Required when `LEVER_SMTP_HOST` is set. |
 
 The startup log line prints the whole table with `LEVER_DATABASE_URL`,
-`LEVER_SMTP_PASSWORD`, `LEVER_SETTINGS_MASTER_KEY` and every OIDC client secret
-masked as `[set]`/`[unset]`, so that line is safe to paste into an incident thread.
+`LEVER_SMTP_PASSWORD`, `LEVER_SETTINGS_MASTER_KEY`, every OIDC client secret and
+all four channel credentials (`LEVER_DISCORD_WEBHOOK`, `LEVER_SLACK_WEBHOOK`,
+`LEVER_PUSHOVER_TOKEN`, `LEVER_PUSHOVER_USER`) masked as `[set]`/`[unset]`, so
+that line is safe to paste into an incident thread. It carries a
+`dead_letters: N` count beside it as well, read once at boot: the parked-row
+count is the operator's only signal that a notification gave up, and lever has
+no metrics to ask instead.
 
 Every request is logged as one JSON record — `method`, `path` (never the query
 string, so a token in a URL cannot reach the log), `status`, `duration`,
@@ -387,8 +404,45 @@ resolved — the alternative would tell a caller which humans have unverified ad
 address-verification setting **before** checking lever's code or its SMTP settings; the lookup logs
 nothing about the recipient either, by the same rule.
 
+**AND A `202` IS NOT EITHER, which is the sentence this section did not have before the queue
+landed.** A `202` means the row was written to `notification_queue` and a worker has not necessarily
+claimed it, let alone delivered it — so the two statuses that look like "success and nothing
+happened" are both about a send lever has not observed. What a `202` DOES buy is durability: the
+notification survives a restart, and a channel that is down is retried rather than dropped.
+
+**THE RETRY, stated precisely rather than aspirationally, because this sentence used to claim more
+than the code delivered.** A retryable failure — a 5xx, a timeout, a DNS failure, a refused
+connection, a TLS failure, or a 429 — reschedules the row to `pending` with a `not_before` and the
+worker pauses; the pause is the larger of the full-jitter backoff and the vendor's own
+`Retry-After`, so a Discord 429 that documents 65 s is honoured at 65 s and Slack's 30 s at 30 s. The row is retried up to
+the attempt cap (8), which `notify.QueueMaxAttempts` — the number the WORKER compares the claim's attempt count against —
+and the migration's `max_attempts` default both spell, and then PARKED, which is the `dead_letters: N` boot
+count and the parked-row ERROR line — so "retried rather than dropped" means "retried up to a cap
+and then dead-lettered where an operator can see it", never "dropped silently". A PERMANENT
+verdict — a 4xx other than 429, a redirect, a revoked webhook — parks on the FIRST attempt rather
+than burning the budget on an answer that cannot change. A row whose worker died mid-send is
+reclaimed once its lease expires, at the attempt count it had already reached rather than with a
+fresh budget.
+
+**WHAT A RETRY CANNOT DO, and the limit is structural rather than a gap.** At-least-once is the
+owner's decision, so a crash between the claim and the terminal statement means the row is claimed
+again by the next process and MAY be delivered twice: none of the three channels offers an
+idempotency key (Discord's nonce is a Create-Message field rather than a webhook field, Pushover's
+timestamp is display-only, and Slack has neither). And the retry is bounded by the attempt cap, so
+a channel that is down for longer than eight attempts' worth of backoff still ends parked.
+
 To check the transport independently of all that, `POST /v1/notifications/test` takes an address in
-its request body, so it verifies SMTP without a provisioned human or a verified `users` row.
+its request body and sends SYNCHRONOUSLY, so it needs no provisioned human and no verified `users`
+row.
+
+**AND IT DOES NOT PROVE SMTP, which is the correction this section needed.** The probe submits to
+the deployment's whole notifier, and since the fan-out landed that notifier is a `*notify.Fanout`
+over EVERY configured channel: the `to` in the body is DISCARDED on every channel except email, and
+a Discord 204 on the way back means Discord answered, not that lever's SMTP relay does. What the
+probe proves is that the deployment's channel set answers at all, and on a deployment with no
+channel configured it proves the log notifier works — which is the boots-with-nothing-configured
+property rather than a transport check. To check SMTP specifically, configure nothing but
+`LEVER_SMTP_HOST`/`LEVER_SMTP_FROM` so email is the only channel in the fan-out.
 
 The supported topology is **TLS terminated by a reverse proxy you operate**, which forwards to
 `LEVER_ADDRESS` (`:8080` by default). lever never terminates TLS: it has no certificate setting,

@@ -11,7 +11,7 @@
 // lookup double — and a route whose whole contract is "either one message is composed
 // and submitted or nothing happens at all" needs both.
 //
-// THE FOUR FILES THE SUBJECT IS NOW SPREAD OVER, and the split is AGENTS.md's rule
+// THE FIVE FILES THE SUBJECT IS NOW SPREAD OVER, and the split is AGENTS.md's rule
 // rather than a matter of taste: this file crossed the 600-line tripwire when the
 // empty-`To` and store.ErrDisabled pins landed, so the subjects moved out with it.
 //
@@ -20,13 +20,26 @@
 //	notifications_probe_test.go         the operator probe, whose request names the recipient
 //	notifications_failure_test.go       500 / 502 / 503 — the three failure statuses
 //	notifications_log_test.go           the leak boundary: no address in any record
+//	notifications_queue_test.go         THE 202/204 SPLIT, which is the queue's subject:
+//	                                    202 + a `null` body + no send, the miss's 204 with
+//	                                    the queue never written, the synchronous fallback
+//	                                    (and the prose assertions that came with it), and
+//	                                    the enqueue's 502
+//
+// EVERY PIN IN THIS FILE RUNS ON A HARNESS WITH NO QUEUE WIRED, and that is deliberate:
+// newNotifyHarness installs Deps.NotificationQueue only when a case asks for one, so the
+// pre-queue behaviour stays tested rather than deleted and this file's 204s mean what
+// they meant before the queue landed.
 //
 // THE FIVE GROUPS OF ASSERTIONS IN THIS FILE, each one a status or a property the
 // plan names:
 //
-//  1. the happy path — 204, exactly one Message, a non-empty To, and the
-//     Subject/Body pinned BYTE FOR BYTE, which is what makes "the device's input
-//     reaches neither" true rather than asserted;
+//  1. the happy path on the SYNCHRONOUS arm — 204 and exactly one Message, with the
+//     recipient from the LOOKUP. The Subject/Body comparison lives in
+//     notifications_queue_test.go's synchronous-fallback case, and it proves the
+//     COMPOSITION rather than the WORDING: it compares against notify.Prose{}.Prose(kind),
+//     the value under test, so it cannot catch a rewording. The wording is pinned in
+//     internal/notify/prose_test.go, which spells the four literals out;
 //  2. the body taxonomy — one 400 for every way the body can be wrong, because
 //     four messages for one fact is four things to keep in step;
 //  3. the recipient MISS — 204 and len(sent) == 0, in the two shapes a miss
@@ -62,43 +75,49 @@ import (
 	"github.com/archimedes-codes/lever/internal/notify"
 )
 
-// TestNotificationSendsExactlyOneLeverComposedMessage is the card's headline: a
-// paired device posts {"kind":"question"} and the owning human gets one message.
+// TestNotificationSendsExactlyOneMessageOnTheSynchronousPath is the card's headline on
+// the arm the route still takes with NO queue wired, and the reason it is still here is
+// that the harness's default installs none.
 //
-// THREE assertions and one of them is the load-bearing one. The 204 says the
-// route exists and answered; len(sent) == 1 says it submitted exactly once, which
-// is what "no queue, no second attempt from this layer" means; and the To /
-// Subject / Body triple says the recipient came from the LOOKUP and the prose came
-// from lever rather than from the request.
+// WHAT MOVED OUT OF THIS TEST AND WHERE IT WENT. The `wantSubject`/`wantBody` table
+// columns and the prose assertions went to notifications_queue_test.go's
+// synchronous-fallback case, which is the SAME arm driven through the harness that makes
+// the move legible: that file's subject is the queue, and "the prose is composed on the
+// path that does not queue" is a fact about the queue's boundary rather than about the
+// taxonomy. WHAT THAT CASE IS NOT IS A WORDING PIN, and the difference is worth one
+// sentence here because this file's comments used to call it one: it compares against
+// notify.Prose{}.Prose(kind), so it proves the route composed through Prose and nothing
+// about what Prose returns. The literals are pinned in internal/notify/prose_test.go. What stays is the route's own contract on this
+// path — one message, one submit, the recipient from the LOOKUP — plus the assertions
+// that do not depend on the prose at all.
 //
-// The Subject and Body are compared against package-level constants
-// (notifyQuestionSubject and friends) rather than against literals typed here, so
-// a prose edit is one edit in one place instead of two files disagreeing about
-// what a question notification says.
-func TestNotificationSendsExactlyOneLeverComposedMessage(t *testing.T) {
+// THE 204 IS THE SYNCHRONOUS ANSWER AND NOT THE QUEUED ONE. With a queue wired this same
+// request answers 202 with a `null` body and sends nothing; notifications_queue_test.go
+// pins both halves of that. The absence of a queue here is what keeps the pre-queue
+// behaviour tested rather than deleted.
+//
+// The Subject and Body prose assertions are compared against package-level constants in
+// the file that now holds them, so a prose edit is one edit in one place instead of two
+// files disagreeing about what a question notification says.
+func TestNotificationSendsExactlyOneMessageOnTheSynchronousPath(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		body        string
-		kind        notify.Kind
-		wantSubject string
-		wantBody    string
+		name string
+		body string
+		kind notify.Kind
 	}{
 		{
-			name:        "a question",
-			body:        `{"kind":"question"}`,
-			kind:        notify.KindQuestion,
-			wantSubject: notifyQuestionSubject,
-			wantBody:    notifyQuestionBody,
+			name: "a question",
+			body: `{"kind":"question"}`,
+			kind: notify.KindQuestion,
 		},
 		{
-			name:        "a finished session",
-			body:        `{"kind":"finished"}`,
-			kind:        notify.KindFinished,
-			wantSubject: notifyFinishedSubject,
-			wantBody:    notifyFinishedBody,
+			name: "a finished session",
+			body: `{"kind":"finished"}`,
+			kind: notify.KindFinished,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// NO queue override: the harness's default is nil, and that is the arm.
 			h, _ := newNotifyHarness(t, notifyOverrides{})
 
 			rec := h.postNotify(t, tc.body)
@@ -107,8 +126,10 @@ func TestNotificationSendsExactlyOneLeverComposedMessage(t *testing.T) {
 					rec.Code, rec.Body.String())
 			}
 			if len(h.notifier.sent) != 1 {
-				t.Fatalf("the notifier was called %d time(s), want exactly 1: this route "+
-					"submits one message and has no queue behind it", len(h.notifier.sent))
+				t.Fatalf("the notifier was called %d time(s), want exactly 1: with no queue wired "+
+					"this route still composes and submits one message itself, which is the "+
+					"behaviour the queue's 202 replaced rather than the behaviour it deleted",
+					len(h.notifier.sent))
 			}
 
 			got := h.notifier.sent[0]
@@ -123,16 +144,13 @@ func TestNotificationSendsExactlyOneLeverComposedMessage(t *testing.T) {
 				t.Errorf("Message.To = %q, want the address the lookup answered (%q)",
 					got.To, notifyTestAddress)
 			}
-			// THE PROSE IS LEVER'S AND IS COMPARED EXACTLY. Both halves are compared
-			// rather than merely checked non-empty, because the interesting property
-			// is not "a subject exists" but "the subject is one of lever's two fixed
-			// literals" — a handler that interpolated the request would satisfy a
-			// non-empty check and fail this one.
-			if got.Subject != tc.wantSubject {
-				t.Errorf("Message.Subject = %q, want the fixed literal %q", got.Subject, tc.wantSubject)
-			}
-			if got.Body != tc.wantBody {
-				t.Errorf("Message.Body = %q, want the fixed literal %q", got.Body, tc.wantBody)
+			// The prose is compared BYTE FOR BYTE in notifications_queue_test.go's
+			// synchronous-fallback case, which is the file whose subject makes the
+			// pairing legible. It is asserted THERE rather than merely asserted away
+			// here, and a non-empty check would not have been enough in either place.
+			if got.Subject == "" || got.Body == "" {
+				t.Error("the submitted Message carries an empty Subject or Body: lever composes " +
+					"both, and an empty one is what notify.Message.Validate refuses")
 			}
 			// The 204 carries no body, on respond.go's 204 arm rather than on the
 			// transport's silence — a recorder sees the bytes even when a client
@@ -302,9 +320,18 @@ func TestNotificationBodyErrorsAre400WithOneMessage(t *testing.T) {
 // There is no `switch` on anything the caller sent: the prose comes from a
 // two-arm `switch kind` over TWO FIXED-LITERAL PAIRS, so the only thing the
 // request can influence is WHICH of two lever-written pairs is used, and both
-// arms are pinned byte for byte above. This test is the belt to that braces — it
-// drives a kind that is valid AND a body carrying every key a device might hope
-// for, and asserts the message lever submitted is one of the two pairs exactly.
+// arms are pinned byte for byte in notifications_queue_test.go's
+// synchronous-fallback case. This test is the belt to that braces — it drives a
+// kind that is valid AND a body carrying every key a device might hope for, and
+// asserts the message lever submitted is one of the two pairs exactly.
+//
+// WHAT MOVED AND WHAT STAYED. The `switch got.Subject` comparison moved with the prose
+// assertions, and the two fixed literals stay in the switch below as a MEMBERSHIP check
+// rather than an equality one: "which of the two pairs is used" is this test's subject.
+// "Is each pair the wording lever documents" is a THIRD file's — internal/notify's
+// prose_test.go — because a membership check against notify.Prose{}.Prose(kind) cannot
+// answer it: the expected value comes from the value under test. All three are asserted
+// and none is asserted away.
 //
 // The unknown-key arms are the other half of the same assertion and live in
 // TestNotificationBodyErrorsAre400WithOneMessage: a body carrying "subject" is a
@@ -334,19 +361,36 @@ func TestNotificationDeviceInputReachesNeitherTheSubjectNorTheBody(t *testing.T)
 			got := h.notifier.sent[0]
 			// The two legal pairs, and nothing else. A body that could carry prose
 			// would produce a Subject or a Body outside this set.
+			//
+			// THE LITERALS ARE READ FROM internal/notify NOW, and that is the move
+			// rather than a re-pointing: notify.Prose is the only copy of the two pairs
+			// in the tree, and reading them here keeps this package from holding a second
+			// copy that could drift from the one the route sends. WHAT IT DOES NOT DO IS
+			// PIN THE WORDING — the expected value is the value under test, so a rewording
+			// of both literals leaves this switch green. That pin lives in
+			// internal/notify/prose_test.go.
+			wantSubjectQuestion, wantBodyQuestion := notify.Prose{}.Prose(notify.KindQuestion)
+			wantSubjectFinished, wantBodyFinished := notify.Prose{}.Prose(notify.KindFinished)
 			switch got.Subject {
-			case notifyQuestionSubject, notifyFinishedSubject:
+			case wantSubjectQuestion, wantSubjectFinished:
 			default:
 				t.Errorf("Message.Subject = %q, which is neither of lever's two fixed literals", got.Subject)
 			}
 			switch got.Body {
-			case notifyQuestionBody, notifyFinishedBody:
+			case wantBodyQuestion, wantBodyFinished:
 			default:
 				t.Errorf("Message.Body = %q, which is neither of lever's two fixed literals", got.Body)
 			}
 			// And the address is the lookup's, never a body field's.
 			if got.To != notifyTestAddress {
 				t.Errorf("Message.To = %q, want the lookup's address", got.To)
+			}
+			// THE KIND IS THE ONLY THING THE REQUEST CHOSE, so it is asserted against
+			// the kind the body named rather than merely against "a valid kind": a
+			// handler that ignored the request's kind and always sent the question pair
+			// would satisfy both switches above.
+			if got.Kind != tc.want {
+				t.Errorf("Message.Kind = %q, want the kind the body named %q", got.Kind, tc.want)
 			}
 		})
 	}

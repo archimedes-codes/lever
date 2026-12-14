@@ -176,24 +176,73 @@ definition rather than implementation detail, because each one is a decision a f
 otherwise reverse by accident:
 
 - **The recipient is resolved, never supplied.** It is the owning human's OIDC email of record on
-  `users.email`, gated on `users.email_verified` — so a device cannot choose who is notified, and a
-  body under lever's own `From:` cannot carry a device's words. The one route that takes an address
-  in its request is the operator **probe** (`POST /v1/notifications/test`), and it is a different
-  route on purpose rather than an inconsistency: probing SMTP is entitled to name an address, and
-  merging the two would make the probe untestable without a provisioned human.
-- **A miss is a `204` and nothing is sent.** No email value, an unverified one and no such user are
-  ONE answer, and the two are indistinguishable on the wire by design — distinguishing them would
-  tell a caller which humans have unverified addresses. This is the shape ADR 0008's provider cost
-  lands in: authentik ≥ 2025.10 sends `email_verified=False` by default, so a deployment using only
-  documented example settings sends nothing, silently, and that is a stated no-op rather than a
-  broken deployment.
+  `users.email`, gated on `users.email_verified` — so a device cannot choose who is notified. The
+  one route that takes an address in its request is the operator **probe**
+  (`POST /v1/notifications/test`), and it is a different route on purpose rather than an
+  inconsistency: probing SMTP is entitled to name an address, and merging the two would make the
+  probe untestable without a provisioned human.
+
+  **The anti-phishing half of this property is AMENDED and restated PER CHANNEL, deliberately and
+  with a record rather than quietly contradicted** (the mechanism `CONTEXT.md`'s "There are no
+  passwords anywhere" entry already established for the encryption password). It used to read "a
+  body under lever's own `From:` cannot carry a device's words", and that clause is written against
+  EMAIL: a **Slack or Discord webhook has no `From:`** at all, and a Pushover message has no sender
+  lever controls. What survives is the invariant and it is stronger than the clause was — **the
+  prose is fixed by `kind` and nothing a device sends reaches it**, on every channel — while the
+  *mechanism* differs per channel and is no longer inherited from mail. Resolution stays
+  server-side and keyed on the caller on all four channels, which is the half that makes the
+  property true rather than the half that made it sound true.
+- **A miss is a `204`, and it now means "nothing was queued".** No email value, an unverified one
+  and no such user are ONE answer, and the two are indistinguishable on the wire by design —
+  distinguishing them would tell a caller which humans have unverified addresses. This is the shape
+  ADR 0008's provider cost lands in: authentik ≥ 2025.10 sends `email_verified=False` by default, so
+  a deployment using only documented example settings sends nothing, silently, and that is a stated
+  no-op rather than a broken deployment.
+
+  **AMENDED WITH THE QUEUE, and the amendment is about the STATUS's meaning rather than its
+  conditions.** A `204` used to mean "nothing was sent"; with `notification_queue` in place it means
+  **"nothing was queued"** — the row was never written, so there is no delivery to wait for. A
+  verified recipient now answers **`202`** (ADR 0009), and the two statuses are the delivery gate's
+  only wire-level evidence. **THE FOUR-CAUSE COLLAPSE IS AN ENUMERATION DEFENCE AND IT SURVIVES
+  INTACT**: "no enabled channel", "no address", "an unverified address" and "no such user" must
+  never become four distinguishable answers, because a dead-letter row that could tell them apart
+  would leak which humans have no address. The queue does not soften that — a parked row's class is
+  a fixed vocabulary and never a per-human cause.
 - **The prose is lever's.** The subject and body are chosen from two fixed pairs by `kind`, so a
   device's input reaches neither. There is no template and no interpolation anywhere on the path.
-- **One honest submission, not a delivery guarantee.** What lever claims is RFC 5321 §6.1's handoff
-  — the relay accepted responsibility for the `DATA` — and not "delivered", not at-least-once, and
-  not bounce visibility. There is no queue, no outbox and no `202`: a status reserved for work that
-  has not completed would be an acceptance lever cannot honour.
+
+  **RESTATED, NOT WEAKENED, and the queue did not touch it.** The two pairs MOVED — out of
+  `internal/server/handlers_notifications.go` and into `internal/notify` — `prose.go` today,
+  after a split out of `channelconfig.go` that took the pairs with it — because the queued
+  delivery path cannot reach an unexported function in another package, and duplicating two
+  literals would be the drift the move exists to prevent. They
+  are the same two fixed literals in the same switch, there is exactly ONE copy, and CONTEXT.md's
+  claim about them is unchanged by the address. **A per-CHANNEL template would be the first
+  `text/template` import in the tree** and it is not on the table: "different channels render
+  differently" is already true and already handled by `Message.Kind`, and "different channels get
+  different prose" would be a different property with a different threat model.
+- **One honest submission, and the queue made it a DURABLE one.** What lever claims for the
+  synchronous path is RFC 5321 §6.1's handoff — the relay accepted responsibility for the `DATA` —
+  and not "delivered", not bounce visibility. What it claims for the queued path is narrower than
+  "at-least-once" and is stated that way in ADR 0009: **at-least-once to the channel, with a
+  duplicate window on a worker crash**, because none of the three webhook channels offers an
+  idempotency key and the mitigation is the claim's lease rather than a rule.
+
+  **The last sentence of this property asserted, as a fact about the tree, that lever had no
+  durable outbox and therefore no `202` to offer. IT IS HEREBY AMENDED, deliberately and with a
+  record** — the same mechanism this entry used for "There are no passwords anywhere". The sentence
+  was TRUE and the tree moved: `0009_notification_queue.sql` is the outbox, and RFC 9110 §15.3.3's
+  own reservation is what now AUTHORISES the `202` rather than arguing against it, because the send
+  is no longer inside the request. **WHAT IS STILL TRUE:** "not delivered, not bounce visibility" —
+  a queue gives lever's own send outcomes, not the far side's, and a `202` is not evidence that
+  anything was delivered.
 _Avoid_: **alert** (it implies a threshold and an acknowledgement lever has neither); **push** (a
-different transport, and the word carries an APNs/FCM connotation); **webhook** (lever does not
-call out to a URL a client registered); **email** as a synonym for the thing — email is today's
-CHANNEL, and `Notifier` exists so the channel can change.
+different transport, and the word carries an APNs/FCM connotation); **webhook** (this used to carry
+the reason "lever does not call out to a URL a client registered", and **that reason is now
+literally false and is REWRITTEN rather than deleted**: lever calls out to three webhook URLs —
+Discord, Slack and Pushover — and the distinction that keeps it safe is the one the old sentence was
+straining to state. Every one of the three is a **deployment-scoped credential in lever's own
+environment** (ADR 0009), pinned to a host inside `internal/notify` so a URL cannot be re-pointed,
+and **none of them is a URL a client registered** — a device still cannot choose a destination,
+which is the property the word was standing in for); **email** as a synonym for the thing — email
+is today's CHANNEL, and `Notifier` exists so the channel can change.

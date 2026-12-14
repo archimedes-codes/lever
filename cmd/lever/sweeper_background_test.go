@@ -9,12 +9,16 @@ import (
 
 // --- the background sweepers -------------------------------------------------
 //
-// The session sweeper, the pairing-code sweeper and the login budget's sweeper
-// join the claim budget's above. All four live in cmd/lever and all four are
-// joined by ONE function, runBackgroundSweepers, so the join order is one place
-// rather than four: internal/server must never start any of them, because it
-// holds nil-able references and "whoever opened it owns it" is the rule that put
-// the limiter's sweeper here in the first place.
+// The session sweeper, the pairing-code sweeper, the login budget's sweeper and the
+// claim budget's join the NOTIFICATION QUEUE's below. All five live in cmd/lever and
+// all five are joined by ONE function, runBackgroundSweepers, so the join order is one
+// place rather than five: internal/server must never start any of them, because it
+// holds nil-able references and "whoever opened it owns it" is the rule that put the
+// limiter's sweeper here in the first place.
+//
+// THE FIFTH'S OWN TESTS ARE IN notify_worker_test.go, and the split is deliberate: this
+// file's subject is the SET and the joins, and the queue's is the goroutine's own five
+// rules plus the goroutine-count pin that makes this file's header claim true.
 // fakePairingSweeper is the same double for the pairing sweep: the same single
 // guarded counter, and the same reasoning about why the JOIN is observed through
 // the loop's return rather than through a channel on the double.
@@ -64,8 +68,20 @@ func waitForSweep(t *testing.T, served func() bool) bool {
 
 // TestRunBackgroundSweepersJoinsEveryGoroutineIsTheOneThatrunCalls: four
 // sweepers in, one function out, and EVERY goroutine joined before it returns.
-// This is the pin that would fail if a future card added a FIFTH sweeper and
-// forgot to join it — the failure mode is a leak no health check shows.
+//
+// THE CLAIM THIS TEST USED TO MAKE WAS STRONGER THAN THE CODE, AND THIS IS THE CARD
+// THAT PROVES IT. It read "This is the pin that would fail if a future card added a
+// FIFTH sweeper and forgot to join it", and it would not have: the test passes a literal
+// with exactly four collaborator fields, runBackgroundSweepers declares its `chan error`s
+// BY HAND, and a fifth sweeper added with a missing joinSweeper line leaves `returned`
+// closing while its goroutine still runs — this test green, the process leaking.
+//
+// SO THE PIN IS PER-SWEEPER HERE, and the count is asserted somewhere else: the
+// goroutine-count form is TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline in
+// notify_worker_test.go, which snapshots runtime.NumGoroutine() before and after with a
+// bounded retry and is the only version that survives a SIXTH sweeper. What remains here
+// is the stronger-per-sweeper half: that each of the four is ENTERED and JOINED, which no
+// count can say about an individual one.
 func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -153,9 +169,10 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 }
 
 // TestRunBackgroundSweepersToleratesTheNoDatabaseCaseIsTheBootProperty'sSweeper
-// Half: with no database there is no session service and no pairing-code rows,
-// and with no login budget configured there is no second limiter. Neither may stop
-// the process from booting, and neither may start a goroutine that blocks.
+// Half: with no database there is no session service, no pairing-code rows and no
+// notification queue, and with no login budget configured there is no second limiter.
+// None of the four may stop the process from booting, and none may start a goroutine
+// that blocks.
 func TestRunBackgroundSweepersToleratesTheNoDatabaseCase(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -170,7 +187,13 @@ func TestRunBackgroundSweepersToleratesTheNoDatabaseCase(t *testing.T) {
 			pairingInterval: 0,
 			claim:           nil,
 			login:           nil,
-			logger:          quietLogger(),
+			// THE FIFTH, nil, and it is the one that matters most here: the
+			// no-database boot is the state this test exists for, and a queue field that
+			// blocked on a nil *notify.Queue would hang run() before /healthz ever
+			// answered.
+			queue:         nil,
+			queueInterval: 0,
+			logger:        quietLogger(),
 		})
 	}()
 

@@ -103,6 +103,15 @@ type app struct {
 	// the handle run's sweeper sweeps. Nil exactly when there is no database, so
 	// the website's session routes answer 503 rather than pretending.
 	sessions *web.SessionService
+	// notifyQueue is the durable outbox the route writes to and run's FIFTH background
+	// goroutine drains. Nil exactly when Deps.NotificationQueue is nil — there is no
+	// second cause — and the two are the same *notify.Queue value rather than two
+	// objects, so the route and the worker cannot be wired to different stores.
+	//
+	// IT RIDES ON app RATHER THAN ON Deps for the reason loginLimiter does:
+	// internal/server knows the queue only as its own NotificationQueue interface, and
+	// the composition root needs the concrete type to hand to runBackgroundSweepers.
+	notifyQueue *notify.Queue
 }
 
 // buildApp opens the collaborators: the store, and the notifier the SMTP
@@ -116,7 +125,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 		return nil, err
 	}
 
-	notifier := buildNotifier(cfg, logger)
+	notifier, channels := buildNotifier(cfg, logger)
 	limiter := buildLimiter(cfg, logger)
 	loginLimiter := buildLoginLimiter(cfg, logger)
 	pairing, verifier := buildPairing(st, logger)
@@ -125,6 +134,23 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	sync := buildSyncService(st)
 	notifyAddress := buildNotifierAddress(st)
 	sessions := buildSessions(st, cfg, logger)
+	// THE QUEUE, over the SAME *store.PG the three collaborators above were built
+	// from and over the SAME channel set buildNotifier just selected. It is nil for
+	// ONE cause — no database — and the line is here rather than inside run() so the
+	// two Deps fields below are filled from one value and cannot disagree about
+	// whether there is a queue.
+	notifyQueue := buildNotifyQueue(notifyQueueFor(st), logger, channels)
+	// THE ENQUEUER IS THE *store.PG AND THE WORKER IS THE *notify.Queue, AND THEY ARE
+	// TWO DIFFERENT OBJECTS OVER THE SAME STORE. Deps.NotificationQueue is ONE METHOD
+	// (EnqueueNotification, declared in handlers_notifications.go) and the worker needs
+	// the five-argument notify.NewQueue, so passing the queue in both fields would not
+	// compile — the failure above is the proof. Deps' doc already says "store.PG
+	// satisfies this structurally, so cmd/lever needs no adapter", and that is the line
+	// being honoured here.
+	var notifyEnqueue server.NotificationQueue
+	if pg := notifyQueueFor(st); pg != nil {
+		notifyEnqueue = pg
+	}
 
 	// The boot context is threaded into the registry builder and consumed
 	// there: buildOIDC hands it to oidc.New, which bounds the discovery fetch
@@ -157,90 +183,27 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 		notifier:     notifier,
 		loginLimiter: loginLimiter,
 		sessions:     sessions,
-		deps: server.Deps{
-			Store:    st,
-			Notifier: notifier,
-			// Pairing is the service, because server.Deps.Pairing is a concrete
-			// *auth.PairingService. Verifier is tokenVerifier over that same
-			// service, because the middleware calls a TokenVerifier directly
-			// and that is the call the device-miss translation has to sit on —
-			// and because the wrapper's type, not the service's, is what makes
-			// the translation impossible to bypass (see buildPairing).
-			//
-			// Pairing, Verifier and Devices are nil together when
-			// LEVER_DATABASE_URL is unset: all three need a *store.PG and
-			// store.Open returned store.Disabled. Then POST /v1/pairing/claim
-			// and the two /v1/devices/current routes answer 503, and a
-			// protected route answers 503 with a bearer token and 401 without
-			// one — never a plausible fake, and never a 401 for a token that
-			// was merely never checked.
-			Pairing:  pairing,
-			Verifier: verifier,
-			// Devices is the self-management service over the SAME *store.PG,
-			// passed straight through: *store.PG satisfies auth.DeviceReader
-			// structurally, so there is no adapter here and there must not be
-			// one. pairingStoreAdapter exists to translate ONE method's miss
-			// (pgx.ErrNoRows → auth.ErrInvalidToken); the device read's miss
-			// needs no translation — a miss on an AUTHENTICATED device means
-			// the row vanished between authentication and the read, which is a
-			// server-side fact the handler answers with a 500, not a 401. A
-			// second adapter would be a second policy.
-			Devices: devices,
-			// Settings pairs the cipher buildSettings built with the SAME
-			// *store.PG buildDevices received, and it is nil for either of
-			// the two causes Deps.Settings names: no database, or no
-			// LEVER_SETTINGS_MASTER_KEY. Both halves are built together or
-			// neither is, which is what server.NewSettingsService's nil
-			// branch enforces — so GET and PUT /v1/settings answer 503 for
-			// exactly those two deployment states and for nothing else.
-			Settings: settings,
-			// Sync is the total-sync collaborator over the SAME *store.PG
-			// buildDevices received. It is nil for ONE cause — no database —
-			// and that is the interesting fact: there is NO SECOND nil cause
-			// and NO new env var and NO new secret, because the server holds
-			// CIPHERTEXT ONLY on this route. The records are sealed
-			// client-side under a vault key the client derives (ADR 0007),
-			// so unlike Settings there is no LEVER_SYNC_MASTER_KEY to forget
-			// and nothing for this line to decode: the absence of a key is
-			// the design, not an omission.
-			Sync: sync,
-			// NotifierAddress resolves WHO the real notification route mails: the
-			// authenticated device's owner, by their own verified address. It is the
-			// *store.PG straight through, with NO adapter between here and
-			// store.PG.NotifyAddress, and the absence is the design rather than an
-			// omission: internal/server may import internal/store, so a NotifyService
-			// type would be "a second type that buys nothing" — the argument
-			// settings_service.go and sync_service.go make for their own service types,
-			// turned around because this collaborator has no cipher and no canonicalisation
-			// to hold together. What Deps.NotifierAddress IS an interface for is the
-			// handler's testability, which is SettingsStore's and SyncStore's reason and a
-			// different question from this line.
-			//
-			// It is nil for ONE cause — no database — and then POST /v1/notifications
-			// answers 503 while POST /v1/notifications/test still works, because the
-			// probe takes its address from the request and needs no owner.
-			//
-			// THE NOTIFIER IS NOT WIRED HERE AND CANNOT BE: there is no "no notifier"
-			// branch to write, because server.New defaults Deps.Notifier to notify.Log
-			// above and the app.notifier field is that same value. A deployment with no
-			// LEVER_SMTP_HOST logs the notification rather than failing it.
-			NotifierAddress: notifyAddress,
-			// The attempt budget is built from configuration alone, so it is
-			// NOT tied to the database the way the three above are: "no budget"
-			// is a stated configuration (a zero LEVER_CLAIM_BURST or
-			// LEVER_CLAIM_INTERVAL), not a side effect of having no store. A
-			// nil Limiter means POST /v1/pairing/claim carries no budget at all
-			// (see buildLimiter).
-			Limiter: limiter,
-			// Web is the website, mounted at "/" by buildRouter. Nil means the
-			// mount is skipped and every path outside /v1 and /healthz answers
-			// the JSON 404, which is what keeps the no-database boot property
-			// true: /healthz still answers 200 and nothing pretends a login
-			// exists.
-			Web:     webHandler,
-			Version: version,
-			Commit:  commit,
-		},
+		// notifyQueue rides on app for the reason loginLimiter does: internal/server
+		// knows the QUEUE only as the Deps.NotificationQueue interface, and run() has
+		// to reach the concrete *notify.Queue to hand it to the worker. It is nil
+		// exactly when Deps.NotificationQueue is nil, because both are this one value.
+		notifyQueue: notifyQueue,
+		// buildServerDeps assembles the injection point. See server_deps.go.
+		deps: buildServerDeps(serverDepsArgs{
+			store:         st,
+			notifier:      notifier,
+			pairing:       pairing,
+			verifier:      verifier,
+			devices:       devices,
+			settings:      settings,
+			sync:          sync,
+			notifyAddress: notifyAddress,
+			notifyEnqueue: notifyEnqueue,
+			limiter:       limiter,
+			web:           webHandler,
+			version:       version,
+			commit:        commit,
+		}),
 	}, nil
 }
 
@@ -348,27 +311,54 @@ func buildDevices(st store.Store, logger *slog.Logger) *auth.DeviceService {
 	return auth.NewDeviceService(pg, logger)
 }
 
-// buildNotifier picks the notification channel from configuration. With no
-// SMTP host set, that is the log notifier — visible rather than silently
-// dropped — which is what lets lever run end to end before mail is configured.
+// buildNotifier picks the notification channel from configuration and returns it
+// WITH the channel set the queue fans out over. With no channel configured at all,
+// that is the log notifier — visible rather than silently dropped — which is what lets
+// lever run end to end before any channel is configured.
 //
-// The email branch is wrapped in notify.Retry, because a relay that blinks should
-// not turn into a failed notification: retry.go classifies what is worth
-// re-attempting (a 4xx, a dial failure, a dropped connection, a timeout) and what
-// is not (a 5xx, ErrNotConfigured, a malformed message, and anything at or after
-// DATA, where a duplicate is worse than a miss). The LOG branch is deliberately
-// NOT wrapped: the log notifier cannot fail transiently, it has no transport to
-// retry against, and TestAppBootsWithNoDatabaseAndNoSMTP asserts a send through
-// the default notifier succeeds and is not ErrNotConfigured.
-func buildNotifier(cfg *config.Config, logger *slog.Logger) notify.Notifier {
-	if cfg.SMTP.Configured() {
-		logger.Info("notifications: sending mail",
-			"channel", "email", "host", cfg.SMTP.Host, "from", cfg.SMTP.From,
-			"attempts", notify.RetryAttempts)
-		return notify.NewRetry(notify.NewEmail(cfg.SMTP), notify.RetryAttempts, notify.RetryBackoff)
+// THE SECOND RETURN VALUE IS THIS CARD'S ADDITION AND IT IS THE SAME SET THE FAN-OUT
+// IS BUILT OVER: buildNotifyChannels logs which channels are on, and the queue's
+// delivery path is a notify.Fanout across exactly those. It is NOT a second
+// configuration pass — ChannelConfig.Channels is the one place the credential check
+// lives — and it is returned rather than stashed so buildApp can hand it to
+// buildNotifyQueue in the same pass.
+//
+// THE EMAIL BRANCH IS WRAPPED IN notify.Retry, because a relay that blinks should not
+// turn into a failed notification: retry.go classifies what is worth re-attempting (a
+// 4xx, a dial failure, a dropped connection, a timeout) and what is not (a 5xx,
+// ErrNotConfigured, a malformed message, and anything at or after DATA, where a
+// duplicate is worse than a miss). The LOG branch is deliberately NOT wrapped: the log
+// notifier cannot fail transiently, it has no transport to retry against, and
+// TestAppBootsWithNoDatabaseAndNoSMTP asserts a send through the default notifier
+// succeeds and is not ErrNotConfigured.
+//
+// THE ONE THING THIS FUNCTION DOES NOT DECIDE ANY MORE IS WHETHER THE SEND IS
+// SYNCHRONOUS. The route answers 202 whenever Deps.NotificationQueue is wired, and the
+// notifier returned here is what a nil queue falls back to — which is why the type
+// assertions in main_test.go changed shape rather than disappearing.
+func buildNotifier(cfg *config.Config, logger *slog.Logger) (notify.Notifier, []notify.Notifier) {
+	channels := buildNotifyChannels(cfg, logger)
+
+	// THE FAN-OUT IS THE NOTIFIER, INCLUDING WITH ONE CHANNEL, and the shape is fixed
+	// rather than special-cased on the count: a deployment that adds a second credential
+	// changes configuration and not code, and the "with no channel configured" case is a
+	// fan-out over an empty set rather than a different type.
+	//
+	// THE EMAIL CHANNEL INSIDE IT IS STILL notify.Retry over notify.Email — ChannelConfig
+	// applies the decorator — so the retry property this function used to install
+	// directly is now installed by the channel set, and the unwrap
+	// TestBuildAppUsesEmailWhenSMTPIsConfigured asserts survives one layer down.
+	//
+	// THE LOG BRANCH IS STILL DELIBERATELY NOT WRAPPED, and it is the EMPTY-set branch:
+	// the log notifier cannot fail transiently, it has no transport to retry against, and
+	// TestAppBootsWithNoDatabaseAndNoSMTP asserts a send through the default notifier
+	// succeeds and is not ErrNotConfigured. notify.Fanout is the wrapper, not Retry.
+	fanout := notify.NewFanout(logger, channels...)
+	if len(channels) == 0 {
+		logger.Warn("notifications: no channel is configured, notifications will be logged instead of sent")
+		return notify.NewLog(logger), channels
 	}
-	logger.Warn("notifications: LEVER_SMTP_HOST is unset, notifications will be logged instead of sent")
-	return notify.NewLog(logger)
+	return fanout, channels
 }
 
 // openStore connects the database, or returns the disabled store when
@@ -435,6 +425,13 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		"store", a.store.Driver(),
 	)
 
+	// THE DEAD-LETTER COUNT, read once at boot and printed beside the startup line's
+	// configuration. It is the operator's only signal that anything is parked — lever
+	// has no metrics (card #15 is open) — and it is read AFTER the server is built and
+	// BEFORE the sweepers start, so a boot that cannot see the table says so rather
+	// than reporting a zero it never measured.
+	logDeadLetters(ctx, logger, notifyQueueFor(a.store))
+
 	// The background sweepers are started here and joined on the way out: cmd/lever
 	// owns the two budgets it built and the session service it built over the store,
 	// exactly as run owns the store above. srv.Start is the blocking call, so the
@@ -443,11 +440,15 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	// is the order that matters: a sweeper still holding a pool reference while the
 	// pool closes would be a use-after-close rather than a leak.
 	//
-	// FOUR goroutines, ONE function. The claim budget's, the login budget's, the
-	// session sweeper's and the pairing-code sweeper's are all owned here, because
-	// internal/server must never start one: it holds a nil-able reference to each,
-	// and "whoever opened it owns it" is the rule that put the limiter's sweeper in
-	// this package.
+	// FIVE GOROUTINES, ONE function. The claim budget's, the login budget's, the
+	// session sweeper's, the pairing-code sweeper's and the notification queue's are all
+	// owned here, because internal/server must never start one: it holds a nil-able
+	// reference to each, and "whoever opened it owns it" is the rule that put the
+	// limiter's sweeper in this package.
+	//
+	// THE FIFTH OBEYS THE RULE FOR A SHARPER REASON THAN THE OTHER FOUR: it claims rows
+	// out of the very store `defer a.store.Close()` below is about to close, which is why
+	// runBackgroundSweepers joins it FIRST rather than last.
 	//
 	// The session service is reached through the capability interface
 	// sessionSweeper rather than through *web.SessionService, so the dependency is
@@ -498,7 +499,17 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		pairingInterval: cfg.PairingSweepInterval,
 		claim:           a.deps.Limiter,
 		login:           a.loginLimiter,
-		logger:          logger,
+		// THE FIFTH, and the two fields are the queue buildApp built and the tick
+		// LEVER_NOTIFY_QUEUE_INTERVAL set. Both are zero-value-safe: a nil queue is a
+		// logged no-op rather than a goroutine, and a zero interval waits on ctx instead
+		// of panicking in time.NewTicker.
+		queue:         a.notifyQueue,
+		queueInterval: cfg.NotifyQueueInterval,
+		// THE SAME BUDGET THE GRACEFUL-SHAPE PATH READS, so the worker's final
+		// drain cannot outlive the shutdown it belongs to. A non-positive value is
+		// impossible from config.Load and falls back inside runNotifyQueue.
+		queueShutdownTimeout: cfg.ShutdownTimeout,
+		logger:               logger,
 	})
 
 	// Cancelling ctx — SIGINT, SIGTERM, or a test — triggers the graceful

@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,9 +86,44 @@ func (l *brokenLoginLimiter) Sweep(time.Time) int { return 0 }
 func (l *brokenLoginLimiter) Run(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 
 // capturingLogger is the logger the audit assertions read.
-func capturingLogger() (*slog.Logger, *strings.Builder) {
-	buf := &strings.Builder{}
+//
+// THE BUFFER IS MUTEX-PROTECTED, and the reason is every worker test in this package
+// that hands it to a goroutine: a background sweeper logs from its own goroutine while
+// the test reads the journal, and a bare strings.Builder is a data race the race
+// detector reports on the first such pairing (the pass-failed arm's test is the one
+// that found it). The mutex makes the builder safe for the concurrent read-while-write
+// every one of those tests does; the single-goroutine users pay one uncontended lock.
+func capturingLogger() (*slog.Logger, *syncBuilder) {
+	buf := &syncBuilder{}
 	return slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})), buf
+}
+
+// syncBuilder is a strings.Builder whose Write and String are safe to call from more
+// than one goroutine, which is what a logger a background goroutine writes to needs.
+type syncBuilder struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncBuilder) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// String returns a copy of the journal so far. It takes the same lock as Write, so a
+// read while a goroutine is logging is not a race.
+func (b *syncBuilder) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// Len reports how much the journal holds so far, under the same lock as Write.
+func (b *syncBuilder) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
 }
 
 // TestLoginBudgetRefusesWithARetryAfterAndAnAuditRecord: the 429 carries the

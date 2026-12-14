@@ -30,7 +30,7 @@ field for**. Its settings siblings are `TestSettingsGetCarriesExactlyThreeKeys` 
 | 8 | `GET /v1/sync/manifest` | device token | 200, 401, 403, 500, 503 |
 | 9 | `GET /v1/sync/vault` | device token | 200, 401, 403, 500, 503 |
 | 10 | `PUT /v1/sync/vault` | device token | 200, 204, 400, 401, 403, 413, 500, 503 |
-| 11 | `POST /v1/notifications` | device token | 204, 400, 401, 403, 413, 500, 502, 503 |
+| 11 | `POST /v1/notifications` | device token | 202, 204, 400, 401, 403, 413, 500, 502, 503 |
 | 12 | `POST /v1/notifications/test` | device token | 204, 400, 401, 413, 502, 503 |
 
 Rows 6 to 10 are **total sync** (ADR 0007): the records move SEALED CIPHERTEXT lever never opens, so
@@ -816,11 +816,31 @@ REFUSED rather than ignored (`dec.DisallowUnknownFields()`), so a `to`, a `subje
   device-supplied recipient and body under lever's own `From:` is phishing relay by construction, and
   `wireMessage`'s B-encoding and quoted-printable are *transport* safety rather than anti-spoofing.
 
-**What lever sends.** The subject and body are chosen by a `switch` over `kind` returning **two fixed
-literal pairs** — no `fmt`, no template and no interpolation anywhere on the path — so the device's
-input reaches neither field. `question` sends `"Archimedes: a session needs your answer"` and
-`finished` sends `"Archimedes: a session finished"`, each with one line of body. There is no prose
-composition helper in this tree and that is deliberate.
+**What lever sends, and WHEN it composes it.** The subject and body are chosen by a `switch` over
+`kind` returning **two fixed literal pairs** — no `fmt`, no template and no interpolation anywhere on
+the path — so the device's input reaches neither field. `question` sends `"Archimedes: a session needs
+your answer"` and `finished` sends `"Archimedes: a session finished"`, each with one line of body.
+There is no prose composition helper in this tree and that is deliberate.
+
+**THE PROSE IS COMPOSED ON THE SYNCHRONOUS PATH ONLY, and that is a consequence of the queue rather
+than a limitation.** A queued row carries a `kind` and NO MESSAGE — 0009's section 2 forbids a
+subject and a body column, because prose is lever's and a body column would be a place for a device's
+words to be stored on the way to being sent under lever's own `From:`. So the worker composes the
+prose at DELIVERY from the same two literals.
+
+**WHERE THE WORDING IS ACTUALLY PINNED, and the previous version of this paragraph named the wrong
+file.** It claimed "the byte-exact prose assertions live in
+`internal/server/notifications_queue_test.go`'s synchronous-fallback case", and they are not
+byte-exact: that case compares the composed `Message` against `notify.Prose{}.Prose(kind)` — the
+VALUE UNDER TEST — so rewording both literals in `internal/notify` and leaving that comparison
+untouched keeps the suite green. What that case proves is the WIRING (the route composes through
+`notify.Prose` and hands the pair to the notifier, on the one arm that sends inside the request);
+what it cannot prove is the WORDING.
+
+The wording is pinned in `internal/notify/prose_test.go`, which spells the four literals out and
+compares them against what `Prose` returns, so a rewording fails in the package that owns the
+strings. Both files are kept and neither is redundant: one pins the composition, the other pins the
+content.
 
 **The recipient lookup, and why a miss is a 204.** `store.PG.NotifyAddress` runs
 `SELECT email FROM users WHERE id = $1 AND email_verified AND email IS NOT NULL`. Two predicates and
@@ -834,28 +854,58 @@ the enumeration defence `RevokeOwnedDevice` makes for a different reason.
 
 | Status | Body | When |
 | --- | --- | --- |
-| **204 No Content** | *(empty, with lever's content type)* | TWO indistinguishable cases, and the second is the one a client will meet most: **(a)** the message was submitted to the configured notifier and it accepted it — RFC 5321 §6.1's handoff, not a delivery guarantee; **(b) the owner has NO DELIVERABLE ADDRESS**, the notifier was never called, and nothing was sent. The two are the same status by design: a miss is not a client error, distinguishing the four causes would reveal which humans have unverified addresses, and a 503 would make every default authentik deployment look broken. `TestRecipientMissAnswers204AndNeverCallsTheNotifier` pins (b) with a recording notifier whose whole purpose is `len(sent) == 0`. **(b) has FOUR causes, not three: no email value, an unverified one, no such user, or a lookup that answers `found == true` with an EMPTY address** — the fourth is what the `AND email IS NOT NULL` predicate makes unreachable in `store.PG` today, but the handler does not rely on that WHERE clause: `submitNotification` refuses an empty `to` itself and answers the same 204 with the notifier uncalled. **An empty `To` is never handed to the notifier to "let it fail" — the guard is the handler's own first statements, not a collaborator's contract**: relying on `Message.Validate` to reject it would answer 500 for a perfectly normal state, because a future implementation, or a test double, can answer found-with-no-address exactly as `store.PG`'s contract permits. |
+| **202 Accepted** | `null` (exactly four bytes) | **THE ROW WAS QUEUED FOR BACKGROUND DELIVERY, and "enqueued, not yet sent" moved OUT of the 204 and INTO here.** The address was resolved, the miss did not happen, and `store.PG.EnqueueNotification` wrote one row to `notification_queue` keyed on the OWNER — never on an address, which is resolved at DELIVERY instead. RFC 9110 §15.3.3 reserves 202 for work that has not completed, and that is precisely what this is: lever holds the intent and a worker sends it. **THE BODY IS `null` AND THAT IS A DECISION RATHER THAN AN ACCIDENT** — `respondJSON` marshals for every status except 204 and 304, so a 202 through it carries four bytes; there is no representation worth returning (no id is exposed and the row is internal), and inventing a body shape for the tree's FIRST 202 would be a new API contract in a card whose subject is delivery. A card that wants an id or a status endpoint adds that endpoint. **THE NOTIFIER IS NOT CALLED ON THIS PATH** — a notification both queued and sent would be delivered twice, and at-least-once does not licence a duplicate on the happy path. `TestNotificationWithAQueueAnswers202WithANullBodyAndNeverSends` pins all three: the status, the `null` body, and `len(enqueued) == 1` with `len(sent) == 0`. |
+| **204 No Content** | *(empty, with lever's content type)* | **NOTHING WAS QUEUED**, by one of two routes and the two are indistinguishable on purpose: **(a) the owner has NO DELIVERABLE ADDRESS** — the notifier was never called, nothing was queued and nothing was sent; **(b) `Deps.NotificationQueue` is nil**, so the route fell back to the synchronous send it made before the queue landed and that send was accepted (RFC 5321 §6.1's handoff, not a delivery guarantee). **WHICH STATUS A CLIENT GETS IS ITSELF INFORMATION, and the only reading that stays true on both paths is "204 means nothing was queued"** — a queue must not turn "unaddressable" into a distinguishable answer, or a dead-letter row leaks which humans have no address. A miss is not a client error, distinguishing the four causes would reveal which humans have unverified addresses, and a 503 would make every default authentik deployment look broken. `TestRecipientMissAnswers204AndNeverCallsTheNotifier` and `TestNotificationWithAQueueStillAnswers204OnAMiss` pin (a) with a recording notifier and a recording queue whose whole purpose is `len(sent) == 0` AND `len(enqueued) == 0`. **(a) has FOUR causes, not three: no email value, an unverified one, no such user, or a lookup that answers `found == true` with an EMPTY address** — the fourth is what the `AND email IS NOT NULL` predicate makes unreachable in `store.PG` today, but the handler does not rely on that WHERE clause: `submitNotification` refuses an empty `to` itself and answers the same 204 on BOTH paths, with the notifier uncalled and the queue never written. **An empty `To` is never handed to the notifier to "let it fail" — the guard is the handler's own first statements, not a collaborator's contract**: relying on `Message.Validate` to reject it would answer 500 for a perfectly normal state, because a future implementation, or a test double, can answer found-with-no-address exactly as `store.PG`'s contract permits. |
 | **400 Bad Request** | `{"error":"the request body must be a JSON object with \"kind\""}` | The body is absent, unparseable, not an object, carries a second JSON value, carries an UNKNOWN KEY (including `to`), or carries a `kind` that is missing, empty or not one of lever's two. ONE message for all of them, on the tree's stated rule — the client gets the fact, never the parse error's text — and on this route the collapse does real work: an unknown key IS a version skew, and naming the accepted keys would document lever's schema in an error body. |
 | **401 Unauthorized** | `{"error":"invalid token"}` | Missing, malformed, unknown or revoked credential — answered by the middleware before this handler runs. The handler's own defensive 401 (`{"error":"a device token is required"}`) is unreachable through the router and is kept anyway, for `handlers_devices.go`'s stated reason. |
 | **403 Forbidden** | `{"error":"the device has no user, so it cannot notify anyone"}` | The device is authenticated and correctly scoped but has NO OWNER, so there is no human to notify. 403 and not a 204-with-no-send, because "nothing to do" and "you cannot do this" are different facts for a device whose whole purpose is to notify; the empty owner id is never handed to the lookup. |
 | **413 Payload Too Large** | `{"error":"the notification is too large"}` | The body crosses 512 bytes, recognised by `*http.MaxBytesError`. **The 413 carries a JSON body**, which is why `http.MaxBytesReader` is handed a NIL response writer: the writer argument ties the bound to the connection by asking it to CLOSE on overflow, and a closed connection would make this body undeliverable. The tree's two precedents disagree — `handlePairingClaim` passes its writer and answers 400 — and this route takes the SYNC precedent, because a body over the bound is a distinct client fact and folding it into a 400 hides a version skew behind a syntax error. |
 | **500 Internal Server Error** | `{"error":"the notification could not be sent"}` | The ADDRESS LOOKUP failed — a driver failure or a cancelled context. **Never a 401** (which would blame the device for our outage) and **never a 502** (which asserts the notifier was reached and errored, and here nothing was ever composed). The log line carries the error's TYPE and not its text, because a driver error wraps the user id and a transport error can carry a relay host. |
-| **502 Bad Gateway** | `{"error":"the notification could not be delivered: the configured notification channel returned an error"}` | The notifier was configured and `Send` returned an error: **nothing was sent and a retry is safe.** A NEW status in this API — `grep -rn StatusBadGateway` returned zero hits tree-wide before this card — and it is used on exactly this one pair of routes. The body carries no internal error text and no address. |
+| **502 Bad Gateway** | one of TWO fixed messages, and which one is the fact | **The same status now carries TWO different failures, and the bodies keep them apart.** **(a) THE SEND FAILED** — the notifier was configured, `Send` returned an error, nothing was sent and a retry is safe: `{"error":"the notification could not be delivered: the configured notification channel returned an error"}`. **(b) THE ENQUEUE FAILED** — `Deps.NotificationQueue` was wired, `EnqueueNotification` returned an error, **nothing was queued and nothing was sent**: `{"error":"the notification could not be queued: the queue returned an error"}`. Two constants rather than one reuse, because a body telling an operator their CHANNEL failed when the DATABASE did is the misleading answer, and the journal says so too — `notifications: send failed` and `notifications: enqueue failed` are two messages for the same reason. In both cases a retry is safe and the body carries no internal error text and no address; the log line carries the error's TYPE and none of its text, through the same `errLogNotifyFailed`. `TestNotificationWithAFailingQueueIs502` pins (b) and the two-constant split. 502 was a NEW status in this API before the queue — `grep -rn StatusBadGateway` returned zero hits tree-wide then — and it is used on exactly this one pair of routes. |
 | **503 Service Unavailable** | `{"error":"notifications are unavailable: no database is configured"}` | No database, so no owner's address can be resolved — by two paths: `Deps.NotifierAddress` is nil, answered as the handler's FIRST statement; or the lookup itself answers `store.ErrDisabled`, branched on in the handler's error mapping following `handlers_devices.go`'s `auth.ErrStoreUnavailable` precedent. The same deployment fact by two paths, reported by the same constant. **There is NO "no notifier" 503**: `server.New` defaults `Deps.Notifier` to `notify.Log` and `Server.Notifier()` is documented never-nil, so a deployment with no SMTP logs the notification rather than failing it — which is `README.md`'s boot property and the reason this route answers 204 rather than 503 when `LEVER_SMTP_HOST` is unset. The middleware's own 503s (no verifier, or an undeclared route scope) are separate and never reach the handler. |
 
-**No per-user quota, no `(device, kind)` cooldown and no `202`.** The group's `ThrottleBacklog`
-concurrency bound is the only bound this route ships; a quota is the tree's first with no sweeper and
-no operator surface, and both are filed as backlog cards. `202` is RFC 9110 §15.3.3's status for work
-that has NOT completed, and an acceptance lever cannot honour is what `ErrNotConfigured`'s own doc
-calls out.
+**No per-user quota and no `(device, kind)` cooldown — and the queue makes the missing budget WORSE
+rather than better.** The group's `ThrottleBacklog` concurrency bound is the only bound this route
+ships; a quota is the tree's first with no sweeper and no operator surface, and both are filed as
+backlog cards.
+
+`ThrottleBacklog(256, 128, 5s)` is a CONCURRENCY bound, and `docs/research/notifications-v1-delivery-and-contract.md`
+already prices it as "nothing about how many emails one device sends over an hour". **With a queue,
+one device can fill the queue and starve every other human's notifications, and the backlog now
+SURVIVES A RESTART** — which is strictly worse than the pre-queue shape, where a burst died with the
+request. The per-device enqueue budget is named here rather than discovered later, and it stays a
+backlog card: this card's subject is delivery, and a budget nobody configured must not be invented in
+the same commit that made the absence costly.
+
+**`202` IS NOW ANSWERED, and the sentence that said otherwise was right for the tree it described.**
+RFC 9110 §15.3.3 reserves 202 for work that has NOT completed, and an acceptance lever could not
+honour was what `ErrNotConfigured`'s own doc called out — that argument was about a SEND INSIDE A
+REQUEST, and the send is no longer inside the request. `docs/research/notifications-v1-delivery-and-contract.md:216`
+pre-authorised the change in as many words as "202 becomes correct the day a queue lands", and
+`docs/decisions/0009-notification-queue-and-deployment-scoped-channels.md` is the record of it.
 
 ## 12. `POST /v1/notifications/test`
 
-The operator probe: one message to an address the REQUEST names, so SMTP settings can be checked
-without a provisioned human. **Its body differs from section 11's on purpose, and that is the split
-rather than an inconsistency** — an operator probing SMTP is entitled to name an address, and merging
-the two routes would either let a device pick its own recipient or make the probe untestable without a
-`users` row.
+The operator probe: one message to an address the REQUEST names, sent synchronously, so it needs no
+provisioned human and no verified `users` row. **Its body differs from section 11's on purpose, and
+that is the split rather than an inconsistency** — an operator checking a transport is entitled to
+name an address, and merging the two routes would either let a device pick its own recipient or make
+the probe untestable without a `users` row.
+
+**IT IS NOT AN SMTP CHECK, and the sentence that said it was is the correction this section makes.**
+The probe submits to the deployment's whole notifier, and since the fan-out landed that notifier is
+a `*notify.Fanout` over EVERY configured channel (`cmd/lever`'s `buildNotifier` returns one whenever
+at least one credential is set). The `to` in the body is handed to `Message.To` and then DISCARDED
+by every channel except email — a Discord webhook addresses a CHANNEL, not a person, and neither
+Slack nor Pushover takes a lever-resolved recipient. So a 204 from this route can be Discord's 204,
+Slack's `"ok"` or Pushover's `{status:1}`, and none of them is evidence about lever's SMTP relay.
+What the probe proves is that the deployment's channel set answers at all; on a deployment with no
+channel configured it exercises the log notifier, which is the boots-with-nothing-configured property
+rather than a transport check. **To check SMTP specifically, configure nothing but
+`LEVER_SMTP_HOST`/`LEVER_SMTP_FROM`** so that email is the only channel in the fan-out, and read the
+204 as an SMTP verdict. The route does not report WHICH channel it exercised, because the notifier it
+submits to is one `notify.Notifier` value and naming its internals would put lever's channel
+configuration in an HTTP response.
 
 **Request.** `Authorization: Bearer <token>` and a JSON object with exactly two keys, both required,
 under the same 512-byte bound and the same `DisallowUnknownFields`:
@@ -878,10 +928,18 @@ refused by `Message.Validate` and answered as a 500 for what is plainly a malfor
 | **502 Bad Gateway** | the same fixed message as section 11 | The notifier errored; nothing was sent and a retry is safe. |
 | **503 Service Unavailable** | the middleware's, not the handler's | No verifier, or an undeclared route scope. **The handler has no 503 of its own**, because it needs no collaborator beyond the notifier — which is exactly why the probe works on a deployment whose address lookup is nil. |
 
-**No 403 and no 500, and both absences are the same fact.** The probe never reads a device's owner and
-never touches the store, so the two statuses that exist only to describe "the owner is missing" (403)
-and "the lookup failed" (500) cannot arise here. That is why row 12 of the table at the top of this
-file lists six statuses and row 11 lists eight.
+**No 403, no 500 and no 202, and all three absences are the same fact.** The probe never reads a
+device's owner and never touches the store, so the two statuses that exist only to describe "the owner
+is missing" (403) and "the lookup failed" (500) cannot arise here — and **the queue's 202 cannot arise
+either, because the probe has no owner to queue**: it takes its address from the body, and
+`notification_queue.user_id` is `NOT NULL` with a foreign key to `users`, so a probe row could not be
+written even if the route tried. The corollary is that the probe is the one notification path that is
+NOT durable: it does not survive a restart, it is not retried, and a 502 from it means nothing was
+queued either. The probe KEEPS 204 and KEEPS sending synchronously, on purpose:
+probing is an operator asking "does this work *now*", which is the opposite of what a queue means.
+That is why row 12 of the table at the top of this file lists SIX statuses and row 11 lists NINE — the
+ninth being the 202 the real route gained when the queue landed, and the one this route will never
+have.
 
 ## The version as the whole concurrency story
 
@@ -1052,8 +1110,11 @@ There is no merge, no field-level write, no idempotency key and no last-writer-w
 | The sync statements reject a disconnected store and keep their shapes | `TestSyncMethodsRejectADisconnectedStore`, `TestSyncMethodShapesArePinned`, `TestVaultKeyMethodsRejectADisconnectedStore`, `TestVaultKeyMethodShapesArePinned` |
 | The end-to-end push/pull round trip, and the routes being MOUNTED at all | `cmd/lever/sync_e2e_test.go` (`//go:build integration`; `TestSyncPushPullRoundTripEndToEnd`, `TestSyncRoutesAreMountedAndAnswer401WithoutACredential`) |
 | The design, its rejected options, and the two verdicts this file quotes (the byte bound's reason, and server-side search under E2EE) | `docs/research/total-sync-design.md`, `docs/decisions/0007-total-sync-e2ee.md` |
-| The two notification routes' status taxonomy, and that the device's input reaches neither the subject nor the body | `internal/server/handlers_notifications.go`, `internal/server/handlers_notifications_test.go` (`TestNotificationSendsExactlyOneLeverComposedMessage`, `TestNotificationBodyErrorsAre400WithOneMessage`, `TestNotificationDeviceInputReachesNeitherTheSubjectNorTheBody`) — the probe's own contract moved out of that file into `notifications_probe_test.go` in the split, and the two failure arms into `notifications_failure_test.go` |
+| The two notification routes' status taxonomy, and that the device's input reaches neither the subject nor the body | `internal/server/handlers_notifications.go`, `internal/server/handlers_notifications_test.go` (`TestNotificationSendsExactlyOneMessageOnTheSynchronousPath`, `TestNotificationBodyErrorsAre400WithOneMessage`, `TestNotificationDeviceInputReachesNeitherTheSubjectNorTheBody`) — the probe's own contract moved out of that file into `notifications_probe_test.go` in the split, the two failure arms into `notifications_failure_test.go`, the COMPOSITION into `notifications_queue_test.go`'s synchronous-fallback case when the queue landed, because a queued row carries a KIND and no message, and the WORDING into `internal/notify/prose_test.go`, which is the only test that spells the two fixed pairs out as literals — the server-side case compares against `notify.Prose{}.Prose(kind)` and so cannot catch a rewording |
 | **A recipient MISS answers 204 and the notifier is NEVER called** | `TestRecipientMissAnswers204AndNeverCallsTheNotifier`, over the recording double in `internal/server/notifications_fake_test.go` |
+| **A queue turns the acceptance into a 202 with a `null` body, and the notifier is NOT called on that path** | `TestNotificationWithAQueueAnswers202WithANullBodyAndNeverSends`, `TestNotificationWithAQueueStillAnswers204OnAMiss`, `TestNotificationWithNoQueueFallsBackToTheSynchronousSendAnd204`, `TestNotificationWithAFailingQueueIs502` and `TestTheProbeKeeps204AndKeepsSendingSynchronously` (`internal/server/notifications_queue_test.go`), over the `fakeQueueEnqueuer` double in `notifications_fake_test.go` |
+| The queue's schema, its six store methods and the claim's `FOR UPDATE SKIP LOCKED` shape | `internal/store/migrations/0009_notification_queue.sql`, `internal/store/store_notify_queue.go` (the claim and the requeue) and `store_notify_queue_rows.go` (the row, the enqueue, complete, park, purge), `TestReadNotificationQueueMigration` and `TestNotificationQueueMigrationIsDiscovered` (`internal/store/migrations/migrations_queue_test.go`), `TestClaimNotificationsSQLIsACTEWithSkipLockedOverBothWorkableArms` and `TestOnlyTheClaimCarriesSkipLocked` (`internal/store/store_notify_queue_test.go`), and the row-level claims in `store_notify_queue_integration_test.go` and `store_notify_queue_retry_test.go` (`//go:build integration`) — the latter being the end-to-end retry proof: a row is claimed, rescheduled, and claimed a SECOND time at `attempts = 2` |
+| The delivery guarantee flipping from zero-duplicates to at-least-once, and the two `CONTEXT.md` properties it amends | `docs/decisions/0009-notification-queue-and-deployment-scoped-channels.md`, which quotes `internal/notify/retry.go`'s owner decision verbatim before reversing it, and `docs/decisions/0008-users-email-and-the-oidc-email-scope.md`'s `## Addendum` |
 | The 413 carries a body, which is what a nil-w `MaxBytesReader` buys | `TestNotificationOverTheBoundIs413WithABody` (`handlers_notifications_test.go`), `TestNotificationProbeOverTheBoundIs413` (`notifications_probe_test.go`, which mirrors the bound rather than re-argues it) |
 | 502 means "the configured notifier errored", and the body leaks neither the transport's text nor the address | `TestNotificationTransportFailureIs502` (`notifications_failure_test.go`) |
 | A store failure behind the lookup is 500 and never 502 | `TestNotificationStoreFailureIs500AndNever502` (`notifications_failure_test.go`, which also owns the 503 arm for `store.ErrDisabled`) |

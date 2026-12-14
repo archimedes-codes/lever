@@ -1,5 +1,6 @@
-// The background sweepers: the session sweeper, the pairing-code sweeper and the
-// one function that owns and JOINS every goroutine cmd/lever starts.
+// The background sweepers: the session sweeper, the pairing-code sweeper, the
+// notification queue's worker, and the one function that owns and JOINS every
+// goroutine cmd/lever starts.
 //
 // SPLIT OUT OF web.go for the reason login_budget.go's header states, and the
 // seam is the same one: runSweeper is the precedent for a sweeper owner in its own
@@ -27,6 +28,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/archimedes-codes/lever/internal/notify"
 	"github.com/archimedes-codes/lever/internal/ratelimit"
 	"github.com/archimedes-codes/lever/internal/store"
 )
@@ -299,15 +301,15 @@ func runPairingSweeperLoop(ctx context.Context, logger *slog.Logger, sweeper pai
 	}
 }
 
-// backgroundSweepers are the four goroutines run() starts and joins. They are one
-// struct rather than three call sites because the JOIN ORDER is the property being
+// backgroundSweepers are the FIVE goroutines run() starts and joins. They are one
+// struct rather than five call sites because the JOIN ORDER is the property being
 // owned: every sweeper has to be stopped and waited for before the store is
 // closed, and one function is one place to read that off.
 //
 // Every field is nil-able, and nil means "there is nothing to sweep" rather than
-// "something is wrong": no database means no session service and no pairing-code
-// rows, and an un-configured login budget means no second limiter. Neither may
-// stop the process from booting.
+// "something is wrong": no database means no session service, no pairing-code rows
+// and no notification queue, and an un-configured login budget means no second
+// limiter. Neither may stop the process from booting.
 type backgroundSweepers struct {
 	// sessions sweeps expired session rows. Nil when there is no database.
 	sessions sessionSweeper
@@ -328,6 +330,27 @@ type backgroundSweepers struct {
 	// login is the login initiation budget's limiter — a SECOND instance, not the
 	// claim one. Nil when no login budget is configured.
 	login ratelimit.Limiter
+	// queue drains the notification outbox. Nil when there is no database, and the nil
+	// is a logged no-op rather than a goroutine that blocks.
+	//
+	// It is a CONCRETE *notify.Queue rather than an interface, and the reason is
+	// notifyQueueFor's: the typed-nil conversion is the whole of the guard, and an
+	// interface field is where a nil *store.PG becomes a non-nil interface holding a
+	// nil pointer. No notifyQueue interface is re-declared here either — that would be
+	// a second seam for notify.QueueStore's one job.
+	queue *notify.Queue
+	// queueInterval is how often the notification worker asks for a batch, from
+	// LEVER_NOTIFY_QUEUE_INTERVAL. Zero means no ticker, and the loop still drains once
+	// on the way out — runSessionSweepLoop's zero-interval branch, for the same reason:
+	// time.NewTicker(0) panics.
+	queueInterval time.Duration
+	// queueShutdownTimeout is the ceiling the worker's FINAL drain works inside, from
+	// LEVER_SHUTDOWN_TIMEOUT — the same number server.go's graceful-shutdown path
+	// reads, which is the point: one budget for one shutdown rather than a drain that
+	// outlives the process it belongs to. A non-positive one falls back to
+	// defaultShutdownDrainTimeout inside runNotifyQueue, the shape server's
+	// shutdownTimeout uses for a hand-built Config.
+	queueShutdownTimeout time.Duration
 	// logger records what the sweepers did.
 	logger *slog.Logger
 	// sessionsEntered, when non-nil, is closed when the session sweeper's
@@ -340,14 +363,14 @@ type backgroundSweepers struct {
 // runBackgroundSweepers owns every background goroutine cmd/lever starts, and it
 // JOINS every one of them before returning.
 //
-// ONE FUNCTION RATHER THAN FOUR CALL SITES, and the reason is the join rather
-// than the tidy-up: run() has to stop all four before `defer a.store.Close()`
+// ONE FUNCTION RATHER THAN FIVE CALL SITES, and the reason is the join rather
+// than the tidy-up: run() has to stop all five before `defer a.store.Close()`
 // runs, in reverse order of their start, and a sweeper still holding a pool
-// reference while the pool closes is a use-after-close rather than a leak. Four
-// goroutines started from four places is four places to get that order wrong.
+// reference while the pool closes is a use-after-close rather than a leak. Five
+// goroutines started from five places is five places to get that order wrong.
 //
 // Each sweeper gets its own cancellable context derived from ctx, so a shutdown
-// stops all four at once and each join is independent: one sweeper failing to
+// stops all five at once and each join is independent: one sweeper failing to
 // stop cannot keep the others running.
 func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	logger := sweepers.logger
@@ -355,7 +378,7 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 		logger = slog.Default()
 	}
 
-	// One context for all four, cancelled by the caller's ctx. runSweeper's own
+	// One context for all five, cancelled by the caller's ctx. runSweeper's own
 	// contract is cancellation-only, and a defer that only cancels does not wait —
 	// so each goroutine announces its own exit through a channel and this function
 	// waits on all of them.
@@ -368,7 +391,12 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	// A channel that stays nil is the "never started" answer, and joinSweeper
 	// returns on it immediately: receiving from a nil channel blocks forever, so
 	// the no-database, no-budget boot path would hang here rather than boot.
-	var claimDone, loginDone, sessionDone, pairingDone chan error
+	//
+	// THE GROUP IS DECLARED BY HAND AND THAT IS THE HOLE sweeper_background_test.go's
+	// goroutine-count pin exists to close: a sixth sweeper added here with no
+	// joinSweeper line would leave `returned` closing while its goroutine still
+	// ran, and no field enumeration would notice.
+	var claimDone, loginDone, sessionDone, pairingDone, queueDone chan error
 
 	if sweepers.claim != nil {
 		if sw, ok := sweepers.claim.(sweeper); ok {
@@ -405,9 +433,19 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 			pairingDone <- runPairingSweeperLoop(sweepCtx, logger, sweepers.pairing, sweepers.pairingInterval)
 		}()
 	}
+	if sweepers.queue != nil {
+		queueDone = make(chan error, 1)
+		go func() {
+			queueDone <- runNotifyQueue(sweepCtx, logger, sweepers.queue,
+				sweepers.queueInterval, sweepers.queueShutdownTimeout)
+		}()
+	}
 
-	// The four joins. Each waits for its own goroutine, so a sweeper that stopped
-	// early is reported rather than left running behind a silent process.
+	// The five joins, and THE QUEUE IS JOINED FIRST: it holds pool references, so it
+	// is the one that has to stop before the others rather than after them. Each
+	// waits for its own goroutine, so a sweeper that stopped early is reported
+	// rather than left running behind a silent process.
+	joinSweeper(queueDone, "notify queue", logger)
 	joinSweeper(claimDone, "claim budget", logger)
 	joinSweeper(loginDone, "login budget", logger)
 	joinSweeper(sessionDone, "session sweeper", logger)

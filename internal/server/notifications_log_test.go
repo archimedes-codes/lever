@@ -35,6 +35,14 @@
 // notifier, so the sweep had something to leak; and the adversarial fixtures carry
 // the address in their error text, so a collaborator that failed cleanly could not
 // make the sweep pass by default.
+//
+// THE THIRD COLLABORATOR AND ITS CONTROL. The queue joined the route as a THIRD
+// collaborator that can fail, and errLogNotifyFailed is now a THIRD path through — so
+// errNotifyLeakyEnqueue exists beside errNotifyLeakySend and errNotifyLeakyStore.
+// Without it the enqueue arm is swept by INHERITANCE from a fixture that never reaches
+// it: the sweep would still pass, the arm would still be uncovered, and the invariant
+// above would be true only on paper. Both the type sweep and the address sweep carry a
+// queue case for that reason.
 package server
 
 import (
@@ -58,6 +66,26 @@ var (
 	// wrap and a statement fragment beside it.
 	errNotifyLeakyStore = fmt.Errorf("store: notify address for %s: %w",
 		notifyTestUser, errors.New("pq: could not determine data type of $1"))
+	// errNotifyLeakyEnqueue is what a QUEUE failure looks like when it is not scrubbed:
+	// the owner id in the wrap, a statement fragment beside it, and the fixture address
+	// in the text as well.
+	//
+	// THE TEXT NAMES A CONSTRAINT THAT DOES NOT EXIST, ON PURPOSE. 0009's schema has NO
+	// unique constraint on notification_queue — two rows for one (user, kind) are two
+	// legitimate notifications, and migrations_queue_test.go fails if one appears — so a
+	// duplicate-key payload is not a failure mode this schema can produce. It is here
+	// anyway, and that is the point: the sweep's subject is what a logger does with an
+	// error's TEXT, not which errors the schema can raise, and a fixture shaped by what
+	// is possible today would stop covering a leak the moment the schema changed.
+	//
+	// IT IS A THIRD FIXTURE AND NOT A REUSE OF THE TWO ABOVE, and the reason is the
+	// sweep's own stated invariant: a fixture that failed cleanly could make the sweep
+	// pass by default, so every collaborator this route reaches needs an error carrying
+	// the address. The enqueue is a THIRD collaborator now, and without a fixture of its
+	// own its arm is uncovered by the sweep rather than covered by inheritance.
+	errNotifyLeakyEnqueue = fmt.Errorf("store: enqueue notification for %s: %w",
+		notifyTestUser, fmt.Errorf("pq: duplicate key value violates unique constraint "+
+			"notification_queue_user_kind_idx for <%s>", notifyTestAddress))
 )
 
 // TestNotificationFailureLogsCarryTheTypeAndNotTheText is the positive half of the
@@ -83,6 +111,19 @@ func TestNotificationFailureLogsCarryTheTypeAndNotTheText(t *testing.T) {
 			name:       "the address lookup failed",
 			overrides:  notifyOverrides{storeErr: errNotifyLeakyStore},
 			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			// THE THIRD PATH THROUGH errLogNotifyFailed, and the reason this case exists
+			// is that the other two cannot cover it: an enqueue failure is a collaborator
+			// error that passes through the SAME type-only helper as a send failure and a
+			// lookup failure, and it arrives on a route state neither of the other two
+			// fixtures can reach.
+			name: "the queue failed",
+			overrides: notifyOverrides{
+				queue:      &fakeQueueEnqueuer{},
+				enqueueErr: errNotifyLeakyEnqueue,
+			},
+			wantStatus: http.StatusBadGateway,
 		},
 	}
 
@@ -143,6 +184,10 @@ func TestNoAddressReachesTheJournalOnEitherRoute(t *testing.T) {
 		body   string
 		leaky  error
 		status int
+		// queueDown marks the arm whose collaborator is the QUEUE rather than the
+		// notifier, so the override block installs a queue double and the negative
+		// control asserts against the fixture's own text instead.
+		queueDown bool
 	}{
 		{
 			name:   "the real route, notifier down",
@@ -165,6 +210,21 @@ func TestNoAddressReachesTheJournalOnEitherRoute(t *testing.T) {
 			leaky:  errNotifyLeakySend,
 			status: http.StatusBadGateway,
 		},
+		{
+			// THE FOURTH CASE, AND IT IS THE ONE THAT KEEP THE SWEEP'S STATED
+			// INVARIANT TRUE. errLogNotifyFailed is now a THIRD path through, and the
+			// fixture carrying the address is errNotifyLeakyEnqueue rather than
+			// errNotifyLeakySend: without this case the enqueue arm is swept by
+			// inheritance from a fixture that never reaches it, which is exactly the
+			// "a collaborator that failed cleanly could make the sweep pass by default"
+			// failure the file's header refuses.
+			name:      "the real route, queue down",
+			path:      notifyRealPath,
+			body:      `{"kind":"question"}`,
+			leaky:     errNotifyLeakyEnqueue,
+			status:    http.StatusBadGateway,
+			queueDown: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -176,6 +236,14 @@ func TestNoAddressReachesTheJournalOnEitherRoute(t *testing.T) {
 			if tc.status == http.StatusInternalServerError {
 				overrides.storeErr = errNotifyLeakyStore
 			}
+			if tc.queueDown {
+				// The QUEUE is the failing collaborator here, so the notifier double
+				// above is decoration: it is installed because the table's one shape is
+				// "a leaky collaborator plus a status", and the assertion below keys on
+				// the queue rather than on the notifier.
+				overrides.queue = &fakeQueueEnqueuer{}
+				overrides.enqueueErr = errNotifyLeakyEnqueue
+			}
 			h, buf := newNotifyHarness(t, overrides)
 
 			rec := h.post(t, tc.path, notifyTestToken, tc.body)
@@ -184,7 +252,9 @@ func TestNoAddressReachesTheJournalOnEitherRoute(t *testing.T) {
 			}
 
 			// THE NEGATIVE CONTROL: the address really was in play. On the real
-			// route it is the notifier's argument; on the probe it is the body's.
+			// route it is the notifier's argument; on the probe it is the body's; on
+			// the queue arm it is the ERROR'S OWN TEXT, which is the only surface that
+			// arm has — a queued row carries no address at all, by design.
 			//
 			// THE BRANCH KEYS ON THE PATH CONSTANT AND NOT ON A SUBSTRING. A
 			// `strings.Contains(tc.path, "test")` would match any future path
@@ -198,6 +268,17 @@ func TestNoAddressReachesTheJournalOnEitherRoute(t *testing.T) {
 			} else if tc.path != notifyRealPath {
 				t.Fatalf("the case's path %q is neither of this file's two routes, so the "+
 					"negative control below asserts about a route this sweep does not know", tc.path)
+			} else if tc.queueDown {
+				// The control for the queue arm is the FIXTURE'S OWN TEXT rather than
+				// the notifier's recording: on that path the notifier is never called at
+				// all, so asserting len(sent) > 0 would assert the wrong thing, and the
+				// address's only surface is the error a leaky collaborator handed back.
+				if !strings.Contains(errNotifyLeakyEnqueue.Error(), notifyTestAddress) {
+					t.Fatal("the queue fixture does not carry the address, so this arm could not leak it")
+				}
+				if len(h.queue.enqueued) == 0 {
+					t.Fatal("the queue was never called on the arm whose collaborator is the queue")
+				}
 			} else if len(h.notifier.sent) == 0 && tc.status == http.StatusBadGateway {
 				t.Fatal("the notifier was never called on the arm whose product is the address")
 			}

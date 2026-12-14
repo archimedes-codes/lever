@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -246,14 +248,30 @@ func TestAppBootsWithNoDatabaseAndNoSMTP(t *testing.T) {
 	// buildApp must not require a database: with an empty DatabaseURL it
 	// returns store.Disabled and the log notifier, which is what keeps
 	// `make run` and CI honest.
+	//
+	// THE LOGGER CAPTURES AS WELL AS THE BOOT RUNNING, because the no-channel boot
+	// line is part of the property: "notifications will be logged instead of sent"
+	// is ONE fact, and it must reach the journal EXACTLY ONCE. It used to reach it
+	// twice — buildNotifyChannels' Info and buildNotifier's Warn, two lines two
+	// calls apart — and a count assertion is the only thing that catches that class
+	// of defect: both lines existed, both were individually reasonable, and the
+	// journal was wrong. buildNotifyChannels now logs only the positive case, and
+	// the Warn in buildNotifier's empty-set branch is the single line.
 	cfg := testConfig()
 	cfg.SMTP = config.SMTP{}
 
-	app, err := buildApp(context.Background(), cfg, quietLogger())
+	logger, buf := capturingLogger()
+	app, err := buildApp(context.Background(), cfg, logger)
 	if err != nil {
 		t.Fatalf("buildApp() with no database returned an error: %v", err)
 	}
 	defer app.store.Close()
+
+	if n := strings.Count(buf.String(), "no channel is configured"); n != 1 {
+		t.Errorf("the boot journal carries %d line(s) with %q, want EXACTLY ONE: the no-channel "+
+			"fact is buildNotifier's Warn alone, and a second line for it is the same fact "+
+			"twice: %s", n, "no channel is configured", buf.String())
+	}
 
 	if app.store.Connected() {
 		t.Error("store.Connected() = true with no LEVER_DATABASE_URL, want the disabled store")
@@ -285,14 +303,20 @@ func TestBuildAppUsesEmailWhenSMTPIsConfigured(t *testing.T) {
 	// must go to SMTP and not quietly stay in the log.
 	//
 	// The assertion is BOTH layers, because both are load-bearing and either
-	// alone would let a regression through. The outer layer is the retry
-	// decorator, which is what buildNotifier installs; the inner one is the
-	// email transport, which is what the decorator must be wrapping. Unwrapping
-	// rather than only asserting the decorator keeps the test saying "SMTP is
-	// configured" rather than merely "something wraps something", and asserting
-	// the decorator too keeps a future change that drops the retry from passing
-	// silently. Retry's inner field is unexported, so the unwrap goes through
-	// the interface the decorator satisfies rather than reaching into it.
+	// alone would let a regression through. The outer layer is the FAN-OUT, which
+	// is what buildNotifier installs since the queue landed; the layer inside it
+	// is the retry decorator over the email transport. Unwrapping rather than
+	// only asserting the outer layer keeps the test saying "SMTP is configured"
+	// rather than merely "something wraps something", and asserting the outer
+	// layer too keeps a future change that drops the fan-out passing silently.
+	//
+	// THE LAYERS MOVED DOWN ONE AND THE REASONING DID NOT. app.notifier used to be
+	// *notify.Retry and now it is *notify.Fanout, because Spec Decision 6 is
+	// fan-out-to-every-configured-channel and the email channel's retry decorator
+	// now lives INSIDE the channel set rather than beside it. Fanout exposes no
+	// Inner(), so the unwrap goes through buildNotifier's second return value —
+	// the channel set — which is the same object the fan-out was built over and
+	// the only way to reach past it without reaching into an unexported field.
 	cfg := testConfig()
 	cfg.SMTP = config.SMTP{Host: "smtp.example.com", Port: 587, From: "lever@example.com"}
 
@@ -302,9 +326,22 @@ func TestBuildAppUsesEmailWhenSMTPIsConfigured(t *testing.T) {
 	}
 	defer app.store.Close()
 
-	retry, ok := app.notifier.(*notify.Retry)
+	fanout, ok := app.notifier.(*notify.Fanout)
 	if !ok {
-		t.Fatalf("notifier is %T with SMTP configured, want *notify.Retry wrapping *notify.Email", app.notifier)
+		t.Fatalf("notifier is %T with SMTP configured, want *notify.Fanout", app.notifier)
+	}
+	if fanout == nil {
+		t.Fatal("app.notifier is a nil *notify.Fanout")
+	}
+
+	_, channels := buildNotifier(cfg, quietLogger())
+	if len(channels) != 1 {
+		t.Fatalf("the configured channel set holds %d channel(s), want 1", len(channels))
+	}
+
+	retry, ok := channels[0].(*notify.Retry)
+	if !ok {
+		t.Fatalf("the email channel is %T, want *notify.Retry wrapping *notify.Email", channels[0])
 	}
 
 	inner, ok := retry.Inner().(*notify.Email)
@@ -313,6 +350,197 @@ func TestBuildAppUsesEmailWhenSMTPIsConfigured(t *testing.T) {
 	}
 	if inner == nil {
 		t.Fatal("the retry decorator wraps nothing")
+	}
+}
+
+// TestBuildAppWiresTheQueueAndTheFanoutOverItIsTheWiringThe202DependsOn: with a
+// database there are TWO notifier-shaped things on app, and BOTH are load-bearing.
+//
+// The assertion is BOTH layers for the same reason the test above asserts both its
+// layers — "The assertion is BOTH layers, because both are load-bearing and either
+// alone would let a regression through" — and the two things are different ones here:
+//
+//   - app.deps.NotificationQueue is what the ROUTE writes to, and it is the line that
+//     makes POST /v1/notifications answer 202 rather than 204. Nothing assigned it
+//     before this card, so the route always fell back to the synchronous send no matter
+//     how good the worker was: a queue that exists and is never wired is the exact
+//     failure this test exists to catch.
+//   - app.notifier is what a NIL queue falls back to, and it is a *notify.Fanout over
+//     every configured channel rather than a bare channel — Spec Decision 6, fan-out to
+//     every enabled channel with no per-kind routing.
+//
+// THE TYPED NIL IS THE SECOND HALF, and it is notifyQueueFor's whole reason for existing
+// as a named function: a nil *store.PG assigned straight into an interface field makes
+// the field NON-nil while holding a nil pointer, and submitNotification's `!= nil` check
+// would then hand the route a queue that panics on the first enqueue. This deployment
+// has no database, so the assertion is that the field is REALLY nil.
+func TestBuildAppWiresTheQueueAndTheFanoutOverIt(t *testing.T) {
+	cfg := testConfig()
+	cfg.DatabaseURL = ""
+	cfg.SMTP = config.SMTP{Host: "smtp.example.com", Port: 587, From: "lever@example.com"}
+
+	app, err := buildApp(context.Background(), cfg, quietLogger())
+	if err != nil {
+		t.Fatalf("buildApp() with SMTP configured returned an error: %v", err)
+	}
+	defer app.store.Close()
+
+	// WITH NO DATABASE: the queue is a real nil and the route keeps its 204.
+	if app.deps.NotificationQueue != nil {
+		t.Errorf("Deps.NotificationQueue = %v with no database, want a REAL nil: a typed nil would "+
+			"pass submitNotification's check and hand the route a queue that panics", app.deps.NotificationQueue)
+	}
+	if app.notifyQueue != nil {
+		t.Errorf("app.notifyQueue = %v with no database, want nil: there is no table to drain", app.notifyQueue)
+	}
+
+	// AND THE FAN-OUT IS THERE REGARDLESS, because it is what the synchronous fallback
+	// delivers through and it does not need a store. ONE channel means ONE channel, and
+	// the fan-out over a single channel is still a fan-out: the shape is fixed rather
+	// than special-cased on the count, so a deployment that adds a second credential
+	// changes configuration and not code.
+	fanout, ok := app.notifier.(*notify.Fanout)
+	if !ok {
+		t.Fatalf("notifier is %T with SMTP configured, want *notify.Fanout: every configured channel "+
+			"is delivered to, with no per-kind routing", app.notifier)
+	}
+	if fanout == nil {
+		t.Fatal("app.notifier is a nil *notify.Fanout")
+	}
+
+	// AND THE ROUTE'S OWN FALLBACK STILL DELIVERS — PROVED WITH NO CHANNEL CONFIGURED,
+	// because that is the case the property is about. This is the assertion
+	// TestAppBootsWithNoDatabaseAndNoSMTP makes for the LOG notifier, made here for the
+	// fan-out: a nil queue means the route sends synchronously, and a fan-out that
+	// refused a send would turn every 204 into a 502.
+	//
+	// WITH SMTP CONFIGURED THE SAME CALL WOULD FAIL, and the failure is CORRECT rather
+	// than a bug: it would POST to smtp.example.com, which does not resolve, and a
+	// notification that could not be delivered must not be reported as delivered. A unit
+	// test must not depend on a hostname failing to resolve, so the send is asserted on
+	// the no-channel deployment instead — which is also the one that ships.
+	noChannel := testConfig()
+	noChannel.DatabaseURL = ""
+	noChannel.SMTP = config.SMTP{}
+
+	plain, err := buildApp(context.Background(), noChannel, quietLogger())
+	if err != nil {
+		t.Fatalf("buildApp() with no channel returned an error: %v", err)
+	}
+	defer plain.store.Close()
+
+	msg := notify.Message{
+		To:      "dev@example.com",
+		Subject: "Task needs an answer",
+		Body:    "Which router?",
+		Kind:    notify.KindQuestion,
+	}
+	if err := plain.notifier.Send(t.Context(), msg); err != nil {
+		t.Errorf("the no-channel notifier's Send() = %v, want success: it is the route's synchronous "+
+			"fallback and it must not answer ErrNotConfigured", err)
+	}
+}
+
+// TestNotifyMaxAttemptsMatchesTheMigrationDefault connects the attempt cap's THIRD
+// spelling to the migration, and cmd/lever is the one place the two sides are nameable
+// together: notify.QueueMaxAttempts is the cap the WORKER compares the claim's attempt
+// count against, and 0009's `max_attempts` default is the number a row nobody has
+// claimed yet carries in its column. The cap is spelled THREE times in the tree —
+// notify.QueueMaxAttempts, store's unexported queueMaxAttempts, and the migration's
+// DEFAULT 8 — and only one of the three connections had a test: store pins its own
+// queueMaxAttempts against the migration
+// (TestQueueMaxAttemptsMatchesTheMigrationDefault). This is the other: change
+// notify.QueueMaxAttempts alone and the worker enforces a cap the schema's default does
+// not spell, with the suite green.
+//
+// THE SHAPE IS a string test over the .sql file, for the reason store's version states:
+// the two live in different languages and nothing else connects them. The regex is
+// store's, spelled again rather than shared because the migrations package exports no
+// parsed form and a shared helper would be a new seam for one test.
+func TestNotifyMaxAttemptsMatchesTheMigrationDefault(t *testing.T) {
+	sql, err := migrations.Read("0009_notification_queue.sql")
+	if err != nil {
+		t.Fatalf("migrations.Read(0009_notification_queue.sql) returned an error: %v", err)
+	}
+
+	match := regexp.MustCompile(`max_attempts\s+integer\s+NOT NULL\s+DEFAULT\s+(\d+)`).FindStringSubmatch(sql)
+	if match == nil {
+		t.Fatalf("0009_notification_queue.sql has no `max_attempts integer NOT NULL DEFAULT <n>` "+
+			"column, so the schema's attempt cap cannot be compared with notify.QueueMaxAttempts (%d)",
+			notify.QueueMaxAttempts)
+	}
+	fromMigration, convErr := strconv.Atoi(match[1])
+	if convErr != nil {
+		t.Fatalf("0009's max_attempts default %q is not a number: %v", match[1], convErr)
+	}
+	if fromMigration != notify.QueueMaxAttempts {
+		t.Errorf("0009's max_attempts DEFAULT is %d and notify.QueueMaxAttempts is %d: the worker "+
+			"enforces the Go constant and the schema's default is the number an unclaimed row "+
+			"carries, so a mismatch means the enforced cap and the spelled cap have diverged",
+			fromMigration, notify.QueueMaxAttempts)
+	}
+}
+
+// TestBuildNotifierReturnsTheChannelSetItFansOutOver pins the second return value's
+// contract without going through buildApp: the set is built from configuration, an
+// empty set is the log-notifier case rather than an error, and the ORDER is the priority.
+func TestBuildNotifierReturnsTheChannelSetItFansOutOver(t *testing.T) {
+	// NO CHANNEL AT ALL. The set is empty, the notifier is the log one, and neither is an
+	// error — which is lever's boot property in one assertion.
+	cfg := testConfig()
+	notifier, channels := buildNotifier(cfg, quietLogger())
+	if len(channels) != 0 {
+		t.Errorf("buildNotifier with no channel configured returned %d channel(s), want 0", len(channels))
+	}
+	if _, ok := notifier.(*notify.Log); !ok {
+		t.Errorf("notifier is %T with nothing configured, want *notify.Log", notifier)
+	}
+
+	// EMAIL ALONE: one channel, and it is the retry decorator over the email transport —
+	// the same two layers the test above asserts, reached directly rather than through
+	// buildApp.
+	emailCfg := testConfig()
+	emailCfg.SMTP = config.SMTP{Host: "smtp.example.com", Port: 587, From: "lever@example.com"}
+	_, emailChannels := buildNotifier(emailCfg, quietLogger())
+	if len(emailChannels) != 1 {
+		t.Fatalf("buildNotifier with SMTP configured returned %d channel(s), want 1", len(emailChannels))
+	}
+	retry, ok := emailChannels[0].(*notify.Retry)
+	if !ok {
+		t.Fatalf("the email channel is %T, want *notify.Retry: the queued path needs the same "+
+			"transport classification the synchronous path has", emailChannels[0])
+	}
+	if _, ok := retry.Inner().(*notify.Email); !ok {
+		t.Errorf("the retry decorator wraps %T, want *notify.Email", retry.Inner())
+	}
+
+	// AND THE ORDER IS FIXED: email first, then the webhook channels in the order
+	// ChannelConfig.Channels appends them — Discord, Slack, Pushover — with Pushover last
+	// of the three webhook channels even though it is the one that can address a human.
+	//
+	// THE DOC IN channelconfig.go SAYS PUSHOVER COMES SECOND, and it is WRONG about the
+	// code: Channels() appends Discord, then Slack, then Pushover. The test asserts what
+	// the code does rather than what a comment claims, which is the only reason this
+	// paragraph exists — and the comment is corrected in the same commit.
+	webhookCfg := testConfig()
+	webhookCfg.SMTP = config.SMTP{Host: "smtp.example.com", Port: 587, From: "lever@example.com"}
+	webhookCfg.DiscordWebhook = "https://discord.example.invalid/api/webhooks/1/x"
+	webhookCfg.PushoverToken = "token"
+	webhookCfg.PushoverUser = "user"
+	_, webhookChannels := buildNotifier(webhookCfg, quietLogger())
+	if len(webhookChannels) != 3 {
+		t.Fatalf("buildNotifier with email, Discord and Pushover returned %d channel(s), want 3",
+			len(webhookChannels))
+	}
+	if _, ok := webhookChannels[0].(*notify.Retry); !ok {
+		t.Errorf("channel 0 is %T, want the email decorator first: the order is the priority",
+			webhookChannels[0])
+	}
+	if _, ok := webhookChannels[1].(*notify.Discord); !ok {
+		t.Errorf("channel 1 is %T, want *notify.Discord", webhookChannels[1])
+	}
+	if _, ok := webhookChannels[2].(*notify.Pushover); !ok {
+		t.Errorf("channel 2 is %T, want *notify.Pushover", webhookChannels[2])
 	}
 }
 

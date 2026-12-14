@@ -200,6 +200,55 @@ type Config struct {
 	// accepted as "off": a sweep that never runs IS the defect this setting exists
 	// to close.
 	PairingSweepInterval time.Duration
+	// DiscordWebhook is the Discord incoming-webhook URL, WHOLE — the webhook id and
+	// the token are both path segments of one credential, so a bare token is not
+	// addressable and NewDiscord takes the URL rather than a piece of it. Empty (the
+	// default) leaves the channel off, which a fan-out skips rather than fails on.
+	//
+	// IT IS A CREDENTIAL, NOT A DESTINATION: the host is pinned inside
+	// internal/notify, so a URL naming another host is refused at send time rather
+	// than re-pointing lever at a server an operator chose.
+	//
+	// IT IS DEPLOYMENT-SCOPED AND NOT PER-USER, which is ADR 0009's decision: one
+	// credential per channel, in the environment, so no secret has to be encrypted at
+	// rest and no second key has to be held.
+	DiscordWebhook string
+	// SlackWebhook is Slack's incoming-webhook URL, for the same reasons and the same
+	// restrictions as DiscordWebhook's. Slack's own words are that such a URL "is
+	// specific to a single user and a single channel", which is the per-user
+	// restriction arriving from the vendor rather than from lever.
+	SlackWebhook string
+	// PushoverToken is the application token. It authenticates LEVER rather than
+	// naming a recipient, so it is the one of the three webhook credentials that says
+	// nothing about who is notified.
+	PushoverToken string
+	// PushoverUser is the user key, and together with PushoverToken it addresses ONE
+	// HUMAN — Pushover is the only one of the four channels that can target a person,
+	// the other two webhooks addressing a channel fixed at creation. Both halves are
+	// required: one without the other is a channel that cannot deliver, and the pair
+	// is therefore what the constructor checks rather than either field alone.
+	//
+	// IT NAMES A PERSON, so it is PII as well as a credential, and Safe() renders it
+	// as [set]/[unset] for both reasons.
+	PushoverUser string
+	// NotifyQueueInterval is how often the notification worker asks the queue for a
+	// batch, from LEVER_NOTIFY_QUEUE_INTERVAL. It is the ONE new knob this feature
+	// adds, and it is a TICK INTERVAL rather than a policy: every other number in the
+	// delivery path (QueueBatchLimit, QueueMaxAttempts, QueueLease, the backoff base
+	// and cap, the retention, the send timeout) is a CONSTANT beside its use in
+	// internal/notify, on retry.go's stated ground — nothing reads them as a decision
+	// input, so a knob would cost a dozen edits to buy a setting no operator turns.
+	//
+	// IT IS EXPORTED FOR THE OPPOSITE REASON, which retry.go:88-98 also names: a
+	// worker tick is "a number a decision reads", because an operator tuning delivery
+	// latency has nothing else to turn. The default 5s is a latency floor rather than
+	// a throughput setting, and THIS TICK IS THE ONLY ONE: the queue holds no idle
+	// tick of its own — notify.Queue.Run, which did, was deleted because nothing
+	// called it — and a pass that found rows works straight through the batch, so
+	// this number is how long a queued notification can wait before the worker even
+	// ASKS for it. Zero is REJECTED at load time, because zero here means the queue
+	// never drains, which is the defect the knob exists to prevent.
+	NotifyQueueInterval time.Duration
 	// SettingsMasterKey is the master key the per-user data-encryption keys are
 	// derived from (AES-256-GCM, one DEK per user, the user id bound into the
 	// AAD — internal/settings). It is the SECOND secret in this tree and the
@@ -288,6 +337,19 @@ func (c Config) Safe() map[string]string {
 		"LEVER_SESSION_SWEEP_INTERVAL": c.SessionSweepInterval.String(),
 		"LEVER_PAIRING_SWEEP_INTERVAL": c.PairingSweepInterval.String(),
 
+		// The four deployment-scoped channel credentials, each rendered through the
+		// SAME `secret` closure as LEVER_DATABASE_URL. Two of them are not obviously
+		// secrets and the reason is worth one line: a webhook URL is a BEARER
+		// CREDENTIAL IN URL FORM (its last path segment IS the token), and a Pushover
+		// user key NAMES A HUMAN as well as authenticating lever. A length or a prefix
+		// would tell an attacker which of the four was worth trying, and logStartup
+		// prints this map at Info on every boot.
+		"LEVER_DISCORD_WEBHOOK":       secret(c.DiscordWebhook != ""),
+		"LEVER_SLACK_WEBHOOK":         secret(c.SlackWebhook != ""),
+		"LEVER_PUSHOVER_TOKEN":        secret(c.PushoverToken != ""),
+		"LEVER_PUSHOVER_USER":         secret(c.PushoverUser != ""),
+		"LEVER_NOTIFY_QUEUE_INTERVAL": c.NotifyQueueInterval.String(),
+
 		// The at-rest master key. Masked through the same `secret` closure as
 		// LEVER_DATABASE_URL and LEVER_SMTP_PASSWORD rather than rendered at all,
 		// because a length or a prefix would tell an attacker which key to try
@@ -340,6 +402,27 @@ const (
 	// so the session sweeper's hourly cadence would query a table that almost never
 	// holds a lapsed row.
 	keyPairingSweepInterval = "LEVER_PAIRING_SWEEP_INTERVAL"
+
+	// The four deployment-scoped channel credentials (ADR 0009). They sit with the
+	// sweep keys rather than the front door's because they belong to neither: they are
+	// the outbound half of the configuration, and SMTP's five keys above are the one
+	// channel this group joins rather than replaces.
+	//
+	// THE TWO WEBHOOK KEYS ARE THE WHOLE URL AND NOT A TOKEN, which is
+	// Config.DiscordWebhook's and Config.SlackWebhook's argument in one line: the
+	// webhook id and the token are both path segments of ONE credential.
+	keyDiscordWebhook = "LEVER_DISCORD_WEBHOOK"
+	keySlackWebhook   = "LEVER_SLACK_WEBHOOK"
+	// keyPushoverToken and keyPushoverUser are TWO keys for one channel, and that is
+	// Pushover's API rather than a choice: an application token and a user key address
+	// different things, and the channel is off unless both are set.
+	keyPushoverToken = "LEVER_PUSHOVER_TOKEN"
+	keyPushoverUser  = "LEVER_PUSHOVER_USER"
+	// keyNotifyQueueInterval is the notification worker's tick, and it is the ONE
+	// knob the queue added. Every other delivery number is a constant in
+	// internal/notify, on retry.go's stated ground; this one is exported because an
+	// operator tuning delivery latency has nothing else to turn.
+	keyNotifyQueueInterval = "LEVER_NOTIFY_QUEUE_INTERVAL"
 
 	// keySettingsMasterKey is the at-rest master key. It sits with the sweep keys
 	// rather than the front door's because it backs neither: it belongs to the

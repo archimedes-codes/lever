@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/archimedes-codes/lever/internal/notify"
 )
 
 // TestNotificationProbeSendsToTheAddressInTheBody is the operator probe, and the
@@ -48,7 +50,8 @@ func TestNotificationProbeSendsToTheAddressInTheBody(t *testing.T) {
 	if got.To != "operator@example.com" {
 		t.Errorf("Message.To = %q, want the address the probe's body named", got.To)
 	}
-	if got.Subject != notifyQuestionSubject || got.Body != notifyQuestionBody {
+	wantSubject, wantBody := notify.Prose{}.Prose(notify.KindQuestion)
+	if got.Subject != wantSubject || got.Body != wantBody {
 		t.Errorf("the probe composed %q / %q, want lever's fixed pair", got.Subject, got.Body)
 	}
 	if len(h.addresses.lookups) != 0 {

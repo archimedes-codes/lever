@@ -1,0 +1,273 @@
+package notify
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+)
+
+// The queue's PASS: Queue, NewQueue and DrainOne.
+//
+// IT IS A FILE OF ITS OWN AND NOT AN APPEND TO queue.go, and the reason is the one
+// AGENTS.md gives for splitting: queue.go holds the VOCABULARY — the constants, the
+// four seams, the row, the outcome, the Cause set, QueueNext, fullJitter and classOf —
+// which is a subject a reader holds in one pass, and the loop is a different subject
+// with its own six rules. Growing queue.go past 800 lines to hold both would have put
+// a second file's worth of reading into the first, and the split is part of the change
+// rather than a follow-up card.
+//
+// THE DIVISION OF LABOUR, restated because it is the one thing a reader of this file
+// needs: internal/notify owns the POLICY (queue.go) and the PASS (this file), and
+// cmd/lever owns the GOROUTINE — the ticker, the interval from
+// LEVER_NOTIFY_QUEUE_INTERVAL, the join and the bounded final drain. ARCHITECTURE.md
+// says this package does not own "when", and DrainOne owns only how long ONE pass
+// works, never when the next one starts.
+//
+// THERE IS NO Run AND THAT IS THE FIX FOR A SECOND LOOP THAT SHIPPED NOWHERE. An
+// earlier version of this file carried `func (q *Queue) Run(ctx) error`, a loop that
+// called DrainOne and slept QueueLease/6 between empty passes, and NOTHING IN THE TREE
+// CALLED IT: cmd/lever's runNotifyQueue ticks and calls DrainOne directly. Two loops
+// for one queue, one of which was dead code with three tests, and the tests were
+// pinning a contract no production path had. Run is deleted rather than wired, and the
+// properties its tests proved are re-expressed against the loop that actually ships:
+//
+//   - "the loop stops on a missing table" -> cmd/lever's
+//     TestRunNotifyQueueTreatsAMissingTableAsDisabled and
+//     TestRunBackgroundSweepersTreatsAMissingTableAsDisabled;
+//   - "a pass that failed is logged and the loop keeps going" -> the same file's
+//     TestRunNotifyQueueReturnsCtxErrOnCancellation plus
+//     TestDrainOneStoreErrorEndsThePassWithoutParking;
+//   - "it returns ctx.Err() when the context is done" -> DrainOne's per-row ctx check
+//     and runNotifyQueue's own return.
+
+// Queue delivers queued notifications: it claims a batch, resolves each row's
+// address, sends it through inner, and records the outcome on the row.
+//
+// THE SEAM IS DRAWN HERE AND IN cmd/lever, and the line is deliberate: internal/notify
+// owns the POLICY and the PASS, and cmd/lever owns the GOROUTINE that runs it — the
+// ticker, the join, and the bounded final drain — plus the wiring that makes it exist.
+// ARCHITECTURE.md says this package does not own "when", and a Queue that exposes
+// DrainOne owns how long one pass works rather than when the next one starts. The
+// batch limit is a field rather than a parameter for the same reason the other knobs
+// are: nothing reads it as a decision input.
+//
+// THE OWNER FLIPPED THE DUPLICATE DECISION, and this type is where that shows. A
+// failure after the first byte leaves the process is RETRIED rather than dropped, so
+// the honest claim is at-least-once to the channel with a duplicate window on a worker
+// crash — and the mitigation is QueueLease rather than a rule. None of the three
+// channels offers an idempotency key: Discord's nonce is a Create-Message field rather
+// than a webhook field, Pushover's timestamp is display-only, and Slack has neither.
+type Queue struct {
+	store   QueueStore
+	address QueueAddress
+	prose   QueueProse
+	inner   Notifier
+	logger  *slog.Logger
+	// sleep is the pause the queue takes before a retry, and it is a field so a
+	// test can make the waits free and assert on how many happened instead of
+	// waiting for them — retry.go's sleep/sleepForTests pair is the precedent.
+	sleep QueueSleep
+	// batch is how many rows one claim takes; zero means QueueBatchLimit.
+	batch int
+	// max is the attempt budget; zero means QueueMaxAttempts.
+	max int
+}
+
+// NewQueue returns a queue that works through the four seams it is given.
+//
+// inner is the notifier the rows are delivered through, and it is an INTERFACE rather
+// than a concrete channel: the queue compiles with no Fanout present, and the
+// composition root decides what it is handed. A nil inner, store, address or prose is
+// a programming error and fails on the first pass rather than at construction, because
+// this package does not panic.
+//
+// The four knobs are NOT parameters. retry.go's stated ground applies exactly — nothing
+// reads them as a decision input, so a LEVER_ variable would cost a dozen edits to buy
+// a knob no operator turns — and the batch and the budget are the two constants beside
+// this type's doc.
+func NewQueue(store QueueStore, address QueueAddress, prose QueueProse, inner Notifier, logger *slog.Logger) *Queue {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Queue{
+		store:   store,
+		address: address,
+		prose:   prose,
+		inner:   inner,
+		logger:  logger,
+		sleep:   sleepCtx,
+		batch:   QueueBatchLimit,
+		max:     QueueMaxAttempts,
+	}
+}
+
+// DrainOne performs ONE claim-and-deliver pass and reports how many rows it worked
+// on. cmd/lever's runNotifyQueue calls it once per tick — it is the whole of the
+// queue's looping, there being no Run to call — and a test calls it directly, which
+// is why it is exported rather than a closure.
+//
+// EVERY RULE IN IT IS LOAD-BEARING, and the six are numbered here so a test can name
+// the one it is proving:
+//
+//  1. The claim returns []any, and each element is asserted to a QueueRow. A
+//     failure of that assertion is a STORE error rather than a row error, because the
+//     element is not this queue's shape and parking a row for it would be parking a
+//     bug. Zero rows is a NORMAL answer, not an error — it is the common case on an
+//     idle deployment.
+//  2. Each row is worked in the order claimed: an invalid Kind parks with class
+//     "validate", an address miss parks with class "config", and only a row that has
+//     both is sent.
+//  3. Success completes the row.
+//  4. Failure builds a QueueOutcome and asks QueueNext, which either reschedules the
+//     row AND SLEEPS through the wait — the sleep is what makes Retry-After mean "not
+//     before" rather than "log a number nobody acts on" — or parks it and logs one
+//     ERROR line carrying the kind, the user id, the attempt count and the class, and
+//     NO address and NO error text.
+//  5. After the batch the dead rows older than QueueDeadLetterRetention are purged.
+//     This is the call site for the retention, and the reason it lives here rather than
+//     in a sixth sweeper: the worker already holds the store, and a separate sweeper
+//     would be a fifth AND a sixth goroutine to join.
+//  6. A store error is not a row error. A failure from the claim or the purge ends the
+//     pass and is RETURNED; a failure from the completion, the reschedule or the park
+//     is logged and the row is left for the lease to expire rather than parked because
+//     the database blinked.
+//
+// THE DISTINCTION INSIDE RULE 6 IS DELIBERATE, and it is worth stating because the
+// two halves look alike. The claim and the purge failed BEFORE or AFTER any row was
+// touched, so their error says nothing about any row and returning it is the honest
+// answer: the caller logs it and keeps going. The completion, the reschedule and the park
+// failed WHILE a row was being worked, and returning their error would end the pass
+// mid-batch — abandoning the rows behind it — for a fact that belongs to one row
+// whose lease is about to expire anyway. So those three are logged and the batch
+// continues, and no row is ever parked because the database blinked.
+func (q *Queue) DrainOne(ctx context.Context) (int, error) {
+	claimed, err := q.store.ClaimNotifications(ctx, q.batch, QueueLease)
+	if err != nil {
+		if missingTable(err) {
+			return 0, fmt.Errorf("notify: queue: claim: %w", ErrQueueTableMissing)
+		}
+		return 0, fmt.Errorf("notify: queue: claim: %w", err)
+	}
+
+	worked := 0
+	for _, element := range claimed {
+		if err := ctx.Err(); err != nil {
+			// The worker is shutting down with rows still claimed. Their leases expire
+			// and the next pass re-claims them, which is the at-least-once behaviour
+			// rather than a loss: nothing is parked and nothing is completed.
+			return worked, err
+		}
+		row, ok := element.(QueueRow)
+		if !ok {
+			// Rule 1's second half: the element is not this queue's shape. Parking it
+			// would be parking a bug, so the pass ends and the store error is reported.
+			return worked, fmt.Errorf("notify: queue: a claimed row is not a QueueRow (got %T)", element)
+		}
+		worked++
+		q.deliver(ctx, row)
+	}
+
+	purged, err := q.store.PurgeNotifications(ctx, time.Now().Add(-QueueDeadLetterRetention))
+	if err != nil {
+		return worked, fmt.Errorf("notify: queue: purge: %w", err)
+	}
+	if purged > 0 {
+		q.logger.Debug("notify: queue purged dead rows past their retention",
+			"purged", purged, "retention", QueueDeadLetterRetention.String())
+	}
+	return worked, nil
+}
+
+// deliver works one row and records the outcome. It returns nothing because every
+// answer it has is a store call, and per rule 5 a failure of the completion, the
+// reschedule or the park is logged rather than returned: the row's lease expires and
+// the next pass re-claims it, so ending the batch would abandon the rows behind it
+// for a fact that belongs to one row.
+func (q *Queue) deliver(ctx context.Context, row QueueRow) {
+	kind := Kind(row.Kind)
+	if !kind.Valid() {
+		// The row is unsendable and will never become sendable: the kind is written
+		// at enqueue time and nothing revises it. park takes the CLASS STRING, so the
+		// Cause is converted here rather than cast — string(CauseValidate) would be
+		// "2", not the "validate" the class column carries.
+		q.park(ctx, row, classOf(CauseValidate))
+		return
+	}
+
+	address, found, err := q.address.NotifyAddress(ctx, row.UserID)
+	if err != nil {
+		// A store error is not a row error: the lease expires and the next pass
+		// re-claims the row.
+		q.logger.Error("notify: queue could not resolve a recipient",
+			"kind", string(kind), "user_id", row.UserID, "error", err)
+		return
+	}
+	if !found {
+		// No address is the same permanent fact as no credential, and NotifyAddress's
+		// three miss causes are deliberately one answer — so there is nothing else to
+		// record and the class is "config". Converted from the Cause for the same
+		// reason the invalid-kind arm above is.
+		q.park(ctx, row, classOf(CauseConfig))
+		return
+	}
+
+	subject, body := q.prose.Prose(kind)
+	err = q.inner.Send(ctx, Message{To: address, Subject: subject, Body: body, Kind: kind})
+	if err == nil {
+		if completeErr := q.store.CompleteNotification(ctx, row.ID); completeErr != nil {
+			q.logger.Error("notify: queue could not complete a row",
+				"kind", string(kind), "user_id", row.UserID, "error", completeErr)
+		}
+		return
+	}
+
+	// The cause comes from the ERROR, never from its text: a channel that returned
+	// ErrChannelDisabled set CauseChannelDisabled on the way out, and an error that
+	// carries no cause at all is CauseTransport, which retries.
+	outcome := outcomeFromError(err)
+	decision, notBefore, class := QueueNext(row.Attempts, q.max, outcome)
+	if decision == QueuePark {
+		q.park(ctx, row, class)
+		return
+	}
+	if rescheduleErr := q.store.RescheduleNotification(ctx, row.ID, time.Now().Add(notBefore), class); rescheduleErr != nil {
+		q.logger.Error("notify: queue could not reschedule a row",
+			"kind", string(kind), "user_id", row.UserID, "error", rescheduleErr)
+		return
+	}
+	// The sleep is the second half of Retry-After's meaning. A 65 s wait occupies this
+	// worker for 65 s, which is why the batch is one worker and one in-flight send per
+	// channel: the rate limit and the queue become the same mechanism.
+	if sleepErr := q.pause(ctx, notBefore); sleepErr != nil {
+		q.logger.Error("notify: queue stopped pausing between attempts", "error", sleepErr)
+	}
+}
+
+// park dead-letters one row and logs the ONE line that describes it.
+//
+// THE LINE CARRIES THE KIND, THE USER ID, THE ATTEMPT COUNT AND THE CLASS, AND NO
+// ADDRESS AND NO ERROR TEXT. Both omissions are the same decision seen from two sides:
+// a retained dead row is durable PII in a tree that already flags recipient addresses in
+// logs as a problem, and url.Error.Error() embeds the full request URL — which for
+// Discord and Slack IS the token.
+func (q *Queue) park(ctx context.Context, row QueueRow, class string) {
+	if err := q.store.ParkNotification(ctx, row.ID, class); err != nil {
+		q.logger.Error("notify: queue could not park a row",
+			"kind", row.Kind, "user_id", row.UserID, "error", err)
+		return
+	}
+	q.logger.Error("notify: queue parked a row",
+		"kind", row.Kind, "user_id", row.UserID, "attempts", row.Attempts, "class", class)
+}
+
+// pause is the queue's wait, and it is a method rather than a free function so a
+// test can replace it per Queue. The nil guard is for a Queue built as a zero value
+// rather than through NewQueue: production never sees it, and this package does not
+// panic.
+func (q *Queue) pause(ctx context.Context, d time.Duration) error {
+	if q.sleep == nil {
+		return sleepCtx(ctx, d)
+	}
+	return q.sleep(ctx, d)
+}

@@ -75,6 +75,35 @@ type Deps struct {
 	// no *store.PG, so the typed-nil hazard SettingsStore's doc names cannot arise.
 	NotifierAddress NotifierAddress
 
+	// NotificationQueue durably accepts a notification for background delivery.
+	// Nil means there is no queue — no database — and POST /v1/notifications then
+	// falls back to the synchronous send it makes today, because a deployment with
+	// no database answers 503 before this is reached anyway (NotifierAddress is
+	// nil on that path).
+	//
+	// THREE arguments and no notBefore and no maxAttempts: both columns carry the
+	// right default (0009_notification_queue.sql) and the one caller has no reason
+	// to delay. store.PG satisfies this structurally, so cmd/lever needs no
+	// adapter — the NotifierAddress precedent (cmd/lever/notifications.go).
+	//
+	// WHY AN INTERFACE AT ALL WHEN THE IMPLEMENTATION IS ONE METHOD ON *store.PG:
+	// the same two reasons SettingsStore's and SyncStore's docs give, and the third
+	// is specific to this field. A poolless *store.PG cannot answer a successful
+	// enqueue, so neither the 202 nor the 502 arm is reachable from a unit test over
+	// store.NewDisabled() — and both are statuses this route answers.
+	//
+	// THE NIL IS A REAL ANSWER AND NOT A MISSING WIRING. submitNotification's nil
+	// check sits AFTER the address resolution, so the no-database 503 arm fires
+	// first and a nil queue can only be reached on a deployment that HAS a database
+	// and no queue — which is not a state cmd/lever builds today. Leaving the field
+	// nil is what keeps the pre-queue behaviour testable rather than deleted.
+	//
+	// THE TYPE IS DECLARED IN handlers_notifications.go AND NOT HERE, on
+	// NotifierAddress's stated ground: the seam is declared WHERE IT IS CONSUMED
+	// (ARCHITECTURE.md), and a reader holding that file sees the interface and the
+	// handlers that reach through it in one pass. server.go holds the FIELD.
+	NotificationQueue NotificationQueue
+
 	// Verifier resolves bearer tokens to devices on protected routes. When nil,
 	// auth.RequireDeviceToken falls back to unconfiguredVerifier and answers 503
 	// for every request on a protected route: no credential is checked, because

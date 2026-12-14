@@ -64,16 +64,36 @@
 //   - No per-route deadline. LEVER_CLAIM_TIMEOUT exists for the one route an
 //     unauthenticated client can reach; the send itself is bounded by
 //     notify.Email's own unconditional socket deadline.
-//   - No queue, no outbox, no background delivery goroutine, and no 202. RFC 9110
-//     §15.3.3 reserves 202 for work that has not completed, and an acceptance lever
-//     cannot honour is what ErrNotConfigured's doc calls out.
+//   - WHAT CHANGED HERE, AND WHAT DID NOT. This bullet used to read "No queue, no
+//     outbox, no background delivery goroutine, and no 202", and every clause of it is
+//     now false: 0009_notification_queue.sql is the outbox, the route answers 202 for
+//     the work it has NOT completed (the case RFC 9110 §15.3.3 reserves 202 for, so the
+//     citation that argued against it authorises it now), and the delivery goroutine
+//     exists in cmd/lever. It is ALSO WIRED, which it was not when this bullet was
+//     first corrected: buildServerDeps assigns Deps.NotificationQueue over the
+//     *store.PG and run() starts the fifth background goroutine — before those two
+//     lines the 202 was unreachable on a real deployment, which is the failure mode
+//     TestBuildAppWiresTheQueueAndTheFanoutOverIt exists to catch. Rewritten rather
+//     than deleted, because the argument in it was right and the tree moved.
+//     WHAT IS STILL TRUE OF THIS FILE: no delivery goroutine runs HERE. The worker is
+//     cmd/lever's, joined by runBackgroundSweepers, because a sweeper started in the
+//     server package would outlive the store it sweeps.
 //   - No per-user quota and no (device, kind) cooldown: both are filed as backlog
 //     cards rather than smuggled in, and the group's ThrottleBacklog is the only
-//     bound this route ships.
+//     bound this route ships. THE QUEUE MAKES THE MISSING BUDGET WORSE RATHER THAN
+//     BETTER, and that is recorded here rather than discovered later: one device can
+//     now fill the queue and starve every other human's notifications, and the backlog
+//     survives a restart. docs/api-v1.md §11 names it beside the "No per-user quota"
+//     line for the same reason.
+//
+// WHERE THE TWO COLLABORATOR SEAMS WENT, and it is a move rather than a deletion:
+// NotifierAddress and NotificationQueue are now in notifications_seams.go, in the same
+// package and reached the same way, because this file crossed AGENTS.md's 600-line
+// tripwire while this card was moving the prose out of it. The routes, the handlers, the
+// status taxonomy and the body decoding all stay HERE.
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -84,45 +104,6 @@ import (
 	"github.com/archimedes-codes/lever/internal/notify"
 	"github.com/archimedes-codes/lever/internal/store"
 )
-
-// NotifierAddress is the collaborator the real notification route reaches to find
-// out WHO to mail: the authenticated device's owner, resolved by the owner's own
-// verified address.
-//
-// WHY THIS IS AN INTERFACE, on SettingsStore's and SyncStore's stated grounds. A
-// concrete *store.PG cannot be driven through the arms this route's contract is
-// made of: store.NewDisabled() answers store.ErrDisabled for every statement, so
-// neither the miss nor a driver failure is reachable from a unit test, and both are
-// statuses this file answers. The nil is still a REAL nil — cmd/lever builds the
-// production implementation over a *store.PG and leaves the field nil when there is
-// no database — so the typed-nil hazard SettingsStore's doc names cannot arise.
-//
-// THE SERVICE→STORE DIRECTION IS THE OPPOSITE ANSWER AND IS NOT A CONTRADICTION:
-// there is no NotifyService here at all, and internal/server may import
-// internal/store directly, so a service type over *store.PG "would cost a second
-// type and buy nothing". This seam exists for the HANDLER's testability, which is
-// the only reason the other two exist too.
-//
-// THERE IS EXACTLY ONE IMPLEMENTATION, *store.PG's NotifyAddress method, reached
-// through cmd/lever with no adapter in between.
-type NotifierAddress interface {
-	// NotifyAddress returns the owner's delivery address and whether they have one.
-	//
-	// address is "" whenever found is false, and the three miss causes — no email
-	// value, `email_verified` not true, no such user — are ONE answer by design. A
-	// miss is NOT an error and maps to 204 with the notifier uncalled. An error maps
-	// to 503 when it wraps store.ErrDisabled — the deployment has no database, which
-	// is a deployment fact rather than an outage — and to 500 otherwise, which is a
-	// driver failure or a cancelled context.
-	//
-	// THE CONTRACT IS `found == true` ENTAILS A NON-EMPTY ADDRESS, and the handler
-	// does NOT rely on it: submitNotification refuses an empty `to` and answers 204
-	// without a submit, so an implementation that ever answered ("", true, nil)
-	// cannot turn a normal state into a 500. That is the point of the seam: the arm a
-	// concrete poolless store cannot reach is the arm a future implementation is most
-	// likely to get wrong.
-	NotifyAddress(ctx context.Context, userID string) (address string, found bool, err error)
-}
 
 // errTrailingNotificationData means a second JSON value followed the first.
 //
@@ -196,35 +177,49 @@ const (
 	// carry a relay host and a recipient address.
 	notifySendFailedMessage = "the notification could not be delivered: the configured " +
 		"notification channel returned an error"
+	// notifyEnqueueFailedMessage answers the queue's own failure arm: the collaborator
+	// was wired, EnqueueNotification returned an error, NOTHING was queued and NOTHING
+	// was sent.
+	//
+	// IT IS A SEPARATE CONSTANT FROM notifySendFailedMessage AND NOT A REUSE, and the
+	// reason is this file's own rule for its other pairs — one thing per fact, so two
+	// arms cannot drift apart. A body saying "the configured notification channel
+	// returned an error" on a row that never reached a channel would send an operator to
+	// the channel when the database is what failed.
+	//
+	// IT SAYS NOTHING ABOUT THE FAILURE EITHER, for the reason the constant above does:
+	// an enqueue error wraps a driver error, and a driver error can carry a statement
+	// fragment and the owner id.
+	notifyEnqueueFailedMessage = "the notification could not be queued: the queue returned an error"
 	// notifyStoreFailedMsg is the fixed message of the 500 log line on both routes,
 	// a constant for the reason settingsServiceFailedMsg is: one thing for a leak
 	// sweep to look for, and two arms that cannot drift apart.
 	notifyStoreFailedMsg = "notifications: address lookup failed"
 	// notifySendFailedMsg is the same, for the 502 line.
 	notifySendLogMsg = "notifications: send failed"
+	// notifyEnqueueLogMsg is the same again, for the queue's 502 line — and a THIRD
+	// constant rather than a reuse of notifySendLogMsg, because those two lines are how
+	// an operator tells "the channel is down" from "the database is down" and one message
+	// for both would answer the first question with the second.
+	notifyEnqueueLogMsg = "notifications: enqueue failed"
 )
 
-// The two notification kinds' prose, as TWO FIXED-LITERAL PAIRS.
+// The two notification kinds' prose MOVED TO internal/notify, and this file now
+// READS it rather than holding it — which is why there is no prose literal here any
+// more and no notifyProse struct either.
 //
-// These are the ONLY user-facing notification prose in the tree, and there is no
-// mechanism around them on purpose: no fmt, no text/template and no interpolation
-// anywhere in this file, because the moment a message is composed from decoded
-// input it can carry a device's text into mail lever sends under its own From:. The
-// register — a short imperative subject, one line of body — is helpers_test.go's
-// testMessage() fixture's, which is the only other notification prose that exists.
+// WHY THE MOVE HAPPENED, in this file's own words before the move: "THE COMPOSITION
+// HAPPENS HERE AND IN ONE PLACE, … so the two routes cannot drift into different
+// wording for the same kind". The queued delivery path cannot reach an unexported
+// function in internal/server, so the pairs had to move or be duplicated — and
+// duplicating two literals into a second package is exactly what the sentence above
+// forbids. Moving them is the only option that keeps ONE copy, and there is one:
+// internal/notify/prose.go holds the two pairs, the notify.Prose type that
+// implements notify.QueueProse, and the switch that selects between them.
 //
-// A device chooses WHICH pair it gets by sending a kind, and nothing else.
-const (
-	// notifyQuestionSubject and notifyQuestionBody answer notify.KindQuestion: a
-	// session is blocked waiting for a human answer.
-	notifyQuestionSubject = "Archimedes: a session needs your answer"
-	notifyQuestionBody    = "A session is waiting for an answer before it can continue. " +
-		"Open Archimedes to respond."
-	// notifyFinishedSubject and notifyFinishedBody answer notify.KindFinished: the
-	// session completed its work.
-	notifyFinishedSubject = "Archimedes: a session finished"
-	notifyFinishedBody    = "A session finished its work. Open Archimedes to see the result."
-)
+// WHAT DID NOT MOVE WITH THEM, and the absence is the invariant this file is
+// responsible for: no fmt, no text/template and no interpolation on ANY path. The
+// device still chooses WHICH pair it gets by sending a kind, and nothing else.
 
 // notificationRequest is the body of the REAL route, and it carries ONE field.
 //
@@ -267,36 +262,11 @@ type notificationProbeRequest struct {
 	To string `json:"to"`
 }
 
-// notifyProse is one of lever's two fixed pairs, and a struct rather than two
-// returns so proseForKind has one thing to hand back.
-type notifyProse struct {
-	// subject is the Message's Subject line.
-	subject string
-	// body is the Message's Body.
-	body string
-}
-
-// proseForKind returns lever's fixed subject and body for a validated kind.
-//
-// IT IS A SWITCH OVER A VALIDATED VOCABULARY AND NOT A COMPOSITION: two literals in,
-// two literals out, no fmt and no template anywhere in the file. That is the whole
-// anti-spoofing argument for the message CONTENT — the device chooses which pair it
-// gets and nothing more.
-//
-// The default arm is unreachable, because notificationKind has already refused
-// anything Kind.Valid does not accept. It answers the question pair rather than an
-// empty one so that an impossible case cannot become a Message that
-// Message.Validate refuses — which would turn a routing bug into a 500.
-func proseForKind(kind notify.Kind) notifyProse {
-	switch kind {
-	case notify.KindFinished:
-		return notifyProse{subject: notifyFinishedSubject, body: notifyFinishedBody}
-	case notify.KindQuestion:
-		return notifyProse{subject: notifyQuestionSubject, body: notifyQuestionBody}
-	default:
-		return notifyProse{subject: notifyQuestionSubject, body: notifyQuestionBody}
-	}
-}
+// notifyProse and proseForKind MOVED TO internal/notify as notify.Prose, and the
+// two call sites below read notify.Prose{}.Prose(kind) rather than a struct. The
+// struct did NOT stay behind, and the reason is the one the move exists to serve:
+// keeping it would leave two shapes for one pair and the delegation would fill one
+// from the other, which is the duplication the move removes.
 
 // notificationKind decodes the one string the device is allowed to choose, and
 // refuses anything outside notify.Kind's two validated values.
@@ -336,12 +306,9 @@ func errLogNotifyFailed(err error) error {
 // first (a 503 for the one deployment fact, before any request work), then the
 // defensive 401, then the unowned 403, then the body. Reading a body before
 // authenticating would let a caller make lever parse a payload it was going to
-// refuse anyway.
-//
-// THE LOOKUP'S ERROR ARM SITS AT THE END OF THAT ORDER and has two answers, not one:
-// store.ErrDisabled is 503 (a deployment fact — no database) and anything else is
-// 500 (a driver failure or a cancelled context). See the arm's own comment for why
-// the sentinel is branched on rather than folded into the catch-all.
+// refuse anyway. The lookup's ERROR arm sits at the end of that order and has two
+// answers, not one: store.ErrDisabled is 503 (a deployment fact — no database) and
+// anything else is 500 (a driver failure or a cancelled context).
 //
 // The owner comes from auth.DeviceFrom(r.Context()) and never from a path, a query
 // parameter or a body field, so the route is self-scoped by construction and there
@@ -414,21 +381,24 @@ func (s *Server) handleNotification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.submitNotification(w, r, kind, address)
+	// THE OWNER IS PASSED ALONGSIDE THE ADDRESS, AND THE ADDRESS IS NOW RESOLVED AND
+	// THEN DISCARDED on the queued path. Both arguments are needed because the two paths
+	// want different things from the same lookup: the synchronous send needs an ADDRESS,
+	// and the queue needs an OWNER whose address is resolved at delivery (0009's section
+	// 2). handleNotification has already refused an empty UserID, so the owner id it
+	// passes is never the empty string.
+	s.submitNotification(w, r, kind, address, device.UserID)
 }
 
 // notificationTest answers POST /v1/notifications/test: one message to an address
 // the REQUEST names, so an operator can check SMTP settings without a `users` row.
 //
-// It is the SAME handler shape as handleNotification with the recipient resolved
-// differently, and the differences are exactly three: it reads `to` from the body,
-// it never consults the address lookup, and its degrade order has no unowned-device
-// arm because there is no owner involved — a device token is what authorises the
-// send and nothing else.
-//
-// THE PROBE IS NOT AN UNAUTHENTICATED RELAY. It sits behind RequireDeviceToken like
-// every other leaf here, it refuses an empty `to` (which would otherwise submit an
-// empty To and earn a 500), and it refuses an unknown key like the real route does.
+// THE DIFFERENCES FROM handleNotification ARE EXACTLY THREE — it reads `to` from the
+// body, it never consults the address lookup, and it has no unowned-device arm because
+// there is no owner involved — and a FOURTH that the queue added: it ALWAYS answers
+// synchronously, because submitNotification's queue branch is keyed on a non-empty
+// userID and this handler passes "". It sits behind RequireDeviceToken, refuses an empty
+// `to` and refuses an unknown key, so it is not an unauthenticated relay.
 func (s *Server) notificationTest(w http.ResponseWriter, r *http.Request) {
 	// The defensive read, and on THIS route it is not only defensive: the probe is
 	// the one handler in the tree that submits to an address the REQUEST names, so
@@ -462,14 +432,29 @@ func (s *Server) notificationTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.submitNotification(w, r, kind, req.To)
+	s.submitNotification(w, r, kind, req.To, "")
 }
 
-// submitNotification composes lever's fixed prose for kind, submits it to the
-// notifier, and maps the outcome to 204 or 502.
+// submitNotification either DURABLY ACCEPTS a notification or sends it synchronously,
+// and the two answers are 202 and 204.
 //
-// THE COMPOSITION HAPPENS HERE AND IN ONE PLACE, from two constants, so the two
-// routes cannot drift into different wording for the same kind.
+// THE BRANCH IS Deps.NotificationQueue, AND IT IS THE WHOLE OF WHAT CHANGED ON THIS
+// ROUTE. With a queue wired the route writes one row and answers 202 without touching
+// the notifier — the send happens later, on a worker's goroutine, and the client is told
+// the truth rather than an outcome lever has not reached yet. With no queue it does
+// exactly what it did before the queue landed: compose, send, answer 204.
+//
+// THE 202's BODY IS `null`, because respondJSON marshals for every status except 204
+// and 304 and there is no representation worth returning: the row's id is internal, no
+// route exposes it, and inventing a body shape for the tree's FIRST 202 would be a new
+// API contract in a card whose subject is delivery.
+//
+// WHY THE BRANCH TAKES A user_id RATHER THAN AN ADDRESS. The queue's row stores the
+// OWNER and the address is resolved at DELIVERY (0009's section 2): a queue that accepted
+// an address would freeze one ADR 0008's section 5 makes mutable, and would put a
+// recipient in a table whose at-rest property is that it holds none. So the recipient is
+// looked up and DISCARDED on this path, which is why the resolution stays AHEAD of the
+// branch rather than moving into it.
 //
 // THE EMPTY-RECIPIENT GUARD IS HERE, and it is the enforcement behind the file
 // header's claim that an empty `To` is never submitted. Both routes already refuse
@@ -482,18 +467,36 @@ func (s *Server) notificationTest(w http.ResponseWriter, r *http.Request) {
 // than a client error. The answer is the MISS's own 204 and not a status of its own:
 // a recipient lever cannot address is not a client error, and a distinct status per
 // cause would tell a caller which humans have unverified addresses.
-func (s *Server) submitNotification(w http.ResponseWriter, r *http.Request, kind notify.Kind, to string) {
+//
+// THE GUARD RUNS BEFORE THE QUEUE BRANCH AND BOTH ARMS ANSWER 204 FOR IT, which is the
+// property that matters: an unaddressable recipient is a miss on either path, and a
+// 202 that meant "queued" for a row that was never written would be the one lie this
+// route is not allowed to tell.
+func (s *Server) submitNotification(w http.ResponseWriter, r *http.Request, kind notify.Kind, to, userID string) {
 	if to == "" {
 		respondJSON(w, http.StatusNoContent, nil)
 		return
 	}
 
-	prose := proseForKind(kind)
+	// THE QUEUE BRANCH, and it is keyed on userID rather than on `to` because the two
+	// are different facts: the real route resolved an owner and can queue one, the
+	// PROBE named an address and has no owner to queue. A probe row would be a row with
+	// no `user_id` to resolve an address from at delivery, which the FK forbids.
+	if userID != "" && s.deps.NotificationQueue != nil {
+		s.enqueueNotification(w, r, kind, userID)
+		return
+	}
+
+	// THE PROSE IS LEVER'S AND IT IS READ FROM internal/notify, which is where the
+	// two fixed pairs now live. The composition is still ONE composition: notify's
+	// own doc carries the sentence this file used to say about it, so the two routes
+	// and the queued delivery path cannot drift into different wording for one kind.
+	subject, body := notify.Prose{}.Prose(kind)
 
 	err := s.Notifier().Send(r.Context(), notify.Message{
 		To:      to,
-		Subject: prose.subject,
-		Body:    prose.body,
+		Subject: subject,
+		Body:    body,
 		Kind:    kind,
 	})
 	if err != nil {
@@ -507,6 +510,36 @@ func (s *Server) submitNotification(w http.ResponseWriter, r *http.Request, kind
 	}
 
 	respondJSON(w, http.StatusNoContent, nil)
+}
+
+// enqueueNotification writes one row to the queue and answers 202 with a `null` body.
+//
+// IT IS A SEPARATE FUNCTION AND NOT AN ARM INSIDE submitNotification because the two
+// paths share nothing but their entry: this one never composes prose, never touches the
+// notifier and never sees an address, and folding it in would make the synchronous path
+// readable only by holding two branches in one head.
+//
+// THE 502 IS THE SAME STATUS AS THE SEND FAILURE AND IT MEANS SOMETHING DIFFERENT, which
+// is why the message and the log line are both their own constants: nothing was queued,
+// nothing was sent, a retry is safe, and an operator reading the journal has to be able
+// to tell a database failure from a channel failure. The log line carries the error's
+// TYPE and none of its text, through the same errLogNotifyFailed, because a driver error
+// from the enqueue wraps the owner id and a statement fragment beside it.
+//
+// THE ERROR IS NOT BRANCHED ON FOR store.ErrDisabled THE WAY THE ADDRESS LOOKUP'S IS.
+// A poolless store cannot be reached on this path at all — NotifierAddress is nil when
+// there is no database, and that arm answers 503 earlier in handleNotification — so a
+// second sentinel branch here would be an arm no deployment can produce.
+func (s *Server) enqueueNotification(w http.ResponseWriter, r *http.Request, kind notify.Kind, userID string) {
+	if _, err := s.deps.NotificationQueue.EnqueueNotification(r.Context(), userID, string(kind)); err != nil {
+		s.logger.Error(notifyEnqueueLogMsg, "error", errLogNotifyFailed(err))
+		respondError(w, http.StatusBadGateway, notifyEnqueueFailedMessage)
+		return
+	}
+
+	// 202, and the body is the four bytes `null` — see submitNotification's doc for
+	// why that is the decision rather than an oversight.
+	respondJSON(w, http.StatusAccepted, nil)
 }
 
 // respondNotificationDecodeError maps a body failure to its one status: 413 over

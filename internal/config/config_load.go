@@ -86,6 +86,16 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		// pairing_codes bounded — the point of the sweep — at a cadence a small
 		// control plane can afford. See Config.PairingSweepInterval.
 		PairingSweepInterval: 24 * time.Hour,
+		// FIVE SECONDS, and it is a LATENCY FLOOR rather than a throughput setting:
+		// THIS TICK IS THE ONLY ONE — the queue holds no idle tick of its own, because
+		// notify.Queue.Run, which did, was deleted for having no production caller —
+		// and a pass that found rows works straight through the batch, so this number
+		// is how long a queued notification can wait before the worker even ASKS for
+		// it. A send timeout and an attempt budget are constants in internal/notify; a
+		// tick is the one number here an operator has a reason to turn, which is
+		// retry.go:88-98's ground for exporting RetryAttempts. See
+		// Config.NotifyQueueInterval.
+		NotifyQueueInterval: 5 * time.Second,
 	}
 
 	l := &loader{lookup: lookup}
@@ -318,6 +328,54 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 			return fmt.Errorf("must be greater than zero")
 		}
 		cfg.PairingSweepInterval = d
+		return nil
+	})
+
+	// LEVER_NOTIFY_QUEUE_INTERVAL — the notification worker's tick, and the ONE knob
+	// the queue added. THE keyPairingSweepInterval SHAPE, `d <= 0`, and the reason is
+	// the pairing key's rather than the session sweeper's: zero here means the queue
+	// NEVER DRAINS, every row sits pending forever, and POST /v1/notifications still
+	// answers 202 for a notification nothing will ever send. That is the worst possible
+	// reading of a zero, and it is why this key refuses one instead of treating it as
+	// "off" the way LEVER_CLAIM_INTERVAL does.
+	l.field(keyNotifyQueueInterval, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 5s or 30s")
+		}
+		if d <= 0 {
+			return fmt.Errorf("must be greater than zero")
+		}
+		cfg.NotifyQueueInterval = d
+		return nil
+	})
+
+	// THE FOUR CHANNEL CREDENTIALS. They are STRING knobs with no validation at all,
+	// and the absence is the argument: a webhook URL is not validated by shape here
+	// because its host is PINNED INSIDE internal/notify (discord.go's discordHost,
+	// slack.go's slackHost, pushover.go's pushoverHost), so a wrong host is refused at
+	// send time with CauseConfig rather than needing a parser in this package. What
+	// this package would add is a rule that could drift from the pin, and the pin is
+	// the one that has to be right.
+	//
+	// Pushover needs BOTH halves and neither is checked for completeness here: an
+	// empty pair is "this channel is off", which NewPushover's ErrChannelDisabled
+	// answer already says and which notify.ChannelConfig.Channels turns into an
+	// omitted channel rather than an error.
+	l.field(keyDiscordWebhook, func(v string) error {
+		cfg.DiscordWebhook = v
+		return nil
+	})
+	l.field(keySlackWebhook, func(v string) error {
+		cfg.SlackWebhook = v
+		return nil
+	})
+	l.field(keyPushoverToken, func(v string) error {
+		cfg.PushoverToken = v
+		return nil
+	})
+	l.field(keyPushoverUser, func(v string) error {
+		cfg.PushoverUser = v
 		return nil
 	})
 

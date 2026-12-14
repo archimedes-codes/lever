@@ -25,12 +25,19 @@
 // so the "no address" and "notifier down" arms would be untestable; that is the
 // whole argument SettingsStore's doc gives for itself, restated for this route.
 //
+// THE SIXTH THING THIS FILE HAS TO CHOOSE, AND IT ARRIVED WITH THE QUEUE.
+// Deps.NotificationQueue is a collaborator like the other two, and a POOLLESS
+// *store.PG cannot answer a successful enqueue — so neither the 202 nor the enqueue
+// 502 is reachable without a double. fakeQueueEnqueuer is that double, and it is the
+// only one of the three whose happy path CHANGES A STATUS rather than merely proving
+// a call was or was not made.
+//
 // THE ADDRESS NEVER APPEARS IN A RECORD NAME OR A FIELD NAME. fakeNotifier records
 // a Message, whose To is the address, and fakeAddressLookup records the
-// USER ID — the uuid, not the address. That asymmetry is deliberate: a test that
-// asserts "the log carries no address" must not have the address sitting in the
-// harness's own field names, and the address's only recording surface is the
-// notifier's own Message, which is where it has to be anyway.
+// USER ID — the uuid, not the address. fakeQueueEnqueuer records the USER ID and the
+// KIND and NOTHING ELSE, for the same reason and for a sharper one: the queue's whole
+// at-rest property (0009's section 2) is that a row holds no recipient, so a recording
+// double that held one would let a test assert the property away.
 //
 // THE LOOKUP'S ERR FIELD TAKES store.ErrDisabled TOO, and that is a status the
 // handler now answers separately from a driver failure: store.PG.NotifyAddress
@@ -44,6 +51,8 @@
 // its miss), notifications_probe_test.go (the probe), notifications_failure_test.go
 // (500 / 502 / 503) and this file's two siblings for the leak boundary. A double is
 // shared across all four, which is the reason it lives in a file of its own at all.
+// A FIFTH joins them — notifications_queue_test.go, the 202/204 split — and it shares
+// the same doubles rather than declaring its own.
 //
 // Nothing here touches syncFakeStore, settingsFakeService or fakeDeviceReader, and
 // adding a method to any of them would be a bug: their bodies deliberately fail
@@ -62,6 +71,7 @@ import (
 
 	"github.com/archimedes-codes/lever/internal/auth"
 	"github.com/archimedes-codes/lever/internal/notify"
+	"github.com/archimedes-codes/lever/internal/store"
 )
 
 // The notification fixtures. None is a real credential and none is a real human.
@@ -88,6 +98,12 @@ const (
 	// assertion cannot keep that difference visible.
 	notifyRealPath  = "/v1/notifications"
 	notifyProbePath = "/v1/notifications/test"
+
+	// notifyTestQueueRowID is what fakeQueueEnqueuer hands back as a row id. It is a
+	// fixture uuid rather than a real one because nothing asserts on its shape, and it
+	// NEVER REACHES A CLIENT: the 202's body is `null`, so the id's only job is to be a
+	// distinguishable value if a future edit starts echoing one.
+	notifyTestQueueRowID = "11111111-2222-3333-4444-555555555555"
 )
 
 // errNotifySend is the error the failing notifier returns.
@@ -167,6 +183,56 @@ func (f *fakeAddressLookup) NotifyAddress(_ context.Context, userID string) (str
 	return address, true, nil
 }
 
+// queuedEnqueue is one call the queue double recorded: the owner id and the kind, and
+// NOTHING ELSE.
+//
+// NO ADDRESS, AND THE ABSENCE IS THE POINT rather than a trimming. 0009's section 2 is
+// the argument — a queue row holds no recipient — so a recording double that held one
+// would let a test assert that property away from the harness's own field names. The
+// route's contract is that the address is resolved and then DISCARDED on the queued
+// path, and this is the shape that makes "discarded" observable rather than claimed.
+type queuedEnqueue struct {
+	// userID is devices.user_id, the owner the row is keyed on.
+	userID string
+	// kind is notify.Kind rendered as a plain string, because that is the type on both
+	// sides of the notify seam and it is what store.EnqueueNotification takes.
+	kind string
+}
+
+// fakeQueueEnqueuer is the injected NotificationQueue: the durable acceptance the real
+// route reaches INSTEAD of the notifier when there is a queue.
+//
+// len(enqueued) == 1 AND len(sent) == 0 IS THE ASSERTION THIS DOUBLE EXISTS FOR. The
+// first half says the route wrote a row; the second half says it did not also send,
+// which is the property that inverts handlers_notifications_test.go's old
+// len(sent) == 1 pin. Neither half is observable through the notifier alone, and
+// neither is observable through the status alone: a route that queued AND sent would
+// answer 202 with len(enqueued) == 1 and len(sent) == 1, and only the pair tells the
+// two apart.
+type fakeQueueEnqueuer struct {
+	// enqueued records what the handler queued, in order.
+	enqueued []queuedEnqueue
+	// enqueueErr, when non-nil, is what every enqueue answers instead of an id. It
+	// drives the route's 502 arm.
+	enqueueErr error
+	// id is what a successful enqueue returns. It is a fixture uuid and it NEVER
+	// REACHES A CLIENT — the 202's body is `null` — so its only job is to be a
+	// distinguishable value if a future edit starts echoing it.
+	id string
+}
+
+// EnqueueNotification implements NotificationQueue.
+func (f *fakeQueueEnqueuer) EnqueueNotification(_ context.Context, userID string, kind string) (string, error) {
+	f.enqueued = append(f.enqueued, queuedEnqueue{userID: userID, kind: kind})
+	if f.enqueueErr != nil {
+		return "", f.enqueueErr
+	}
+	if f.id != "" {
+		return f.id, nil
+	}
+	return notifyTestQueueRowID, nil
+}
+
 // notifyVerifier authenticates notifyTestToken and puts a device WITH AN OWNER in
 // the context, because the owner is what the address lookup is keyed on. It
 // captures nothing, so it is a value type.
@@ -193,6 +259,12 @@ type notifyHarness struct {
 	notifier *fakeNotifier
 	// addresses is the injected NotifierAddress.
 	addresses *fakeAddressLookup
+	// queue is the injected NotificationQueue, and it is NIL UNLESS A CASE ASKED FOR
+	// ONE. That default is the whole reason the pre-queue path is still testable:
+	// notifyOverrides{} builds the harness in the state the route was in before
+	// 0009 landed, so every existing pin in this package keeps asserting the
+	// synchronous 204 rather than being rewritten around a queue nobody asked for.
+	queue *fakeQueueEnqueuer
 }
 
 // notifyOverrides is the injection surface one case needs. It is a struct rather
@@ -218,6 +290,17 @@ type notifyOverrides struct {
 	// nilAddresses, when true, leaves Deps.NotifierAddress nil — the state a
 	// no-database deployment is in.
 	nilAddresses bool
+	// queue, when non-nil, is the injected NotificationQueue and the route then
+	// answers 202 instead of sending. It is OPT-IN rather than the default because the
+	// default harness is the state every other file in this package pins: a queue
+	// installed by default would turn handlers_notifications_test.go's len(sent) == 1
+	// into an index-out-of-range panic rather than a clean failure.
+	queue *fakeQueueEnqueuer
+	// enqueueErr, when non-nil, makes every enqueue fail with it and installs a queue
+	// double if the case did not supply one. It is the 502 arm's driver, and the reason
+	// it is a separate field rather than a field on the double is that a case wants the
+	// failure without also having to build a double to hang it on.
+	enqueueErr error
 }
 
 // newNotifyHarness builds the router the two notification routes are served by.
@@ -260,11 +343,26 @@ func newNotifyHarness(t *testing.T, overrides notifyOverrides) (*notifyHarness, 
 		deps.NotifierAddress = addresses
 	}
 
+	// THE QUEUE IS OPT-IN, AND THE ORDER OF THESE TWO LINES IS THE PROPERTY.
+	// enqueueErr installs a double so a case can drive the 502 without building one,
+	// and a case that supplied both gets its own double with the error hung on it
+	// rather than a harness-built one silently discarded.
+	queue := overrides.queue
+	if queue == nil && overrides.enqueueErr != nil {
+		queue = &fakeQueueEnqueuer{}
+	}
+	if queue != nil && overrides.enqueueErr != nil {
+		queue.enqueueErr = overrides.enqueueErr
+	}
+	if queue != nil {
+		deps.NotificationQueue = queue
+	}
+
 	srv, err := New(testConfig(), logger, deps)
 	if err != nil {
 		t.Fatalf("New() returned an error: %v", err)
 	}
-	return &notifyHarness{srv: srv, notifier: notifier, addresses: addresses}, buf
+	return &notifyHarness{srv: srv, notifier: notifier, addresses: addresses, queue: queue}, buf
 }
 
 // post drives one request through the REAL router and returns the recorder.
@@ -312,6 +410,12 @@ func (h *notifyHarness) postAs(t *testing.T, verifier auth.TokenVerifier, path, 
 	deps.Verifier = verifier
 	deps.Notifier = h.notifier
 	deps.NotifierAddress = h.addresses
+	// The queue rides along, and only when the harness has one: postAs exists to reach
+	// an arm the shared verifier cannot produce, and a second server that silently
+	// dropped a collaborator the first one had would make the two answers incomparable.
+	if h.queue != nil {
+		deps.NotificationQueue = h.queue
+	}
 
 	logger, _ := newTestLogger()
 	srv, err := New(testConfig(), logger, deps)
@@ -351,8 +455,28 @@ func TestNotifyHarnessIsNotTheDeviceIDOrTheOwner(t *testing.T) {
 // errNotifyStoreDown is the collaborator error the 500 arm is driven with. Its
 // payload carries the owner id and a statement fragment, so a leak sweep has
 // something to find if the type-only logger is ever bypassed.
+//
+// IT IS A DRIVER FAILURE AND NOT store.ErrDisabled, and that is what keeps this
+// fixture's 500 true: a lookup that could not be performed at all is a different
+// fact from a deployment with no database, and the handler answers 500 for the
+// first and 503 for the second. The 503 arm's own fixture is errNotifyStoreDisabled
+// below, which wraps the sentinel and therefore IS the deployment fact.
 var errNotifyStoreDown = fmt.Errorf("store: notify address for %s: %w",
 	notifyTestUser, errors.New(`pq: select notify_address from users where id = $2`))
+
+// errNotifyStoreDisabled is the collaborator error the 503 arm is driven with, and
+// it is the one that REALLY wraps store.ErrDisabled.
+//
+// WHY THIS EXISTS BESIDE errNotifyStoreDown: the handler's two arms are told apart
+// by errors.Is(err, store.ErrDisabled), so an error that only LOOKS like a
+// store-down error — one whose text says "store:" but whose chain does not carry
+// the sentinel — is a driver failure and answers 500. A fixture that claimed to be
+// the disabled-store case without being it would test the wrong arm while reading
+// as the right one, which is exactly the mistake notifications_queue_test.go's
+// 503 case made before this fixture landed. The wrap is the point: the payload is
+// carried for the leak sweep, and the sentinel is what the handler branches on.
+var errNotifyStoreDisabled = fmt.Errorf("notify address for %s: %w",
+	notifyTestUser, store.ErrDisabled)
 
 // unownedNotifyVerifier authenticates the SAME fixture token and hands back a
 // device with an EMPTY UserID — the state a device whose owner was deleted is in,

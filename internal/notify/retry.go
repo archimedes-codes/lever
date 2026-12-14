@@ -66,6 +66,34 @@ import (
 // simply hung up. The cost is recorded rather than hidden: a policy rejection at
 // EHLO costs three sends and two re-attempts behind up to 2.25 s of pausing
 // before the failure is reported.
+//
+// ## Addendum — a second policy exists, and this file's is unchanged
+//
+// The owner reversed the zero-duplicates decision for QUEUED delivery: a failure
+// after the first byte leaves the process is now retried, and the mitigation for the
+// duplicate is the claim's lease rather than a rule. That reversal lives in queue.go,
+// and it is a DIFFERENT POLICY rather than an edit to this one, for the reasons this
+// doc already gives: a handler budget of 2.25 s of pausing against a queue that has
+// no handler and has to cover the vendors' own documented waits — Slack's 30 s and
+// Discord's 65 s, each longer than this file's entire budget.
+//
+// So the shapes differ on purpose. THIS file is a LINEAR ramp (backoffFor: the base
+// grown by the re-attempt number, plus up to half as much jitter), three attempts,
+// and terminal at DATA; it is pinned numerically by retry_timing_test.go. The queue
+// is FULL jitter — random(0, min(cap, base*2^(attempt-1))) — with eight attempts and
+// no terminal stage, because a queue has no DATA stage to be terminal at. Two files,
+// two policies; neither is a "fix" for the other, and backoffFor must not be reused
+// by the queue or "corrected" to match it.
+//
+// THE OTHER DIRECTION IS ALSO TRUE AND WORTH STATING: retryable() below is
+// SMTP-shaped, and it is right that it is. It branches on *textproto.Error, io.EOF,
+// net.ErrClosed and three syscall errnos, so an HTTP status error falls through
+// every arm and reaches `errors.Is(err, net.ErrClosed)` — an HTTP channel's failure
+// is therefore NOT retried here, and the queue classifies those instead
+// (httpclassify.go). That is not a defect in this file; it is the boundary the two
+// policies draw. The sentence in this doc's opening — "retry is not channel-shaped
+// (a Discord notifier and an SMTP notifier fail differently)" — is the principle
+// that survives while the implementation stays SMTP-shaped on purpose.
 type Retry struct {
 	inner Notifier
 	// attempts is the total number of sends, the first one included: 3 means

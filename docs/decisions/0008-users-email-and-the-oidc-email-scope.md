@@ -212,3 +212,46 @@ address is not one, which is exactly why the decision is pinned by a test
   was decided and when; each gains an addendum pointing here. The display-name half of both is
   untouched and still stands.
 - **`internal/sync` stays unimported**, and nothing in this card touches it.
+
+## Addendum — 2026-12-14: decision 1's recipient is resolved at DELIVERY rather than at SUBMISSION
+
+**This ADR does not supersede itself, its `superseded-by` stays empty, and its body is not edited.**
+Every one of its decisions stands — the address is the OIDC email of record, the `email_verified`
+gate lives in the delivery lookup and never at login, the scope widens to `openid email`, and no new
+`LEVER_` variable is added for a value nothing branches on. The amendment is recorded here rather
+than made by rewriting accepted text, which is the mechanism 0001's `:18-21`, 0002's `:64-68` and
+0003's `:212` already use.
+
+**WHAT CHANGED IS WHEN THE ADDRESS IS READ, AND IT IS A CHANGE THIS RECORD'S OWN SECTION 5
+PREDICTED.** Decision 1 says the recipient is the owning human's verified OIDC email of record, and
+that is still true. What moved is the MOMENT:
+`docs/decisions/0009-notification-queue-and-deployment-scoped-channels.md`
+lands `notification_queue`, whose row stores `user_id` and `kind` and NO ADDRESS, so
+`store.PG.NotifyAddress` is now called by the WORKER at delivery rather than by the handler at
+submission.
+
+**The reason is this record's own section 5, which is why the addendum is short.** It already makes
+`users.email` the first MUTABLE column in `users` — the `DO UPDATE` arm of `upsertUserSQL`
+"REFRESHES it on every login … a human who moved address is notified at the new one". An address
+frozen into a queue row at submission would be the one place that property does not hold, so
+resolving at delivery is the choice this record's mutability argument implies rather than a new one.
+
+**AND IT IS ALSO THE AT-REST ARGUMENT, which is the half that decides it.** A `to` column on the
+queue would void the at-rest property for ONE column: a `pg_dump`, a snapshot, a WAL archive, a
+replica or a read-only role would yield every human's email address, which is the leak
+`internal/settings/settings.go` argues the cipher prevents. Storing `user_id` keeps that property
+intact and needs no new key. `notification_queue` is argued in full in
+`internal/store/migrations/0009_notification_queue.sql`'s section 2.
+
+**WHAT DOES NOT CHANGE, and the enumeration defence is the part worth naming.** The four miss causes
+— no email value, an unverified one, no such user, and a lookup answering `found == true` with an
+empty address — are still ONE answer, and `204` still means "nothing was queued". A queue must not
+turn "unaddressable" into a distinguishable answer, or a dead-letter row leaks which humans have no
+address. The route now answers `202` or `204`, and which one it answers is information: `204` means
+nothing was written.
+
+**The authentik cost recorded in decision 1 is unchanged and is now slightly more visible.** A
+deployment whose provider sends `email_verified=False` still sends nothing, silently — but no
+dead-letter row accumulates for a human who was never addressable, and the absence is the same
+absence it always was. That is a property the queue would have destroyed if the miss arm had been
+made distinguishable, and it is pinned in `internal/server/notifications_queue_test.go`.

@@ -20,13 +20,20 @@
 // construction rather than by an ErrDisabled return someone could forget to
 // write. Every method guards on p.pool == nil exactly as the pairing methods do.
 //
-// One subject per file, per AGENTS.md: store_pairing.go owns the pairing methods
-// and the claim transaction, store_devices.go owns a device's self-read, and
-// this file owns users, the ownership-scoped device queries and the delivery
-// lookup. NotifyAddress did NOT earn a store_notify.go of its own, and the reason
-// is the one AGENTS.md gives for not splitting for the number alone: the column
-// is a `users` column, this file had room, and a second file would earn its place
-// when an outbox or a cooldown made the subject real rather than now.
+// One subject per file, named for its subject, per AGENTS.md: store_pairing.go owns
+// the pairing methods and the claim transaction, store_devices.go owns a device's
+// self-read, store_notify_queue.go owns the outbox, and this file owns users, the
+// ownership-scoped device queries and the delivery lookup.
+//
+// THE OUTBOX PREDICTION ABOVE HAS FIRED, and correcting it in the same commit is the
+// point rather than a doc chore. This header used to say "NotifyAddress did NOT earn
+// a store_notify.go of its own … a second file would earn its place when an outbox or
+// a cooldown made the subject real rather than now." The outbox landed:
+// 0009_notification_queue.sql is a table whose whole subject is what this file's
+// address lookup answers, and internal/store/store_notify_queue.go is the file it
+// earned. NotifyAddress STAYS HERE, because it is still a `users` column read and the
+// queue resolves an address THROUGH it rather than reading one itself — the split is
+// by subject, not by caller.
 package store
 
 import (
