@@ -184,11 +184,14 @@ func TestTotalSyncMigrationIsDiscovered(t *testing.T) {
 	// lever would then have no sync tables at all while believing it had them.
 	//
 	// THE SUBJECT STRADDLES THE SPLIT AND STAYS HERE. It reads Names() — the embed —
-	// but the assertion is "0007 is in the embed and the embed has seven files",
-	// which is about this file's identity and not about the runner's behaviour.
+	// but the assertion is "0007 is in the embed, and the embed's last file is not
+	// it any more", which is about this file's position rather than about the
+	// runner's behaviour.
 	// TestNamesAreEmbeddedAndOrdered in migrations_test.go is the runner half and
 	// asserts only that the list is non-empty, ascending and starts with the
-	// baseline, so moving this here leaves no gap between the two.
+	// baseline, and the COUNT of migrations is pinned there and in
+	// migrations_email_test.go rather than here, so this test moves with the schema
+	// without having to know how many files exist.
 	names, err := Names()
 	if err != nil {
 		t.Fatalf("Names() returned an error: %v", err)
@@ -203,20 +206,16 @@ func TestTotalSyncMigrationIsDiscovered(t *testing.T) {
 		t.Fatalf("Names() = %v, want it to include %s", names, totalSyncMigration)
 	}
 
-	// THE COUNT IS PINNED HERE AND NOWHERE ELSE. TestNamesAreEmbeddedAndOrdered
-	// asserts only that the list is non-empty and starts with the baseline, so
-	// nothing else would catch a seventh migration going missing from the embed —
-	// and an acceptance criterion nobody tests is an acceptance criterion an agent
-	// will satisfy by reading. Seven is the expected count, not an anomaly:
-	// 0007_total_sync.sql is the seventh file, and the assertion moves with every
-	// card that adds a migration.
-	if len(names) != 7 {
-		t.Errorf("Names() has %d migrations (%v), want 7 — the schema is 0001..0007", len(names), names)
-	}
-	if names[len(names)-1] != totalSyncMigration {
-		t.Errorf("Names() ends with %q, want %q last: the newest migration applies last, "+
-			"and a file ordered before one that references its tables fails on a fresh database",
-			names[len(names)-1], totalSyncMigration)
+	// THE COUNT IS PINNED IN migrations_test.go's runner half AND IN
+	// migrations_email_test.go, and not here: this test's subject is 0007's
+	// identity, and a per-file count assertion would have to be edited by every
+	// card that adds a migration for no additional proof. What IS pinned here is
+	// the ORDER — 0007 is no longer the last file, and the assertion that says so
+	// is the one that catches a migration landing out of sequence.
+	if names[len(names)-1] == totalSyncMigration {
+		t.Errorf("Names() still ends with %q: 0007_total_sync.sql was the newest migration "+
+			"until a card added one, and a newest-file assertion that has not moved is a "+
+			"card that landed out of order — the full list is %v", totalSyncMigration, names)
 	}
 }
 

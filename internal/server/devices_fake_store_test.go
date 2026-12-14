@@ -222,10 +222,15 @@ func newDevicesServer(t *testing.T) (*Server, *bytes.Buffer, *devicesServer) {
 //
 // This is the first test in the repository to drive a route PAST
 // RequireDeviceToken into a real handler. Until now every PROTECTED route was a
-// 501 seam and testDeps() supplied no Verifier, so no test ever reached
-// notificationTestHandler with a working credential. That is why this file wires a
+// 501 seam and testDeps() supplied no Verifier, so no test ever reached a
+// notifications handler with a working credential. That is why this file wires a
 // fake Verifier at all, and why the shape of that wiring is worth reading before
 // any case in handlers_devices_test.go is changed.
+//
+// (The notifications card is what ended the "every protected route was a seam"
+// half of that sentence — there are no 501s left — but this file's reason for
+// existing is untouched: it still wires the only fake verifier the device routes
+// have.)
 func (d *devicesServer) do(t *testing.T, method, path string) *httptest.ResponseRecorder {
 	t.Helper()
 

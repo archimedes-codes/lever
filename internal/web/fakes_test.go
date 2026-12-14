@@ -185,10 +185,17 @@ type fakeUserStore struct {
 }
 
 // fakeUserRow is one provisioned user as the fake recorded it.
+//
+// The address and its verification flag are recorded because the callback is the
+// only production path from a verified identity to the writer, and a fake that
+// dropped them would let the seam widen while every production login kept passing
+// nil — which is the failure mode ADR 0008's criterion exists to catch.
 type fakeUserRow struct {
-	id          string
-	issuerLabel string
-	subject     string
+	id            string
+	issuerLabel   string
+	subject       string
+	email         *string
+	emailVerified bool
 }
 
 // newFakeUserStore builds an empty fake.
@@ -199,7 +206,14 @@ func newFakeUserStore() *fakeUserStore {
 // Provision returns the user for (issuerLabel, subject), creating it on first
 // sight — the same contract auth.UserService.Provision documents, including
 // that a repeat call returns the SAME id rather than a second row.
-func (f *fakeUserStore) Provision(_ context.Context, issuerLabel, subject string) (string, error) {
+//
+// The address is recorded on the row it creates and is NOT refreshed on a repeat
+// call, which matches the real store's behaviour only in part: store_users.go's
+// upsertUserSQL DOES refresh it under the DO UPDATE arm. The difference is
+// deliberate and recorded rather than accidental — this fake's subject is "what
+// did the callback hand over", and a callback test that needs the refresh
+// assertion reads the recorded row rather than a second call's return value.
+func (f *fakeUserStore) Provision(_ context.Context, issuerLabel, subject string, email *string, emailVerified bool) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := issuerLabel + "/" + subject
@@ -207,7 +221,13 @@ func (f *fakeUserStore) Provision(_ context.Context, issuerLabel, subject string
 		return row.id, nil
 	}
 	id := fmt.Sprintf("user-%d", len(f.users)+1)
-	f.users[key] = fakeUserRow{id: id, issuerLabel: issuerLabel, subject: subject}
+	f.users[key] = fakeUserRow{
+		id:            id,
+		issuerLabel:   issuerLabel,
+		subject:       subject,
+		email:         email,
+		emailVerified: emailVerified,
+	}
 	f.order = append(f.order, key)
 	return id, nil
 }

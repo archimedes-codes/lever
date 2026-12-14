@@ -25,11 +25,18 @@ import (
 // shape is proved from the auth side, not from here.
 
 // TestUpsertUserBindsLabelThenSubject is the DATA-LEVEL proof of the upsert's
-// argument order, and the unit file cannot give it: UpsertUser's two strings are
+// argument order, and the unit file cannot give it: UpsertUser's strings are
 // interchangeable as far as reflect is concerned, so a swapped pair compiles
 // cleanly and provisions the same human under the wrong identity. Here it
-// cannot — the row the upsert returns is read back and its two key columns are
-// asserted separately, so a swap moves the label into oidc_subject.
+// cannot — the row the upsert returns is read back and its columns are asserted
+// separately, so a swap moves the label into oidc_subject.
+//
+// IT READS ALL THREE BOUND VALUES BACK, AND THE WIDENING IS WHY. Two strings were
+// a pair a reader could hold in their head; three are a list, and
+// UpsertUser(ctx, label, email, subject) and UpsertUser(ctx, label, subject,
+// email) both compile. Reading back only oidc_issuer_label and oidc_subject —
+// which is what this test did before the address existed — would leave the
+// central guarantee of the email card with no data-level test at all.
 //
 // It also pins the id's shape: gen_random_uuid()::text is core since PG 13, and
 // ::text is what lets pgx scan it into a string without a uuid target. A wrong
@@ -39,7 +46,8 @@ func TestUpsertUserBindsLabelThenSubject(t *testing.T) {
 	p := openLivePG(t)
 	ctx := t.Context()
 
-	user, err := p.UpsertUser(ctx, "order-proof-label", "order-proof-subject")
+	address := "order-proof@example.com"
+	user, err := p.UpsertUser(ctx, "order-proof-label", "order-proof-subject", &address, true)
 	if err != nil {
 		t.Fatalf("UpsertUser() returned an error: %v", err)
 	}
@@ -53,20 +61,114 @@ func TestUpsertUserBindsLabelThenSubject(t *testing.T) {
 	if user.Subject != "order-proof-subject" {
 		t.Errorf("UpsertUser() returned Subject %q, want the subject argument", user.Subject)
 	}
+	if user.Email == nil || *user.Email != address {
+		t.Errorf("UpsertUser() returned Email %v, want a pointer to %q", user.Email, address)
+	}
+	if user.EmailVerified == nil || !*user.EmailVerified {
+		t.Errorf("UpsertUser() returned EmailVerified %v, want a pointer to true", user.EmailVerified)
+	}
 
-	// Read back out of the row rather than trusted from the return value: the
-	// two columns are what the key is made of, and a parameter swap would land
-	// them in each other's column.
-	var gotLabel, gotSubject string
+	// Read back out of the row rather than trusted from the return value: every
+	// bound value is a candidate for landing in another column, and the three
+	// string-typed parameters are the ones most likely to.
+	var gotLabel, gotSubject, gotEmail string
+	var gotVerified bool
 	err = p.Pool().QueryRow(ctx,
-		`SELECT oidc_issuer_label, oidc_subject FROM users WHERE id = $1`, user.ID).
-		Scan(&gotLabel, &gotSubject)
+		`SELECT oidc_issuer_label, oidc_subject, email, email_verified FROM users WHERE id = $1`,
+		user.ID).
+		Scan(&gotLabel, &gotSubject, &gotEmail, &gotVerified)
 	if err != nil {
 		t.Fatalf("the upserted row is not where its own id says it should be: %v", err)
 	}
 	if gotLabel != "order-proof-label" || gotSubject != "order-proof-subject" {
 		t.Errorf("stored (label, subject) = (%q, %q), want (\"order-proof-label\", \"order-proof-subject\")",
 			gotLabel, gotSubject)
+	}
+	if gotEmail != address {
+		t.Errorf("stored email = %q, want %q: the address landed in another column, or "+
+			"$3 is bound to something else", gotEmail, address)
+	}
+	if !gotVerified {
+		t.Errorf("stored email_verified = false, want true: $4 is bound to something else")
+	}
+}
+
+// TestUpsertUserLeavesAnAbsentEmailAsNULL pins the other direction: nil is a
+// POINTER that is nil, and it has to arrive at the column as SQL NULL rather than
+// as the empty string.
+//
+// The distinction is not cosmetic. Task 3's delivery lookup filters
+// `email IS NOT NULL AND email_verified`, so a row written with the empty string
+// MISS on the first predicate and a HIT on neither, while a row written with NULL
+// is the fact the migration's own comment describes — "this provider sent no
+// email". It also means pgx's NULL-into-a-non-nullable-target rule is satisfied
+// by the SCAN side: the target is *string precisely so this direction works.
+func TestUpsertUserLeavesAnAbsentEmailAsNULL(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+
+	user, err := p.UpsertUser(ctx, "nil-email-label", "nil-email-subject", nil, false)
+	if err != nil {
+		t.Fatalf("UpsertUser() with a nil address returned an error: %v", err)
+	}
+	if user.Email != nil {
+		t.Errorf("UpsertUser() returned Email %v, want nil", *user.Email)
+	}
+
+	// Queried rather than inferred: `email IS NULL` and `email = ''` are different
+	// rows to every predicate that reads the column, and a scan into *string would
+	// silently answer "" for the first and error for the second.
+	var isNull bool
+	if err := p.Pool().QueryRow(ctx,
+		`SELECT email IS NULL FROM users WHERE id = $1`, user.ID).Scan(&isNull); err != nil {
+		t.Fatalf("reading the column back: %v", err)
+	}
+	if !isNull {
+		t.Errorf("stored email is not SQL NULL for a nil argument: the empty string and " +
+			"the absence of a claim would be indistinguishable")
+	}
+}
+
+// TestUpsertUserRefreshesTheEmailOnARepeatLogin is the DO UPDATE arm's NEW
+// behaviour, and it did not exist before the address: the arm used to be a
+// no-op on every column it touched, and upsertUserSQL's own comment said so.
+//
+// A human who changes their address at the provider has to get the new one on
+// their next login, or lever notifies the old one forever. The test is the reason
+// the comment had to be rewritten rather than extended.
+func TestUpsertUserRefreshesTheEmailOnARepeatLogin(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+
+	const label, subject = "email-refresh-label", "email-refresh-subject"
+	first, second := "before@example.com", "after@example.com"
+
+	if _, err := p.UpsertUser(ctx, label, subject, &first, true); err != nil {
+		t.Fatalf("first UpsertUser() returned an error: %v", err)
+	}
+	got, err := p.UpsertUser(ctx, label, subject, &second, false)
+	if err != nil {
+		t.Fatalf("second UpsertUser() returned an error: %v", err)
+	}
+	if got.Email == nil || *got.Email != second {
+		t.Errorf("the repeat login returned Email %v, want a pointer to %q: the DO UPDATE "+
+			"arm does not refresh the address, so a human who changed it at the provider "+
+			"is notified at the old one forever", got.Email, second)
+	}
+	if got.EmailVerified != nil && *got.EmailVerified {
+		t.Error("the repeat login returned EmailVerified=true for a false argument, so the " +
+			"delivery gate would send to an address the provider no longer vouches for")
+	}
+
+	// And it is still ONE row: refreshing a column is not creating one.
+	var count int
+	if err := p.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM users WHERE oidc_issuer_label = $1 AND oidc_subject = $2`,
+		label, subject).Scan(&count); err != nil {
+		t.Fatalf("counting the rows for the pair: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("the pair has %d rows after a refresh, want 1", count)
 	}
 }
 
@@ -83,11 +185,11 @@ func TestUpsertUserTwiceReturnsTheSameID(t *testing.T) {
 
 	const label, subject = "repeat-label", "repeat-subject"
 
-	first, err := p.UpsertUser(ctx, label, subject)
+	first, err := p.UpsertUser(ctx, label, subject, nil, false)
 	if err != nil {
 		t.Fatalf("first UpsertUser() returned an error: %v", err)
 	}
-	second, err := p.UpsertUser(ctx, label, subject)
+	second, err := p.UpsertUser(ctx, label, subject, nil, false)
 	if err != nil {
 		t.Fatalf("second UpsertUser() returned an error — the DO UPDATE arm is missing, because a "+
 			"repeat login must return the existing row rather than zero rows: %v", err)
@@ -126,11 +228,11 @@ func TestUpsertUserScopesTheSubjectByLabel(t *testing.T) {
 
 	const subject = "same-subject-under-two-labels"
 
-	first, err := p.UpsertUser(ctx, "label-one", subject)
+	first, err := p.UpsertUser(ctx, "label-one", subject, nil, false)
 	if err != nil {
 		t.Fatalf("first UpsertUser() returned an error: %v", err)
 	}
-	second, err := p.UpsertUser(ctx, "label-two", subject)
+	second, err := p.UpsertUser(ctx, "label-two", subject, nil, false)
 	if err != nil {
 		t.Fatalf("second UpsertUser() under a different label returned an error: %v — the bare "+
 			"subject key 0002 declared is back, and one human cannot be provisioned by two providers", err)
@@ -141,7 +243,7 @@ func TestUpsertUserScopesTheSubjectByLabel(t *testing.T) {
 
 	// And the same pair under ONE label is still one row, so the scope is the
 	// pair rather than the label alone.
-	again, err := p.UpsertUser(ctx, "label-one", subject)
+	again, err := p.UpsertUser(ctx, "label-one", subject, nil, false)
 	if err != nil {
 		t.Fatalf("UpsertUser() for the pair already provisioned returned an error: %v", err)
 	}
@@ -167,7 +269,7 @@ func TestUserByIDRoundTripsAndReportsAMiss(t *testing.T) {
 	p := openLivePG(t)
 	ctx := t.Context()
 
-	provisioned, err := p.UpsertUser(ctx, "byid-label", "byid-subject")
+	provisioned, err := p.UpsertUser(ctx, "byid-label", "byid-subject", nil, false)
 	if err != nil {
 		t.Fatalf("UpsertUser() returned an error: %v", err)
 	}
@@ -206,11 +308,11 @@ func TestDevicesForUserListsAnOwnersOwnDevices(t *testing.T) {
 	p := openLivePG(t)
 	ctx := t.Context()
 
-	owner, err := p.UpsertUser(ctx, "list-label", "list-subject")
+	owner, err := p.UpsertUser(ctx, "list-label", "list-subject", nil, false)
 	if err != nil {
 		t.Fatalf("UpsertUser() for the owner returned an error: %v", err)
 	}
-	stranger, err := p.UpsertUser(ctx, "list-label", "list-subject-other")
+	stranger, err := p.UpsertUser(ctx, "list-label", "list-subject-other", nil, false)
 	if err != nil {
 		t.Fatalf("UpsertUser() for the stranger returned an error: %v", err)
 	}
@@ -263,11 +365,11 @@ func TestRevokeOwnedDeviceCannotTouchAnotherUsersDevice(t *testing.T) {
 	p := openLivePG(t)
 	ctx := t.Context()
 
-	owner, err := p.UpsertUser(ctx, "revoke-label", "revoke-subject")
+	owner, err := p.UpsertUser(ctx, "revoke-label", "revoke-subject", nil, false)
 	if err != nil {
 		t.Fatalf("UpsertUser() for the owner returned an error: %v", err)
 	}
-	stranger, err := p.UpsertUser(ctx, "revoke-label", "revoke-subject-other")
+	stranger, err := p.UpsertUser(ctx, "revoke-label", "revoke-subject-other", nil, false)
 	if err != nil {
 		t.Fatalf("UpsertUser() for the stranger returned an error: %v", err)
 	}
@@ -336,4 +438,62 @@ func revokedAt(t *testing.T, p *PG, deviceID string) *time.Time {
 		t.Fatalf("reading devices.revoked_at for %s: %v", deviceID, err)
 	}
 	return stamp
+}
+
+// TestNotifyAddressGatesOnVerificationAndOnANullValue is the DATA-LEVEL proof of
+// the delivery lookup, and the unit file cannot give it: a WHERE clause over two
+// INDEPENDENTLY NULLABLE columns is only provable against a real server, and the
+// failure mode it guards against is a runtime one (pgx refusing a NULL into a
+// non-nullable target) rather than a compile error.
+//
+// Four rows, four answers, and the middle two are the ones a bare
+// `AND email_verified` would get wrong:
+//
+//	verified + an address      -> the address, found
+//	unverified + an address    -> a miss (the gate)
+//	verified + NULL            -> a miss, and NOT a scan failure (the second predicate)
+//	no such user               -> a miss, indistinguishable from the three above
+//
+// The last two rows are why the cause is collapsed: a caller that could tell "no
+// address" from "unverified" from "no such user" could enumerate which humans
+// have unverified ones.
+func TestNotifyAddressGatesOnVerificationAndOnANullValue(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+
+	address := "notify-address@example.com"
+
+	cases := []struct {
+		name     string
+		label    string
+		email    *string
+		verified bool
+		want     string
+		found    bool
+	}{
+		{"verified with an address", "notify-verified", &address, true, address, true},
+		{"unverified with an address", "notify-unverified", &address, false, "", false},
+		{"verified with no address value", "notify-null-email", nil, true, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			user, err := p.UpsertUser(ctx, tc.label, tc.label+"-subject", tc.email, tc.verified)
+			if err != nil {
+				t.Fatalf("UpsertUser(%q) returned an error: %v", tc.label, err)
+			}
+			got, found, err := p.NotifyAddress(ctx, user.ID)
+			if err != nil {
+				t.Fatalf("NotifyAddress(%q) returned an error: %v", tc.label, err)
+			}
+			if found != tc.found || got != tc.want {
+				t.Errorf("NotifyAddress() = (%q, %v), want (%q, %v)", got, found, tc.want, tc.found)
+			}
+		})
+	}
+
+	// The miss that is not a row: no such user. Same answer as the three above,
+	// which is the point.
+	if got, found, err := p.NotifyAddress(ctx, "no-such-user-id"); err != nil || found || got != "" {
+		t.Errorf("NotifyAddress() for an unknown id = (%q, %v, %v), want (\"\", false, nil)", got, found, err)
+	}
 }

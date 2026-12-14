@@ -47,8 +47,18 @@ import (
 
 // Identity is a verified federated identity.
 //
-// Every field is identity rather than credential, so an Identity is safe to log
-// and safe to hand to internal/auth's UserService.Provision as two strings.
+// NO FIELD IS A CREDENTIAL, AND THAT IS ALL THIS TYPE CLAIMS. It was once
+// described as "safe to log" outright, and that stopped being true when Email
+// arrived: an issuer label and a `sub` are identity, an email address is personal
+// data, and the two do not belong in the same log line by default. String below
+// is the rendering a caller may log, and it deliberately renders no address —
+// which is the whole reason it exists, and the reason widening this type did not
+// widen what an Identity prints.
+//
+// It is also what internal/auth's UserService.Provision is handed, field by field
+// rather than as a struct: auth imports no package of ours, so an auth -> oidc
+// edge is the one edge ARCHITECTURE.md's dependency rule forbids even though it
+// would compile. Do not pass an Identity through that seam.
 type Identity struct {
 	// Label is the configured provider namespace, never derived from a token.
 	// It is the key half of users.(oidc_issuer_label, oidc_subject), chosen once
@@ -63,11 +73,40 @@ type Identity struct {
 	Subject string
 	// Issuer is the raw `iss` claim, for audit only. Never a key.
 	Issuer string
+	// Email is the verified `email` claim, or "" when the provider sent none.
+	//
+	// IT IS A PLAIN string HERE AND A *string ON THE WAY OUT, and the conversion
+	// happens at exactly ONE site — the callback in internal/web, which passes
+	// &identity.Email when it is non-empty and nil when it is not. That is
+	// deliberate rather than lazy: the distinction the store needs is "the
+	// provider sent no claim", and the empty string is how a struct field says it.
+	// ADR 0008 records where the conversion lives and why there is no *bool
+	// anywhere in this chain.
+	//
+	// Nothing here bounds its length; auth.UserService.Provision does.
+	Email string
+	// EmailVerified is the `email_verified` claim, normalised at the claim
+	// boundary by stringAsBool. false covers both "false" and "absent", which is
+	// the one answer the delivery gate needs.
+	//
+	// It is NOT enforced here and must not become a login check: a login refusal
+	// would have to arrive as the callback's indistinguishable failure response,
+	// which would leak which humans have verified addresses through a
+	// timing-and-count side channel. The gate is a DELIVERY decision, and ADR 0008
+	// says so at length.
+	EmailVerified bool
 }
 
 // String renders the identity for logging. It exists so an identity can never be
 // logged as a raw struct that a future field could turn into a leak, and it
 // carries no token, no state and no nonce.
+//
+// IT ALSO CARRIES NO EMAIL ADDRESS, AND THAT CLAUSE IS LOAD-BEARING. Identity
+// grew an Email field, and adding it here would undo the one thing this method is
+// for: an address in a log line is personal data on every login, and the method's
+// job is to be the rendering that is safe when somebody reaches for it. An
+// assertion in flow_test.go pins the rendering byte for byte so a future field
+// cannot widen it by accident.
 func (i Identity) String() string {
 	return fmt.Sprintf("identity %s/%s", i.Label, i.Subject)
 }

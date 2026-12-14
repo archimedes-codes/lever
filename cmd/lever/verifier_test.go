@@ -57,15 +57,25 @@ func TestRevokedDeviceIsRefusedByTheRouterNotTreatedAsABrokenLever(t *testing.T)
 	}
 
 	// The control, driven through the SAME router in the SAME test: a token that
-	// resolves reaches notificationTestHandler and answers 501. Without it a
-	// 401 would be satisfied by a router that refuses everything, and the
-	// difference between 401 and 501 would be unproven.
+	// resolves reaches the notification handler and answers 400 for its ABSENT
+	// BODY. Without it a 401 would be satisfied by a router that refuses
+	// everything, and the difference between 401 and "the handler ran" would be
+	// unproven.
+	//
+	// THE CONTROL STATUS IS A 400 NOW and the choice is deliberate rather than a
+	// re-typing of the old 501. The route was a seam when this test was written, so
+	// its one stable answer was 501; it is implemented now, and the statuses it can
+	// answer with an empty request are 401 (middleware), 400 (an absent body, from
+	// inside the handler) and 503 (a nil collaborator — which this file's Deps
+	// supplies, so it is live here). 400 is the one that can ONLY come from the
+	// handler: no middleware produces it and no success path reaches it. A 204 would
+	// not do, because 204 is also what a recipient MISS answers.
 	t.Run("a live device reaches the handler", func(t *testing.T) {
 		rec, body := postNotificationsWithToken(t, revokedDeviceVerifier(true), liveDeviceToken)
-		if rec.Code != http.StatusNotImplemented {
-			t.Fatalf("POST /v1/notifications/test for a live device = %d, want 501 "+
-				"(body %q): the seam behind the route is not being reached, so the "+
-				"401 below proves nothing", rec.Code, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /v1/notifications/test for a live device with no body = %d, "+
+				"want 400 (body %q): the handler behind the route is not being reached, "+
+				"so the 401 below proves nothing", rec.Code, body)
 		}
 	})
 
@@ -195,6 +205,15 @@ func (*revokedStore) RevokeDevice(context.Context, string) error {
 // routeNotifications mounts requireDeviceToken on the group, and that the
 // notifications route is reachable behind it. internal/auth already pins the
 // middleware itself.
+//
+// THE REQUEST CARRIES NO BODY, and that is now part of what the helper means rather
+// than an accident of its age. The route is implemented, so a request that reaches
+// the handler with no body is refused by decodeNotificationBody with a 400 — a
+// deterministic answer that says "the handler ran" and nothing about the transport,
+// the notifier or the address lookup. Sending a body instead would drive the
+// collaborator this file deliberately does NOT wire (Deps has no NotifierAddress and
+// no Notifier beyond the server's log default), and the assertion would be about a
+// deployment fact rather than about the credential.
 func postNotificationsWithToken(t *testing.T, verifier auth.TokenVerifier, token string) (*httptest.ResponseRecorder, string) {
 	t.Helper()
 
@@ -206,6 +225,7 @@ func postNotificationsWithToken(t *testing.T, verifier auth.TokenVerifier, token
 		t.Fatalf("server.New() returned an error: %v", err)
 	}
 
+	// No body, and no Content-Type: the 400 below is the absent-body refusal.
 	req := httptest.NewRequest(http.MethodPost, "/v1/notifications/test", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()

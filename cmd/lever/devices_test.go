@@ -325,7 +325,7 @@ func TestUserIDRoundTripsThroughEverySeamToTheDeviceRow(t *testing.T) {
 	// UserService.Provision is the users writer the OIDC callback actually runs
 	// (over userStoreAdapter, which is why the id below is the adapter's, not a
 	// hand-written one).
-	user, err := users.Provision(ctx, issuerLabel, subject)
+	user, err := users.Provision(ctx, issuerLabel, subject, nil, false)
 	if err != nil {
 		t.Fatalf("Provision() returned an error: %v", err)
 	}
@@ -548,19 +548,20 @@ func TestEveryFrontDoorRouteIsMountedAndAnswers503WithoutOIDC(t *testing.T) {
 	}
 }
 
-// TestUserStoreAdapterHandsTheStoreTheVerbatimPair: the two strings
+// TestUserStoreAdapterHandsTheStoreTheVerbatimPair: the strings
 // userStoreAdapter forwards are interchangeable as far as the compiler is
 // concerned, and a swapped pair provisions the same human under a different
-// identity. internal/store's own order-proof integration test owns the
-// data-level proof for the store; this owns the ADAPTER's half of it, which is
-// that the adapter does not reorder, trim or normalise anything on the way
-// through.
+// identity — which the address widening made a wider hazard, because three of the
+// five arguments are strings rather than two. internal/store's own order-proof
+// integration test owns the data-level proof for the store; this owns the ADAPTER's
+// half of it, which is that the adapter does not reorder, trim or normalise
+// anything on the way through.
 func TestUserStoreAdapterHandsTheStoreTheVerbatimPair(t *testing.T) {
 	pg := buildMigratedLiveApp(t)
 	ctx := t.Context()
 
 	adapter := userStoreAdapter{pg: pg}
-	user, err := adapter.UpsertUser(ctx, "order-proof-label", "order-proof-subject")
+	user, err := adapter.UpsertUser(ctx, "order-proof-label", "order-proof-subject", nil, false)
 	if err != nil {
 		t.Fatalf("UpsertUser() returned an error: %v", err)
 	}

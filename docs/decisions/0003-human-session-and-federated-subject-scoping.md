@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-12
+amended: 2026-12-14
 superseded-by:
 ---
 
@@ -207,3 +208,40 @@ config surface both encode them.
   CSRF cookie ship, and `auth.UserService.Provision` is the session writer's user side. This
   bullet is kept as the record of what this card shipped — the tree it describes has moved
   on, and `ARCHITECTURE.md`'s package table is where the current shape is read.)*
+
+## Addendum — 2026-12-14: `users` gained an email address, and one bullet above is reversed
+
+**This ADR does not supersede itself and its `superseded-by` stays empty.** Six of its seven
+decisions stand untouched — the server-side session model, subject scoping by a configured label,
+the choice of go-oidc/v3, the label policy, the state-cookie binding and the callback budget — and
+none of them is edited here. The amendment is recorded in
+`docs/decisions/0008-users-email-and-the-oidc-email-scope.md` rather than made by rewriting this
+file's accepted text, which is the mechanism 0001's `:18-21` and 0002's `:64-68` already use.
+
+One bullet of this record's Consequences is now **false**, and it is quoted rather than paraphrased
+because a reversal that reads as a quiet contradiction is exactly the thing `docs/decisions/`
+exists to prevent:
+
+> - **`users` stays minimal.** No email, no display name. The driver list is still empty —
+>   notifications go to channels the human configures, not to their OIDC email of record — and
+>   adding a column because the website now *could* populate one is the exact trap ADR 0001's
+>   research F8 asymmetry was written against. This decision is **live, not deferred**: the
+>   deferral that ADR 0001 recorded was about a website that did not exist, and now that one
+>   does the answer is still no.
+
+The two premises that bullet rests on no longer hold, and the record that reverses it says so in
+those terms rather than claiming the research was wrong: notifications now exist in this tree as a
+seam with a `Notifier` interface and two channels, so "the driver list is still empty" is false;
+and the owner decided to notify the human's OIDC email of record, so "the answer is still no" is no
+longer the answer.
+
+**What landed, and where to read it.** `internal/store/migrations/0008_users_email.sql` adds
+`users.email text` and `users.email_verified boolean`, both nullable with no default and neither
+indexed; ADR 0008 records the delivery gate on `email_verified`, the authentik cost of it, the
+global widening of `flowScope` to `"openid email"` and the consent-screen cost of that, the absence
+of any audit history for the first mutable `users` column, and the fact that both columns are
+permanent because `migrations.Down` refuses.
+
+**The "no display name" half of the bullet is NOT reversed and still stands.** Only the email half
+is. `users` still holds no display name, no scope column and nothing a website could merely
+"populate because it could".

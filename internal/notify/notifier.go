@@ -75,7 +75,9 @@ func (m Message) Validate() error {
 // use: the server calls Send from request-handling goroutines.
 //
 // Send returns an error when delivery definitely did not happen. A later card
-// that adds retries or a queue will wrap this interface rather than change it.
+// that adds retries or a queue will wrap this interface rather than change it —
+// which is exactly what Retry does, and why Email.Send carries a deadline and a
+// protocol rather than a policy.
 type Notifier interface {
 	// Send delivers msg, honouring ctx for cancellation and deadlines.
 	Send(ctx context.Context, msg Message) error

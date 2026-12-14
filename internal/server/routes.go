@@ -131,9 +131,66 @@ func (s *Server) routePairing(r chi.Router) {
 	})
 }
 
-// routeNotifications registers the notification endpoints. They are the first
-// routes behind RequireDeviceToken, which is why they answer 401 with no token
-// and 503 with one until pairing supplies a verifier.
+// routeNotifications registers the two notification endpoints: the operator probe
+// and the real one. They are the first routes behind RequireDeviceToken.
+//
+// THE LEAVES ARE FLAT ON THE REAL ROUTE, and the nested r.Route is kept for the
+// probe. That asymmetry is not sloppiness, it is what the two shapes cost:
+//
+//	r.Post("/v1/notifications", …)              Walk reports "/v1/notifications"     Find agrees
+//	r.Route("/v1/notifications") + Post("/")    Walk reports "/v1/notifications/"    Find disagrees
+//
+// routeScopes is keyed on what CHI.WALK reports — walkProtected builds its keys as
+// method+" "+pattern from the Walk callback, and
+// TestEveryProtectedRouteHasADeclaredScope looks each one up — so the nested form
+// would report a trailing-slash pattern that is not the table's key, and the leaf
+// would answer 503 "route scope is not declared" to EVERY caller while holding a
+// perfectly valid token. routeSettings' doc carries the measured table for the
+// same decision, and this is that decision applied to a group that ALSO has a
+// nested sibling: the nested form is fine for "/test" because "/v1/notifications/test"
+// IS a table key as spelled, and it is fatal for the leaf beside it.
+//
+// THE TRAILING SLASH, re-measured on this tree's own router rather than inherited
+// from the plan's grounding, which was wrong about it in three places. The
+// measurement was a scratch test in this package that drove the REAL router and a
+// scratch chi router shaped like this one, printing what came back; both files are
+// gone and the numbers below are what they printed.
+//
+//   - POST /v1/notifications/ answers 503 {"error":"route scope is not declared"},
+//     NOT this router's JSON 404. The path matches no pattern, so Find returns the
+//     path itself ("/v1/notifications/"), routeScopes has no such key, and
+//     RequireDeviceToken's ok == false arm refuses BEFORE any NotFound can run — the
+//     same rule scope_resolver_test.go's TestResolverReportsUnknownForAnUndeclaredRoute
+//     states for an unregistered pattern. With no credential it is a 401 instead,
+//     because the middleware's bearer check runs first; the 503 is what a valid
+//     credential gets, which is the answer worth recording.
+//   - "Find returns \"\" if BOTH leaves were flat" is false. Measured on both
+//     variants — the tree's (nested /test plus a flat leaf) and a hypothetical
+//     flat-only router — Find("/v1/notifications/") returns "/v1/notifications/",
+//     because the flat leaf's own pattern is what the trie matches on. Nothing about
+//     the 503 changes.
+//   - The fourth shape is r.Get("", …) and not r.Post("", …), and BOTH panic at
+//     construction: a pattern this route never registers panics exactly as the one
+//     it does register does, with chi's own wording that a routing pattern must
+//     begin with a slash. (The empty pattern is deliberately NOT quoted in this
+//     line: gofmt rewrites an adjacent pair of single quotes into a curly quote, so
+//     a quoted one would put a character in this record that chi never printed.)
+//     routeSettings' doc names the r.Get("") spelling for the same reason.
+//
+// What the trailing slash does NOT affect is the scope table either way: the key
+// "/v1/notifications" is reached only by the exact path, and the nested "/test"
+// sibling is unaffected by the leaf's form.
+//
+// The doc's old claim — that these "answer 401 with no token and 503 with one until
+// pairing supplies a verifier" — was half-false when written and is false now:
+// pairing DOES supply a verifier, so with a valid device token both routes reach
+// their handlers. What survives is the part that is still true: with no credential
+// they answer 401, and with a credential and no database they answer 503 — from
+// buildPairing, which returns nil for a store that is not a *store.PG, so
+// Deps.Verifier is nil and RequireDeviceToken falls back to its
+// unconfiguredVerifier ("token lookup failed", measured). NOT from a resolver: the
+// resolver is wired in every composition, and it is the one that answers for a route
+// the table does not declare.
 func (s *Server) routeNotifications(r chi.Router) {
 	r.Group(func(r chi.Router) {
 		r.Use(
@@ -141,9 +198,17 @@ func (s *Server) routeNotifications(r chi.Router) {
 			s.requireDeviceToken(),
 		)
 
+		// The probe keeps the nested form: "/v1/notifications/test" is spelled
+		// exactly as it is registered, so Walk and the scope table agree without
+		// this needing to be flat.
 		r.Route("/v1/notifications", func(r chi.Router) {
-			r.Post("/test", notificationTestHandler)
+			r.Post("/test", s.notificationTest)
 		})
+
+		// FLAT, beside the nested group above, not r.Route(…) + r.Post("/"):
+		// only the flat form makes Walk and Find agree on the key routeScopes
+		// carries. See the doc.
+		r.Post("/v1/notifications", s.handleNotification)
 	})
 }
 

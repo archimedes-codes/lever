@@ -98,6 +98,28 @@ type claims struct {
 	// Nonce is the `nonce` claim that was compared, so a caller can log that a
 	// check happened without logging its value.
 	Nonce string
+	// Email is the `email` claim, or nil when the provider sent none.
+	//
+	// IT IS A POINTER AND THE NIL IS THE FACT, not a missing value: OIDC Core
+	// §5.1 makes `email` optional and under `scope=openid` alone no major provider
+	// sends it, so "the provider sent no claim" and "an address that is the empty
+	// string" are two different statements and users.email's NULL is the first.
+	// Collapsing nil into a pointer to "" would write the second one.
+	//
+	// Nothing here bounds its length. The 320-byte cap lives in
+	// auth.UserService.Provision, because this package is the CLAIM boundary and
+	// the bound is the writer's policy rather than the parser's.
+	Email *string
+	// EmailVerified is the `email_verified` claim normalised to a bool, and false
+	// covers both "the claim was false" and "the claim was absent".
+	//
+	// It is decoded by stringAsBool rather than by a plain bool, and that is a
+	// measured choice rather than a defensive one: a bool-typed field turns a
+	// provider that sends the STRING "true" into a 401 for every login from it.
+	// The two-state collapse is deliberate — a delivery gate needs one answer to
+	// "is this address verified", and "not asserted" and "asserted false" are the
+	// same answer to that question.
+	EmailVerified bool
 }
 
 // newIDTokenVerifier builds the verifier for one provider.
@@ -169,6 +191,19 @@ func (v *idTokenVerifier) Verify(ctx context.Context, rawToken, expectedNonce st
 		Audience  audience `json:"aud"`
 		ExpiresAt *int64   `json:"exp"`
 		NotBefore *int64   `json:"nbf"`
+		// Email and EmailVerified are the two claims the notifications card reads.
+		//
+		// BOTH ARE POINTERS, AND FOR TWO DIFFERENT REASONS THAT HAPPEN TO LOOK THE
+		// SAME. Email is a *string so an absent claim is nil rather than "", which
+		// is the difference between "the provider sent none" and "an empty address"
+		// (see claims.Email). EmailVerified is a *stringAsBool so an absent or null
+		// claim never reaches the METHOD at all: encoding/json sets a pointer field
+		// to nil for a null and does not call UnmarshalJSON, so the field stays nil
+		// and no verification error is produced. The method's own refusals — the
+		// number 1, the string "yes" — are the other half and are tested separately
+		// in verify_email_test.go for exactly that reason.
+		Email         *string       `json:"email"`
+		EmailVerified *stringAsBool `json:"email_verified"`
 	}
 	if err := json.Unmarshal(payload, &raw); err != nil {
 		return claims{}, fmt.Errorf("oidc: verify id token: %w", err)
@@ -212,10 +247,18 @@ func (v *idTokenVerifier) Verify(ctx context.Context, rawToken, expectedNonce st
 		return claims{}, fmt.Errorf("oidc: verify id token: %w", ErrNonceMismatch)
 	}
 
+	// The `email_verified` claim is normalised HERE, once, at the claim boundary —
+	// never in SQL and never in a handler. A nil pointer means the provider made no
+	// claim, which is the same answer as a false one to the only question the
+	// delivery gate asks.
+	verified := raw.EmailVerified != nil && bool(*raw.EmailVerified)
+
 	return claims{
-		Subject: raw.Subject,
-		Issuer:  raw.Issuer,
-		Nonce:   raw.Nonce,
+		Subject:       raw.Subject,
+		Issuer:        raw.Issuer,
+		Nonce:         raw.Nonce,
+		Email:         raw.Email,
+		EmailVerified: verified,
 	}, nil
 }
 

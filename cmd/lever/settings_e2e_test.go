@@ -133,11 +133,11 @@ func provisionSettingsDevices(t *testing.T, ctx context.Context, pairing *auth.P
 	users *auth.UserService, pg *store.PG) settingsTestDeviceSet {
 	t.Helper()
 
-	alice, err := users.Provision(ctx, settingsTestIssuerLabel, "subject-a")
+	alice, err := users.Provision(ctx, settingsTestIssuerLabel, "subject-a", nil, false)
 	if err != nil {
 		t.Fatalf("Provision() for user A returned an error: %v", err)
 	}
-	bob, err := users.Provision(ctx, settingsTestIssuerLabel, "subject-b")
+	bob, err := users.Provision(ctx, settingsTestIssuerLabel, "subject-b", nil, false)
 	if err != nil {
 		t.Fatalf("Provision() for user B returned an error: %v", err)
 	}

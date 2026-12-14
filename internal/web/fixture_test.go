@@ -80,6 +80,23 @@ type fakeOIDP struct {
 	lastAuth struct{ state, nonce string }
 	// tokenRequests counts token-endpoint hits.
 	tokenRequests int
+	// emailClaims are merged into the ID token's claim set when set. It exists
+	// for the one callback test that needs the email claims to arrive, and a nil
+	// map leaves the token exactly as it was — no address, no verification claim
+	// — so every other test in this package is unaffected by the field existing.
+	emailClaims map[string]any
+}
+
+// setIDTokenEmailClaims records the claims the fixture's ID token will carry
+// besides the ones every token carries.
+//
+// It is a setter rather than a field a test writes directly because the fixture's
+// server closure runs on another goroutine and its own mutex guards lastAuth; the
+// same rule applies here.
+func (fx *fakeOIDP) setIDTokenEmailClaims(claims map[string]any) {
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	fx.emailClaims = claims
 }
 
 // fixtureNonce is the nonce the token endpoint signs the ID token with. It is
@@ -105,6 +122,13 @@ func fixtureNonceValue() string {
 	fixtureNonce.mu.Lock()
 	defer fixtureNonce.mu.Unlock()
 	return fixtureNonce.value
+}
+
+// idTokenEmailClaims reads back the claims the fixture's ID token will carry.
+func (fx *fakeOIDP) idTokenEmailClaims() map[string]any {
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	return fx.emailClaims
 }
 
 // newFakeOIDP starts the fixture IdP for one test and registers its shutdown.
@@ -171,7 +195,7 @@ func (fx *fakeOIDP) serveToken(ctx context.Context, t *testing.T, w http.Respons
 		// /authorize hit: the fixture's server closure cannot see the flow's
 		// issued values, and the ID token must carry the nonce the flow minted
 		// or the real verifier refuses it — which is the point of the check.
-		token := fx.signIDToken(t, fixtureSubject, fixtureNonceValue(), fx.issuerFor(ctx, t))
+		token := fx.signIDToken(t, fixtureSubject, fixtureNonceValue(), fx.issuerFor(ctx, t), fx.idTokenEmailClaims())
 		writeFixtureJSON(w, map[string]any{
 			"token_type":   "Bearer",
 			"access_token": "access-token-never-logged",
@@ -236,7 +260,10 @@ func (fx *fakeOIDP) issuerFor(ctx context.Context, t *testing.T) string {
 // fixture's own doc names them — and the accessor that pinned nothing is deleted.
 
 // signIDToken mints a valid RS256 ID token for the subject and nonce.
-func (fx *fakeOIDP) signIDToken(t *testing.T, subject, nonce, issuer string) string {
+// extraClaims are merged LAST, so a test can add a claim the fixture does not
+// model and cannot accidentally overwrite one it does. An empty map adds nothing
+// and the token is byte-for-byte what it was before the parameter existed.
+func (fx *fakeOIDP) signIDToken(t *testing.T, subject, nonce, issuer string, extraClaims map[string]any) string {
 	t.Helper()
 
 	header := map[string]any{"alg": "RS256", "typ": "JWT", "kid": fixtureKeyID}
@@ -247,6 +274,9 @@ func (fx *fakeOIDP) signIDToken(t *testing.T, subject, nonce, issuer string) str
 		"nonce": nonce,
 		"iat":   time.Now().Unix(),
 		"exp":   time.Now().Add(time.Hour).Unix(),
+	}
+	for name, value := range extraClaims {
+		claims[name] = value
 	}
 	headerJSON, err := json.Marshal(header)
 	if err != nil {
@@ -294,9 +324,24 @@ func writeFixtureJSON(w http.ResponseWriter, v any) {
 // the fixture's OWN issuer, which is a loopback URL: the registry only compares
 // issuer strings, so a loopback issuer is as valid as a real one and keeps every
 // fetch on localhost.
+//
+// fixtureRegistryWithClaims is the same, with the claims the fixture's ID token
+// carries set first. It returns the IdP as well as the registry because the
+// setter has to run BEFORE the first token request and a test cannot reach the
+// IdP through the registry.
 func fixtureRegistry(t *testing.T) *oidc.Registry {
 	t.Helper()
+	fx, registry := fixtureRegistryWithClaims(t, nil)
+	_ = fx // the registry is all a default-claims test needs
+	return registry
+}
+
+// fixtureRegistryWithClaims builds the registry and hands back the IdP so a test
+// can set the ID token's extra claims before it drives a callback.
+func fixtureRegistryWithClaims(t *testing.T, claims map[string]any) (*fakeOIDP, *oidc.Registry) {
+	t.Helper()
 	fx := newFakeOIDP(t)
+	fx.setIDTokenEmailClaims(claims)
 	registry, err := oidc.New(t.Context(), []oidc.ProviderConfig{{
 		Label:    fixtureLabel,
 		Name:     fixtureProviderName,
@@ -306,7 +351,7 @@ func fixtureRegistry(t *testing.T) *oidc.Registry {
 	if err != nil {
 		t.Fatalf("oidc.New: %v", err)
 	}
-	return registry
+	return fx, registry
 }
 
 // parseSetCookies reads the response's Set-Cookie headers.

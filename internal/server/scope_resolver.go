@@ -74,13 +74,17 @@ import (
 //
 // # Every entry is {auth.ScopeDevice}, and that is the honest state
 //
-// The protected IMPLEMENTED routes are self-scoped by construction — the
-// device id comes from the request context, never from a path, the settings
-// document is addressed by the authenticated device's OWNER id, which comes
-// from the same place, and every /v1/sync leaf moves the owner's own sealed
-// records — and the notifications route is a 501 seam. Do NOT "finish the job"
-// by splitting them into devices:read, devices:revoke or notifications:write
-// yet — or by inventing a sync scope for the /v1/sync leaves. ADR 0005 names
+// The protected routes are self-scoped by construction — the device id comes
+// from the request context, never from a path, the settings document is addressed
+// by the authenticated device's OWNER id, which comes from the same place, every
+// /v1/sync leaf moves the owner's own sealed records, and the notification route
+// mails the OWNER of the authenticating device rather than anything the request
+// names. (The sentence this used to end with — "and the notifications route is a
+// 501 seam" — stopped being true when the notifications card built it; the
+// argument is unchanged, because a built route is exactly when the temptation to
+// narrow its scope arrives.) Do NOT "finish the job" by splitting them into
+// devices:read, devices:revoke or a dedicated notifications scope yet — or by
+// inventing a sync scope for the /v1/sync leaves. ADR 0005 names
 // that enum as the vocabulary, but every device in existence holds only
 // lever:device, so declaring a narrower scope on a route would make
 // DELETE /v1/devices/current answer 403 for every real caller — a live
@@ -95,7 +99,30 @@ import (
 // a Device.Scope for the table to name. Until that lands, the table has exactly
 // one value to offer.
 var routeScopes = map[string]auth.ScopeSet{
-	"/v1/devices/current":    {auth.ScopeDevice},
+	"/v1/devices/current": {auth.ScopeDevice},
+	// THE TWO NOTIFICATION KEYS, and they are two because they are two patterns:
+	// the probe is registered nested as "/v1/notifications/test" and the real
+	// route FLAT as "/v1/notifications" (routes.go's routeNotifications doc carries
+	// the measured Walk/Find table for that choice). A single "/v1/notifications"
+	// entry would NOT cover the probe, and a single "/v1/notifications/test" entry
+	// would not cover the leaf.
+	//
+	// NEITHER MAY BE NARROWED, and this is the one entry in this table where a
+	// future card will be tempted hardest, because ADR 0005 NAMES a
+	// notifications-write member of the scope vocabulary. It is a FUTURE member: it
+	// cannot be issued today. PairingService.MintPairingCode takes
+	// (ctx, userID, deviceName) and no scope parameter, store_pairing.go hard-codes
+	// defaultDeviceScope into the INSERT, and 0005 pins the column
+	// DEFAULT 'lever:device' — so declaring a dedicated notifications scope here
+	// would 403 every device in existence, invisibly, because the middleware's own
+	// tests hand back whatever scope they like.
+	//
+	// ADR 0005's scope STRING is deliberately not spelled out in Go source anywhere,
+	// including in this comment: the acceptance criterion is a grep for it over
+	// *.go, and a comment that quoted it would fail the grep it was describing. The
+	// record of the name lives in docs/api-v1.md's scope paragraph and in ADR 0005,
+	// where a reader looking for it will find the reasoning as well as the word.
+	"/v1/notifications":      {auth.ScopeDevice},
 	"/v1/notifications/test": {auth.ScopeDevice},
 	// ONE key for both verbs, which is this map's documented semantics: GET and
 	// PUT /v1/settings are the same self-scoped operation on the caller's own

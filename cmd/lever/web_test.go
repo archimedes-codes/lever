@@ -349,12 +349,22 @@ func newFakeUserStore() *fakeUserStore {
 	return &fakeUserStore{users: map[[2]string]auth.User{}, nextID: "user-1"}
 }
 
-func (f *fakeUserStore) UpsertUser(_ context.Context, label, subject string) (auth.User, error) {
+// UpsertUser records the address and the verification flag on the row it creates,
+// because the widening made auth.UserStore.UpsertUser take THREE strings and a
+// swapped pair compiles cleanly. TestUserStoreAdapterHandsTheStoreTheVerbatimPair
+// in devices_test.go owns the data-level half of that.
+func (f *fakeUserStore) UpsertUser(_ context.Context, label, subject string, email *string, emailVerified bool) (auth.User, error) {
 	key := [2]string{label, subject}
 	if user, ok := f.users[key]; ok {
 		return user, nil
 	}
-	user := auth.User{ID: f.nextID, IssuerLabel: label, Subject: subject}
+	user := auth.User{
+		ID:            f.nextID,
+		IssuerLabel:   label,
+		Subject:       subject,
+		Email:         email,
+		EmailVerified: emailVerified,
+	}
 	f.users[key] = user
 	return user, nil
 }
@@ -374,15 +384,17 @@ func (f *fakeUserStore) UserByID(_ context.Context, id string) (auth.User, bool,
 // user row is identity and the callback needs the key SignIn mints a session for.
 //
 // It also pins the argument ORDER through a real auth.UserService rather than a
-// double: the two strings are interchangeable as far as the compiler is
-// concerned, and a swapped pair provisions the same human under a different
-// identity — the failure internal/store's own order-proof integration test exists
-// for. Here the proof is that the label and subject arrive the right way round.
+// double: the strings are interchangeable as far as the compiler is concerned,
+// and a swapped pair provisions the same human under a different identity — the
+// failure internal/store's own order-proof integration test exists for. Here the
+// proof is that the label and subject arrive the right way round. The address's
+// own hop, adapter to service to store, is
+// TestProvisionerAdapterForwardsTheEmailVerbatim's.
 func TestProvisionerAdapterMapsTheUserOntoItsID(t *testing.T) {
 	users := newFakeUserStore()
 	adapter := provisionerAdapter{users: auth.NewUserService(users, quietLogger())}
 
-	id, err := adapter.Provision(context.Background(), "corp", "subject-1")
+	id, err := adapter.Provision(context.Background(), "corp", "subject-1", nil, false)
 	if err != nil {
 		t.Fatalf("Provision: %v", err)
 	}
@@ -400,7 +412,7 @@ func TestProvisionerAdapterMapsTheUserOntoItsID(t *testing.T) {
 
 	// The repeat login: the same pair returns the SAME id and creates no second
 	// row, which is the upsert's whole job.
-	again, err := adapter.Provision(context.Background(), "corp", "subject-1")
+	again, err := adapter.Provision(context.Background(), "corp", "subject-1", nil, false)
 	if err != nil {
 		t.Fatalf("repeat Provision: %v", err)
 	}
@@ -650,6 +662,91 @@ func TestSettingsAdapterAnswersTheDisabledStoreWithAWrappedError(t *testing.T) {
 	if err := adapter.ResetSettings(context.Background(), "user-1"); err == nil {
 		t.Error("ResetSettings against a disabled store returned no error")
 	}
+}
+
+// TestProvisionerAdapterForwardsTheEmailVerbatim is the ADAPTER half of the
+// wiring proof, and the reason it is a test rather than a compile-time pin is
+// that the failure mode it catches is invisible to the compiler.
+//
+// web.Provisioner.Provision and provisionerAdapter.Provision both widen to take
+// an address. If the adapter forwarded a hardcoded nil — which is what happens if
+// someone widens the interface, sees the adapter fail to build, and "fixes" it by
+// passing the zero value — then every acceptance criterion in this card still
+// passes on a permanently-NULL users.email column: the migration applies, the
+// claims decode, the store binds, and every production login writes nil. The
+// adapter is the last hop before auth.UserService, and it is the hop where a
+// value can be dropped without anything breaking.
+//
+// It asserts the value that arrives at the auth.UserStore double, which is one
+// layer below, so a conversion the adapter invents on the way (an empty string
+// turned into a pointer to it, a nil turned into a false-flipped bool) shows up
+// here rather than in a database.
+func TestProvisionerAdapterForwardsTheEmailVerbatim(t *testing.T) {
+	users := newFakeUserStore()
+	adapter := provisionerAdapter{users: auth.NewUserService(users, quietLogger())}
+
+	address := "someone@example.com"
+	if _, err := adapter.Provision(context.Background(), "corp", "subject-1", &address, true); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+
+	user, ok := users.users[[2]string{"corp", "subject-1"}]
+	if !ok {
+		t.Fatalf("the store holds %v, want a row keyed (corp, subject-1)", users.users)
+	}
+	if user.Email == nil {
+		t.Fatal("auth.UserStore received a nil email: provisionerAdapter dropped the " +
+			"address on the way through, so users.email stays NULL for every login and " +
+			"nothing in the tree fails")
+	}
+	if *user.Email != address {
+		t.Errorf("auth.UserStore received %q, want %q", *user.Email, address)
+	}
+	if !user.EmailVerified {
+		t.Error("auth.UserStore received email_verified=false, want true")
+	}
+	// The pair still arrives the right way round: three interchangeable strings
+	// is a wider hazard than two were.
+	if user.IssuerLabel != "corp" || user.Subject != "subject-1" {
+		t.Errorf("auth.UserStore received (%q, %q), want (\"corp\", \"subject-1\")",
+			user.IssuerLabel, user.Subject)
+	}
+
+	// And nil stays nil: a provider that sent no claim is not the same fact as an
+	// empty address, and users.email's NULL is the former.
+	if _, err := adapter.Provision(context.Background(), "corp", "subject-2", nil, false); err != nil {
+		t.Fatalf("Provision with no address: %v", err)
+	}
+	absent, ok := users.users[[2]string{"corp", "subject-2"}]
+	if !ok {
+		t.Fatalf("the store holds %v, want a row keyed (corp, subject-2)", users.users)
+	}
+	if absent.Email != nil {
+		t.Errorf("auth.UserStore received a pointer to %q, want nil", *absent.Email)
+	}
+}
+
+// TestUserStoreAdapterMapsTheEmailRow covers the ONE conversion in the chain that
+// is a pointer-to-bool dereference: userStoreAdapter.UpsertUser's literal turns
+// store.User's *bool into auth.User's bool.
+//
+// It runs over a REAL *store.PG with no pool, so the store answers ErrDisabled
+// and this can only prove the mapping compiles and forwards — the data-level half
+// is cmd/lever/devices_test.go's TestUserStoreAdapterHandsTheStoreTheVerbatimPair,
+// which runs against a migrated database. What is pinned here is the direction of
+// the NULL: a NULL email_verified must read as false and not as a nil dereference.
+func TestUserStoreAdapterMapsTheEmailRow(t *testing.T) {
+	// A pool-less PG is the shape that exercises the guard rather than the scan.
+	pg := &store.PG{}
+	adapter := userStoreAdapter{pg: pg}
+	if _, err := adapter.UpsertUser(context.Background(), "corp", "subject-1", nil, false); err == nil {
+		t.Fatal("UpsertUser against a store with no pool returned no error, want ErrDisabled")
+	}
+	// The compile-time consequence is what this test really buys: the literal's
+	// `row.EmailVerified != nil && *row.EmailVerified` shape has to type-check
+	// against both row types, and a future edit that dereferences without the nil
+	// guard fails to build rather than panicking on a NULL column.
+	var _ auth.UserStore = adapter
 }
 
 // compile-time pins: the five adapters really are the seams internal/web

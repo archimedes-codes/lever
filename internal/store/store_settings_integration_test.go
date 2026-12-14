@@ -648,7 +648,7 @@ func provisionSettingsUser(t *testing.T, p *PG, label string) User {
 	t.Helper()
 
 	user, err := p.UpsertUser(t.Context(), label, fmt.Sprintf("%s-%s-%d", label, t.Name(),
-		time.Now().UnixNano()))
+		time.Now().UnixNano()), nil, false)
 	if err != nil {
 		t.Fatalf("UpsertUser() for the settings fixture returned an error: %v", err)
 	}

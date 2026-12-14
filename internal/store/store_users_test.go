@@ -38,7 +38,7 @@ func TestUserMethodsRejectADisconnectedStore(t *testing.T) {
 	var p PG // zero value: no pool
 	ctx := context.Background()
 
-	if _, err := p.UpsertUser(ctx, "authentik", "sub-1"); !errors.Is(err, ErrDisabled) {
+	if _, err := p.UpsertUser(ctx, "authentik", "sub-1", nil, false); !errors.Is(err, ErrDisabled) {
 		t.Errorf("UpsertUser() err = %v, want ErrDisabled", err)
 	}
 	if _, _, err := p.UserByID(ctx, "user-1"); !errors.Is(err, ErrDisabled) {
@@ -46,6 +46,9 @@ func TestUserMethodsRejectADisconnectedStore(t *testing.T) {
 	}
 	if _, err := p.DevicesForUser(ctx, "user-1"); !errors.Is(err, ErrDisabled) {
 		t.Errorf("DevicesForUser() err = %v, want ErrDisabled", err)
+	}
+	if _, _, err := p.NotifyAddress(ctx, "user-1"); !errors.Is(err, ErrDisabled) {
+		t.Errorf("NotifyAddress() err = %v, want ErrDisabled", err)
 	}
 	if err := p.RevokeOwnedDevice(ctx, "user-1", "device-1"); !errors.Is(err, ErrDisabled) {
 		t.Errorf("RevokeOwnedDevice() err = %v, want ErrDisabled", err)
@@ -58,11 +61,13 @@ func TestUserMethodsRejectADisconnectedStore(t *testing.T) {
 // side drifts, this fails here rather than at the composition root.
 //
 // BE HONEST ABOUT WHAT IT CANNOT DO: reflect sees types, not parameter names,
-// and UpsertUser's two strings are interchangeable as far as it is concerned —
+// and UpsertUser's three strings are interchangeable as far as it is concerned —
 // a swapped (subject, label) compiles cleanly and provisions the same human
 // under a different identity. The order proof is data-level and lives in
 // store_users_integration_test.go, where the pair comes back out of the row the
-// upsert returned.
+// upsert returned alongside the address, because widening the signature from two
+// strings to three is exactly the change that makes an ordering mistake more
+// likely rather than less.
 func TestUserStoreIsSatisfiedStructurally(t *testing.T) {
 	var p PG
 
@@ -76,6 +81,13 @@ func TestUserStoreIsSatisfiedStructurally(t *testing.T) {
 	}
 	if list := reflect.TypeOf(p.DevicesForUser); list != wantDevicesForUserShape {
 		t.Errorf("DevicesForUser has type %v, want %v", list, wantDevicesForUserShape)
+	}
+	// NotifyAddress keeps the (…, bool, error) shape UserByID has, and pinning it
+	// here is what stops a later "simplification" to (string, error) — which
+	// would collapse a miss into an error and leave the delivery route with no
+	// way to answer 204 for a user with no verified address.
+	if addr := reflect.TypeOf(p.NotifyAddress); addr != wantNotifyAddressShape {
+		t.Errorf("NotifyAddress has type %v, want %v", addr, wantNotifyAddressShape)
 	}
 	if revoke := reflect.TypeOf(p.RevokeOwnedDevice); revoke != wantRevokeOwnedDeviceShape {
 		t.Errorf("RevokeOwnedDevice has type %v, want %v", revoke, wantRevokeOwnedDeviceShape)
@@ -113,7 +125,7 @@ func TestUserStoreIsSatisfiedStructurally(t *testing.T) {
 // of (ctx, …) — the shape TestPairingStoreMethodShapesArePinned pins for the pairing
 // methods.
 var (
-	wantUpsertUserShape = reflect.TypeOf(func(context.Context, string, string) (User, error) {
+	wantUpsertUserShape = reflect.TypeOf(func(context.Context, string, string, *string, bool) (User, error) {
 		return User{}, nil
 	})
 	wantUserByIDShape = reflect.TypeOf(func(context.Context, string) (User, bool, error) {
@@ -121,6 +133,9 @@ var (
 	})
 	wantDevicesForUserShape = reflect.TypeOf(func(context.Context, string) ([]DeviceRow, error) {
 		return nil, nil
+	})
+	wantNotifyAddressShape = reflect.TypeOf(func(context.Context, string) (string, bool, error) {
+		return "", false, nil
 	})
 	wantRevokeOwnedDeviceShape = reflect.TypeOf(func(context.Context, string, string) error {
 		return nil
@@ -178,23 +193,39 @@ func TestUpsertSQLShape(t *testing.T) {
 
 // TestUpsertPlaceholderNumbering pins the trap store_pairing.go's deviceSQL
 // warns about. gen_random_uuid()::text occupies the first slot of the VALUES
-// list, so the first BOUND parameter is $1 and it is the SUBJECT; $2 is the
-// label. PostgreSQL renumbers per statement, and a statement whose lowest
-// placeholder is $2 leaves an untyped $1 behind, which fails with SQLSTATE 42P18
-// — only against a real database.
+// list, so the first BOUND parameter is $1 and it is the LABEL; $2 is the
+// subject, $3 is the address and $4 is the verification flag. PostgreSQL
+// renumbers per statement, and a statement whose lowest placeholder is $2 leaves
+// an untyped $1 behind, which fails with SQLSTATE 42P18 — only against a real
+// database.
 //
-// What a unit test can pin is the numbering itself and that the subject is
-// first, which is the half that does not need a server.
+// THE DOC COMMENT THIS TEST HAD WAS WRONG AND SAID THE OPPOSITE, which is worth
+// recording because the mistake it described was a real one made once in this
+// file's first draft: it claimed $1 was the subject and $2 the label, while
+// store_users.go's own upsertUserSQL comment and its TestUpsertUserBindsLabelThenSubject
+// integration test both say the label is first. The column list is the order,
+// and the label is the first column after id.
+//
+// What a unit test can pin is the numbering itself and that the label is first,
+// which is the half that does not need a server.
 func TestUpsertPlaceholderNumbering(t *testing.T) {
-	if !strings.Contains(upsertUserSQL, "VALUES (gen_random_uuid()::text, $1, $2)") {
-		t.Errorf("upsertUserSQL must bind $1 to the subject and $2 to the label, with "+
-			"gen_random_uuid()::text in the slot before them, got:\n%s", upsertUserSQL)
+	if !strings.Contains(upsertUserSQL, "VALUES (gen_random_uuid()::text, $1, $2, $3, $4)") {
+		t.Errorf("upsertUserSQL must bind $1 to the label, $2 to the subject, $3 to the "+
+			"email and $4 to email_verified, with gen_random_uuid()::text in the slot "+
+			"before them, got:\n%s", upsertUserSQL)
 	}
-	// No $3 and no $0: the statement binds exactly two parameters, and a
-	// renumbering instinct that "aligned" it with another statement would show
-	// up as a third placeholder.
-	if strings.Contains(upsertUserSQL, "$3") {
-		t.Errorf("upsertUserSQL must bind exactly two parameters, got:\n%s", upsertUserSQL)
+
+	// The four bound parameters are the whole vocabulary of this statement. A
+	// renumbering instinct that "aligned" it with another statement would show up
+	// as a $5, and a dropped column would show up as a missing one.
+	for _, want := range []string{"$1", "$2", "$3", "$4"} {
+		if !strings.Contains(upsertUserSQL, want) {
+			t.Errorf("upsertUserSQL does not bind %s, got:\n%s", want, upsertUserSQL)
+		}
+	}
+	if strings.Contains(upsertUserSQL, "$5") {
+		t.Errorf("upsertUserSQL binds a fifth parameter, which the column list does not "+
+			"have, got:\n%s", upsertUserSQL)
 	}
 }
 
@@ -202,6 +233,12 @@ func TestUpsertPlaceholderNumbering(t *testing.T) {
 // keyed on the primary key, and nothing else. The projection is the part that
 // matters — this read is behind a route that renders the row, and a credential
 // column in it would be a credential in a response body.
+//
+// THE PROJECTION DOES NOT GAIN THE EMAIL, AND THAT IS A DECISION rather than an
+// oversight. 0008's columns are written by the upsert and read by Task 3's
+// delivery lookup, which filters on them; nothing in the tree renders a user's
+// address, and widening this read would put an address into every response that
+// carries a user row. A card that needs it adds it to that card's own query.
 func TestUserByIDSQLShape(t *testing.T) {
 	for _, want := range []string{"SELECT id, oidc_issuer_label, oidc_subject", "FROM users", "WHERE id = $1"} {
 		if !strings.Contains(userByIDSQL, want) {
@@ -213,6 +250,98 @@ func TestUserByIDSQLShape(t *testing.T) {
 	// from widening the projection into 0004's audit territory.
 	if strings.Contains(userByIDSQL, "oidc_issuer ") {
 		t.Errorf("userByIDSQL must not select the raw iss audit column, got:\n%s", userByIDSQL)
+	}
+	// Neither is the address, for the reason above.
+	if strings.Contains(userByIDSQL, "email") {
+		t.Errorf("userByIDSQL selects an email column: nothing in the tree renders a "+
+			"user's address, and widening this read would put one into every response "+
+			"carrying a user row, got:\n%s", userByIDSQL)
+	}
+}
+
+// TestUserStaysComparable pins the property four whole-struct `==` comparisons in
+// internal/auth/user_test.go depend on, and it is asserted HERE because this is
+// the package that declares the type.
+//
+// User grew an `Email *string`, and a pointer keeps the type comparable. A slice
+// or a map would not: `User{}` would stop compiling as a comparable operand, and
+// the four tests that compare a whole User against the store's row would fail at
+// BUILD time in a package this one cannot see. DeviceRow.LastUsedAt *time.Time is
+// the in-repo precedent for a nullable column's Go shape, and it is the same
+// reason: NULL has to be representable and the type has to stay usable.
+func TestUserStaysComparable(t *testing.T) {
+	userType := reflect.TypeOf(User{})
+	if !userType.Comparable() {
+		t.Fatalf("User is not comparable, and four tests in internal/auth/user_test.go " +
+			"compare a whole User with ==: a field type that is not comparable would break " +
+			"them at build time in a package internal/store cannot see")
+	}
+
+	email, ok := userType.FieldByName("Email")
+	if !ok {
+		t.Fatal("User has no Email field: 0008_users_email.sql added the column and the " +
+			"writer path has nowhere to put what it read")
+	}
+	if email.Type != reflect.TypeOf((*string)(nil)) {
+		t.Errorf("User.Email is %v, want *string: the column is nullable, and pgx refuses "+
+			"a NULL into a non-nullable target (see store_users.go's UpsertUser comment)",
+			email.Type)
+	}
+
+	verified, ok := userType.FieldByName("EmailVerified")
+	if !ok {
+		t.Fatal("User has no EmailVerified field")
+	}
+	// A POINTER, and the reason is the column rather than the claim: 0008 makes
+	// email_verified nullable with no default, and pgx refuses a NULL into a
+	// non-nullable target. The CLAIM was normalised once, at internal/oidc's
+	// boundary, so this pointer carries the column's nullability and not a second
+	// normalisation — the `*bool → bool` conversion is cmd/lever's
+	// userStoreAdapter's, and it is the only one in the chain.
+	if verified.Type != reflect.TypeOf((*bool)(nil)) {
+		t.Errorf("User.EmailVerified is %v, want *bool: users.email_verified is nullable "+
+			"with no default, and a bare bool cannot hold a NULL", verified.Type)
+	}
+}
+
+// TestUpsertSQLBindsTheEmailColumns pins the widened statement's three new
+// bindings, and the reason each is a separate needle rather than one "contains
+// email" check is that they fail differently.
+//
+// The INSERT column list decides which value lands in which column; the DO UPDATE
+// arm is what makes a REPEAT LOGIN refresh the address rather than keep the one
+// from the first login; and the RETURNING list is what the Scan's targets follow,
+// so a column added to the INSERT and not to the RETURNING list compiles and
+// then fails to scan.
+func TestUpsertSQLBindsTheEmailColumns(t *testing.T) {
+	for _, want := range []struct {
+		what, needle string
+	}{
+		{
+			"the column list names all five, in the order the placeholders follow",
+			"INSERT INTO users (id, oidc_issuer_label, oidc_subject, email, email_verified)",
+		},
+		{
+			"the VALUES list binds four parameters after the uuid literal",
+			"VALUES (gen_random_uuid()::text, $1, $2, $3, $4)",
+		},
+		{
+			"the DO UPDATE arm refreshes the address on every login",
+			"email = EXCLUDED.email",
+		},
+		{
+			"and the verification flag with it, so a provider that turns verification on " +
+				"does not leave a stale false behind",
+			"email_verified = EXCLUDED.email_verified",
+		},
+		{
+			"the RETURNING list carries both, because the Scan's targets follow its order",
+			"RETURNING id, oidc_issuer_label, oidc_subject, email, email_verified",
+		},
+	} {
+		if !strings.Contains(upsertUserSQL, want.needle) {
+			t.Errorf("upsertUserSQL is missing %s: %q, got:\n%s", want.what, want.needle, upsertUserSQL)
+		}
 	}
 }
 
@@ -283,6 +412,52 @@ func TestUserRowsCarryNoCredential(t *testing.T) {
 				t.Errorf("DeviceRow.%s looks like a credential field; a row type behind a "+
 					"website must not carry one", rowType.Field(i).Name)
 			}
+		}
+	}
+}
+
+// TestNotifyAddressSQLShape pins the TWO predicates and the projection of the
+// delivery lookup, and each half is here because dropping it breaks something a
+// compiler cannot see.
+//
+//   - `AND email IS NOT NULL` is what makes the bare `string` scan safe. Both
+//     columns are independently nullable (0008), so a row with
+//     email_verified = true and email = NULL PASSES a bare `AND email_verified`
+//     and hands a NULL to a target that cannot hold one — pgx refuses it at
+//     RUNTIME, with no compile error, on the one route the card is about.
+//   - `AND email_verified` is the delivery gate, and ADR 0008 puts it in SQL
+//     rather than at login.
+//   - the projection is `SELECT email`, NOT `SELECT $1`-adjacent: a bound
+//     parameter cannot be scanned into, and the statement's only placeholder is
+//     the WHERE clause's.
+//
+// The data-level proof — a verified address comes back, an unverified one and a
+// NULL-email one do not — is in store_users_integration_test.go, because a
+// WHERE clause over two nullable columns is only provable against a real server.
+func TestNotifyAddressSQLShape(t *testing.T) {
+	for _, want := range []string{
+		"SELECT email FROM users",
+		"WHERE id = $1",
+		"AND email_verified",
+		"AND email IS NOT NULL",
+	} {
+		if !strings.Contains(notifyAddressSQL, want) {
+			t.Errorf("notifyAddressSQL must contain %q, got:\n%s", want, notifyAddressSQL)
+		}
+	}
+	// ONE placeholder, and it is the WHERE clause's. A second one would be a
+	// bind the statement never scans, and `SELECT $2` would be a runtime failure
+	// rather than a test failure.
+	if got := strings.Count(notifyAddressSQL, "$"); got != 1 {
+		t.Errorf("notifyAddressSQL carries %d placeholders, want exactly 1: a bound "+
+			"parameter cannot be scanned into, got:\n%s", got, notifyAddressSQL)
+	}
+	// No locking and no writes: this is a read on the notification path, and the
+	// delivery route runs once per device request.
+	for _, unwanted := range []string{"UPDATE", "FOR UPDATE", "FOR SHARE", "SKIP LOCKED", "RETURNING"} {
+		if strings.Contains(strings.ToUpper(notifyAddressSQL), unwanted) {
+			t.Errorf("notifyAddressSQL contains %q: the delivery lookup is a plain read of "+
+				"one row, got:\n%s", unwanted, notifyAddressSQL)
 		}
 	}
 }

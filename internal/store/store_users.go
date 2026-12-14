@@ -1,9 +1,5 @@
-// Package store — the users writer, and the two ownership-scoped device queries.
-//
-// The users writer: *PG's implementation of the users persistence this package
-// owns, plus the two methods
-// the website's web.DeviceLister needs — DevicesForUser and
-// RevokeOwnedDevice.
+// Package store — the users writer, the two ownership-scoped device queries, and
+// the one read that resolves a human's delivery address.
 //
 // *PG does NOT satisfy auth.UserStore STRUCTURALLY, and there is no import of
 // internal/auth here and there must never be one: the same dependency rule that
@@ -15,9 +11,9 @@
 // the device-listing seam is not structural either). The seam still works with
 // no import of internal/auth in either direction
 // because every name in this file's surface is a type this package already has —
-// string, time.Time, *time.Time, []DeviceRow and error. The one thing
-// that looks like an exception, the User row type, is defined HERE and not in
-// auth, for the reason spelled out at DeviceRow below.
+// string, bool, time.Time, *time.Time, *string, []DeviceRow and error. The one
+// thing that looks like an exception, the User row type, is defined HERE and not
+// in auth, for the reason spelled out at DeviceRow below.
 //
 // The methods are on *PG and NOT on the four-method store.Store interface, so
 // Disabled gains no stub and "the server boots with no Postgres" holds by
@@ -26,7 +22,11 @@
 //
 // One subject per file, per AGENTS.md: store_pairing.go owns the pairing methods
 // and the claim transaction, store_devices.go owns a device's self-read, and
-// this file owns users and the ownership-scoped device queries.
+// this file owns users, the ownership-scoped device queries and the delivery
+// lookup. NotifyAddress did NOT earn a store_notify.go of its own, and the reason
+// is the one AGENTS.md gives for not splitting for the number alone: the column
+// is a `users` column, this file had room, and a second file would earn its place
+// when an outbox or a cooldown made the subject real rather than now.
 package store
 
 import (
@@ -70,15 +70,21 @@ type DeviceRow struct {
 // It is defined here rather than imported from internal/auth because
 // internal/store must never import internal/auth, and a UserStore whose method
 // returns an auth type could not be satisfied from this package at all.
-// internal/auth declares its own User with the same three fields, and the two
-// are field-identical — but they are DIFFERENT TYPES, so auth.UserStore is NOT
-// satisfied structurally: cmd/lever's userStoreAdapter copies one across (the
-// build failing on the direct assignment is the only reason that is known
-// rather than assumed). If either side grows a field, the adapter's compile
-// breaks here rather than at runtime.
+// internal/auth declares its own User and the two are FIELD-FOR-FIELD IDENTICAL —
+// ID, IssuerLabel, Subject, Email, EmailVerified — but they are DIFFERENT TYPES,
+// so auth.UserStore is NOT satisfied structurally: cmd/lever's userStoreAdapter
+// copies one across (the build failing on the direct assignment is the only reason
+// that is known rather than assumed). If either side grows a field, the adapter's
+// compile breaks here rather than at runtime.
 //
-// Identity only: no email, no display name (ADR 0001 keeps `users` minimal) and
-// no credential of any kind.
+// IDENTITY AND ONE ADDRESS, AND NO CREDENTIAL OF ANY KIND. The address and its
+// verification flag came in with 0008_users_email.sql and ADR 0008, which reverses
+// the "no email" half of ADR 0001/0003's minimal-`users` decision; the display
+// name half stands. Both are POINTERS because both columns are independently
+// nullable and pgx has to be able to scan a NULL into each — and the flag is
+// ALREADY normalised, once, at the claim boundary in internal/oidc, so the
+// `*bool → bool` conversion happens in cmd/lever's userStoreAdapter rather than
+// here. See the field comments.
 type User struct {
 	// ID is the users.id primary key, a gen_random_uuid()::text.
 	ID string
@@ -88,6 +94,36 @@ type User struct {
 	IssuerLabel string
 	// Subject is the provider's `sub` claim, verbatim.
 	Subject string
+	// Email is the `email` claim the provider sent, or nil when it sent none.
+	//
+	// IT IS A POINTER BECAUSE THE COLUMN IS NULLABLE, AND THE NIL IS THE FACT
+	// RATHER THAN A MISSING VALUE: NULL is "this provider sent no email claim, or
+	// this user has not logged in since 0008 existed", and a pointer to the empty
+	// string is a different statement that no query in the tree can tell apart
+	// from an address. store_users.go's UpsertUser comment states the rule it
+	// follows — "pgx refuses a NULL into a non-nullable target" — and
+	// DeviceRow.LastUsedAt *time.Time is the in-repo precedent for a nullable
+	// column's Go shape.
+	//
+	// Nothing in this package bounds its length; auth.UserService.Provision does,
+	// at 320 bytes.
+	Email *string
+	// EmailVerified is the `email_verified` claim as it stands in the column, and
+	// it is a POINTER because that column is nullable with no default (0008) and
+	// pgx refuses a NULL into a non-nullable target — the rule UpsertUser's own
+	// comment states, and DeviceRow.LastUsedAt *time.Time is the in-repo precedent
+	// for a nullable column's Go shape.
+	//
+	// THE CLAIM WAS ALREADY NORMALISED ONCE, at internal/oidc's claim boundary by
+	// stringAsBool, so this pointer is not a second normalisation — it is the
+	// column's nullability. The `*bool → bool` conversion happens in ONE place,
+	// cmd/lever's userStoreAdapter.UpsertUser literal, which is the seam between
+	// the row type this package owns and the one internal/auth declares.
+	//
+	// nil means "the provider made no claim, or this row predates 0008", and it is
+	// the same answer as false to the only question the delivery gate asks. Nothing
+	// in this package branches on it: the gate is a WHERE clause.
+	EmailVerified *bool
 }
 
 // upsertUserSQL provisions a user, or returns the one that already exists.
@@ -98,46 +134,110 @@ type User struct {
 // arm, and both get the same id. A select-then-insert would race, and there is
 // no application lock to fall back on.
 //
-// THE DO UPDATE ARM IS NOT DECORATION. `ON CONFLICT DO NOTHING` combined with
+// THE DO UPDATE ARM IS NOT DECORATION, AND IT IS NO LONGER A NO-OP — BOTH HALVES
+// HAVE TO BE SAID, BECAUSE THE FIRST HALF OF THE SENTENCE THIS COMMENT USED TO
+// CARRY STOPPED BEING TRUE WHEN THE ADDRESS ARRIVED.
+//
+// What still holds is the arm's PURPOSE. `ON CONFLICT DO NOTHING` combined with
 // RETURNING returns ZERO rows on a conflict, and the Scan then fails — so a
-// repeat login would error out for a user who already exists. Setting the label
-// to EXCLUDED.oidc_issuer_label is a no-op on the pair that conflicted (it is
-// equal by definition, which is what made them conflict) and it is what makes
-// the statement return one row instead of none. TestUpsertUserTwiceReturnsTheSameID
-// is the data-level proof.
+// repeat login would error out for a user who already exists. Assigning to
+// EXCLUDED is what makes the statement return one row instead of none, and
+// TestUpsertUserTwiceReturnsTheSameID is the data-level proof.
+//
+// What stopped holding is the old claim that the assignment "is a no-op on the
+// pair that conflicted (it is equal by definition, which is what made them
+// conflict)". That was true of oidc_issuer_label, which is half the conflict key
+// and therefore equal on every conflicting row. It is NOT true of `email`: the
+// address is not part of the key and it changes whenever a human changes it at
+// their provider, so this arm now REFRESHES it on every login. That is the wanted
+// behaviour — a human who moved address is notified at the new one — and it makes
+// `email` the first MUTABLE column in `users`, so there is no in-repo precedent
+// for an audit history of one and ADR 0008 records the absence rather than
+// pretending the column is append-only.
 //
 // THE PLACEHOLDER NUMBERING IS THE SAME TRAP store_pairing.go's deviceSQL warns
 // about, AND THE ARGUMENT ORDER IS THE OTHER ONE. gen_random_uuid()::text is a
 // LITERAL in the VALUES list and occupies the first slot, so the first BOUND
-// parameter is $1 = oidc_issuer_label and $2 = oidc_subject — the order the
-// column list is in. PostgreSQL RENUMBERS the parameters of a statement, and a
-// statement whose lowest placeholder is $2 has an untyped $1 in its renumbered
-// form, which fails with SQLSTATE 42P18 — ONLY against a real database. Do not
-// "align" the numbering with another statement's.
+// parameter is $1 = oidc_issuer_label and $2 = oidc_subject, then $3 = email and
+// $4 = email_verified — the order the column list is in. PostgreSQL RENUMBERS
+// the parameters of a statement, and a statement whose lowest placeholder is $2
+// has an untyped $1 in its renumbered form, which fails with SQLSTATE 42P18 —
+// ONLY against a real database. Do not "align" the numbering with another
+// statement's.
 //
-// The binding order was gotten wrong ONCE, in the first draft of this file, and
-// the failure was silent rather than loud: $1 was passed the subject, so every
-// row was stored with the label and subject in each other's column and every
-// test that only counted rows still passed. It is the same class of mistake
-// InsertPairingCode's doc comment warns about, and TestUpsertUserBindsLabelThenSubject
-// — which reads the two columns back out of the row and asserts them separately —
-// is what catches it.
+// THE BINDING ORDER WAS GOTTEN WRONG ONCE, in the first draft of this file, and
+// the failure was silent rather than loud: $1 was passed the subject, so every row
+// was stored with the label and subject in each other's column and every test that
+// only counted rows still passed. It is the same class of mistake
+// InsertPairingCode's doc comment warns about.
+//
+// IT IS NOW FOUR INTERCHANGEABLE-ISH PARAMETERS AND THREE OF THEM ARE STRINGS,
+// WHICH IS A WIDER HAZARD THAN TWO WERE: UpsertUser(ctx, label, email, subject)
+// and UpsertUser(ctx, label, subject, email) both compile. TestUpsertUserBindsLabelThenSubject
+// reads ALL THREE back out of the row rather than two, and that widening of the
+// test is what keeps this card's central guarantee tested rather than assumed.
 //
 // The conflict target names both columns because that is the key: 0004 replaced
 // the bare `UNIQUE (oidc_subject)` with users_subject_idx over
 // (oidc_issuer_label, oidc_subject), and ON CONFLICT infers the index by its
 // columns, so no index name is spelled here. A one-column target infers nothing
-// and fails at prepare time.
-const upsertUserSQL = `INSERT INTO users (id, oidc_issuer_label, oidc_subject)
-     VALUES (gen_random_uuid()::text, $1, $2)
+// and fails at prepare time. The address is NOT in the target and carries no
+// uniqueness constraint at all — 0008_users_email.sql section 3 gives the four
+// reasons, the first of which is OIDC Core §5.1's "MUST NOT rely upon this value
+// being unique".
+const upsertUserSQL = `INSERT INTO users (id, oidc_issuer_label, oidc_subject, email, email_verified)
+     VALUES (gen_random_uuid()::text, $1, $2, $3, $4)
    ON CONFLICT (oidc_issuer_label, oidc_subject)
-     DO UPDATE SET oidc_issuer_label = EXCLUDED.oidc_issuer_label
-   RETURNING id, oidc_issuer_label, oidc_subject`
+     DO UPDATE SET oidc_issuer_label = EXCLUDED.oidc_issuer_label,
+                   email = EXCLUDED.email,
+                   email_verified = EXCLUDED.email_verified
+   RETURNING id, oidc_issuer_label, oidc_subject, email, email_verified`
 
 // userByIDSQL reads one user by primary key. The projection is the three fields
-// User carries and nothing more: 0004's raw `oidc_issuer` audit column is not a
-// key and not part of what a reader of a user gets back.
+// this read returns and nothing more — id, label, subject — which is NOT every
+// field User carries: 0004's raw `oidc_issuer` audit column is not a key, and
+// 0008's two columns are not part of what this read gives back either.
+//
+// IT DOES NOT PROJECT THE ADDRESS, AND THAT IS A DECISION RATHER THAN AN
+// OVERSIGHT. 0008's two columns are WRITTEN by upsertUserSQL and READ by the
+// delivery lookup the notifications card adds beside it, which filters on both.
+// Nothing in the tree renders a user's address, and widening this read would put
+// one into every response that carries a user row. A card that needs it adds it to
+// that card's own query, and TestUserByIDSQLShape pins the absence.
 const userByIDSQL = `SELECT id, oidc_issuer_label, oidc_subject FROM users WHERE id = $1`
+
+// notifyAddressSQL resolves ONE user's delivery address, or says there is none.
+//
+// THIS IS THE ONLY READ IN THE TREE THAT PROJECTS THE ADDRESS, and that is the
+// shape the column wants: userByIDSQL deliberately does not, because it sits
+// behind a route that renders a user row and TestUserByIDSQLShape pins the
+// absence from both sides.
+//
+// TWO PREDICATES, AND EACH HAS ITS OWN JOB — `AND email_verified` ALONE IS NOT
+// ENOUGH, and a future reader who drops either one breaks a DIFFERENT thing.
+//
+//   - `AND email IS NOT NULL` is what makes the bare `string` scan safe. Both
+//     columns are independently nullable (0008), so a row with
+//     email_verified = true and email = NULL PASSES a bare `AND email_verified`
+//     and hands a NULL to a target that cannot hold one — which
+//     store_users.go's UpsertUser comment says pgx refuses, at runtime, with no
+//     compile error. The predicate is what turns a possible runtime failure into
+//     an ordinary miss.
+//   - `AND email_verified` is the DELIVERY GATE, and ADR 0008 puts it here rather
+//     than at login: a login refusal would have to arrive as
+//     callbackAuditExchangeFailed, which maps every verification failure to one
+//     audit reason and one 401, and would leak which humans have verified
+//     addresses through a timing-and-count side channel.
+//
+// On a nullable `boolean`, `AND email_verified` yields NULL for a NULL column
+// and a WHERE clause returns only rows whose predicate is TRUE — so an unverified
+// OR never-claimed address is a miss, and no `IS TRUE` spelling is needed.
+//
+// THE PROJECTION IS ONE COLUMN AND IT IS NOT $1: a bound parameter cannot be
+// scanned into, which is the trap userByIDSQL's own `WHERE id = $1` invites
+// someone to copy.
+const notifyAddressSQL = `SELECT email FROM users
+     WHERE id = $1 AND email_verified AND email IS NOT NULL`
 
 // devicesForUserSQL lists an owner's devices, newest first.
 //
@@ -172,10 +272,12 @@ const revokeOwnedDeviceSQL = `UPDATE devices SET revoked_at = now()
 // UpsertUser returns the user for (issuerLabel, subject), creating the row on
 // first sight and returning the existing one on every login after.
 //
-// ARGUMENT ORDER IS BINDING: (ctx, issuerLabel, subject). Both are strings, so
-// a reordering here would NOT fail to compile — the pair would be provisioned
-// under each other's identity. TestUpsertUserBindsLabelThenSubject is the
-// data-level proof.
+// ARGUMENT ORDER IS BINDING: (ctx, issuerLabel, subject, email, emailVerified).
+// THREE OF THOSE FIVE ARE INTERCHANGEABLE AS FAR AS THE COMPILER IS CONCERNED, and
+// the widening from two strings to three is what makes that a live hazard rather
+// than a theoretical one — UpsertUser(ctx, label, email, subject) and
+// UpsertUser(ctx, label, subject, email) both build. TestUpsertUserBindsLabelThenSubject
+// is the data-level proof and it reads all three columns back out of the row.
 //
 // The key is the PAIR, not the subject: the same `sub` under two labels is two
 // humans (ADR 0003), which is why the label is never optional here even though
@@ -184,25 +286,37 @@ const revokeOwnedDeviceSQL = `UPDATE devices SET revoked_at = now()
 // would DEDUP rather than error — every providerless caller would land on the
 // same row.
 //
+// email is nil for "the provider sent no email claim" and that arrives as SQL
+// NULL, which is a different row from one holding the empty string: the delivery
+// lookup filters `email IS NOT NULL`, and TestUpsertUserLeavesAnAbsentEmailAsNULL
+// is the data-level proof of the direction. emailVerified is a plain bool because
+// it was normalised once at the claim boundary in internal/oidc.
+//
+// The DO UPDATE arm REFRESHES both on a repeat login, so a human who changed
+// address at their provider gets the new one on their next login rather than
+// never — see upsertUserSQL's comment for why that stopped being a no-op.
+//
 // It cannot miss by construction: the statement inserts or updates, so it either
 // returns a row or a real error. There is no found half to report.
 //
 // Returns ErrDisabled when no pool exists.
-func (p *PG) UpsertUser(ctx context.Context, issuerLabel, subject string) (User, error) {
+func (p *PG) UpsertUser(ctx context.Context, issuerLabel, subject string, email *string, emailVerified bool) (User, error) {
 	if p.pool == nil {
 		return User{}, fmt.Errorf("store: upsert user: %w", ErrDisabled)
 	}
 
 	// The scan targets follow the RETURNING list's order in upsertUserSQL: id,
-	// label, subject. All three are NOT NULL columns, so they scan into strings;
-	// pgx refuses a NULL into a non-nullable target, which is why that matters
-	// (see classifyClaimFailure in store_pairing.go for the rule at length).
+	// label, subject, email, email_verified. The first three are NOT NULL columns
+	// and scan into strings; the last two are nullable with no default (0008) and
+	// scan into *string and *bool, because pgx refuses a NULL into a non-nullable
+	// target — see classifyClaimFailure in store_pairing.go for the rule at length.
 	//
-	// The two bind arguments follow the same order as the column list, so
-	// (issuerLabel, subject) matches ($1, $2) — see upsertUserSQL.
+	// The four bind arguments follow the same order as the column list, so
+	// (issuerLabel, subject, email, emailVerified) matches ($1, $2, $3, $4) — see
+	// upsertUserSQL.
 	var user User
-	err := p.pool.QueryRow(ctx, upsertUserSQL, issuerLabel, subject).
-		Scan(&user.ID, &user.IssuerLabel, &user.Subject)
+	err := p.pool.QueryRow(ctx, upsertUserSQL, issuerLabel, subject, email, emailVerified).
+		Scan(&user.ID, &user.IssuerLabel, &user.Subject, &user.Email, &user.EmailVerified)
 	if err != nil {
 		// pgx.ErrNoRows means the statement returned no row, which this one
 		// cannot do: both arms of the conflict return id, and that is exactly
@@ -313,4 +427,54 @@ func (p *PG) RevokeOwnedDevice(ctx context.Context, userID, deviceID string) err
 		return fmt.Errorf("store: revoke owned device %s: %w", deviceID, err)
 	}
 	return nil
+}
+
+// NotifyAddress returns one user's delivery address and whether they have one.
+//
+// address is "" whenever found is false, and the three causes of that — "no
+// email value", "email_verified is not true" and "no such user" — are ONE answer
+// ON PURPOSE. Telling them apart would let a caller learn which humans have
+// unverified addresses, which is exactly the distinction the enumeration defence
+// in revokeOwnedDeviceSQL collapses for a different reason.
+//
+// THE FOUND BOOL IS REQUIRED AND NOT A CONVENIENCE, and the citation is this
+// file's own: UserByID's doc argues it for the same shape — "a miss is a bool
+// rather than pgx.ErrNoRows because internal/web consumes this and may import
+// neither pgx nor a store sentinel". internal/server consumes NotifyAddress
+// through a narrow collaborator interface and imports neither pgx nor a sentinel,
+// so the same rule binds, and returning (string, error) would make this the only
+// method in the package that collapses three states into one while the file
+// argues against its own convention.
+//
+// THE CALLER MAPS THE MISS TO A STATUS, and what the tree maps it to is 204: a
+// miss is not a client error, and the deployment where nothing is verified (ADR
+// 0008's authentik cost) is a silent no-op rather than an outage. An EMPTY address
+// is NEVER handed to a notifier to "let it fail" — notify.Message.Validate
+// rejects an empty To, so the caller would answer 500 for a perfectly normal
+// state.
+//
+// The two predicates and the reason for each are in notifyAddressSQL's doc.
+//
+// Returns ErrDisabled when no pool exists.
+func (p *PG) NotifyAddress(ctx context.Context, userID string) (address string, found bool, err error) {
+	if p.pool == nil {
+		return "", false, fmt.Errorf("store: notify address: %w", ErrDisabled)
+	}
+
+	// A bare string, and safe BECAUSE of the `AND email IS NOT NULL` predicate
+	// above: every row this statement can return carries a non-NULL email, so
+	// there is no NULL for pgx to refuse.
+	err = p.pool.QueryRow(ctx, notifyAddressSQL, userID).Scan(&address)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The miss. Not an error, and not a sentinel: the handler has exactly one
+		// answer for it, so it needs no identity to branch on.
+		return "", false, nil
+	}
+	if err != nil {
+		// The user id is in the wrap because it is NOT a secret — it is a
+		// gen_random_uuid() and it already appears in the request log's route
+		// field's subject — and an address would be. Never log or return one.
+		return "", false, fmt.Errorf("store: notify address for %s: %w", userID, err)
+	}
+	return address, true, nil
 }

@@ -69,7 +69,7 @@ func syncTestUser(t *testing.T, pg *PG, ctx context.Context, label string) User 
 	t.Helper()
 
 	user, err := pg.UpsertUser(ctx, label, fmt.Sprintf("%s-%s-%d", label, t.Name(),
-		time.Now().UnixNano()))
+		time.Now().UnixNano()), nil, false)
 	if err != nil {
 		t.Fatalf("UpsertUser(%q) returned an error: %v", label, err)
 	}

@@ -10,6 +10,17 @@
 // auth.UserStore, and one more for the session store, which session_seam.go pins
 // at compile time and needs no adapter.
 //
+// IT WAS SPLIT ONCE, AND THE SPLIT IS web_settings.go. This file crossed the
+// tripwire in the commit that widened the users seam for users.email (ADR 0008),
+// and AGENTS.md's rule for a file about to be grown is a split in the same commit
+// rather than a follow-up card. The seam taken is this file's OWN "--- the five
+// adapters" marker: four adapters and every builder stayed, and settingsAdapter —
+// the one whose two halves live in different packages and whose argument is the
+// longest in the file — went with its own header. The arithmetic, so the next
+// reader does not re-derive it: 585 lines at the start of that commit, +38 of doc
+// and code for the widened users seam, which is 623 and past 600; moving
+// settingsAdapter's 110 lines out leaves 521 here and 150 there.
+//
 // THE TWO SIBLINGS, AND WHY THE SPLIT IS THERE. login_budget.go holds the second
 // attempt budget and the middleware that renders it; sweepers.go holds the session
 // sweeper and the one function that owns and JOINS every background goroutine.
@@ -49,12 +60,20 @@ import (
 	"github.com/archimedes-codes/lever/internal/oidc"
 	"github.com/archimedes-codes/lever/internal/ratelimit"
 	"github.com/archimedes-codes/lever/internal/server"
-	"github.com/archimedes-codes/lever/internal/settings"
 	"github.com/archimedes-codes/lever/internal/store"
 	"github.com/archimedes-codes/lever/internal/web"
 )
 
 // --- the five adapters -------------------------------------------------------
+//
+// FOUR OF THE FIVE ARE BELOW AND THE FIFTH IS IN web_settings.go. That is a
+// FILE-SIZE SPLIT rather than a re-organisation: settingsAdapter is still one of
+// the five, its compile-time pin still sits with the other four's in the var block
+// under these, and what moved is its TYPE and its two methods — because web.go
+// crossed AGENTS.md's 600-line tripwire in the commit that widened the users seam
+// for users.email (ADR 0008), and the rule for a file about to be grown is a split
+// in the same commit rather than a follow-up card. The seam is this section marker,
+// so no new boundary is invented to make a number work.
 
 // minterAdapter is auth.PairingService seen as web.Minter.
 //
@@ -147,127 +166,31 @@ type provisionerAdapter struct {
 // Provision returns the id of the user for (issuerLabel, subject), creating the
 // row on first sight and returning the existing one on every login after.
 //
-// The two strings arrive from an oidc.Identity the website has already verified:
-// Label is the operator-chosen registry key and Subject is the provider's `sub`
-// claim verbatim. Neither is logged here — a subject is identity, and AGENTS.md's
-// rule is about credentials, but the callback's own audit vocabulary is the place
-// that decides what a rejection says, so this adapter adds no record of its own.
-func (a provisionerAdapter) Provision(ctx context.Context, issuerLabel, subject string) (string, error) {
-	user, err := a.users.Provision(ctx, issuerLabel, subject)
+// The four values arrive from an oidc.Identity the website has already verified:
+// Label is the operator-chosen registry key, Subject is the provider's `sub` claim
+// verbatim, Email is the `email` claim (nil when the provider sent none) and
+// EmailVerified is the normalised `email_verified` claim.
+//
+// IT FORWARDS ALL FOUR VERBATIM AND DOES NO CONVERSION OF ITS OWN, AND THAT IS A
+// PROPERTY WORTH A TEST RATHER THAN A COMMENT. There is no `*bool` anywhere in
+// this chain — the address became a pointer at the callback in internal/web, and
+// the one dereference happens in userStoreAdapter.UpsertUser's literal. An adapter
+// that invented a conversion here would be a second place to get nil-versus-empty
+// wrong, and the failure is invisible: every acceptance criterion still passes on
+// a permanently-NULL users.email column. TestProvisionerAdapterForwardsTheEmailVerbatim
+// in web_test.go is what makes dropping the value a test failure.
+//
+// None of the four is logged here — a subject is identity, and AGENTS.md's rule is
+// about credentials, but the callback's own audit vocabulary is the place that
+// decides what a rejection says, so this adapter adds no record of its own. An
+// address would not be logged even if it did: it is personal data rather than
+// identity, and ADR 0008 records where the line is drawn.
+func (a provisionerAdapter) Provision(ctx context.Context, issuerLabel, subject string, email *string, emailVerified bool) (string, error) {
+	user, err := a.users.Provision(ctx, issuerLabel, subject, email, emailVerified)
 	if err != nil {
 		return "", fmt.Errorf("lever: provision user: %w", err)
 	}
 	return user.ID, nil
-}
-
-// settingsAdapter is *store.PG plus the at-rest cipher seen as web.SettingsReader.
-//
-// IT IS THE FOURTH ADAPTER AND THE FIRST WHOSE TWO HALVES LIVE IN DIFFERENT
-// PACKAGES. web.SettingsReader needs a document's metadata, and the two halves of
-// that are store.ReadUserSettings (the row) and settings.Service.Open (the proof
-// the sealed value decrypts). Neither alone is enough and neither is the website's
-// to import, so cmd/lever holds both — the same reason deviceListAdapter and
-// provisionerAdapter exist.
-//
-// THE METADATA IS ALL THAT COMES BACK, AND THE OPEN IS A PROOF RATHER THAN A READ.
-// SettingsStatus has no field a document could live in, so the plaintext this
-// adapter obtains is dropped: it is opened to prove the row is intact, and the
-// value is then discarded rather than returned, logged or rendered. That is the
-// one place a document touches this package's edge, and it is worth stating
-// because the alternative — handing the plaintext up, the way
-// server.SettingsService.Get does — would put user JSON one careless template away
-// from a page.
-//
-// AN UNDECRYPTABLE ROW IS AN ERROR, NOT AN EMPTY PAGE. settings.ErrUndecryptable
-// means the value was written under a different key or is corrupt, which is a
-// server-side fact: the handler logs it and answers 500. Answering "never synced"
-// for it would tell the human their settings are gone when they are only
-// unreadable, and a reset offered against such a row would destroy the one copy
-// that a key change might still have made readable.
-type settingsAdapter struct {
-	// pg is the store the row is read from and deleted by. A concrete *store.PG
-	// for the reason deviceListAdapter's is: the three settings statements live
-	// on *store.PG rather than on the four-method store.Store interface.
-	pg *store.PG
-	// cipher opens the sealed value, and the OPEN IS THE ONLY REASON IT IS HERE:
-	// the store cannot tell a sealed document from arbitrary JSON, and a row that
-	// cannot be opened is a server-side fact worth hearing about rather than
-	// rendering as if it were fine. Non-nil whenever the adapter is built, because
-	// settingsViewFor returns nil when either half is missing.
-	cipher *settings.Service
-}
-
-// SettingsStatusFor returns userID's synced-settings METADATA — never the document.
-//
-// THE OPEN IS THE LOAD-BEARING LINE AND THE DISCARD IS ITS OTHER HALF: the
-// plaintext is proved to decrypt and then dropped — not returned, not logged, not
-// rendered, not measured. "Dropped" MEANS UNREACHABLE, NOT ERASED, and the word
-// is not doing quiet work here: Go keeps a slice on the stack until it goes out
-// of scope, there is no memclr on this path, and AES-GCM over a few hundred bytes
-// is not a value worth a memory-clearing pass. web.SettingsStatus has no field a
-// document could live in, so the guarantee that matters is the TYPE-LEVEL one —
-// the only way one reaches a page is a future edit that returns it, and
-// internal/web's TestSettingsPageNeverRendersTheDocument is the assertion that
-// fails when that happens.
-//
-// The errors are returned as they come, wrapped with context and carrying no
-// document: a store failure and settings.ErrUndecryptable are both server-side
-// facts the handler answers 500 for, and neither is a client fact.
-func (a settingsAdapter) SettingsStatusFor(ctx context.Context, userID string) (web.SettingsStatus, error) {
-	view, found, err := a.pg.ReadUserSettings(ctx, userID)
-	if err != nil {
-		return web.SettingsStatus{}, fmt.Errorf("lever: read settings status: %w", err)
-	}
-	if !found {
-		// No row is the state a first push arrives in, not a failure — the same
-		// answer store.ReadUserSettings gives with found == false, and the reason
-		// the page has an empty state rather than a 500.
-		return web.SettingsStatus{}, nil
-	}
-
-	// The proof: open the value so a corrupt or re-keyed row is heard about
-	// rather than rendered as if it were fine. The plaintext is DISCARDED below —
-	// nothing between here and the return holds it, and the blank assignment is a
-	// statement a reader can see rather than an assumption about the compiler.
-	//
-	// err SHADOWS the outer one, deliberately and inside the same function: the
-	// outer err is store.ReadUserSettings' and has already been handled, so what
-	// this branch reports is the OPEN's failure and nothing else. A reader who
-	// wonders whether the store error can surface here can see that it cannot.
-	plaintext, err := a.cipher.Open(ctx, userID, view.Document)
-	if err != nil {
-		// view.Document is deliberately NOT named in the wrap: the value is the
-		// one thing this feature exists to keep out of an error's text.
-		return web.SettingsStatus{}, fmt.Errorf("lever: open settings document: %w", err)
-	}
-	// The document is proved and dropped: plaintext goes out of scope at the end
-	// of this block and is never returned, logged, rendered or measured, because
-	// web.SettingsStatus has no field for it. That is why this line is the last
-	// place a document exists on this route. (Deliberately NOT `plaintext = nil`:
-	// Go rejects a self-assignment of an unused variable as "declared and not
-	// used", so the blank assignment a reader could see is the _ blank
-	// identifier below, which the compiler accepts and which still says the
-	// value is dropped rather than carried.)
-	_ = plaintext
-
-	return web.SettingsStatus{
-		HasSettings: true,
-		Version:     view.Version,
-		UpdatedAt:   view.UpdatedAt,
-	}, nil
-}
-
-// ResetSettings deletes userID's row and forwards the store's answer untouched.
-//
-// No mapping is needed and none is wanted: the ownership predicate is in the
-// store's SQL (`WHERE user_id = $1`, no second predicate), and "there was nothing
-// to delete" is nil there — so the enumeration defence the handler relies on is
-// the store's contract rather than a second policy here.
-func (a settingsAdapter) ResetSettings(ctx context.Context, userID string) error {
-	if err := a.pg.DeleteUserSettings(ctx, userID); err != nil {
-		return fmt.Errorf("lever: reset settings: %w", err)
-	}
-	return nil
 }
 
 // Compile-time pins: the five adapters really are the seams internal/web
@@ -358,14 +281,19 @@ func buildSessions(st store.Store, cfg *config.Config, logger *slog.Logger) *web
 //
 // IT IS BUILT OVER AN ADAPTER, AND THE REASON IS A MEASURED FACT ABOUT THE TREE
 // RATHER THAN A PREFERENCE. auth.UserStore wants
-// UpsertUser(context.Context, string, string) (auth.User, error), while
-// *store.PG's method returns (store.User, error). The two types have the same
-// three fields and are DIFFERENT TYPES, so *store.PG does not satisfy
-// auth.UserStore structurally — the build fails on it, which is the only reason
-// this is known rather than assumed. internal/auth's header now records the same
-// fact (the METHOD NAMES match and the TYPES do not, so the composition root
-// maps between them), and the mapping lives here, in the one package that may
-// name both.
+// UpsertUser(context.Context, string, string, *string, bool) (auth.User, error),
+// while *store.PG's method returns (store.User, error). The two types are
+// FIELD-FOR-FIELD IDENTICAL — ID, IssuerLabel, Subject, Email, EmailVerified — and
+// are DIFFERENT TYPES, so *store.PG does not satisfy auth.UserStore structurally:
+// the build fails on it, which is the only reason this is known rather than
+// assumed. internal/auth's header now records the same fact (the METHOD NAMES match
+// and the TYPES do not, so the composition root maps between them), and the mapping
+// lives here, in the one package that may name both.
+//
+// The address widening made the mapping wider and added ONE conversion to it:
+// store's row keeps a *bool for the nullable column and auth's User does not, so
+// userStoreAdapter.UpsertUser's literal is the only place in the chain that
+// dereferences one.
 func buildUsers(st store.Store, logger *slog.Logger) *auth.UserService {
 	pg, ok := st.(*store.PG)
 	if !ok {
@@ -377,7 +305,7 @@ func buildUsers(st store.Store, logger *slog.Logger) *auth.UserService {
 // userStoreAdapter is *store.PG seen as auth.UserStore, with the two row types
 // mapped between them.
 //
-// It is the fifth adapter in this file and the only one whose two sides are both
+// It is one of the five website adapters and the only one whose two sides are both
 // of ours: auth declares the interface in the package that consumes it (so auth
 // imports nothing of ours) and store returns the row type IT owns (so store never
 // imports auth). The two rules meet at a type mismatch, and cmd/lever is the only
@@ -390,17 +318,36 @@ type userStoreAdapter struct {
 // UpsertUser returns the user whose (issuerLabel, subject) pair matches, mapping
 // the store's row onto auth's.
 //
-// The argument ORDER is the thing worth a test rather than a comment: the two
-// strings are interchangeable as far as the compiler is concerned, and a swapped
-// pair provisions the same human under a different identity. store's own
-// integration test owns the data-level proof; this adapter's copy is pinned by
+// The argument ORDER is the thing worth a test rather than a comment: three of the
+// five arguments are strings and a swapped pair provisions the same human under a
+// different identity. store's own integration test owns the data-level proof; this
+// adapter's copy is pinned by
 // TestUserStoreAdapterHandsTheStoreTheVerbatimPair.
-func (a userStoreAdapter) UpsertUser(ctx context.Context, issuerLabel, subject string) (auth.User, error) {
-	row, err := a.pg.UpsertUser(ctx, issuerLabel, subject)
+//
+// THE LITERAL IS THE ONE `*bool → bool` CONVERSION IN THE CHAIN, and it is here
+// rather than in store or in auth because each side needs the shape IT owns:
+// store.User keeps a *bool because users.email_verified is a nullable column and
+// pgx has to be able to scan a NULL into it, while auth.User's field is a plain
+// bool because the claim was already normalised once at the claim boundary in
+// internal/oidc. The nil guard is not defensive padding — a row written before
+// 0008 existed, or one whose provider sent no `email_verified`, scans as NULL and a
+// bare dereference would panic in a login goroutine.
+//
+// No address is logged here, and the reason is recorded at User.String in
+// internal/auth: this is the writer path, and an address in a log line is personal
+// data rather than identity.
+func (a userStoreAdapter) UpsertUser(ctx context.Context, issuerLabel, subject string, email *string, emailVerified bool) (auth.User, error) {
+	row, err := a.pg.UpsertUser(ctx, issuerLabel, subject, email, emailVerified)
 	if err != nil {
 		return auth.User{}, fmt.Errorf("lever: upsert user: %w", err)
 	}
-	return auth.User{ID: row.ID, IssuerLabel: row.IssuerLabel, Subject: row.Subject}, nil
+	return auth.User{
+		ID:            row.ID,
+		IssuerLabel:   row.IssuerLabel,
+		Subject:       row.Subject,
+		Email:         row.Email,
+		EmailVerified: row.EmailVerified != nil && *row.EmailVerified,
+	}, nil
 }
 
 // UserByID reads one user back, mapping the row the same way. found is false for

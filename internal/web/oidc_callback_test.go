@@ -282,3 +282,130 @@ func TestLogoutWithoutASessionIsStillASuccess(t *testing.T) {
 		t.Errorf("POST %s without a session = %d, want 302", logoutPath, rec.Code)
 	}
 }
+
+// TestCallbackHandsTheProvisionerTheEmailIsTheWIRINGProof, and it is the one
+// test in this task whose failure means the column is dead rather than the
+// feature.
+//
+// `cfg.Users.Provision(...)` in oidc_handlers.go is the ONLY production path from
+// a verified identity to the writer, and every other acceptance criterion in this
+// card passes on a permanently-NULL `users.email`: the migration applies, the
+// claims decode, the store binds them and the adapters forward them, and if the
+// callback keeps calling a two-argument Provision then every production login
+// passes nil/false and nothing anywhere fails. The grep that proves the path has
+// exactly two hits in non-test code:
+//
+//	grep -rn '\.Provision(' --include='*.go' . | grep -v _test.go
+//
+// So this test drives a REAL callback over a REAL registry against the fixture
+// IdP, with an ID token that carries `email` and `email_verified`, and asserts the
+// Provisioner double received the address. cmd/lever/web_test.go covers the same
+// hop one layer down, on provisionerAdapter itself.
+func TestCallbackHandsTheProvisionerTheEmail(t *testing.T) {
+	const address = "someone@example.com"
+
+	users := newFakeUserStore()
+	sessions := newFakeSessionStore()
+	sessionsSvc := NewSessionService(sessions, SessionConfig{TTL: time.Hour, Env: config.EnvDev})
+	// The string spelling of the flag is the one this card exists to survive: a
+	// bool-typed field turns it into a 401 for every login from the provider.
+	_, registry := fixtureRegistryWithClaims(t, map[string]any{
+		"email":          address,
+		"email_verified": "true",
+	})
+	router := NewRouter(WebsiteConfig{
+		Registry: registry,
+		Sessions: sessionsSvc,
+		Users:    users,
+	})
+
+	start := httptest.NewRecorder()
+	router.ServeHTTP(start, httptest.NewRequest(http.MethodGet, loginPath+"/"+fixtureLabel, nil))
+	if start.Code != http.StatusFound {
+		t.Fatalf("start = %d, want 302", start.Code)
+	}
+	startCookies := parseSetCookies(t, start)
+	state := pendingStateFrom(t, startCookies)
+	nonce := pendingNonceFrom(t, startCookies)
+	fixtureSetNonce(t, nonce)
+
+	req := httptest.NewRequest(http.MethodGet,
+		loginPath+"/callback?code="+fixtureAuthCode+"&state="+state, nil)
+	for i := range startCookies {
+		req.AddCookie(startCookies[i])
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusFound {
+		t.Fatalf("callback = %d, want 302 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	row, ok := users.bySubject(fixtureSubject)
+	if !ok {
+		t.Fatalf("no user was provisioned under subject %q; the fake holds %d rows",
+			fixtureSubject, users.count())
+	}
+	if row.email == nil {
+		t.Fatal("the Provisioner received a nil email: the OIDC callback did not pass the " +
+			"identity's address through, so users.email stays NULL for every login in " +
+			"existence and nothing in the tree fails")
+	}
+	if *row.email != address {
+		t.Errorf("the Provisioner received %q, want %q", *row.email, address)
+	}
+	if !row.emailVerified {
+		t.Error("the Provisioner received email_verified=false for \"email_verified\":\"true\": " +
+			"the claim was decoded as a refusal that happened to be false, which silently " +
+			"disables the delivery gate instead of proving it")
+	}
+}
+
+// TestCallbackPassesNilForAnAbsentEmail is the other half of the nil-versus-empty
+// distinction, and it is the default path: under `scope=openid` alone a provider
+// sends no email claim, and the fixture's token carries none unless a test asks
+// for one.
+//
+// The pointer has to arrive as nil rather than as a pointer to "" because
+// users.email's NULL is "the provider sent no claim" and a pointer to the empty
+// string is a different fact — one that Task 3's delivery lookup would then read
+// as an address and hand an empty `To:` to the notifier.
+func TestCallbackPassesNilForAnAbsentEmail(t *testing.T) {
+	users := newFakeUserStore()
+	sessions := newFakeSessionStore()
+	sessionsSvc := NewSessionService(sessions, SessionConfig{TTL: time.Hour, Env: config.EnvDev})
+	router := NewRouter(WebsiteConfig{
+		Registry: fixtureRegistry(t),
+		Sessions: sessionsSvc,
+		Users:    users,
+	})
+
+	start := httptest.NewRecorder()
+	router.ServeHTTP(start, httptest.NewRequest(http.MethodGet, loginPath+"/"+fixtureLabel, nil))
+	startCookies := parseSetCookies(t, start)
+	fixtureSetNonce(t, pendingNonceFrom(t, startCookies))
+
+	req := httptest.NewRequest(http.MethodGet,
+		loginPath+"/callback?code="+fixtureAuthCode+"&state="+pendingStateFrom(t, startCookies), nil)
+	for i := range startCookies {
+		req.AddCookie(startCookies[i])
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusFound {
+		t.Fatalf("callback = %d, want 302 (body %q)", rec.Code, rec.Body.String())
+	}
+	row, ok := users.bySubject(fixtureSubject)
+	if !ok {
+		t.Fatalf("no user was provisioned under subject %q", fixtureSubject)
+	}
+	if row.email != nil {
+		t.Errorf("the Provisioner received a pointer to %q, want nil: a provider that sent "+
+			"no email claim is a different fact from one that sent an empty address",
+			*row.email)
+	}
+	if row.emailVerified {
+		t.Error("the Provisioner received email_verified=true for a token that made no claim")
+	}
+}

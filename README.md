@@ -7,12 +7,15 @@ its settings across machines, and tell a human when a session needs one.
 **Status: most of it works.** The HTTP edge, the configuration, the persistence
 seam and the notification seam exist and are tested. Pairing's claim, device
 self-management (`GET`/`DELETE /v1/devices/current`), the human front door (OIDC
-login, the server-side session, and `POST /mint` for a signed-in human) are
-implemented and wired. What remains a seam: `POST /v1/notifications/test` and
-the device-token expiry sweep —
-those answer `501 Not Implemented` (or `503` behind authentication) rather than
-pretending to work. See [ARCHITECTURE.md](ARCHITECTURE.md) for where each one
-plugs in.
+login, the server-side session, and `POST /mint` for a signed-in human) and
+**notifications** (`POST /v1/notifications`, plus the `POST /v1/notifications/test`
+probe) are implemented and wired.
+
+**Nothing under `/v1` is a seam any more, and the tree's last `501 Not Implemented`
+retired with them.** The one thing still open is the device-token expiry sweep, which
+is not a route: no sweeper in `cmd/lever` touches `devices`. See
+[ARCHITECTURE.md](ARCHITECTURE.md)'s "Seams left open on purpose" for the record of
+both retirements and for where each one plugs in.
 
 ## What it does
 
@@ -29,8 +32,17 @@ Three features, in build order:
    that master key, with the user id bound into the authenticated additional data.
    Unset key ⇒ the routes answer `503` rather than storing plaintext.
 3. **Notifications.** Tell a human when a task or session has a question or
-   finishes. Email first; Discord, Slack and Pushover follow as further
-   `notify.Notifier` implementations.
+   finishes. A paired device posts `{"kind":"question"}` or `{"kind":"finished"}` to
+   `POST /v1/notifications` and **lever resolves the recipient itself**: the address
+   is the owning human's OIDC email of record, gated on `email_verified`
+   (ADR 0008), so nothing a device sends can choose a recipient or write the mail's
+   prose — the subject and body are lever's own fixed pairs. A human with no verified
+   address gets a **`204` and no send**, which is the silent no-op that provider
+   default (authentik ≥ 2025.10 sends `email_verified=False`) lands in rather than an
+   outage. `POST /v1/notifications/test` is the operator probe: it takes an address in
+   its body, so SMTP settings can be checked without a provisioned human. Email
+   first; Discord, Slack and Pushover follow as further `notify.Notifier`
+   implementations.
 
 ## Requirements
 

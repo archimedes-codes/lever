@@ -153,6 +153,61 @@ func (a *audience) UnmarshalJSON(data []byte) error {
 	}
 }
 
+// stringAsBool is a claim that OIDC types as a boolean and that providers spell
+// two different ways: a JSON boolean or a JSON string.
+//
+// It is lever's own rather than go-oidc's because go-oidc carries the identical
+// workaround and keeps it UNEXPORTED (oidc/oidc.go's `type stringAsBool bool`,
+// beside its own `audience`), so there is nothing to import. The cost is twelve
+// lines against encoding/json, which verify.go already imports, and the benefit is
+// the difference between a feature and an outage.
+//
+// WHY A PLAIN bool FIELD IS NOT ENOUGH, measured on this toolchain.
+// json.Unmarshal of `"email_verified":"true"` into a bool field returns
+//
+//	json: cannot unmarshal string into Go struct field claims.email_verified of type bool
+//
+// verify.go turns an unmarshal failure into a verification error, and
+// internal/web's callback turns every verification failure into ONE 401 — so a
+// bool-typed field is not a bug in one feature, it is a 401 FOR EVERY LOGIN FROM
+// THAT PROVIDER, and the symptom reads as a broken deployment rather than as a
+// type mismatch. `*bool` does not help: it errors on `"true"` too.
+//
+// The FIELD's pointer is the other half of the mechanism and it is not redundant
+// with this method: encoding/json never calls UnmarshalJSON for a JSON null
+// written into a pointer, so a `*stringAsBool` field stays nil for an absent or
+// null claim and the method is never reached. Absent and unreadable are therefore
+// two different outcomes rather than one.
+//
+// Four literals are the whole vocabulary: true, "true", false, "false". A number,
+// a differently-cased string, an array or an object is a refusal rather than a
+// silent false, because a claim lever cannot read must not be read as "not
+// verified" — that would turn a provider's serialisation choice into a delivery
+// decision made in the wrong layer.
+type stringAsBool bool
+
+// UnmarshalJSON accepts the boolean and the string form of each value, and
+// refuses everything else.
+//
+// The raw bytes are compared rather than unmarshalled into a string first, which
+// is go-oidc's shape and the right one here: it keeps `1` a refusal rather than
+// letting a two-step parse talk itself into a value. The error wraps
+// errUnreadableBool so a caller above can tell this class of failure — a claim
+// with the wrong SHAPE — from a malformed token, without string-matching a
+// message.
+func (b *stringAsBool) UnmarshalJSON(data []byte) error {
+	switch string(data) {
+	case "true", `"true"`:
+		*b = true
+		return nil
+	case "false", `"false"`:
+		*b = false
+		return nil
+	default:
+		return fmt.Errorf("oidc: %w", errUnreadableBool)
+	}
+}
+
 // containsString reports whether want is among the values.
 func containsString(values []string, want string) bool {
 	for _, value := range values {
@@ -180,3 +235,15 @@ var errNotYetValid = errors.New("oidc: id token is not yet valid")
 
 // errNoSubject means the token carried no usable sub claim.
 var errNoSubject = errors.New("oidc: id token has no sub claim")
+
+// errUnreadableBool means a claim typed as a boolean arrived in a shape stringAsBool
+// does not read.
+//
+// It is a sentinel rather than a bare error because the two failure classes it
+// separates have different owners: this one is a PROVIDER's serialisation choice
+// and is worth naming in a log, while a malformed token is a parse failure. Nothing
+// above internal/oidc branches on it — verify.go wraps it into its own verification
+// error and the callback collapses every verification failure into one 401 — so it
+// exists to make the wrapped message say which claim broke, not to give a caller
+// two answers to choose between.
+var errUnreadableBool = errors.New("oidc: a boolean claim is neither true nor false, in bytes or in a string")

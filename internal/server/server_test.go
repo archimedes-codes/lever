@@ -224,6 +224,15 @@ func TestRouterServesAllRegisteredGroups(t *testing.T) {
 		{http.MethodGet, "/v1/devices/current", http.StatusUnauthorized},
 		{http.MethodDelete, "/v1/devices/current", http.StatusUnauthorized},
 		{http.MethodPost, "/v1/notifications/test", http.StatusUnauthorized},
+		// The REAL notification route, added by the notifications card, and for the
+		// same reason as the probe row above: serve() carries no Authorization header
+		// and auth.RequireDeviceToken's bearer check runs before the verifier, so 401
+		// is the stronger of the two answers — it proves the leaf is registered AND
+		// that it sits behind RequireDeviceToken. It also proves the FLAT leaf
+		// survived beside the nested probe: chi registers "/v1/notifications" and
+		// "/v1/notifications/test" as two patterns, and a registration mistake that
+		// dropped one would 404 this row.
+		{http.MethodPost, "/v1/notifications", http.StatusUnauthorized},
 		// The two settings routes, added by the settings-sync card, and for the
 		// SAME reason as the three above: serve() carries no Authorization header
 		// and auth.RequireDeviceToken's bearer check runs before the verifier, so
@@ -248,56 +257,33 @@ func TestRouterServesAllRegisteredGroups(t *testing.T) {
 	}
 }
 
-func TestSeamRoutesReportNotImplementedNotNotFound(t *testing.T) {
-	// A seam that 404s looks like a missing deployment. A seam that 501s tells
-	// the client the route exists and the feature is not built yet.
-	//
-	// Pairing's claim endpoint is implemented, so it is no longer in this set;
-	// handlers_pairing_test.go proves it answers 503 when Deps.Pairing is nil
-	// and never 404.
-	//
-	// THE LOOP HAD EXACTLY ONE MEMBER AND THIS CARD EMPTIED IT: the mint route
-	// moved out of /v1 (its row in TestRouterServesAllRegisteredGroups now
-	// asserts 404), so /v1/pairing/code is no longer a seam. The loop is
-	// re-pointed at /v1/notifications/test, which is STILL a seam — a registered
-	// route whose handler answers 501 — so the convention this test exists to
-	// pin keeps a member to pin it against. An empty loop would pass while
-	// proving nothing, which is why it is re-pointed rather than deleted.
-	//
-	// THE REQUEST CARRIES A BEARER TOKEN, AND THAT IS NOT DECORATION. The
-	// notifications route sits behind RequireDeviceToken, so a request with no
-	// credential answers 401 "missing bearer token" before the handler is ever
-	// reached — the seam's 501 would be unobservable. The verifier is wired the
-	// same way auth_middleware_test.go wires it: a real auth.PairingService over
-	// a live-device store, presenting the file's existing liveDeviceToken. With
-	// the credential resolved, the middleware passes and the handler's 501 is
-	// what the loop sees.
-	srv := newTestServerWithVerifier(t, quietTestLogger(), &liveDeviceStore{
-		id:   "device-under-test",
-		name: "work-laptop",
-	})
-
-	for _, path := range []string{"/v1/notifications/test"} {
-		req := httptest.NewRequest(http.MethodPost, path, nil)
-		req.Header.Set("Authorization", "Bearer "+liveDeviceToken)
-		rec := httptest.NewRecorder()
-		srv.Router().ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusNotImplemented {
-			t.Errorf("POST %s = %d, want 501 (body %q)", path, rec.Code, rec.Body.String())
-		}
-		var body map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-			t.Fatalf("body %q is not JSON: %v", rec.Body.String(), err)
-		}
-		if body["error"] == nil || body["error"] == "" {
-			t.Errorf("body %v has no error message", body)
-		}
-		if !strings.Contains(rec.Body.String(), "not implemented") {
-			t.Errorf("body %q should say the route is not implemented", rec.Body.String())
-		}
-	}
-}
+// THE 501 CONVENTION HAS NO MEMBERS LEFT, AND THIS IS WHERE ITS LAST ONE WAS
+// RETIRED.
+//
+// TestSeamRoutesReportNotImplementedNotNotFound used to live here. It asserted that
+// a registered route whose feature is unbuilt answers 501 rather than 404, on the
+// reasoning that a 404 from a deployed lever reads as "your client is pointed at the
+// wrong server" and sends someone to debug their URL while a 501 points at the right
+// backlog. Its own doc recorded that the loop had exactly one member once before and
+// was "re-pointed rather than deleted", and this card is the second time: the mint
+// route moved out of /v1, the notifications route was built in place, and there is
+// no member left to re-point at.
+//
+// So it is DELETED rather than re-pointed, and the two things that would otherwise
+// be lost are recorded instead:
+//
+//   - The convention's own reasoning is preserved in handlers_seams.go's header,
+//     which now says the file holds no 501 body and why.
+//   - What is still open is named in ARCHITECTURE.md's "Seams left open on
+//     purpose", which now lists the device-token expiry sweep and nothing under /v1.
+//
+// THE PROPERTY THE TEST EXISTED TO PROVE SURVIVES, by a different route: a
+// registered /v1 route must never answer 404, and TestRouterServesAllRegisteredGroups
+// is the table that pins it for every route in the API — each row asserts a real
+// status and the 404 row is reserved for the one path that genuinely left /v1.
+//
+// grep -rn StatusNotImplemented --include='*.go' . | grep -v _test.go now returns
+// nothing, and that grep is the acceptance criterion this deletion satisfies.
 
 func TestProtectedRouteRequiresAToken(t *testing.T) {
 	srv, _ := newTestServer(t)

@@ -168,3 +168,32 @@ in the clear and returned to any of the user's own clients, because a value that
 design cannot be rotated without orphaning every key derived with it.
 _Avoid_: **master key** (that is `LEVER_SETTINGS_MASTER_KEY`, an operator secret); **backup code**
 (it implies a printed artifact and a rotation story lever has neither).
+
+**Notification**:
+One message lever sends to a human when a session has a question or has finished — `{"kind":…}`
+and nothing else on the wire. The word names the THING, and four properties of it are part of the
+definition rather than implementation detail, because each one is a decision a future card could
+otherwise reverse by accident:
+
+- **The recipient is resolved, never supplied.** It is the owning human's OIDC email of record on
+  `users.email`, gated on `users.email_verified` — so a device cannot choose who is notified, and a
+  body under lever's own `From:` cannot carry a device's words. The one route that takes an address
+  in its request is the operator **probe** (`POST /v1/notifications/test`), and it is a different
+  route on purpose rather than an inconsistency: probing SMTP is entitled to name an address, and
+  merging the two would make the probe untestable without a provisioned human.
+- **A miss is a `204` and nothing is sent.** No email value, an unverified one and no such user are
+  ONE answer, and the two are indistinguishable on the wire by design — distinguishing them would
+  tell a caller which humans have unverified addresses. This is the shape ADR 0008's provider cost
+  lands in: authentik ≥ 2025.10 sends `email_verified=False` by default, so a deployment using only
+  documented example settings sends nothing, silently, and that is a stated no-op rather than a
+  broken deployment.
+- **The prose is lever's.** The subject and body are chosen from two fixed pairs by `kind`, so a
+  device's input reaches neither. There is no template and no interpolation anywhere on the path.
+- **One honest submission, not a delivery guarantee.** What lever claims is RFC 5321 §6.1's handoff
+  — the relay accepted responsibility for the `DATA` — and not "delivered", not at-least-once, and
+  not bounce visibility. There is no queue, no outbox and no `202`: a status reserved for work that
+  has not completed would be an acceptance lever cannot honour.
+_Avoid_: **alert** (it implies a threshold and an acknowledgement lever has neither); **push** (a
+different transport, and the word carries an APNs/FCM connotation); **webhook** (lever does not
+call out to a URL a client registered); **email** as a synonym for the thing — email is today's
+CHANNEL, and `Notifier` exists so the channel can change.

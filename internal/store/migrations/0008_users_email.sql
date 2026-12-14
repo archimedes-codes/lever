@@ -1,0 +1,149 @@
+-- 0008_users_email.sql — one address and one verification flag on `users`.
+--
+-- ADR: docs/decisions/0008-users-email-and-the-oidc-email-scope.md (accepted). It REVERSES one
+-- bullet of docs/decisions/0003-human-session-and-federated-subject-scoping.md, quoted verbatim
+-- there rather than paraphrased, and ADR 0003 gains an `amended:` key and an `## Addendum`
+-- rather than being rewritten. Research: docs/research/notifications-v1-delivery-and-contract.md,
+-- five angles dated 2026-12-14, marked `status: current`.
+--
+-- Design: the notifications card's Task 1. The recipient of a notification is the owning human's
+-- OIDC email of record, gated on `email_verified == true`, and until this file existed there was
+-- no address to send to: `users` held no email column ON PURPOSE (0002's "No email, no display
+-- name, no scope column"), and the OIDC flow asked for `scope=openid` alone, under which no major
+-- provider returns an `email` claim at all.
+--
+-- Two additive nullable columns, and no uniqueness constraint and no index on either. The
+-- comments are the deliverable as much as the DDL is, for the reason 0007's header gives: a
+-- reader who opens only this file has to be able to tell why the columns are nullable, why the
+-- flag is a boolean rather than a text, and why the address earns neither a constraint nor an
+-- index. Each of those is a decision with a rejected alternative behind it, and a later card that
+-- "helpfully" adds one of them should meet the argument here rather than rediscover it in
+-- production.
+
+-- 1. TWO COLUMNS, BOTH NULLABLE, BOTH WITH NO DEFAULT — AND THE DEFAULT IS THE PART THAT MATTERS.
+--
+-- 0003_devices_last_used_at.sql sets the shape and the words, and they are reused rather than
+-- reinvented:
+--
+--   "NULL means 'never used since this column existed' … Do NOT add `DEFAULT now()`: it would
+--    claim every existing device was just seen, which is a lie about data the column cannot
+--    know."
+--
+-- Here NULL means one of two things and lever does not distinguish them: this provider sent no
+-- `email` claim, or this user has not logged in since this column existed. A default of the empty
+-- string would assert that every existing row HAS an address. 0003's own words are the reason, and
+-- they are reused rather than paraphrased: a default "would claim every existing device was just
+-- seen, which is a lie about data the column cannot know".
+--
+-- A default of false for the flag is worse than the empty string, because it would make
+-- "unverified" and "never asked" the same value in a column whose whole job is to tell a delivery
+-- gate which rows to mail.
+--
+-- IF IT IS NULLABLE, THE GO SIDE HAS TO SAY SO TOO, AND IT DOES: store.User.Email is a *string
+-- and auth.User.Email is a *string, for the reason store_users.go's UpsertUser comment states —
+-- "pgx refuses a NULL into a non-nullable target". DeviceRow.LastUsedAt *time.Time is the
+-- in-repo precedent for a nullable column's Go shape. A future reader who "simplifies" either
+-- field to a string gets a runtime failure against a real database and a compile error nowhere.
+
+-- 2. `email_verified` IS A `boolean`, NOT A `text`, AND THE NORMALISATION HAPPENS ONCE IN GO.
+--
+-- The rejected alternative is storing the claim exactly as the provider sent it, because providers
+-- disagree: some send a JSON boolean and some send a JSON string, which is why internal/oidc
+-- carries a `stringAsBool` type at the claim boundary. That normalisation is ONCE, at the
+-- boundary, and it is never in SQL and never in a handler: SQL would be a third place to get it
+-- wrong and a Go check in a handler would be a fourth.
+--
+-- A `text` column would also make the delivery gate's predicate a string comparison, and a
+-- comparison against what: 'true', '"true"', 'TRUE', '1'? The gate is `AND email_verified` on a
+-- nullable boolean, which yields NULL for a NULL column and TRUE only for TRUE, so "not asserted"
+-- and "asserted false" are both a miss and one predicate says so.
+--
+-- The measured cost of getting the Go side wrong is why this is stated at length. json.Unmarshal
+-- of `"email_verified":"true"` into a `bool` field returns
+--
+--   json: cannot unmarshal string into Go struct field claims.email_verified of type bool
+--
+-- which becomes a verification error, which the OIDC callback collapses into ONE 401 — a total
+-- login outage for that provider that looks like a broken deployment rather than a type mismatch.
+-- `*bool` does not help; it errors on `"true"` too. go-oidc carries the identical workaround and
+-- keeps it unexported, which is why lever wrote its own twelve lines.
+
+-- 3. NO UNIQUENESS ON `email`, AND NO INDEX EITHER, ON FOUR GROUNDS.
+--
+-- The rejected alternative is a uniqueness constraint, and it is the expensive direction to add
+-- later as well as the wrong one: 0002_users_and_owner.sql makes that point about
+-- `oidc_subject`, and the same asymmetry binds here.
+--
+-- a. OIDC Core §5.1, on the `email` claim: "The RP MUST NOT rely upon this value being unique".
+--    A uniqueness constraint is the strongest possible reliance, and §5.1 is the spec text rather
+--    than an opinion about it.
+--
+-- b. Google's own OIDC documentation says "Don't use email address as an identifier". Two humans
+--    behind one address is a supported configuration at every major provider, not an attack.
+--
+-- c. shared mailboxes and `+alias` patterns are LEGAL ADDRESSES, so a uniqueness constraint turns
+--    a shared address into a LOGIN FAILURE for the second human to arrive — and it does so on the
+--    upsert's conflict target rather than on the address itself, so the failure would be a
+--    constraint violation on a column nobody was trying to constrain.
+--
+-- d. 0002_users_and_owner.sql's rule, which 0003 follows: "an index on a column that is NULL for
+--    every row today would be pure write amplification. Add one when a query needs it, not
+--    before." The query that DOES need to read these columns — the delivery lookup, which filters
+--    `WHERE id = $1 AND email_verified AND email IS NOT NULL` — is keyed on the PRIMARY KEY, so
+--    the predicate is a filter over one row and an index on `email` would never be consulted.
+--
+-- The identity is (oidc_issuer_label, oidc_subject) and it stays the identity. Nothing in this
+-- file changes that, and a card that wants to dedupe on an address is proposing a different
+-- product decision, not an optimisation.
+
+-- 4. A NEW FILE, AND NOT AN EDIT OF 0002 OR 0004 — 0007 WITHDREW THE PRIVILEGE ITSELF.
+--
+-- 0007_total_sync.sql was extended in place once, after it was written, and the withdrawal is
+-- recorded TWICE in near-identical words: this file's own section 12 foot, and ADR 0007's
+-- Consequences at docs/decisions/0007-total-sync-e2ee.md:686-688. The ADR's version is the one
+-- quoted here, whole and with no ellipsis, because it is the one that carries the clause that makes
+-- the rule ENFORCED rather than conventional — the section 12 foot reads "By the time 0008 exists,
+-- applying it is the only forward path: a card that finds a missing column in an APPLIED migration
+-- forward-fixes with a new file, never by editing the one behind it", which states the rule without
+-- naming what stops a card taking the other path:
+--
+--   "THE PRIVILEGE DOES NOT REPEAT. By the time 0008 exists, applying it is the only forward path
+--    and `migrations.Down` still refuses, so a card that finds a missing column in an applied
+--    migration forward-fixes with a new file and never by editing the one behind it."
+--
+-- `migrations.Down` returning DownUnsupported (runner.go) is the enforcement, and section 4's own
+-- foot below states it for this file: the rule and the mechanism that makes it stick are one fact,
+-- so quoting the rule with that half elided is the quiet contradiction this tree's ADRs exist to
+-- prevent. ADR 0008's Consequences quotes the same sentence for the same reason.
+--
+-- 0002 and 0004 have been applied by every deployment that has ever run lever. Editing either
+-- would change the shape a FRESH database gets and strand every existing one, which is the exact
+-- asymmetry that paragraph is about. `users` is POPULATED, so the additive ALTER is the only move.
+--
+-- There is NO down migration: migrations.Down returns DownUnsupported (runner.go), so both
+-- columns are permanent and removing one is a forward-fixing migration. That is a stated
+-- consequence rather than an oversight, and ADR 0008's Consequences says so in as many words.
+
+-- 5. WHAT THE GO SIDE DOES WITH THEM, SO A READER OF THIS FILE CAN FIND THE OTHER HALF.
+--
+-- Written by store_users.go's upsertUserSQL, which gains `email` and `email_verified` to its
+-- column list, to its DO UPDATE arm and to its RETURNING list. The DO UPDATE arm is the reason an
+-- address a human changed at their provider is picked up on their next login rather than never:
+-- it used to be a no-op on every column it touched, and this is the first `users` column that is
+-- MUTABLE, so there is no in-repo precedent for an audit history of one.
+--
+-- Read by the delivery lookup the notifications card adds beside it, which is where the
+-- `email_verified` gate lives — a DELIVERY decision, never a login one. A login refusal would have
+-- to arrive as the callback's indistinguishable failure response, which would leak which humans
+-- have verified addresses through a timing-and-count side channel, so lever does not make one.
+--
+-- The cost of that gate is recorded in ADR 0008 rather than discovered in production: authentik
+-- from 2025.10 ships `email_verified` as FALSE by default, so lever's only documented example
+-- provider sends nothing until an operator turns verification on. That is a silent no-op by
+-- design and ADR 0008 names it as one.
+
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS email text;
+
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS email_verified boolean;

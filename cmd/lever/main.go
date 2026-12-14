@@ -123,6 +123,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	devices := buildDevices(st, logger)
 	settings := buildSettingsService(st, cfg)
 	sync := buildSyncService(st)
+	notifyAddress := buildNotifierAddress(st)
 	sessions := buildSessions(st, cfg, logger)
 
 	// The boot context is threaded into the registry builder and consumed
@@ -203,6 +204,27 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 			// and nothing for this line to decode: the absence of a key is
 			// the design, not an omission.
 			Sync: sync,
+			// NotifierAddress resolves WHO the real notification route mails: the
+			// authenticated device's owner, by their own verified address. It is the
+			// *store.PG straight through, with NO adapter between here and
+			// store.PG.NotifyAddress, and the absence is the design rather than an
+			// omission: internal/server may import internal/store, so a NotifyService
+			// type would be "a second type that buys nothing" — the argument
+			// settings_service.go and sync_service.go make for their own service types,
+			// turned around because this collaborator has no cipher and no canonicalisation
+			// to hold together. What Deps.NotifierAddress IS an interface for is the
+			// handler's testability, which is SettingsStore's and SyncStore's reason and a
+			// different question from this line.
+			//
+			// It is nil for ONE cause — no database — and then POST /v1/notifications
+			// answers 503 while POST /v1/notifications/test still works, because the
+			// probe takes its address from the request and needs no owner.
+			//
+			// THE NOTIFIER IS NOT WIRED HERE AND CANNOT BE: there is no "no notifier"
+			// branch to write, because server.New defaults Deps.Notifier to notify.Log
+			// above and the app.notifier field is that same value. A deployment with no
+			// LEVER_SMTP_HOST logs the notification rather than failing it.
+			NotifierAddress: notifyAddress,
 			// The attempt budget is built from configuration alone, so it is
 			// NOT tied to the database the way the three above are: "no budget"
 			// is a stated configuration (a zero LEVER_CLAIM_BURST or
@@ -329,11 +351,21 @@ func buildDevices(st store.Store, logger *slog.Logger) *auth.DeviceService {
 // buildNotifier picks the notification channel from configuration. With no
 // SMTP host set, that is the log notifier — visible rather than silently
 // dropped — which is what lets lever run end to end before mail is configured.
+//
+// The email branch is wrapped in notify.Retry, because a relay that blinks should
+// not turn into a failed notification: retry.go classifies what is worth
+// re-attempting (a 4xx, a dial failure, a dropped connection, a timeout) and what
+// is not (a 5xx, ErrNotConfigured, a malformed message, and anything at or after
+// DATA, where a duplicate is worse than a miss). The LOG branch is deliberately
+// NOT wrapped: the log notifier cannot fail transiently, it has no transport to
+// retry against, and TestAppBootsWithNoDatabaseAndNoSMTP asserts a send through
+// the default notifier succeeds and is not ErrNotConfigured.
 func buildNotifier(cfg *config.Config, logger *slog.Logger) notify.Notifier {
 	if cfg.SMTP.Configured() {
 		logger.Info("notifications: sending mail",
-			"channel", "email", "host", cfg.SMTP.Host, "from", cfg.SMTP.From)
-		return notify.NewEmail(cfg.SMTP)
+			"channel", "email", "host", cfg.SMTP.Host, "from", cfg.SMTP.From,
+			"attempts", notify.RetryAttempts)
+		return notify.NewRetry(notify.NewEmail(cfg.SMTP), notify.RetryAttempts, notify.RetryBackoff)
 	}
 	logger.Warn("notifications: LEVER_SMTP_HOST is unset, notifications will be logged instead of sent")
 	return notify.NewLog(logger)

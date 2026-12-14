@@ -23,9 +23,11 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -57,14 +59,27 @@ type fakeUserStore struct {
 }
 
 // fakeUpsert is one recorded UpsertUser call.
+//
+// The address and its verification flag are recorded alongside the pair because
+// the widening made a three-string parameter list, and three interchangeable
+// strings is a hazard a two-string one was not: UpsertUser(ctx, label, email,
+// subject) and UpsertUser(ctx, label, subject, email) both compile. A recording
+// fake is the only cheap way to assert which one happened.
 type fakeUpsert struct {
-	issuerLabel string
-	subject     string
+	issuerLabel   string
+	subject       string
+	email         *string
+	emailVerified bool
 }
 
-func (f *fakeUserStore) UpsertUser(_ context.Context, issuerLabel, subject string) (User, error) {
+func (f *fakeUserStore) UpsertUser(_ context.Context, issuerLabel, subject string, email *string, emailVerified bool) (User, error) {
 	f.record("upsert")
-	f.upserts = append(f.upserts, fakeUpsert{issuerLabel: issuerLabel, subject: subject})
+	f.upserts = append(f.upserts, fakeUpsert{
+		issuerLabel:   issuerLabel,
+		subject:       subject,
+		email:         email,
+		emailVerified: emailVerified,
+	})
 	if f.err != nil {
 		return User{}, f.err
 	}
@@ -112,7 +127,7 @@ func newTestUserService() (*UserService, *fakeUserStore) {
 func TestUserServiceWithNoStoreFailsLoudlyWithoutPanicking(t *testing.T) {
 	svc := NewUserService(nil, nil)
 
-	_, err := svc.Provision(t.Context(), "authentik", "sub-1")
+	_, err := svc.Provision(t.Context(), "authentik", "sub-1", nil, false)
 	if !errors.Is(err, ErrStoreUnavailable) {
 		t.Errorf("Provision() err = %v, want ErrStoreUnavailable", err)
 	}
@@ -138,7 +153,7 @@ func TestUserServiceWithNoStoreFailsLoudlyWithoutPanicking(t *testing.T) {
 func TestProvisionRejectsAnEmptyIssuerLabelBeforeTouchingTheStore(t *testing.T) {
 	svc, fake := newTestUserService()
 
-	user, err := svc.Provision(t.Context(), "", "sub-1")
+	user, err := svc.Provision(t.Context(), "", "sub-1", nil, false)
 	if !errors.Is(err, ErrUnusableSubject) {
 		t.Fatalf("Provision(ctx, \"\", \"sub-1\") err = %v, want ErrUnusableSubject", err)
 	}
@@ -157,7 +172,7 @@ func TestProvisionRejectsAnEmptyIssuerLabelBeforeTouchingTheStore(t *testing.T) 
 func TestProvisionRejectsAnEmptySubjectBeforeTouchingTheStore(t *testing.T) {
 	svc, fake := newTestUserService()
 
-	user, err := svc.Provision(t.Context(), "authentik", "")
+	user, err := svc.Provision(t.Context(), "authentik", "", nil, false)
 	if !errors.Is(err, ErrUnusableSubject) {
 		t.Fatalf("Provision(ctx, \"authentik\", \"\") err = %v, want ErrUnusableSubject", err)
 	}
@@ -176,7 +191,7 @@ func TestProvisionRejectsAnEmptySubjectBeforeTouchingTheStore(t *testing.T) {
 func TestProvisionRejectsABlankSubject(t *testing.T) {
 	svc, fake := newTestUserService()
 
-	if _, err := svc.Provision(t.Context(), "authentik", "   \t\n"); !errors.Is(err, ErrUnusableSubject) {
+	if _, err := svc.Provision(t.Context(), "authentik", "   \t\n", nil, false); !errors.Is(err, ErrUnusableSubject) {
 		t.Errorf("Provision() with a blank subject err = %v, want ErrUnusableSubject", err)
 	}
 	if fake.calls["upsert"] != 0 {
@@ -191,7 +206,7 @@ func TestProvisionRejectsABlankSubject(t *testing.T) {
 func TestProvisionHandsTheStoreTheVerbatimPair(t *testing.T) {
 	svc, fake := newTestUserService()
 
-	got, err := svc.Provision(t.Context(), "authentik", "sub-1")
+	got, err := svc.Provision(t.Context(), "authentik", "sub-1", nil, false)
 	if err != nil {
 		t.Fatalf("Provision() returned an unexpected error: %v", err)
 	}
@@ -216,7 +231,7 @@ func TestProvisionPassesTheSubjectThroughUnmodified(t *testing.T) {
 	svc, fake := newTestUserService()
 
 	const subject = "  AAa/bB:1  "
-	if _, err := svc.Provision(t.Context(), "authentik", subject); err != nil {
+	if _, err := svc.Provision(t.Context(), "authentik", subject, nil, false); err != nil {
 		t.Fatalf("Provision() returned an unexpected error: %v", err)
 	}
 	if fake.upserts[0].subject != subject {
@@ -232,7 +247,7 @@ func TestProvisionSurfacesAStoreFailure(t *testing.T) {
 	plain := errors.New("connection reset")
 	fake.err = plain
 
-	user, err := svc.Provision(t.Context(), "authentik", "sub-1")
+	user, err := svc.Provision(t.Context(), "authentik", "sub-1", nil, false)
 	if err == nil {
 		t.Fatal("Provision() returned no error, want the store failure")
 	}
@@ -315,7 +330,7 @@ func TestNewUserServiceDefaultsTheLogger(t *testing.T) {
 	if svc.logger == nil {
 		t.Fatal("NewUserService(store, nil) left logger nil, want slog.Default")
 	}
-	if _, err := svc.Provision(t.Context(), "authentik", "sub-1"); err != nil {
+	if _, err := svc.Provision(t.Context(), "authentik", "sub-1", nil, false); err != nil {
 		t.Errorf("Provision() after a nil-logger construction returned an error: %v", err)
 	}
 }
@@ -331,7 +346,7 @@ func TestErrUnusableSubjectNamesNeitherHalf(t *testing.T) {
 	}
 
 	svc, _ := newTestUserService()
-	_, err := svc.Provision(t.Context(), "", "sub-secret")
+	_, err := svc.Provision(t.Context(), "", "sub-secret", nil, false)
 	if err == nil {
 		t.Fatal("Provision() with an empty label returned no error, want ErrUnusableSubject")
 	}
@@ -340,5 +355,168 @@ func TestErrUnusableSubjectNamesNeitherHalf(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "sub-secret") {
 		t.Errorf("error %q echoes the rejected subject back", err)
+	}
+}
+
+// TestProvisionHandsTheStoreTheAddress is the address half of the pass-through
+// pin above, and it exists because the widening turned a two-string parameter
+// list into a three-string one.
+//
+// THREE INTERCHANGEABLE STRINGS IS A REAL HAZARD AND TWO WERE NOT.
+// UpsertUser(ctx, label, subject, email) and UpsertUser(ctx, label, email,
+// subject) both compile, and before this widening the pair was at least
+// self-describing by count. The recording fake is what makes the order
+// checkable without a database, and the data-level half lives in
+// internal/store/store_users_integration_test.go, which reads all THREE columns
+// back out of the row rather than two.
+func TestProvisionHandsTheStoreTheAddress(t *testing.T) {
+	svc, fake := newTestUserService()
+	email := "someone@example.com"
+
+	if _, err := svc.Provision(t.Context(), "authentik", "sub-1", &email, true); err != nil {
+		t.Fatalf("Provision() returned an unexpected error: %v", err)
+	}
+	if len(fake.upserts) != 1 {
+		t.Fatalf("store received %d upserts, want 1", len(fake.upserts))
+	}
+	got := fake.upserts[0]
+	if got.issuerLabel != "authentik" {
+		t.Errorf("store received issuer label %q, want %q", got.issuerLabel, "authentik")
+	}
+	if got.subject != "sub-1" {
+		t.Errorf("store received subject %q, want %q — the address and the subject "+
+			"exchanged places, which is what three interchangeable strings makes possible",
+			got.subject, "sub-1")
+	}
+	if got.email == nil || *got.email != email {
+		t.Errorf("store received email %v, want a pointer to %q", got.email, email)
+	}
+	if !got.emailVerified {
+		t.Error("store received email_verified=false, want true")
+	}
+}
+
+// TestProvisionPassesANilAddressThroughAsNil pins the difference between "the
+// provider sent no email claim" and "an address that is the empty string".
+//
+// internal/store's users.email is NULLABLE and its NULL is the first of those two
+// facts, so a caller that collapsed nil into a pointer to "" would write a row
+// that Task 3's delivery lookup reads as an address and then hand an empty `To:`
+// to the notifier. Nothing in the service may normalise the pointer.
+func TestProvisionPassesANilAddressThroughAsNil(t *testing.T) {
+	svc, fake := newTestUserService()
+
+	if _, err := svc.Provision(t.Context(), "authentik", "sub-1", nil, false); err != nil {
+		t.Fatalf("Provision() returned an unexpected error: %v", err)
+	}
+	if fake.upserts[0].email != nil {
+		t.Errorf("store received email %v, want nil: a provider that sent no claim is a "+
+			"different fact from one that sent an empty address, and users.email's NULL is "+
+			"the former", *fake.upserts[0].email)
+	}
+}
+
+// TestUserStaysComparable is the build-time property the four whole-struct `==`
+// comparisons in this file depend on, asserted where the type is declared rather
+// than left to be discovered by a compile error in four places.
+//
+// User.Email is a *string and that is what keeps User comparable; a slice or a
+// map field would make every `user != (User{})` in this file fail to build, in a
+// package internal/store cannot see or fix.
+func TestUserStaysComparable(t *testing.T) {
+	userType := reflect.TypeOf(User{})
+	if !userType.Comparable() {
+		t.Fatal("User is not comparable, and this file compares a whole User with == in " +
+			"four places: a non-comparable field type would break them at build time")
+	}
+	if _, ok := userType.FieldByName("Email"); !ok {
+		t.Error("User has no Email field: 0008_users_email.sql added the column and the " +
+			"writer path has nowhere to put what the OIDC claim carried")
+	}
+	if _, ok := userType.FieldByName("EmailVerified"); !ok {
+		t.Error("User has no EmailVerified field, so the delivery gate has nothing to read")
+	}
+}
+
+// TestProvisionCapsTheEmailAddress is the bound on a claim that arrives off the
+// wire, and it is the shape auth/pairing.go's MaxDeviceNameLength already has:
+// nothing in the tree capped a length before this, so a provider could send a
+// multi-megabyte `email` claim and it would land in users.email.
+//
+// internal/oidc does NOT cap it — that package is the claim boundary and the cap
+// is the writer's policy — so this is the only place the bound exists.
+//
+// 320 bytes is RFC 5321 §4.5.3.1's forward-address limit plus headroom, and the
+// sentinel is ErrUnusableSubject rather than a new one: "this identity is not
+// usable" is already what that sentinel means, and a second sentinel for the same
+// fact would give a caller two things to branch on for one answer.
+func TestProvisionCapsTheEmailAddress(t *testing.T) {
+	const maxEmailBytes = 320
+
+	svc, fake := newTestUserService()
+
+	// Exactly at the bound is allowed: the limit is on the value, not on it.
+	atLimit := "a@" + strings.Repeat("b", maxEmailBytes-2)
+	if len(atLimit) != maxEmailBytes {
+		t.Fatalf("test fixture is %d bytes, want %d", len(atLimit), maxEmailBytes)
+	}
+	if _, err := svc.Provision(t.Context(), "authentik", "sub-1", &atLimit, true); err != nil {
+		t.Errorf("Provision() at exactly %d bytes returned %v, want it accepted", maxEmailBytes, err)
+	}
+
+	// One byte over is refused, and the store is never touched.
+	over := atLimit + "c"
+	if _, err := svc.Provision(t.Context(), "authentik", "sub-1", &over, true); !errors.Is(err, ErrUnusableSubject) {
+		t.Errorf("Provision() at %d bytes err = %v, want ErrUnusableSubject", len(over), err)
+	}
+	if len(fake.upserts) != 1 {
+		t.Errorf("store received %d upserts, want 1: an over-long address must be refused "+
+			"before the statement, not written and rejected later", len(fake.upserts))
+	}
+
+	// And the rejection names no address, because an error message is a log line
+	// and an address is the one field here that is closer to personal data than
+	// the label and the subject are.
+	_, err := svc.Provision(t.Context(), "authentik", "sub-1", &over, true)
+	if err != nil && strings.Contains(err.Error(), "aaa") {
+		t.Errorf("error %q echoes the rejected address back", err)
+	}
+}
+
+// TestProvisionLogsNoAddress is the PII rule on the writer path, and it is a test
+// rather than a comment because the log call it protects is one line away from a
+// tempting addition.
+//
+// UserService.Provision's s.logger.Debug("provisioned user", …) is the one log
+// call on the writer path and Makefile's run target enables Debug, so an address
+// added to it is personal data in a debug log on every login. AGENTS.md's rule is
+// about secrets, and an address is not one — which is exactly why the decision has
+// to be recorded somewhere a reader will meet it.
+func TestProvisionLogsNoAddress(t *testing.T) {
+	var buf bytes.Buffer
+	fake := newFakeUserStore()
+	svc := NewUserService(fake, slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
+	address := "someone@example.com"
+	if _, err := svc.Provision(t.Context(), "authentik", "sub-1", &address, true); err != nil {
+		t.Fatalf("Provision() returned an unexpected error: %v", err)
+	}
+
+	logged := buf.String()
+	if !strings.Contains(logged, "provisioned user") {
+		t.Fatalf("the debug line did not run at all (log = %q), so this test proves nothing", logged)
+	}
+	if strings.Contains(logged, address) {
+		t.Errorf("the provisioned-user debug line carries the address %q: it runs at Debug, "+
+			"which Makefile's run target enables, so an address there is PII in a log on "+
+			"every login (log = %q)", address, logged)
+	}
+	if strings.Contains(logged, "example.com") {
+		t.Errorf("the provisioned-user debug line carries an email domain (log = %q)", logged)
+	}
+	// The assertion above cannot pass by the line having been deleted, so the
+	// identity halves it is ALLOWED to carry are asserted too.
+	if !strings.Contains(logged, "authentik") || !strings.Contains(logged, "user-1") {
+		t.Errorf("the debug line lost the identity it is for (log = %q)", logged)
 	}
 }

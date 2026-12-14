@@ -86,11 +86,11 @@ func provisionSyncDevices(t *testing.T, pg *store.PG, ctx context.Context,
 	pairing *auth.PairingService, users *auth.UserService) (alice, bob syncTestDevice) {
 	t.Helper()
 
-	aliceUser, err := users.Provision(ctx, syncTestIssuerLabel, "subject-a")
+	aliceUser, err := users.Provision(ctx, syncTestIssuerLabel, "subject-a", nil, false)
 	if err != nil {
 		t.Fatalf("Provision() for user A returned an error: %v", err)
 	}
-	bobUser, err := users.Provision(ctx, syncTestIssuerLabel, "subject-b")
+	bobUser, err := users.Provision(ctx, syncTestIssuerLabel, "subject-b", nil, false)
 	if err != nil {
 		t.Fatalf("Provision() for user B returned an error: %v", err)
 	}

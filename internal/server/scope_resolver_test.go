@@ -52,6 +52,13 @@ func TestResolverResolvesEachProtectedRoute(t *testing.T) {
 	}{
 		{http.MethodGet, "/v1/devices/current", auth.ScopeSet{auth.ScopeDevice}},
 		{http.MethodPost, "/v1/notifications/test", auth.ScopeSet{auth.ScopeDevice}},
+		// The REAL notification leaf, asserted as the FLAT spelling: chi.Walk reports
+		// what the route registered, and a nested r.Route("/v1/notifications") +
+		// r.Post("/") would report "/v1/notifications/" — a pattern routeScopes does
+		// not carry, so this row would fail with the pattern the nested form
+		// produces, which is exactly the failure mode the flat rule exists to
+		// prevent. routes.go's routeNotifications doc carries the measured table.
+		{http.MethodPost, "/v1/notifications", auth.ScopeSet{auth.ScopeDevice}},
 		// BOTH settings verbs, asserted separately, because the route is
 		// registered FLAT (routes.go's routeSettings doc carries the measured
 		// chi.Walk table): a nested r.Route("/v1/settings") + r.Get("/") would
@@ -96,7 +103,7 @@ func TestResolverReportsUnknownForAnUndeclaredRoute(t *testing.T) {
 	r.Group(func(r chi.Router) {
 		r.Use(auth.RequireDeviceToken(probeVerifier{t: t}, srv.resolveRouteScopes))
 		r.Route("/v1/notifications", func(r chi.Router) {
-			r.Post("/undeclared-for-this-test", notificationTestHandler)
+			r.Post("/undeclared-for-this-test", scratchHandler)
 		})
 	})
 
@@ -144,9 +151,18 @@ func TestResolverReportsUnknownForAnUndeclaredRoute(t *testing.T) {
 //
 // So this test asserts both halves, on a route where the resolver genuinely
 // runs. POST /v1/notifications/test with a VALID token: the middleware resolves,
-// passes, and the seam answers 501. /healthz would be a control that proves
+// passes, and the handler answers. /healthz would be a control that proves
 // nothing on its own, because testDeps() supplies no Verifier and the 401 answers
 // before the resolver is ever consulted.
+//
+// THE CONTROL STATUS CHANGED WHEN THE SEAM WAS BUILT, and the reason it has to be
+// re-chosen rather than merely re-typed: the 501 was a status the handler produced
+// and NOTHING ELSE did, so "not 501" could only mean the routing state was
+// corrupted. The replacement has to keep that one-sidedness. A 400 from an absent
+// body does — it is decodeNotificationBody's refusal, no middleware produces it,
+// and no success path on this route can reach it. A 204 would NOT do, because 204 is
+// also what a recipient MISS answers, so a corrupting resolver that somehow reached
+// a 204 would read as success.
 //
 // This pin was verified to fail against a request-context resolver — both the
 // doubled route and the 404 — before the scratch context was committed.
@@ -161,10 +177,13 @@ func TestRequestLoggerRouteIsNotDoubled(t *testing.T) {
 	// rctx.RoutePath through nextRoutePath, and the very next request on the same
 	// mux 404s. So the requests are driven one at a time and BOTH observations are
 	// reported — the logged route and the status — rather than bailing on the
-	// first non-501, which would hide the doubled pattern that is the measurement
+	// first non-400, which would hide the doubled pattern that is the measurement
 	// the resolver's doc comment records.
 	wantRoute := "/v1/notifications/test"
 	for i := range 2 {
+		// NO BODY, so the 400 below is the handler's own decode refusal rather than a
+		// send: this file's Deps wires no NotifierAddress, and a valid body would
+		// answer 503 from that nil instead and stop being about the resolver.
 		req := httptest.NewRequest(http.MethodPost, "/v1/notifications/test", nil)
 		req.Header.Set("Authorization", "Bearer "+liveDeviceToken)
 		rec := httptest.NewRecorder()
@@ -176,10 +195,11 @@ func TestRequestLoggerRouteIsNotDoubled(t *testing.T) {
 				"the REQUEST's route context, which appends to RoutePatterns and Context"+
 				".RoutePattern joins them, so the logged pattern doubles", i+1, got, wantRoute)
 		}
-		if rec.Code != http.StatusNotImplemented {
-			t.Errorf("request %d: POST /v1/notifications/test with a valid device token = %d, "+
-				"want 501 (body %q): the resolver's own chi lookup corrupted the routing state, "+
-				"which is what a request-context Find does", i+1, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("request %d: POST /v1/notifications/test with a valid device token and no "+
+				"body = %d, want 400 (body %q): the resolver's own chi lookup corrupted the "+
+				"routing state, which is what a request-context Find does", i+1, rec.Code,
+				rec.Body.String())
 		}
 	}
 }
@@ -248,13 +268,13 @@ func deviceTokenProtectedRoutes(t *testing.T, srv *Server) map[string]bool {
 	scratch.Group(func(r chi.Router) {
 		r.Use(deviceTokenProbe)
 		r.Route("/v1/protected", func(r chi.Router) {
-			r.Get("/yes", notificationTestHandler)
+			r.Get("/yes", scratchHandler)
 		})
 	})
 	scratch.Group(func(r chi.Router) {
 		r.Use(func(next http.Handler) http.Handler { return next })
 		r.Route("/v1/open", func(r chi.Router) {
-			r.Get("/no", notificationTestHandler)
+			r.Get("/no", scratchHandler)
 		})
 	})
 	scratchProtected, _, err := walkProtected(scratch, deviceTokenProbe)
@@ -413,6 +433,7 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 	for _, want := range []string{
 		http.MethodGet + " /v1/devices/current",
 		http.MethodDelete + " /v1/devices/current",
+		http.MethodPost + " /v1/notifications",
 		http.MethodPost + " /v1/notifications/test",
 		http.MethodGet + " /v1/settings",
 		http.MethodPut + " /v1/settings",
@@ -455,9 +476,9 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 	} {
 		switch r.method {
 		case http.MethodGet:
-			website.Get(r.path, notificationTestHandler)
+			website.Get(r.path, scratchHandler)
 		default:
-			website.Post(r.path, notificationTestHandler)
+			website.Post(r.path, scratchHandler)
 		}
 	}
 
@@ -478,10 +499,10 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 				"routeScopes", key)
 		}
 	}
-	if len(protected) != 10 {
+	if len(protected) != 11 {
 		t.Errorf("the mounted website changed the device-token protected set to %v, want "+
-			"the same ten /v1 leaves the unmounted router reports: a website route has "+
-			"become readable as protected", protected)
+			"the same eleven /v1 leaves the unmounted router reports: a website route "+
+			"has become readable as protected", protected)
 	}
 }
 
@@ -497,8 +518,8 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 func TestUndeclaredRouteScopeTableHasNoWebEntries(t *testing.T) {
 	for pattern := range routeScopes {
 		switch pattern {
-		case "/v1/devices/current", "/v1/notifications/test", "/v1/settings",
-			"/v1/sync/records", "/v1/sync/manifest", "/v1/sync/vault":
+		case "/v1/devices/current", "/v1/notifications", "/v1/notifications/test",
+			"/v1/settings", "/v1/sync/records", "/v1/sync/manifest", "/v1/sync/vault":
 		default:
 			t.Errorf("routeScopes carries %q, which is not a device-token route: this table "+
 				"is consulted by auth.RequireDeviceToken alone, mounted on routeNotifications, "+
@@ -529,12 +550,20 @@ func resolveOn(t *testing.T, srv *Server, method, path string) (auth.ScopeSet, b
 	r.Group(func(r chi.Router) {
 		r.Use(probe)
 		r.Route("/v1/devices", func(r chi.Router) {
-			r.Get("/current", notificationTestHandler)
-			r.Delete("/current", notificationTestHandler)
+			r.Get("/current", scratchHandler)
+			r.Delete("/current", scratchHandler)
 		})
 		r.Route("/v1/notifications", func(r chi.Router) {
-			r.Post("/test", notificationTestHandler)
+			r.Post("/test", scratchHandler)
 		})
+		// The REAL notification leaf, FLAT — the registration routes.go's
+		// routeNotifications uses, for the reason routeSettings' doc gives: the
+		// table is keyed on what chi.Walk reports, and only the flat form makes
+		// Walk and Find agree on "/v1/notifications". The leaf has to exist here
+		// or the new table row's Fatalf fires on a 404 for a path this scratch
+		// router never registered, which would read as a resolver bug rather than
+		// as a missing fixture.
+		r.Post("/v1/notifications", scratchHandler)
 		// FLAT, on the group rather than inside an r.Route("/v1/settings")
 		// wrapper — the same registration routes.go's routeSettings uses, for
 		// the same reason: the table is keyed on what chi.Walk reports, and only
@@ -542,8 +571,8 @@ func resolveOn(t *testing.T, srv *Server, method, path string) (auth.ScopeSet, b
 		// has to exist here or the Fatalf below fires on a 404 for a path this
 		// scratch router never registered, which would read as a resolver bug
 		// rather than as a missing fixture.
-		r.Get("/v1/settings", notificationTestHandler)
-		r.Put("/v1/settings", notificationTestHandler)
+		r.Get("/v1/settings", scratchHandler)
+		r.Put("/v1/settings", scratchHandler)
 	})
 
 	req := httptest.NewRequest(method, path, nil)

@@ -99,3 +99,35 @@ device to that user; the owner columns are nullable so a code may be minted for 
 The column list has moved on twice since — `0002_users_and_owner.sql` added the owner
 columns, `0004_users_provisioning_and_sessions.sql` scoped the subject — and the artefact a
 future migration author reads is still the migration, not this file.
+
+## Addendum — 2026-12-14: `users` gained an email address, and one Consequences bullet is reversed
+
+**This ADR's `superseded-by` stays empty and its body is untouched.** lever still has a `users`
+table, identity is still federated and password-free, and nothing here about *ownership* changed.
+The amendment is recorded in
+`docs/decisions/0008-users-email-and-the-oidc-email-scope.md` rather than made by editing this
+file's accepted text — the mechanism this file's 2026-12-12 addendum used, which pointed at
+ADR 0003 rather than at a third file, and which ADR 0008 names as the reason it does not name this
+one either.
+
+One Consequences bullet is now **false**, and it is quoted rather than paraphrased:
+
+> - **`users` is `id` + `oidc_subject` UNIQUE only** (plus a `created_at` default): no email, no
+>   display name, no per-device scope. Research F8's asymmetry decides it — a scope column is a pure
+>   additive `ALTER`, an owner column is not, and neither email nor a display name earns a
+>   backfill-shaped migration before the website card exists to populate one.
+
+Read it as a record of what was decided on 2026-12-06 against the tree that existed then. Its
+"before the website card exists to populate one" clause is the load-bearing half and it has since
+been satisfied: the website exists, it provisions `users`, and a shipped feature now reads an
+address off the row.
+
+**What is NOT reversed.** The "no display name" half and the "no per-device scope" half both stand.
+`users` still holds no display name and no scope column. And research F8's *cost asymmetry*
+argument is not reopened here — `0002_users_and_owner.sql`'s own `CORRECTION` block already
+dismantles its generalisation twice, on measurement, and ADR 0008 does not revisit it. What changed
+is only that a column nobody could populate is now a column something reads.
+
+The column list has moved on three times now: `0002` added the owner columns, `0004` scoped the
+subject, and `0008_users_email.sql` added `email` and `email_verified`. The artefact a future
+migration author reads is still the migration, not this file.

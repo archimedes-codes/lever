@@ -283,6 +283,16 @@ func TestAppBootsWithNoDatabaseAndNoSMTP(t *testing.T) {
 func TestBuildAppUsesEmailWhenSMTPIsConfigured(t *testing.T) {
 	// The other half of the notifier choice: with SMTP set up, notifications
 	// must go to SMTP and not quietly stay in the log.
+	//
+	// The assertion is BOTH layers, because both are load-bearing and either
+	// alone would let a regression through. The outer layer is the retry
+	// decorator, which is what buildNotifier installs; the inner one is the
+	// email transport, which is what the decorator must be wrapping. Unwrapping
+	// rather than only asserting the decorator keeps the test saying "SMTP is
+	// configured" rather than merely "something wraps something", and asserting
+	// the decorator too keeps a future change that drops the retry from passing
+	// silently. Retry's inner field is unexported, so the unwrap goes through
+	// the interface the decorator satisfies rather than reaching into it.
 	cfg := testConfig()
 	cfg.SMTP = config.SMTP{Host: "smtp.example.com", Port: 587, From: "lever@example.com"}
 
@@ -292,8 +302,17 @@ func TestBuildAppUsesEmailWhenSMTPIsConfigured(t *testing.T) {
 	}
 	defer app.store.Close()
 
-	if _, ok := app.notifier.(*notify.Email); !ok {
-		t.Errorf("notifier is %T with SMTP configured, want *notify.Email", app.notifier)
+	retry, ok := app.notifier.(*notify.Retry)
+	if !ok {
+		t.Fatalf("notifier is %T with SMTP configured, want *notify.Retry wrapping *notify.Email", app.notifier)
+	}
+
+	inner, ok := retry.Inner().(*notify.Email)
+	if !ok {
+		t.Fatalf("the retry decorator wraps %T, want *notify.Email", retry.Inner())
+	}
+	if inner == nil {
+		t.Fatal("the retry decorator wraps nothing")
 	}
 }
 

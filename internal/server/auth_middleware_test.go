@@ -6,7 +6,9 @@
 // and neither covers this. server_test.go's TestProtectedRouteRequiresAToken
 // and cmd/lever's TestPairingSeamsAreNilButHealthzStillAnswers both assert the
 // NO-database answers — 503 with a bearer token, 401 without — and both are
-// right to. internal/auth's TestPairingServiceDrivesTheRealMiddleware drives
+// right to. (A third, notifications_probe_test.go, drives the route with a
+// VALID body and a wired collaborator, and its subject is the probe's
+// recipient contract rather than the credential.) internal/auth's TestPairingServiceDrivesTheRealMiddleware drives
 // RequireDeviceToken with a hand-built handler and never touches a router. So
 // before this file, nothing in the tree proved that a real token survives
 // routeNotifications' r.Use(s.requireDeviceToken()) and reaches a handler: the
@@ -57,36 +59,40 @@ const liveDeviceToken = "lever_dev_under-test"
 var errDeviceMiss = fmt.Errorf("store: no active device for token: %w", pgx.ErrNoRows)
 
 func TestValidDeviceTokenReachesTheNotificationsHandler(t *testing.T) {
-	// THE 501 IS THE ASSERTION. Do not "fix" it to a 200.
+	// THE 400 IS THE ASSERTION, AND IT IS ONE-SIDED — read that twice, because the
+	// status this test used to pin was a 501 and the reason for choosing a status
+	// is the reason for keeping this test.
 	//
-	// notificationTestHandler (handlers_seams.go) is an unimplemented seam, so
-	// it answers 501 and nothing else. Getting 501 is only reachable if the
-	// request was authenticated: RequireDeviceToken answers 401 with no
-	// credential and 503 when it cannot check one, and 404/405 would mean the
-	// route vanished. So 501 says exactly one thing — the middleware let this
-	// request through to the handler the router registered for it.
+	// POST /v1/notifications/test is implemented now (handlers_notifications.go's
+	// notificationTest), so the interesting question is no longer "does the request
+	// reach a stub" but "does it reach the HANDLER rather than the middleware".
+	// RequireDeviceToken answers 401 with no credential, 503 when it cannot check
+	// one, and 403 when the device's scope does not cover the route; 404/405 would
+	// mean the route vanished. A 400 with lever's fixed body message can only come
+	// from inside the handler, and this request deliberately arrives with NO BODY —
+	// so the 400 is decodeNotificationBody refusing an absent body, which is work
+	// only the handler does.
 	//
-	// Rewriting the handler to a real 200 makes this test still meaningful
-	// (change want to http.StatusOK). Rewriting the HANDLER and leaving want at
-	// 501, or loosening want to "not 401 and not 503", would throw the proof
-	// away, because every one of the failure modes above is also not-401 and
-	// not-503.
+	// THE TRAP THIS STATUS AVOIDS, and it is the trap the 501 never had. A 204 would
+	// be the "natural" success answer for this route, and a 204 is ALSO what a
+	// recipient MISS answers and what a nil-lookup-free success answers — so
+	// asserting 204 here would leave the test unable to distinguish "the handler ran
+	// and found nothing to send" from "the handler ran and sent". 400 is the one
+	// status on this route that no middleware produces and that no success path can
+	// reach.
 	//
-	// Three assertions, because one number is not enough to carry this claim.
+	// It is still ONE-SIDED on its own: drop requireDeviceToken from the
+	// notifications group and an unauthenticated request ALSO reaches the handler and
+	// ALSO gets 400. Verified by breaking routes.go and watching this test stay green
+	// while its sibling below went red. So neither the status nor the route pattern
+	// proves auth ran; only the store lookup at the bottom of this function does.
 	//
-	// The 501 is the load-bearing one, and it is ONE-SIDED on its own: drop
-	// requireDeviceToken from the notifications group and an unauthenticated
-	// request also reaches notificationTestHandler and also gets 501. Verified by
-	// breaking routes.go and watching this test stay green while its sibling below
-	// went red. So neither the 501 nor the route pattern proves auth ran; only
-	// the store lookup at the bottom of this function does.
-	//
-	// The route pattern and the logged status are kept because they are the
-	// request log's contract and they are free: they say the request was matched
-	// to /v1/notifications/test and that what the client received is what lever
-	// logged. If the route stopped being registered, the status check below would
-	// already fire; the route field is the direct evidence of which pattern
-	// matched.
+	// Three assertions, because one number is not enough to carry this claim. The
+	// route pattern and the logged status are kept because they are the request log's
+	// contract and they are free: they say the request was matched to
+	// /v1/notifications/test and that what the client received is what lever logged.
+	// If the route stopped being registered, the status check below would already
+	// fire; the route field is the direct evidence of which pattern matched.
 	logger, buf := newTestLogger()
 	lookup := &liveDeviceStore{
 		id:   "device-under-test",
@@ -94,14 +100,19 @@ func TestValidDeviceTokenReachesTheNotificationsHandler(t *testing.T) {
 	}
 	srv := newTestServerWithVerifier(t, logger, lookup)
 
+	// NO BODY, on purpose: the 400 this test asserts is the handler's own decode
+	// refusal, and a valid body would instead drive the address lookup, which this
+	// file's Deps does not wire (testDeps has no NotifierAddress), so the answer
+	// would be a 503 from a different arm and the assertion would stop being about
+	// auth.
 	req := httptest.NewRequest(http.MethodPost, "/v1/notifications/test", nil)
 	req.Header.Set("Authorization", "Bearer "+liveDeviceToken)
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusNotImplemented {
-		t.Fatalf("POST /v1/notifications/test with a valid device token = %d, want 501 "+
-			"(body %q): the request did not reach notificationTestHandler, so either "+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /v1/notifications/test with a valid device token and no body = %d, "+
+			"want 400 (body %q): the request did not reach notificationTest, so either "+
 			"requireDeviceToken refused it, or routeNotifications stopped mounting it, "+
 			"or the router no longer registers the route at all", rec.Code, rec.Body.String())
 	}
@@ -111,8 +122,8 @@ func TestValidDeviceTokenReachesTheNotificationsHandler(t *testing.T) {
 		t.Errorf("request log route = %v, want %q: the request was matched to a "+
 			"different pattern than the one this test is about", got, "/v1/notifications/test")
 	}
-	if got := record["status"]; got != float64(http.StatusNotImplemented) {
-		t.Errorf("request log status = %v, want 501: what the client got and what was "+
+	if got := record["status"]; got != float64(http.StatusBadRequest) {
+		t.Errorf("request log status = %v, want 400: what the client got and what was "+
 			"logged disagree, so one of them is not the router's answer", got)
 	}
 
@@ -125,7 +136,7 @@ func TestValidDeviceTokenReachesTheNotificationsHandler(t *testing.T) {
 	// wrong key.
 	if len(lookup.hashes) != 1 {
 		t.Fatalf("DeviceScopeByTokenHash was called %d time(s), want exactly 1: the "+
-			"middleware never ran, so the 501 above was not earned by a valid token",
+			"middleware never ran, so the 400 above was not earned by a valid token",
 			len(lookup.hashes))
 	}
 	if want := auth.HashToken(liveDeviceToken); lookup.hashes[0] != want {
@@ -138,12 +149,13 @@ func TestValidDeviceTokenReachesTheNotificationsHandler(t *testing.T) {
 func TestTheRouterDistinguishesAValidTokenFromNoToken(t *testing.T) {
 	// The counterexample that keeps the test above honest, in one request: same
 	// router, same route, same store, only the credential differs — and the
-	// answer moves from 501 to 401.
+	// answer moves from 401 to 400.
 	//
-	// Without it, a 501 from /v1/notifications/test could in principle come from
+	// Without it, a 400 from /v1/notifications/test could in principle come from
 	// a router whose middleware chain never runs; pairing the two answers rules
 	// that out, because a chain that never runs answers every request the same
-	// way.
+	// way. The 401 is the middleware's "no bearer token" answer and it runs BEFORE
+	// any handler, which is what makes the pair a proof rather than a coincidence.
 	srv := newTestServerWithVerifier(t, quietTestLogger(), &liveDeviceStore{
 		id:   "device-under-test",
 		name: "work-laptop",
@@ -155,15 +167,25 @@ func TestTheRouterDistinguishesAValidTokenFromNoToken(t *testing.T) {
 	}
 }
 
-// The device identity itself is NOT asserted here, and that is a property of the
-// tree rather than an oversight: auth.DeviceFrom is the only reader, it is
-// unexported-key so no other package can reach the value, and
-// notificationTestHandler is a seam that ignores its request entirely — so there
-// is no way for a test in internal/server to observe the injected Device without
-// editing production code to expose it. The status is the assertion this file can
-// make. The identity half IS pinned, one layer over, in internal/auth's
-// TestPairingServiceDrivesTheRealMiddleware, which drives the same middleware
-// directly with a handler that reads DeviceFrom.
+// THE DEVICE IDENTITY IS STILL NOT ASSERTED IN THIS FILE, and the reason changed
+// when the seam became a handler, which is worth recording because the old reason
+// stopped being true.
+//
+// It used to be that no test could observe the injected Device, because the only
+// handler on this route IGNORED ITS REQUEST ENTIRELY. That is no longer the case:
+// the notifications handler reads auth.DeviceFrom and keys the address lookup on
+// Device.UserID, so the identity IS observable — through the lookup's recording,
+// which is what TestNotificationLooksTheOwnerUpAndNotTheDevice asserts, over the
+// harness in notifications_fake_test.go.
+//
+// What still keeps the identity out of THIS file is its subject. This file is about
+// whether a token survives the middleware, and the two things it can assert about
+// that are the middleware's answers and the store lookup's hash. Wiring a
+// NotifierAddress into newTestServerWithVerifier would turn an auth test into a
+// second copy of the notifications harness, and the identity half is pinned where
+// it belongs: in handlers_notifications_test.go for the owner id, and in
+// internal/auth's TestPairingServiceDrivesTheRealMiddleware for the middleware's
+// own contract.
 
 // newTestServerWithVerifier builds a server exactly as main does, over a store
 // this test supplies, with Deps.Verifier set to a REAL auth.PairingService

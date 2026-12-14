@@ -284,7 +284,30 @@ func callbackHandler(cfg WebsiteConfig) http.HandlerFunc {
 			fail(callbackAuditProvisionFailed)
 			return
 		}
-		userID, err := cfg.Users.Provision(r.Context(), identity.Label, identity.Subject)
+		// THE ONE `string → *string` CONVERSION IN THE CHAIN, AND IT IS HERE
+		// BECAUSE THIS IS THE ONE SITE THAT KNOWS WHETHER THE PROVIDER SENT A CLAIM.
+		//
+		// oidc.Identity carries `Email string`, because a struct field has to say
+		// "no address" with something and the empty string is what it has. The
+		// store's column is nullable and its NULL is "the provider sent no `email`
+		// claim" — a DIFFERENT fact from an address that is the empty string, which
+		// no query in the tree can tell apart once the nil has been collapsed. So
+		// the empty string becomes nil and nothing else becomes nil.
+		//
+		// Doing it here rather than in an adapter is what keeps the seam free of an
+		// import: *string and bool are plain types, so web.Provisioner widens with no
+		// new dependency in either direction. See ADR 0008.
+		//
+		// emailVerified is forwarded as-is and NOTHING BRANCHES ON IT. The gate is a
+		// DELIVERY decision, enforced in the delivery lookup's WHERE clause; refusing
+		// a login over it would have to arrive as the callbackAuditExchangeFailed
+		// response above, which would leak which humans have verified addresses
+		// through a timing-and-count side channel.
+		var email *string
+		if identity.Email != "" {
+			email = &identity.Email
+		}
+		userID, err := cfg.Users.Provision(r.Context(), identity.Label, identity.Subject, email, identity.EmailVerified)
 		if err != nil {
 			fail(callbackAuditProvisionFailed)
 			return

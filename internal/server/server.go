@@ -47,7 +47,33 @@ type Deps struct {
 	// Notifier delivers outbound notifications. When nil the server uses
 	// notify.Log, so a deployment with no SMTP still records what it would
 	// have sent instead of dropping it.
+	//
+	// IT IS THE ONE COLLABORATOR WITH A DEFAULT RATHER THAN A NIL ANSWER, and the
+	// consequence for the notifications routes is worth stating because it is the
+	// opposite of every other field here: there is NO "no notifier" 503 branch to
+	// write, because New below cannot leave this nil. Answering 503 when
+	// LEVER_SMTP_HOST is unset would make every default deployment fail every
+	// notification, which contradicts README's boot property — with no SMTP
+	// configured lever boots and the notification is LOGGED.
 	Notifier notify.Notifier
+
+	// NotifierAddress resolves WHO the real notification route mails: the
+	// authenticated device's owner, by their own verified address. When nil, POST
+	// /v1/notifications answers 503 — there is no database, so no owner's address
+	// can be resolved — while POST /v1/notifications/test still works, because the
+	// probe takes its address from the request and needs no owner at all.
+	//
+	// IT IS AN INTERFACE ON SettingsStore'S AND SyncStore'S REASON, and it is the
+	// HANDLER's seam rather than a service→store one: internal/server may import
+	// internal/store and does, so no NotifyService type is declared here and
+	// cmd/lever wires *store.PG's method straight in with no adapter. What the
+	// interface buys is the arms a poolless store cannot reach — a recipient MISS
+	// (204, and the notifier uncalled) and a driver failure behind the lookup (500,
+	// never 502) — which store.NewDisabled() answers with ErrDisabled for both.
+	//
+	// The nil is still a REAL nil: cmd/lever leaves the field unset when there is
+	// no *store.PG, so the typed-nil hazard SettingsStore's doc names cannot arise.
+	NotifierAddress NotifierAddress
 
 	// Verifier resolves bearer tokens to devices on protected routes. When nil,
 	// auth.RequireDeviceToken falls back to unconfiguredVerifier and answers 503

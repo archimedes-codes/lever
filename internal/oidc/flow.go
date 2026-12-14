@@ -51,10 +51,30 @@ const randomValueBytes = 32
 // and never accepted.
 const pkceMethod = "S256"
 
-// flowScope is the scope every flow asks for. "openid" is what makes the response
-// an OIDC response at all; nothing else is requested, because lever takes its
-// identity from the ID token and from nowhere else.
-const flowScope = "openid"
+// flowScope is the scope every flow asks for: "openid" and "email".
+//
+// "openid" is what makes the response an OIDC response at all. "email" is what
+// makes an `email` claim arrive, and it is a SEPARATE scope because under
+// "openid" alone no major provider returns one — Google documents `email` as
+// "provided only if you included the `email` scope", Keycloak needs its built-in
+// `email` client scope, Entra ID needs an optional claim, and GitHub's OIDC token
+// carries none. lever notifies the owning human, so an address has to exist
+// somewhere, and the OIDC email of record is where it comes from (ADR 0008).
+//
+// IT WIDENS GLOBALLY, AND THAT IS A STATED COST RATHER THAN AN OVERSIGHT. There
+// is no per-provider scope configuration — ProviderConfig has no scope field — so
+// one constant here changes the provider consent screen for EVERY deployment at
+// once, including the ones that never notify anybody. Per-provider scope is 6+
+// sites and is not this card; the widening is one line and zero plumbing, because
+// this constant is the only build site (grep flowScope returns the comment, the
+// const, and the one query.Set).
+//
+// What the flow asks for is not what lever ACTS on: `email_verified` is the gate,
+// it is decoded by stringAsBool at the claim boundary, and it is enforced at
+// DELIVERY rather than at login. A provider that sends an unverified address
+// yields a row nobody is mailed to, which is a silent no-op by design and not a
+// login failure.
+const flowScope = "openid email"
 
 // flowInput is what a flow needs from configuration. It is a struct of plain
 // values rather than a *config.Config for the reason ProviderConfig gives: this
@@ -338,11 +358,31 @@ func (f *flow) Complete(ctx context.Context, pending PendingFlow, code string) (
 
 	// The label is configuration and the subject is the provider's claim, verbatim.
 	// The raw `iss` rides along for audit only and is never a key: ADR 0003.
+	//
+	// Email and EmailVerified are carried through unchanged. This literal is the
+	// layer that could drop the claim while every other layer stayed green —
+	// adding a field to `claims` without adding it here compiles cleanly and yields
+	// a permanently empty address — which is why TestCompleteCarriesTheEmailClaims
+	// in flow_test.go asserts it rather than leaving it to the layers either side.
 	return Identity{
-		Label:   f.label,
-		Subject: claims.Subject,
-		Issuer:  claims.Issuer,
+		Label:         f.label,
+		Subject:       claims.Subject,
+		Issuer:        claims.Issuer,
+		Email:         derefEmail(claims.Email),
+		EmailVerified: claims.EmailVerified,
 	}, nil
+}
+
+// derefEmail collapses the verified claims' *string onto the Identity's string.
+//
+// The direction is one-way ON PURPOSE and the reverse conversion — back to a
+// pointer — happens at the callback in internal/web, which is the one site that
+// knows whether the provider sent a claim at all. See oidc.Identity.Email.
+func derefEmail(email *string) string {
+	if email == nil {
+		return ""
+	}
+	return *email
 }
 
 // Exchange completes one authorization-code flow for this provider: it validates

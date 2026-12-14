@@ -114,7 +114,12 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 | `internal/store` | The `Store` seam, `PG` (including the device self-read, the users rows and the sessions rows), `Disabled`. Its `migrations/` subpackage owns the embedded schema and runner. | HTTP status codes. |
 
 `server.Deps` is the injection point: `Store` (required), `Notifier` (defaults
-to `notify.Log`), `Pairing`, `Devices` and `Verifier` (the three nil together
+to `notify.Log`, so there is no "no notifier" 503 branch anywhere and the log
+notifier answers a deployment with no SMTP), `NotifierAddress` (the collaborator
+the real notification route reaches to resolve its owner's verified address, an
+interface on `SettingsStore`'s and `SyncStore`'s reasoning, nil with no database ⇒
+`POST /v1/notifications` answers 503 while the `/test` probe still works because it
+takes its address from the request), `Pairing`, `Devices` and `Verifier` (the three nil together
 when `LEVER_DATABASE_URL` is unset ⇒ `POST /v1/pairing/claim` and the two
 `/v1/devices/current` routes answer 503 and protected routes answer 503 with a
 bearer token), `Settings` (the collaborator the two `/v1/settings` routes reach,
@@ -180,9 +185,12 @@ mounted on the `/auth/login` leaf by `internal/web`'s own route table.
 Already handled for you, so do not re-implement it: the request id, the request
 log record, panic→500, and JSON `404`/`405`. Answer with `respondJSON` /
 `respondError` (`respond.go`) and the `Content-Type` and the
-marshalling-before-headers behaviour come with them. A route for an unbuilt
-feature is registered anyway and answers **501**, not 404 — `handlers_seams.go`
-says why that distinction is worth a file.
+marshalling-before-headers behaviour come with them. An UNBUILT route used to be
+registered anyway and answer **501** rather than 404 — `handlers_seams.go` says why
+that distinction was worth a file — but that convention now has no members: that
+file's words are "the tree's LAST 501 IS GONE", no handler in `internal/server`
+answers 501 any more, and none may be reintroduced without a reason recorded in that
+file. A new route is a built route.
 
 ## Adding a route-scoped middleware
 
@@ -251,6 +259,20 @@ card extending it adds a line per route.
    naming (`slack.go` → `slack_test.go`).
 
 `Send` runs on request goroutines, so an implementation must be concurrency-safe.
+
+WHAT THE ROUTE DOES AND DOES NOT DECIDE, and it is worth reading before adding a
+channel, because the two routes are the only production callers `Send` has ever had.
+`POST /v1/notifications` takes `{"kind":…}` and nothing else: the recipient is the
+authenticated device's OWNER, resolved by `store.PG.NotifyAddress`, which filters on
+`email_verified` and on `email IS NOT NULL` — so a human whose provider sends nothing
+or sends an unverified address gets a **204 and no send at all**, which is ADR 0008's
+stated cost rather than a defect. The subject and body are lever's own, chosen by a
+`switch` over `Message.Kind` returning two fixed-literal pairs, so nothing a device
+sends can reach the mail. `POST /v1/notifications/test` is the operator probe and is
+the one route that takes an address in its request, so a channel can be checked
+without a provisioned human. A new channel therefore needs **no handler change**: it
+needs `buildNotifier` to be able to select it, and the retry decorator
+(`notify.Retry`) to be applied to it the way the email branch is.
 
 ## Adding a migration
 
@@ -348,11 +370,28 @@ building one is a feature and a card.
 
 ## Seams left open on purpose
 
-Nothing here claims to be implemented that is not. The seams still open are marked
-`UNIMPLEMENTED` at their definitions: `POST /v1/notifications/test`, and the
-device-token expiry sweep, which nothing runs — the four background sweepers
-`cmd/lever` owns and joins are the claim budget, the login budget, expired
-SESSION rows and lapsed pairing codes, and no sweeper touches `devices`.
+Nothing here claims to be implemented that is not. **ONE seam is left open, and it
+is not an HTTP route**: the device-token expiry sweep, which nothing runs — the four
+background sweepers `cmd/lever` owns and joins are the claim budget, the login
+budget, expired SESSION rows and lapsed pairing codes, and no sweeper touches
+`devices`.
+
+**NOTHING UNDER `/v1` IS A SEAM ANY MORE, AND THE 501 CONVENTION HAS NO MEMBERS
+LEFT.** `POST /v1/notifications/test` and `POST /v1/notifications` are both
+implemented (`internal/server/handlers_notifications.go`), so
+`grep -rn StatusNotImplemented --include='*.go' . | grep -v _test.go` returns
+nothing and the record of the convention lives in `internal/server/handlers_seams.go`,
+which is where the mint route's retirement is recorded too. The 501 rule is HISTORY
+now, not an available convention: a route wired to an unbuilt feature USED to answer
+501 rather than 404 — a 404 from a deployed lever reads as "your client is pointed at
+the wrong server" — and `handlers_seams.go`'s own words are that "the tree's LAST 501
+IS GONE. No handler in this package answers 501 any more, and none may be
+reintroduced without a reason this file can name", so every registered `/v1` route is
+implemented and adding another 501 needs a reason recorded in that file rather than
+assumed from this one. `auth.ErrNotImplemented` survives for
+the one case that is not a route: the nil verifier, where
+`RequireDeviceToken`'s unconfigured verifier reports that no credential can be
+checked and the middleware answers 503.
 
 The mint seam is closed. `POST /v1/pairing/code` is gone from `/v1` and answers
 the router's JSON 404; its real handler is `POST /mint` in `internal/web`, behind
@@ -442,8 +481,10 @@ that label a revoked device answers 503 "your credential is fine, lever is broke
 instead of 401. Neither `auth` nor `store` may import the other, and
 `cmd/lever` is the only package that may import both.
 
-**Settings sync is not a seam any more, and the four that remain are named here so
-this section's opening sentence stays true.** `GET`/`PUT /v1/settings` are
+**Settings sync is not a seam any more, and the one seam this section still counts
+is the device-token expiry sweep: NONE of what is listed below is under `/v1`, and
+three of the four entries are records of seams that have since CLOSED and are kept
+because this list is a record rather than a live inventory.** `GET`/`PUT /v1/settings` are
 implemented over `0006_settings_sync.sql`: `*store.PG` carries the three statements
 (`ReadUserSettings`, `WriteUserSettings`, `DeleteUserSettings`) and they are on
 `*PG` and NOT on the four-method `Store` interface, so `Disabled` gains no stub and
@@ -456,21 +497,32 @@ storing plaintext. ADR 0006 (`docs/decisions/0006-settings-sync.md`) is the reco
 the one row per user, the version as a strong `ETag`, the CAS with zero-rows-as-signal,
 412 for stale and 428 for a missing `If-Match`, AES-256-GCM with a per-user DEK and
 the AAD binding — and it carries the verbatim at-rest guarantee, the two places where
-the tree corrected the design, and this section's four open seams:
+the tree corrected the design, and the open seams this section listed when the
+settings card landed — FOUR of them, of which ONE still stands: notifications and the
+DB leg's TLS have both closed since, and the fourth is key rotation, which is open by
+decision rather than by omission. Each is marked below as open or closed rather than
+removed, because this list is a record:
 
-- **The device-token expiry sweep.** Unchanged and still nothing: no sweeper in
+- **The device-token expiry sweep — OPEN, and the ONE this section counts.** Unchanged and still
+  nothing: no sweeper in
   `cmd/lever` touches `devices`, and ADR 0002's decision stands.
-- **The notifications seam.** `POST /v1/notifications/test` still answers 501, and
-  503 behind authentication until a verifier is wired.
-- **The DB leg's TLS.** `internal/store/store.go` passes `LEVER_DATABASE_URL` straight
-  to `pgxpool.ParseConfig`, `sslmode` is neither enforced nor defaulted by lever, and
+- **The notifications seam — CLOSED, and recorded here rather than deleted** because
+  this list is the record of what that card found open. `POST /v1/notifications/test`
+  was a 501; it is now a real handler, beside the real `POST /v1/notifications`, and
+  both are in `internal/server/handlers_notifications.go`. What the notifications card
+  left open is nothing under `/v1`, which is why this entry is closed rather than open
+  — and it is why the 501 convention above has no members left either.
+- **The DB leg's TLS — a CARD OF ITS OWN, and not a `/v1` seam.**
+  `internal/store/store.go` passes `LEVER_DATABASE_URL`
+  straight to `pgxpool.ParseConfig`, `sslmode` is neither enforced nor defaulted by lever, and
   every example URL in the tree uses `sslmode=disable`. ASVS v5.0.0-12.3.1 (L2) asks
   for TLS on all connections including databases. This is a property of the whole
   database leg rather than of settings sync, so it is a card of its own — the same
   fork ADR 0004 took for the public leg, where the answer was that the topology is the
   operator's — and it is recorded beside the at-rest guarantee because "TLS in
   transit" is half of what that guarantee claims.
-- **Key rotation.** `LEVER_SETTINGS_MASTER_KEY` is the first reversible value in the
+- **Key rotation — OPEN BY DECISION, not by omission.** `LEVER_SETTINGS_MASTER_KEY` is the first
+  reversible value in the
   database and there is no re-wrap tool: ASVS v5.0.0-11.2.2 (L2) asks that key
   replacement be possible, this design makes it possible (the key version is in the
   AAD and the blob, so a re-wrap is the only way to move a row) and does not build it.
@@ -478,11 +530,18 @@ the tree corrected the design, and this section's four open seams:
   refuses. ADR 0006's "The key obligation" section is where the inventory, the
   two-state model, the re-wrap path and the compromise runbook are written down.
 
-The 501/503 convention is unchanged and still load-bearing: a route WIRED to a
-seam answers 501 or 503 — never a plausible fake, never a 404. That distinction
-is the point: a 404 sends someone to debug their URL, a 501 points at the right
-backlog. What changed is which routes are wired to seams: a route whose feature
-has LANDED is not a seam and must not answer 501 — the mint route answered 501
-until the day it shipped, and on that day it MOVED to the package that can
-authenticate it and `/v1` answers 404, the honest answer for a path this server
-does not serve any more.
+The 501/503 distinction is still the right distinction, but the two halves of it are
+no longer in the same state: **503 is load-bearing today** — an unconfigured
+collaborator, a nil verifier and an undeclared route scope each answer it, and the
+notifications routes answer it when no database is configured — while **the 501 half
+has no members left**. A route wired to a seam used to answer 501 rather than a
+plausible fake or a 404, and that was the point: a 404 sends someone to debug their
+URL, a 501 points at the right backlog. What changed is which routes are wired to
+seams: a route whose feature has LANDED is not a seam and must not answer 501 — the
+mint route answered 501 until the day it shipped, and on that day it MOVED to the
+package that can authenticate it and `/v1` answers 404, the honest answer for a path
+this server does not serve any more. `POST /v1/notifications/test` is the second half
+of that history and the opposite move: it STAYED put and got BUILT, which is what
+retired the tree's last 501 (`internal/server/handlers_seams.go`). So a new 501 is not
+an available convention — it is a reintroduction that file has to be given a reason
+for.

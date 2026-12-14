@@ -92,11 +92,22 @@ type Minter interface {
 // Provisioner provisions a user from a verified federated identity, and is the
 // seam the OIDC callback consumes instead of importing internal/auth.
 //
-// It mirrors auth.UserService.Provision, which takes (issuerLabel, subject)
-// rather than an oidc.Identity for exactly this reason: internal/auth imports
-// no package of ours, and an auth -> oidc edge would be the one edge ARCHITECTURE.md's
-// dependency rule forbids even though it would compile. The composition root
-// maps a verified identity onto these two strings.
+// IT MIRRORS auth.UserService.Provision, WHICH TAKES (issuerLabel, subject, email,
+// emailVerified) rather than an oidc.Identity for exactly this reason: internal/auth
+// imports no package of ours, and an auth -> oidc edge would be the one edge
+// ARCHITECTURE.md's dependency rule forbids even though it would compile. The
+// composition root maps a verified identity onto these FOUR VALUES.
+//
+// THE WIDENING COSTS THIS SEAM NO IMPORT, AND THAT IS THE WHOLE REASON THE SEAM
+// EXISTS. *string and bool are plain types, so internal/web can name them without
+// naming internal/auth or internal/oidc — a struct parameter would have reintroduced
+// exactly the coupling the seam is here to prevent, which is why the identity is
+// passed as fields rather than as a value.
+//
+// The address is a delivery fact rather than an authorisation one: nothing in this
+// package branches on it, and it is forwarded verbatim. ADR 0008 records where the
+// gate is applied and why making it a login check would cost lever's
+// provision-vs-reject indistinguishability.
 //
 // The returned id is the users.id of the provisioned (or already existing) row.
 type Provisioner interface {
@@ -105,5 +116,14 @@ type Provisioner interface {
 	// call with the same pair NEVER creates a second row — that is the upsert's
 	// whole job, and it is what makes a second login with the same
 	// (label, subject) safe.
-	Provision(ctx context.Context, issuerLabel, subject string) (string, error)
+	//
+	// email is nil when the verified identity carried no `email` claim; see
+	// oidc.Identity.Email for why the empty string and the absence are different
+	// facts and why the conversion happens at the caller rather than here.
+	//
+	// Three of the five arguments after ctx are strings and the compiler cannot
+	// tell a swapped pair apart, so cmd/lever/web_test.go's
+	// TestProvisionerAdapterForwardsTheEmailVerbatim asserts the values that reach
+	// the layer below rather than trusting the signature.
+	Provision(ctx context.Context, issuerLabel, subject string, email *string, emailVerified bool) (string, error)
 }

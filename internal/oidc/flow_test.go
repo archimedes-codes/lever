@@ -1,5 +1,5 @@
-// The flow half: state, nonce and PKCE generation, the authorize URL, and the
-// callback exchange.
+// The flow half: state, nonce and PKCE generation, the authorize URL, the
+// callback exchange, and the callback controls.
 //
 // go-oidc does discovery, signature and claim verification, and miss-driven JWKS
 // rotation. It does NOT do state, PKCE enforcement or nonce — its own doc says so
@@ -7,6 +7,10 @@
 // CVE-2026-110008 is a state cookie that survived the callback, so "the documented
 // single-use guarantee does not hold"; x/oauth2 offers S256ChallengeOption but
 // nothing enforces its presence. Both are lever's job.
+//
+// The authorize URL's tests and the email claims they enable are
+// flow_email_test.go: the scope the URL carries is the email card's one change on
+// the way out, and those tests read as one chain with the claims it buys.
 
 package oidc
 
@@ -15,7 +19,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -162,76 +165,6 @@ func TestPKCEVerifierIsNeverThePlainChallenge(t *testing.T) {
 	}
 }
 
-// TestAuthorizeURLCarriesEveryParameter is the union of controls 1, 2 and 5: the
-// URL the browser is sent to carries state, nonce, the S256 code challenge, the
-// method, and lever's exact redirect URI.
-func TestAuthorizeURLCarriesEveryParameter(t *testing.T) {
-	fx := newIdP(t, newRSAKeyPair(t, "rsa-1"))
-	f := fx.newFlow(t, "lever-test", testClientID, "test-client-secret")
-
-	pending, err := f.Begin(context.Background())
-	if err != nil {
-		t.Fatalf("Begin: %v", err)
-	}
-	rawURL, err := f.AuthorizeURL(pending)
-	if err != nil {
-		t.Fatalf("AuthorizeURL: %v", err)
-	}
-
-	query := mustParseQuery(t, rawURL)
-	for name, want := range map[string]string{
-		"response_type":         "code",
-		"client_id":             testClientID,
-		"redirect_uri":          testRedirectURI,
-		"scope":                 "openid",
-		"state":                 pending.State,
-		"nonce":                 pending.Nonce,
-		"code_challenge":        pending.Challenge,
-		"code_challenge_method": "S256",
-	} {
-		if got := query.Get(name); got != want {
-			t.Errorf("authorize URL %s = %q, want %q", name, got, want)
-		}
-	}
-}
-
-// TestAuthorizeURLIsBuiltFromTheConfiguredIssuer checks the URL goes to the
-// provider the operator configured, and not to anything a token or a callback
-// proposed.
-//
-// It also pins the two query parameters the flow puts on that URL. They are what
-// the browser carries to the provider, and TestCompleteReturnsTheLabelledIdentity
-// signs its ID token with pending.Nonce — so a token that verifies is proof the
-// nonce the flow minted is the nonce the URL carried and the nonce the token came
-// back with, which is the whole of the nonce control.
-func TestAuthorizeURLIsBuiltFromTheConfiguredIssuer(t *testing.T) {
-	fx := newIdP(t, newRSAKeyPair(t, "rsa-1"))
-	f := fx.newFlow(t, "lever-test", testClientID, "test-client-secret")
-
-	pending, err := f.Begin(context.Background())
-	if err != nil {
-		t.Fatalf("Begin: %v", err)
-	}
-	rawURL, err := f.AuthorizeURL(pending)
-	if err != nil {
-		t.Fatalf("AuthorizeURL: %v", err)
-	}
-	if !strings.HasPrefix(rawURL, fx.authURL()+"?") {
-		t.Errorf("authorize URL %q does not start at the configured authorization endpoint %q", rawURL, fx.authURL())
-	}
-
-	query, err := url.ParseQuery(strings.TrimPrefix(rawURL, fx.authURL()+"?"))
-	if err != nil {
-		t.Fatalf("parse the authorize URL's query: %v", err)
-	}
-	if got := query.Get("nonce"); got != pending.Nonce {
-		t.Errorf("authorize nonce = %q, want the flow's own %q", got, pending.Nonce)
-	}
-	if got := query.Get("state"); got != pending.State {
-		t.Errorf("authorize state = %q, want the flow's own %q", got, pending.State)
-	}
-}
-
 // TestCompleteReturnsTheLabelledIdentity is the happy path for the callback half,
 // and the assertion behind ADR 0003's central decision: the identity that comes
 // out carries the configured LABEL and the verbatim subject, and the raw `iss`
@@ -269,6 +202,17 @@ func TestCompleteReturnsTheLabelledIdentity(t *testing.T) {
 	}
 	if identity.Issuer != fakeIssuer {
 		t.Errorf("Issuer = %q, want the raw %q for audit", identity.Issuer, fakeIssuer)
+	}
+	// The two claims the email card added are absent from THIS token, because
+	// baseClaims carries no ExtraClaims — and that absence is the assertion rather
+	// than a gap: under `scope=openid` alone a provider sends no email claim, so
+	// an Identity built from such a token has to read as "no address" and not as a
+	// failure. TestCompleteCarriesTheEmailClaims covers the present case.
+	if identity.Email != "" {
+		t.Errorf("Email = %q, want the empty string: the token carried no email claim", identity.Email)
+	}
+	if identity.EmailVerified {
+		t.Error("EmailVerified = true for a token that made no claim about verification")
 	}
 	if fx.tokenRequests.Load() != 1 {
 		t.Errorf("token endpoint was called %d times, want 1", fx.tokenRequests.Load())
@@ -474,17 +418,6 @@ func TestNewFlowRejectsAnEmptyRedirectURI(t *testing.T) {
 	if !errors.Is(err, ErrRedirectMismatch) {
 		t.Fatalf("newFlow err = %v, want errors.Is ErrRedirectMismatch", err)
 	}
-}
-
-// mustParseQuery parses a URL and returns its query, failing the test otherwise.
-func mustParseQuery(t *testing.T, rawURL string) url.Values {
-	t.Helper()
-
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		t.Fatalf("parse %q: %v", rawURL, err)
-	}
-	return u.Query()
 }
 
 // TestJWKSIsFetchedOnceAndRefreshedOnAMiss is control 8's other half. Discovery

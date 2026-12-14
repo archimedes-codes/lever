@@ -229,12 +229,17 @@ func TestSyncReaderAdapterReadsTheManifestThroughTheFlagCarryingRead(t *testing.
 // the test. This package's fixtures need a real owner id and cannot reach
 // internal/store's own syncTestUser (it is unexported and in another package),
 // so the one thing they share with it is the lesson: UpsertUser takes
-// (issuerLabel, subject) and RETURNS the id, and users.id is
-// gen_random_uuid()::text — there is no way to ask for a particular one.
+// (issuerLabel, subject, email, emailVerified) and RETURNS the id, and users.id
+// is gen_random_uuid()::text — there is no way to ask for a particular one.
+//
+// The email parameters are nil/false and stay so: these fixtures need an owner,
+// not an address, and a fixture that invented one would be writing to a column no
+// assertion in this package reads. Three interchangeable strings in a row is why
+// the call is spelled out rather than wrapped in a shorter helper.
 func mustUpsertUser(t *testing.T, pg *store.PG, ctx context.Context, label, subject string) string {
 	t.Helper()
 
-	user, err := pg.UpsertUser(ctx, label, subject)
+	user, err := pg.UpsertUser(ctx, label, subject, nil, false)
 	if err != nil {
 		t.Fatalf("UpsertUser(%q, %q) returned an error: %v", label, subject, err)
 	}
