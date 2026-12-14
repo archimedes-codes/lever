@@ -35,6 +35,15 @@ import (
 // is returned; the completion, the reschedule and the park failed while a row was
 // being worked, so their error is logged and the batch continues. Parking one because
 // the database blinked would lose a notification the lease was going to rescue.
+// TestDrainOneStoreErrorEndsThePassWithoutParking is rule 6, in five directions. It
+// asserts the property the rule is FOR rather than the shape of the return value: no
+// row is ever PARKED because the database blinked, because a parked row is gone and a
+// row whose lease merely expired comes back.
+//
+// This is the second half of rule 6 and the two halves differ in what they RETURN: the
+// claim and the purge failed before or after any row was touched, so their error is
+// returned; the completion, the reschedule and the park failed while a row was being
+// worked, so their error is logged and the batch continues.
 func TestDrainOneStoreErrorEndsThePassWithoutParking(t *testing.T) {
 	t.Run("the claim fails", func(t *testing.T) {
 		store := &fakeQueueStore{claimErr: errors.New("pq: could not connect")}
@@ -149,13 +158,18 @@ func TestDrainOneRecordsAFailedRescheduleRatherThanSwallowingIt(t *testing.T) {
 	// THE ASSERTION THAT WAS MISSING. The journal must SAY the reschedule failed, and
 	// carry enough to diagnose it: the kind, the owner and the class.
 	//
-	// THE ROW ID IS NOT ASSERTED, and the omission is the codebase's rather than this
-	// test's: no journal line in the tree carries notification_queue's id — grep for
-	// row_id finds none — so demanding it here would be inventing a convention the rest
-	// of the package declines. kind + user_id + the error is what an operator needs
-	// anyway: a 42P18 on EVERY reschedule is a systemic line, not a per-row one, and it
-	// is loud the moment more than one appears. Adding the id to every queue log line is
-	// a separate decision, and this test does not pre-empt it.
+	// THE ROW ID IS NOT ASSERTED, AND THAT IS AN OPEN QUESTION RATHER THAN A RULE. No
+	// journal line in the tree carries notification_queue's id today, but that is an
+	// absence nobody decided, not a convention anyone declined — and the id is to hand:
+	// the claim's RETURNING populates QueueRow.ID, RescheduleNotification already takes
+	// it, and the store's own error wrapper already formats it into the string. With
+	// QueueBatchLimit at 20, kind + user_id does not identify WHICH row failed.
+	//
+	// This test pins the identity fields that ARE logged and leaves the id alone, so
+	// adding it to the log line is a change this test will not resist. Logging it is
+	// worth doing — one ERROR line per row in a batch of 20 is otherwise unattributable
+	// — but it is a decision about every queue log line, and pre-empting it here would
+	// be deciding it in the wrong place.
 	logged := buf.String()
 	for _, required := range []string{"could not reschedule", "question", "user-1",
 		"could not determine data type of parameter"} {

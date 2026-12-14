@@ -176,13 +176,22 @@ migrate-down: ## Refuse to unwind migrations, with the reason (there are no down
 #
 # THE PROBES ARE BRACED, AND THAT IS NOT DECORATION. `&&` and `||` have EQUAL
 # precedence in shell and associate left, so an unbraced `A && echo a || B && echo b ||
-# echo none` parses as `((A && echo a) || B) && echo b) || echo none`: on a machine
-# with BOTH runtimes it prints TWO words, and `make db-up` then runs `docker podman
-# run ...` and fails with the runtime's own "unknown command podman". That is a live
-# case, not a hypothetical — podman-docker installs a `docker` shim and Docker Desktop
-# on Fedora does too, which is exactly the audience the README section below serves.
-# Verified both ways before and after: braced, it yields one word on a PATH holding
-# both; unbraced it yielded "docker\npodman".
+# echo none` parses as `((A && echo a) || B) && echo b) || echo none`. Measured against
+# a stub, the unbraced form was WRONG IN TWO OF THE FOUR REAL CONFIGURATIONS:
+#
+#   PATH holding docker + podman  -> "docker\npodman"
+#   PATH holding docker ONLY      -> "docker\npodman"   (podman's probe is skipped, but
+#                                                         `echo podman` still succeeds,
+#                                                         so the `|| echo none` arm runs
+#                                                         and appends the word anyway)
+#   PATH holding podman only      -> "podman"           (accidentally right)
+#   PATH holding neither          -> "none"             (right)
+#
+# A two-word value means `make db-up` runs `docker podman run ...` and fails with the
+# runtime's own "unknown command podman", which reads like a bug in the Makefile's
+# arguments rather than in its shell logic. Braced, all four yield exactly one word.
+# Note the shape of the mistake: it is invisible on a podman-only box, which is what
+# this box is, and it appears on the more common configuration.
 CONTAINER_RUNTIME ?= $(shell { command -v docker >/dev/null 2>&1 && echo docker; } || \
                               { command -v podman  >/dev/null 2>&1 && echo podman; } || \
                               echo none)

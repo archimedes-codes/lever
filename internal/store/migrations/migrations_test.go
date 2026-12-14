@@ -489,8 +489,17 @@ func indexOutsideLiterals(line, needle string) int {
 		if inQuote {
 			continue
 		}
+
+		// THE `--` CHECK COMES FIRST AND IS UNCONDITIONAL, and the ordering is the fix
+		// for a fail-open hole. Testing `--` only after the quote branch meant a
+		// possessive inside a comment — "x -- don't do // this" — flipped inQuote and
+		// hid the rest of the line from BOTH checks, so a real `//` slipped through.
+		// Every migration file is dense with apostrophes in prose comments, so that was
+		// a live hole rather than a theoretical one. A `--` outside a literal ends the
+		// line no matter what quote parity follows it, and checking it first makes the
+		// answer not depend on quote parity at all.
 		if strings.HasPrefix(line[i:], "--") {
-			return -1 // the rest of the line is a comment; nothing after it is code
+			return -1
 		}
 		if strings.HasPrefix(line[i:], needle) {
 			return i
@@ -517,6 +526,15 @@ func TestIndexOutsideLiterals(t *testing.T) {
 		{"no needle at all", "SELECT 1", "//", -1},
 		{"needle at offset 0", "// leading", "//", 0},
 		{"an unterminated literal hides the rest", "DEFAULT 'https://x", "//", -1},
+		{"an apostrophe in a -- comment does not hide a later --", "x -- don't see -- y // z", "//", -1},
+		// THE DOCUMENTED FAIL-OPEN CASE, asserted as it BEHAVES rather than as one would
+		// wish it behaved. The apostrophe in "it's" is not inside a SQL literal, so it
+		// opens a quote that never closes and the scan treats the rest of the line as
+		// data. A real `//` at index 10 is therefore MISSED. This is the hole named in
+		// indexOutsideLiterals' doc comment, pinned so that if it is ever closed the test
+		// fails and the doc comment gets updated with it — rather than the behaviour
+		// drifting while the comment claims the opposite.
+		{"a stray apostrophe outside a literal fails OPEN", "it's fine // nope", "//", -1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -5,10 +5,19 @@
 // SET list. pgx binds positional arguments by ORDER, so the third argument became $3
 // and PostgreSQL was asked to type a $2 that no caller could ever supply, and refused
 // the statement with SQLSTATE 42P18 ("could not determine data type of parameter $2").
-// The consequence was total: EVERY reschedule failed, so a row that failed once was
-// logged and abandoned, and the entire retry policy — QueueMaxAttempts,
-// QueueBackoffBase, the jitter, the Retry-After floor — was unreachable in production
-// while looking correct in every unit test.
+//
+// WHAT THAT COST, stated precisely, because the obvious version overstates it and this
+// file is where the precise version belongs. EVERY reschedule failed, so the retry
+// POLICY — QueueMaxAttempts, QueueBackoffBase, the jitter, the Retry-After floor — had
+// no effect on any row while every unit test over it stayed green. But the row was NOT
+// orphaned: the failed UPDATE left it at `sending` with its lease INTACT, and
+// claimNotificationsSQL's second arm re-claims a `sending` row once the lease passes.
+// Measured, not reasoned: such a row comes back at attempts = 2.
+//
+// So the damage is a LOST ATTEMPT and a DELAYED NOTIFICATION, on a 120s timer, with one
+// ERROR line as the only evidence — not a silently dropped one. That is still a real
+// defect worth a card, and it is still invisible to every no-database test in the tree;
+// it is simply not the catastrophe "retry never happened" implies.
 //
 // NO NO-DATABASE TEST COULD HAVE CAUGHT IT. A placeholder's arity is a property of the
 // SERVER's parser, not of the string: the existing tests read the statement as text and

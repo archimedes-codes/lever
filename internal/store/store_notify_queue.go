@@ -196,10 +196,16 @@ RETURNING q.id, q.user_id, q.kind, q.attempts`
 // THE POLICY RAN; ITS EFFECT DID NOT. QueueNext computes the retry decision in Go
 // BEFORE this statement is reached, so QueueMaxAttempts, QueueBackoffBase, the full
 // jitter and the Retry-After floor were all evaluated and unit-tested. What never
-// happened is their effect on the row: a row that failed once was logged and abandoned,
-// so the computed backoff was thrown away and the notification was gone. That is the
-// distinction worth carrying, because "the retry code ran" and "retry worked" are the
-// same sentence in a journal that only ever logs the failure.
+// happened is their effect on the row: the row stayed `sending` with its lease INTACT,
+// so the claim's second arm re-claimed it when the lease expired — MEASURED, it comes
+// back at attempts = 2 — and the computed backoff was never what decided that.
+//
+// The damage is therefore a lost attempt and a delay bounded by the lease, not a dropped
+// notification, and the honest one-liner is "the retry policy decided a backoff that was
+// then thrown away". Do not write the stronger version: "retry never happened" implies a
+// loss this table does not have, and a comment that overstates a defect is the same
+// mistake in the other direction — it trains the next reader to discount the ones that
+// are real.
 //
 // Found by running the integration suite against a real PostgreSQL for the first time;
 // no no-database test can see it, because a placeholder's arity is a property of the

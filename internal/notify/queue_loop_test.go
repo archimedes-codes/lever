@@ -297,12 +297,6 @@ func TestDrainOnePurgesAfterEveryBatch(t *testing.T) {
 	}
 }
 
-// TestDrainOneStoreErrorEndsThePassWithoutParking is rule 6, in five directions. It
-// asserts the property the rule is FOR rather than the shape of the return value: no
-// row is ever PARKED because the database blinked, because a parked row is gone and a
-// row whose lease merely expired comes back.
-//
-
 // TestDrainOneRejectsARowThatIsNotAQueueRow is rule 1's store-error half: an element
 // that is not this queue's shape ends the pass rather than parking a row for it —
 // parking a bug would be dead-lettering something no row caused.

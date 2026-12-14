@@ -13,8 +13,10 @@ import (
 // SQLSTATE the missing-table arm reads.
 //
 // THEY ARE A FILE OF THEIR OWN for the same reason the loop's tests are: a fake that
-// one subject uses is better read beside its assertions, and these are read by
-// queue_loop_test.go alone. The plan names one test file for the queue, and this is
+// one subject uses is better read beside its assertions. They are read by
+// queue_loop_test.go and queue_store_failure_test.go — the latter split out of the
+// former under AGENTS.md's file-size rule, and it reuses these fakes rather than
+// defining any of its own. The plan names one test file for the queue, and this is
 // the second half of that file's subject split the way AGENTS.md asks — the seams
 // here, the assertions there — rather than a 1,200-line test file covering two
 // subjects.

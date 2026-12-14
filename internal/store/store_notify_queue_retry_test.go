@@ -16,8 +16,10 @@
 //     against a real database;
 //   - rescheduleNotificationSQL numbered its placeholders $1/$3/$4, so every reschedule
 //     failed with SQLSTATE 42P18. The retry POLICY ran and was unit-tested; what never
-//     happened was its effect on the row — a row that failed once was logged and
-//     abandoned, so the computed backoff was thrown away and the notification was gone.
+//     happened was its effect on the row — the row stayed `sending` with its lease
+//     intact and came back when the lease expired (measured: attempts = 2), so the
+//     computed backoff was thrown away and the attempt was lost rather than the
+//     notification. See store_sql_placeholders_test.go's header for the precise cost.
 // Both are fixed, and both now have a guard that runs WITHOUT a database. Neither was
 // findable by reading: the first is a syntax error only a server reports, the second is a
 // binding rule that lives in the server's parser rather than in the string.
