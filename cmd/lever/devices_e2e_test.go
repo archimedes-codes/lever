@@ -79,7 +79,7 @@ func TestDeviceSelfManagementEndToEnd(t *testing.T) {
 	if token == "" {
 		t.Fatal("the claim returned an empty token")
 	}
-	deviceID := deviceIDForToken(t, pg, token)
+	deviceID := deviceIDForToken(ctx, t, pg, token)
 
 	bearer := "Bearer " + token
 

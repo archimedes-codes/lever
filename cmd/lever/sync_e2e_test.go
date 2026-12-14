@@ -82,7 +82,7 @@ type syncTestDevice struct {
 // ClaimPairingCode → devices.user_id. The chain and its three-string hazard
 // are settings_e2e_test.go's provisionSettingsDevices doc's; this file reuses
 // the chain rather than re-arguing it.
-func provisionSyncDevices(t *testing.T, pg *store.PG, ctx context.Context,
+func provisionSyncDevices(ctx context.Context, t *testing.T, pg *store.PG,
 	pairing *auth.PairingService, users *auth.UserService) (alice, bob syncTestDevice) {
 	t.Helper()
 
@@ -103,14 +103,14 @@ func provisionSyncDevices(t *testing.T, pg *store.PG, ctx context.Context,
 			"two-tenant half of this test would prove nothing")
 	}
 
-	alice = claimSyncDevice(t, pg, ctx, pairing, aliceUser, "sync-e2e-alice")
-	bob = claimSyncDevice(t, pg, ctx, pairing, bobUser, "sync-e2e-bob")
+	alice = claimSyncDevice(ctx, t, pg, pairing, aliceUser, "sync-e2e-alice")
+	bob = claimSyncDevice(ctx, t, pg, pairing, bobUser, "sync-e2e-bob")
 	return alice, bob
 }
 
 // claimSyncDevice mints a code owned by user and claims it, returning the
 // device with its id resolved from the token's hash.
-func claimSyncDevice(t *testing.T, pg *store.PG, ctx context.Context,
+func claimSyncDevice(ctx context.Context, t *testing.T, pg *store.PG,
 	pairing *auth.PairingService, user auth.User, name string) syncTestDevice {
 	t.Helper()
 
@@ -143,7 +143,7 @@ func claimSyncDevice(t *testing.T, pg *store.PG, ctx context.Context,
 		t.Fatalf("devices.user_id for %q is %q, want %q", name, *owner, user.ID)
 	}
 
-	return syncTestDevice{user: user, token: token, id: deviceIDForToken(t, pg, token)}
+	return syncTestDevice{user: user, token: token, id: deviceIDForToken(ctx, t, pg, token)}
 }
 
 // syncPush pushes records to /v1/sync/records as the device holding token and
@@ -201,7 +201,7 @@ func TestSyncPushPullRoundTripEndToEnd(t *testing.T) {
 	router := srv.Router()
 	ctx := t.Context()
 
-	alice, bob := provisionSyncDevices(t, pg, ctx, pairing, users)
+	alice, bob := provisionSyncDevices(ctx, t, pg, pairing, users)
 	if alice.id == "" || alice.id == bob.id {
 		t.Fatalf("the two devices resolved to %q and %q, want two distinct device ids",
 			alice.id, bob.id)
@@ -379,7 +379,7 @@ func TestSyncVaultRoundTripNeverReturnsTheWrappedKey(t *testing.T) {
 	router := srv.Router()
 	ctx := t.Context()
 
-	alice, _ := provisionSyncDevices(t, pg, ctx, pairing, users)
+	alice, _ := provisionSyncDevices(ctx, t, pg, pairing, users)
 
 	// Before any write: has_vault_key is false and NOT a 404 — the state a
 	// first vault-key write arrives in. The miss answers the four keys with

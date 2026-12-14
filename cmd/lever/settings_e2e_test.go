@@ -129,7 +129,7 @@ type settingsTestDeviceSet struct {
 // database. TestUserIDRoundTripsThroughEverySeamToTheDeviceRow is the precedent for
 // that chain and for why the hazard matters; this file reuses the chain rather than
 // re-arguing it.
-func provisionSettingsDevices(t *testing.T, ctx context.Context, pairing *auth.PairingService,
+func provisionSettingsDevices(ctx context.Context, t *testing.T, pairing *auth.PairingService,
 	users *auth.UserService, pg *store.PG) settingsTestDeviceSet {
 	t.Helper()
 
@@ -151,15 +151,15 @@ func provisionSettingsDevices(t *testing.T, ctx context.Context, pairing *auth.P
 	}
 
 	return settingsTestDeviceSet{
-		aliceA: claimSettingsDevice(t, ctx, pairing, pg, alice, "settings-e2e-alice-a"),
-		aliceB: claimSettingsDevice(t, ctx, pairing, pg, alice, "settings-e2e-alice-b"),
-		bob:    claimSettingsDevice(t, ctx, pairing, pg, bob, "settings-e2e-bob"),
+		aliceA: claimSettingsDevice(ctx, t, pairing, pg, alice, "settings-e2e-alice-a"),
+		aliceB: claimSettingsDevice(ctx, t, pairing, pg, alice, "settings-e2e-alice-b"),
+		bob:    claimSettingsDevice(ctx, t, pairing, pg, bob, "settings-e2e-bob"),
 	}
 }
 
 // claimSettingsDevice mints a code owned by user and claims it, returning the
 // device with its id resolved from the token's hash.
-func claimSettingsDevice(t *testing.T, ctx context.Context, pairing *auth.PairingService,
+func claimSettingsDevice(ctx context.Context, t *testing.T, pairing *auth.PairingService,
 	pg *store.PG, user auth.User, name string) settingsTestDevice {
 	t.Helper()
 
@@ -194,7 +194,7 @@ func claimSettingsDevice(t *testing.T, ctx context.Context, pairing *auth.Pairin
 			"land something else here", name, *owner, user.ID)
 	}
 
-	return settingsTestDevice{user: user, token: token, id: deviceIDForToken(t, pg, token)}
+	return settingsTestDevice{user: user, token: token, id: deviceIDForToken(ctx, t, pg, token)}
 }
 
 // settingsPut pushes document to /v1/settings as the device holding token, under
@@ -243,7 +243,7 @@ func settingsGet(t *testing.T, router http.Handler, token, ifNoneMatch string) *
 // the boundary for the wrong reason. The miss is matched through errors.Is rather
 // than by message text: pgx's ErrNoRows is the sentinel the pool returns, and a
 // string comparison would break on a driver upgrade.
-func settingsStoredRow(t *testing.T, ctx context.Context, pg *store.PG,
+func settingsStoredRow(ctx context.Context, t *testing.T, pg *store.PG,
 	userID string) (raw string, version int64, found bool) {
 	t.Helper()
 
@@ -280,7 +280,7 @@ func TestSettingsSyncEndToEnd(t *testing.T) {
 	ctx := t.Context()
 
 	// The three devices, minted owned through the real chain.
-	devices := provisionSettingsDevices(t, ctx, pairing, users, pg)
+	devices := provisionSettingsDevices(ctx, t, pairing, users, pg)
 
 	// The premise of the whole done-when, asserted before any request depends on
 	// it: user A's two machines are two DEVICE ROWS, not one device claimed twice.
@@ -410,7 +410,7 @@ func TestSettingsSyncEndToEnd(t *testing.T) {
 	// And at the row, which is where the tenant boundary actually lives: the
 	// WHERE user_id = $1 predicate, with the id resolved from the authenticating
 	// device's own row in SQL.
-	if _, _, found := settingsStoredRow(t, ctx, pg, devices.bob.user.ID); found {
+	if _, _, found := settingsStoredRow(ctx, t, pg, devices.bob.user.ID); found {
 		t.Error("user_settings has a row for user B, who has never pushed: the ownership " +
 			"predicate did not exclude them")
 	}
@@ -424,7 +424,7 @@ func TestSettingsSyncEndToEnd(t *testing.T) {
 	}
 	// Nothing was written. The row is still at the version device1 pushed, so a 412
 	// that also wrote would be a lost-update generator wearing a conflict's clothes.
-	_, versionAfter, found := settingsStoredRow(t, ctx, pg, devices.aliceA.user.ID)
+	_, versionAfter, found := settingsStoredRow(ctx, t, pg, devices.aliceA.user.ID)
 	if !found {
 		t.Fatal("user A's user_settings row vanished after a rejected push")
 	}
@@ -440,7 +440,7 @@ func TestSettingsSyncEndToEnd(t *testing.T) {
 	// carries NO PLAINTEXT. Checked against every fragment of both documents this
 	// test has pushed, so a future change that stored the document alongside the
 	// ciphertext fails here rather than in a pg_dump.
-	raw, _, found := settingsStoredRow(t, ctx, pg, devices.aliceA.user.ID)
+	raw, _, found := settingsStoredRow(ctx, t, pg, devices.aliceA.user.ID)
 	if !found {
 		t.Fatal("user A has no user_settings row after a successful push")
 	}
@@ -552,7 +552,7 @@ func TestSettingsSyncEndToEnd(t *testing.T) {
 	// the convergence is proved at the document rather than at the column, which is
 	// the only layer that can prove it: two seals of one document can never produce
 	// identical bytes.
-	if _, version, found := settingsStoredRow(t, ctx, pg, devices.aliceA.user.ID); !found {
+	if _, version, found := settingsStoredRow(ctx, t, pg, devices.aliceA.user.ID); !found {
 		t.Error("user A's user_settings row vanished after the reordered push")
 	} else if version != putBBody.Version {
 		t.Errorf("user A's stored version is %d, want %d after the reordered push",

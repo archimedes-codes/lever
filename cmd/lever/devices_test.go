@@ -192,11 +192,16 @@ func testConfigWithURL(url string) *config.Config {
 // the token's hash. auth.HashToken is the same function the store hashed with
 // on write, so this is not a second hash of the credential; it is the lookup
 // key.
-func deviceIDForToken(t *testing.T, pg *store.PG, token string) string {
+//
+// ctx is the CALLER's context, and taking it as a parameter rather than deriving
+// one here is the point: a helper that reached for t.Context() dropped the caller's
+// deadline, so a lookup that outlived the test's own budget would hang instead of
+// failing. Every caller already has a ctx in scope.
+func deviceIDForToken(ctx context.Context, t *testing.T, pg *store.PG, token string) string {
 	t.Helper()
 
 	var id string
-	err := pg.Pool().QueryRow(t.Context(),
+	err := pg.Pool().QueryRow(ctx,
 		`SELECT id FROM devices WHERE token_hash = $1`, auth.HashToken(token)).Scan(&id)
 	if err != nil {
 		t.Fatalf("resolving the device id for the claimed token: %v", err)
@@ -367,7 +372,7 @@ func TestUserIDRoundTripsThroughEverySeamToTheDeviceRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClaimPairingCode() returned an error: %v", err)
 	}
-	deviceID := deviceIDForToken(t, pg, token)
+	deviceID := deviceIDForToken(ctx, t, pg, token)
 
 	// THE CRITERION, AT THE ROW: the device's owner is the id UpsertUser
 	// returned, read back out of the database rather than trusted from any Go
@@ -415,7 +420,7 @@ func TestUserIDRoundTripsThroughEverySeamToTheDeviceRow(t *testing.T) {
 	}
 	var owner2 any
 	err = pg.Pool().QueryRow(ctx,
-		`SELECT user_id FROM devices WHERE id = $1`, deviceIDForToken(t, pg, token2)).Scan(&owner2)
+		`SELECT user_id FROM devices WHERE id = $1`, deviceIDForToken(ctx, t, pg, token2)).Scan(&owner2)
 	if err != nil {
 		t.Fatalf("reading devices.user_id for the ownerless device: %v", err)
 	}

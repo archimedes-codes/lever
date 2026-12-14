@@ -390,7 +390,7 @@ func TestDeviceLookupStampsLastUsedAtOncePerWindow(t *testing.T) {
 	if _, err := p.Pool().Exec(ctx, `UPDATE devices SET last_used_at = $1 WHERE id = $2`, aged, deviceID); err != nil {
 		t.Fatalf("aging the revoked device's stamp out of the throttle window: %v", err)
 	}
-	if err := p.touchLastUsed(ctx, deviceID, lastUsedThrottle); err != nil {
+	if err := p.touchLastUsed(ctx, deviceID); err != nil {
 		t.Fatalf("touchLastUsed() on a revoked device returned an error: %v", err)
 	}
 	if after := lastUsedAt(t, p, deviceID); !after.Equal(aged) {
@@ -491,7 +491,7 @@ func TestDeviceLookupFailsOpenWhenTheTouchFails(t *testing.T) {
 
 	// Sanity, so the assertion below cannot pass vacuously: with the column gone,
 	// the touch really is failing rather than quietly succeeding.
-	if err := p.touchLastUsed(ctx, deviceID, lastUsedThrottle); err == nil {
+	if err := p.touchLastUsed(ctx, deviceID); err == nil {
 		t.Fatal("touchLastUsed() succeeded with last_used_at renamed away, so this test would be " +
 			"asserting the fail-open against a touch that never failed")
 	}
@@ -527,7 +527,7 @@ func TestTouchLastUsedReportsAFailureRatherThanSwallowingIt(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if err := p.touchLastUsed(ctx, "some-device", lastUsedThrottle); err == nil {
+	if err := p.touchLastUsed(ctx, "some-device"); err == nil {
 		t.Error("touchLastUsed() on a cancelled context returned nil: the caller's fail-open log " +
 			"would never fire, and a permanently broken stamp would be silent instead of a Warn on " +
 			"every authenticated request")

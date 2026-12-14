@@ -148,8 +148,8 @@ func TestNotificationsEndToEndThroughTheCompositionRoot(t *testing.T) {
 		t.Fatalf("Provision() for the unverified human returned an error: %v", err)
 	}
 
-	verifiedDevice := claimNotificationDevice(t, ctx, pairing, verified, "notify-e2e-verified")
-	unverifiedDevice := claimNotificationDevice(t, ctx, pairing, unverified, "notify-e2e-unverified")
+	verifiedDevice := claimNotificationDevice(ctx, t, pairing, verified, "notify-e2e-verified")
+	unverifiedDevice := claimNotificationDevice(ctx, t, pairing, unverified, "notify-e2e-unverified")
 
 	// THE VERIFIED HUMAN, AND THE STATUS IS NOW THE ASSERTION'S SUBJECT IN A WAY IT
 	// USED TO NOT BE. This comment used to read "The status is 204 either way and the
@@ -423,7 +423,7 @@ func readNotificationQueueRows(t *testing.T, pg *store.PG) []queuedNotificationR
 // It is sync_e2e_test.go's claimSyncDevice narrowed to what this file needs: the
 // token, and nothing else, because the owner assertion this file makes is the
 // NOTIFICATION's rather than a devices.user_id read.
-func claimNotificationDevice(t *testing.T, ctx context.Context,
+func claimNotificationDevice(ctx context.Context, t *testing.T,
 	pairing *auth.PairingService, user auth.User, name string) string {
 	t.Helper()
 

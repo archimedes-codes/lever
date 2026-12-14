@@ -72,7 +72,7 @@ func TestSyncReaderAdapterPopulatesTheKDFInputs(t *testing.T) {
 	// on its first run — users.id is gen_random_uuid()::text and the foreign key
 	// had nothing to point at.
 	const label = "lever-sync-adapter-test"
-	user := mustUpsertUser(t, pg, ctx, label, "lever-sync-adapter")
+	user := mustUpsertUser(ctx, t, pg, label, "lever-sync-adapter")
 	salt := []byte{0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11,
 		0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19}
 	const params = `{"iterations":600000}`
@@ -102,7 +102,7 @@ func TestSyncReaderAdapterPopulatesTheKDFInputs(t *testing.T) {
 	// A human with no wrapped key gets all three empty/false, which is what hides
 	// the unlock control rather than offering a password field that cannot derive
 	// anything.
-	absent := mustUpsertUser(t, pg, ctx, "lever-sync-adapter-test", "lever-sync-adapter-absent")
+	absent := mustUpsertUser(ctx, t, pg, "lever-sync-adapter-test", "lever-sync-adapter-absent")
 	empty, err := adapter.SyncManifestFor(ctx, absent)
 	if err != nil {
 		t.Fatalf("SyncManifestFor for a user with no vault key returned an error: %v", err)
@@ -145,7 +145,7 @@ func TestSyncReaderAdapterPopulatesTheKDFVersion(t *testing.T) {
 	pg := buildMigratedLiveApp(t)
 	ctx := t.Context()
 
-	user := mustUpsertUser(t, pg, ctx, "lever-sync-adapter-v2-test", "lever-sync-adapter-v2")
+	user := mustUpsertUser(ctx, t, pg, "lever-sync-adapter-v2-test", "lever-sync-adapter-v2")
 	salt := []byte{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
 		0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f}
 	const params = `{"iterations":700000}`
@@ -236,7 +236,7 @@ func TestSyncReaderAdapterReadsTheManifestThroughTheFlagCarryingRead(t *testing.
 // not an address, and a fixture that invented one would be writing to a column no
 // assertion in this package reads. Three interchangeable strings in a row is why
 // the call is spelled out rather than wrapped in a shorter helper.
-func mustUpsertUser(t *testing.T, pg *store.PG, ctx context.Context, label, subject string) string {
+func mustUpsertUser(ctx context.Context, t *testing.T, pg *store.PG, label, subject string) string {
 	t.Helper()
 
 	user, err := pg.UpsertUser(ctx, label, subject, nil, false)

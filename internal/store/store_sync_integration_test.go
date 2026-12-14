@@ -65,7 +65,7 @@ import (
 //
 // It returns the whole User rather than just its id so a caller can name the
 // owner in a failure message, matching provisionSettingsUser.
-func syncTestUser(t *testing.T, pg *PG, ctx context.Context, label string) User {
+func syncTestUser(ctx context.Context, t *testing.T, pg *PG, label string) User {
 	t.Helper()
 
 	user, err := pg.UpsertUser(ctx, label, fmt.Sprintf("%s-%s-%d", label, t.Name(),
@@ -89,7 +89,7 @@ func TestFirstPushSucceedsWithNoSequenceRow(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
 	const userLabel = "sync-first-push"
-	user := syncTestUser(t, pg, ctx, userLabel).ID
+	user := syncTestUser(ctx, t, pg, userLabel).ID
 
 	// The premise: no sequence row exists for this user yet. Read straight
 	// from the table so the test cannot pass for the wrong reason.
@@ -169,7 +169,7 @@ func TestRePushDoesNotCollideOnAVersion(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
 	const userLabel = "sync-repush"
-	user := syncTestUser(t, pg, ctx, userLabel).ID
+	user := syncTestUser(ctx, t, pg, userLabel).ID
 
 	first, err := pg.UpsertSyncRecords(ctx, user, []SyncRecordIn{
 		{RecordID: "r1", Payload: []byte("v1")},
@@ -296,7 +296,7 @@ func TestKeysetPullOrdersStrictlyIncreasingVersions(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
 	const userLabel = "sync-keyset"
-	user := syncTestUser(t, pg, ctx, userLabel).ID
+	user := syncTestUser(ctx, t, pg, userLabel).ID
 
 	const recordCount = 5
 	input := make([]SyncRecordIn, 0, recordCount)
@@ -359,7 +359,7 @@ func TestPullTruncatesAtTheByteBound(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
 	const userLabel = "sync-bound"
-	user := syncTestUser(t, pg, ctx, userLabel).ID
+	user := syncTestUser(ctx, t, pg, userLabel).ID
 
 	const (
 		payloadSize = 100
@@ -445,8 +445,8 @@ func TestSyncRecordsForIDsIsTheExportRead(t *testing.T) {
 		userLabel  = "sync-export"
 		otherLabel = "sync-export-other"
 	)
-	user := syncTestUser(t, pg, ctx, userLabel).ID
-	other := syncTestUser(t, pg, ctx, otherLabel).ID
+	user := syncTestUser(ctx, t, pg, userLabel).ID
+	other := syncTestUser(ctx, t, pg, otherLabel).ID
 
 	if _, err := pg.UpsertSyncRecords(ctx, user, []SyncRecordIn{
 		{RecordID: "r1", Payload: []byte("mine-one")},
@@ -501,7 +501,7 @@ func TestEmptyPushIsANoOp(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
 	const userLabel = "sync-empty"
-	user := syncTestUser(t, pg, ctx, userLabel).ID
+	user := syncTestUser(ctx, t, pg, userLabel).ID
 
 	out, err := pg.UpsertSyncRecords(ctx, user, nil)
 	if err != nil {
@@ -554,7 +554,7 @@ func TestSyncRecordViewsCarryTheWholeBlob(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
 	const userLabel = "sync-blob"
-	user := syncTestUser(t, pg, ctx, userLabel).ID
+	user := syncTestUser(ctx, t, pg, userLabel).ID
 
 	// A blob with the nonce-shaped prefix and non-ASCII bytes throughout, so a
 	// re-encoding anywhere in the round trip would be visible.

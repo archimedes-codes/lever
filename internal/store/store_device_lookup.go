@@ -231,7 +231,7 @@ func (p *PG) DeviceScopeByTokenHash(ctx context.Context, tokenHash string) (id, 
 	// Nothing here may log a token. The device id is identity, not a credential,
 	// so it is safe (auth.Device's doc: it carries identity only, so it is safe to
 	// log).
-	if err := p.touchLastUsed(ctx, id, lastUsedThrottle); err != nil {
+	if err := p.touchLastUsed(ctx, id); err != nil {
 		p.logger.Warn("store: could not stamp last_used_at",
 			"device_id", id, "error", err)
 	}
@@ -270,6 +270,12 @@ func (p *PG) RevokeDevice(ctx context.Context, deviceID string) error {
 // deliberately best-effort: an error is returned so the caller can log it, and a
 // zero-rows result is the NORMAL outcome, not a failure.
 //
+// There is no window parameter, and that is a fix rather than a simplification: the
+// one production caller and all three integration callers passed lastUsedThrottle,
+// so the parameter was a seam that had stopped being one — a value no caller ever
+// chose, which read as configurable and was not. lastUsedThrottle's own doc already
+// says the throttle IS the mechanism, so the window is named in the body.
+//
 // Its only caller is DeviceScopeByTokenHash, and that pairing is the whole of the
 // auth path's stamping story — see that method's doc for why the stamp sits on the
 // scoped lookup rather than here or on DeviceByTokenHash.
@@ -280,7 +286,7 @@ func (p *PG) RevokeDevice(ctx context.Context, deviceID string) error {
 // rows is what a correct touch looks like on most requests, because the WHERE
 // clause is the throttle and most requests are still inside the window. The row
 // count is therefore not even read — see the comment at the Exec below.
-func (p *PG) touchLastUsed(ctx context.Context, deviceID string, window time.Duration) error {
+func (p *PG) touchLastUsed(ctx context.Context, deviceID string) error {
 	if p.pool == nil {
 		return fmt.Errorf("store: touch last used: %w", ErrDisabled)
 	}
@@ -290,7 +296,7 @@ func (p *PG) touchLastUsed(ctx context.Context, deviceID string, window time.Dur
 	// the expected result on most requests and a one is the equally expected first
 	// stamp. Reading RowsAffected here would only invite someone to turn "no rows"
 	// back into an error, which would log a warning on every authenticated request.
-	if _, err := p.pool.Exec(ctx, touchLastUsedSQL, deviceID, window); err != nil {
+	if _, err := p.pool.Exec(ctx, touchLastUsedSQL, deviceID, lastUsedThrottle); err != nil {
 		return fmt.Errorf("store: touch last used: %w", err)
 	}
 	return nil
