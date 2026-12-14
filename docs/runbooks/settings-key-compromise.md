@@ -1,0 +1,190 @@
+# Runbook — the settings master key was compromised (or the host was)
+
+**Subject of this document: `LEVER_SETTINGS_MASTER_KEY`** — the 32-byte master key from which
+lever's per-user settings DEKs are derived (AES-256-GCM, ADR 0006; rotation and the re-wrap:
+ADR 0010, `docs/decisions/0010-settings-key-rotation-and-re-wrap.md`). If the compromise is of the
+HOST rather than of one key, this document's Part A does not apply — hand off to Part B.
+
+Where the key lives: the deployment's `EnvironmentFile`, **`/etc/lever/lever.env`** (mode `0640`
+root:lever; see `lever.service`'s header). README's env table never names a path, and its
+Configuration intro's "there is no config file" is literally true and easy to misread as "there is
+no env file on disk" — the env file is on disk, at that path.
+
+---
+
+## Part A — the KEY was suspected leaked
+
+Numbered, imperative, each step with its reason. Do them in order.
+
+### 1. Notify before you rotate.
+
+NIST SP 800-57 Pt.2 §3.2.2.14 puts notification first, and it is first here. **Ask the
+personal-data question before you conclude it does not apply:** lever never parses
+`user_settings` — it stores and returns an opaque sealed document — so whether its contents are
+personal data is unasked in this tree. A deployment whose users store, say, home addresses or
+health-adjacent preferences in their synced settings has a disclosure to assess under whatever law
+bites. A runbook that does not ask this question will be wrong for at least one operator.
+
+### 2. Do NOT change `LEVER_SETTINGS_MASTER_KEY` yet.
+
+Changing the env value with no re-wrap makes **every row answer 500 forever**, and the 500 carries
+no diagnostic naming the key — the log line is a fixed message plus the error's *type* (a generic
+`*fmt.wrapError`, whatever the cause), which points at "a settings failure" and nowhere near the
+env file. This is the harmful action that
+looks like the right one, and it is the first thing this runbook says: the instinct to "just change
+the key" is a data-loss event, not a rotation. A key change is a rotation **only** if `lever rewrap`
+runs first (step 5).
+
+### 3. The safe action available with zero new code is to UNSET the key and restart.
+
+If you need to stop the exposure NOW, before a re-wrap can be arranged: remove
+`LEVER_SETTINGS_MASTER_KEY` from `/etc/lever/lever.env` (or set it empty) and restart lever.
+`GET`/`PUT /v1/settings` then answer **503** — the ciphertext stays in the database, unreadable to
+everyone including legitimate users, and it is **reversible**: put the key back and service returns.
+This is the only safe immediate action on the menu below. It buys time; it does not resolve
+anything.
+
+### 4. Treat backups as exposed.
+
+A raw KEK exposure means every backup taken under that key is suspect. Say precisely what this tree
+does and does not record, because both halves matter:
+
+- **What it DOES say:** the key should be backed up somewhere that is not this host, and the tree
+  names a mechanism class — `lever.service`'s header ("it belongs in a backup that is not this
+  host"), `.env.example` ("a password manager, the same secret store the database password lives
+  in"), and `README.md`'s env table.
+- **What it does NOT have:** any way to check that a backup exists, no record of one having been
+  taken, and no restore path. Nothing in this tree can tell you whether you have a backup.
+
+So the step is: **answer for yourself whether a backup exists and where; nothing in this tree can
+tell you, and a backup taken under the leaked key is itself suspect.**
+
+### 5. Generate the new key and run the re-wrap.
+
+```sh
+openssl rand -base64 32            # the new key — generate it, never reuse the leaked one
+export LEVER_SETTINGS_REWRAP_NEW_KEY='<new key>'
+export LEVER_SETTINGS_PREVIOUS_MASTER_KEY='<the leaked key>'
+lever rewrap -dry-run              # optional first pass: reports would-move, writes nothing
+lever rewrap
+```
+
+`lever rewrap` opens every `user_settings` row under the old key, seals the plaintext under the new
+one, and writes it back at a version bump. Flags: `-old-key` / `-new-key` (env fallbacks as above;
+`-new-key` defaults to the configured `LEVER_SETTINGS_MASTER_KEY` when absent), `-limit` (default
+500 rows per page), `-cursor` (resume point), `-dry-run`. **`lever rewrap` runs before
+`config.Load()`'s refusals would block it** — it is runnable in every state a fumbling operator
+arrives in, including a malformed current key in the env file.
+
+A note on the dry run: under `-dry-run` the summary reports **`would-move`** in place of `moved`.
+`would-move` is a fifth counter that appears ONLY under `-dry-run`; it is not a real-run counter and
+gates nothing. **A dry run exercises `Open` under both keys only** — it stops before `Seal` and
+before the CAS — so `would-move` counts the rows the OLD key opens, a `Seal` failure is invisible in
+a dry run, and a device pushing during the window shows up as `conflicted` only in a REAL run.
+Step 6's `failed == 0` gate therefore certifies nothing about the write path until a real run has
+reported it.
+
+### 6. Re-run until `failed == 0`.
+
+The exit code is non-zero when `failed > 0`. **A non-zero exit with `moved > 0` is still safe to
+re-run**: the walk is idempotent, because a row already under the new key is `skipped`. A row
+neither key opens is counted in `failed` and left byte-untouched — the tool reports, it never
+overwrites what it cannot read (ADR 0010, Decision 4); investigate such rows before declaring
+success.
+
+### 7. THEN swap the env file.
+
+Only after `failed == 0`: put the new key in as `LEVER_SETTINGS_MASTER_KEY` in
+`/etc/lever/lever.env`, unset `LEVER_SETTINGS_PREVIOUS_MASTER_KEY` and
+`LEVER_SETTINGS_REWRAP_NEW_KEY` from wherever the re-wrap read them, and restart lever. **Both keys
+must remain valid until the re-wrap is complete** — this is Azure's rule for key rotation stated as
+a hard requirement ("both old and new key versions must remain enabled until re-wrapping is
+complete"), and lever's two slots (ACTIVE / PREVIOUS, ADR 0010 Decision 2) exist to honour it.
+
+Expect client-visible 412s after the swap: a device holding the pre-re-wrap version as its
+`If-Match` gets one 412 per pending push, indistinguishable on the wire from an ordinary two-device
+conflict, and the 412 arm logs nothing. The Archimedes client's re-read-and-re-apply behaviour is
+unverified (client unbuilt, `tsk_bd76f5f9`); do not assume a device will silently recover.
+
+### 8. Destroy the old key.
+
+Once `failed == 0` and the swap is done and verified, destroy the leaked key — from your secret
+store, your shell history, the operator's memory of it. **Destroying it is the point at which the
+leaked copy stops being useful.** Until then, anyone holding it can still read every document and
+forge new ones (step 9).
+
+### 9. Say what rotation did NOT do.
+
+In this tree's own words (ADR 0010): **rotate to stop ongoing exposure; accept that data already
+read is gone; treat the incident as a disclosure.**
+
+- Data already read under the leaked key is gone. Ciphertext read is plaintext held.
+- A forged document for **any** `user_id` was possible for as long as the key was held: master key
+  plus a dump is sufficient to produce a validly-sealed document for a chosen user (every AAD field
+  is attacker-forgeable once the key is known). Reasoned from `Seal`'s signature and confirmed at
+  the cipher level, not verified through a real HTTP round-trip.
+- What a key leak alone does NOT buy: device impersonation. Device tokens and session hashes are
+  SHA-256 digests, not derivations from this key.
+
+---
+
+## Part B — the HOST was compromised
+
+A different document's worth of content, and the differences from Part A are the point:
+
+| | Key compromise (Part A) | Host/process compromise (Part B) |
+| --- | --- | --- |
+| Subject | one key | the host and everything on it |
+| Blast radius | which ciphertext was decryptable under this key | which secrets this host could reach — `LEVER_DATABASE_URL` (a full Postgres credential), `LEVER_SMTP_PASSWORD`, `LEVER_SETTINGS_MASTER_KEY`, every OIDC client secret on the box, every session and device row |
+| Primary remedy | re-wrap under a new key | **rebuild from clean media**; restore from a pre-compromise backup |
+| Ordering | stop new use before replacing; do not delete until verified | **fix and rebuild BEFORE issuing any new key** — else you hand over the new one |
+| Does rotation fix it? | for forward exposure, yes | **no** — backdoors and persistence survive rotation |
+| Notify | users of the compromised key | whoever ran the host, plus every party whose secret was on it |
+
+The steps, in order:
+
+1. **Contain and take the host out of service**, but preserve forensic state first if you have it.
+2. **Notify everyone the host reached:** whoever ran the host, every party whose secret was stored
+   on it (the database, the SMTP provider, the OIDC IdP, every synced user's settings corpus).
+3. **Rebuild from clean media. Restore from a pre-compromise backup — a backup taken AFTER
+   compromise is as suspect as the host.**
+4. **Only now issue the new key**, and only on the rebuilt host: Part A steps 5–8 apply to the new
+   machine, with one addition — re-seed the database from the pre-compromise backup (or accept the
+   exposure window) BEFORE the re-wrap, because the re-wrap writes to whatever database the tool
+   points at.
+5. Rotation does not fix this and never will: whatever backdoor or persistence mechanism got the
+   attacker in survives any key change. "**Rotation is not eradication.**"
+
+## The handoff
+
+If the leak vector is host compromise — an attacker had `lever`-user or root access, read
+`/proc/<pid>/environ` or `ps eww`, or simply read `/etc/lever/lever.env` — **hand off to Part B and
+do not issue the new key until the host is rebuilt.** Issuing a new key on a compromised host hands
+the attacker the new one at the next boot.
+
+These are two runbooks, not one document with two moods, and the standard says so explicitly:
+"**separate runbooks per key type** … different jobs with different blast radius", and "**Rotation
+is not eradication** … rotating keys may not remove backdoors or persistence." The overlap is
+written here as this explicit handoff because lever's key is *deliberately* on the host in a file
+the process reads at boot — the KEK/DEK co-location ADR 0010's "honest limit" section refuses to
+gloss over.
+
+## The operator's full menu today
+
+| Action | Available? | Cost |
+| --- | --- | --- |
+| **Unset the key + restart** | YES | Safe (Part A step 3). Service answers 503; ciphertext stays; reversible. |
+| **Change the key** | YES | **Data loss that looks right** (Part A step 2). Every row 500s forever, no diagnostic. |
+| **Delete the `user_settings` table** | AVAILABLE AND WRONG | `migrations.Down` returning `DownUnsupported` (`internal/store/migrations/runner.go`) is a guardrail against the TOOL, not against a human with `psql` — so the action is available to you. ADR 0006 rejects it on the merits anyway: it would destroy data the operator may still need while doing nothing about the leak. |
+| **Reset one user's settings** | YES | Per-user, CSRF-protected, human-scoped — the website's reset (`internal/web/handlers_settings.go`). Does nothing for a leak; listed so the menu is complete. |
+| **Revoke a device / sign out sessions** | YES | Does NOT touch the document: settings are keyed on `user_id`, not on any device or session. A revoked device's already-pulled data stays pulled. |
+| **Restore from a backup** | NOTHING EXISTS | No backup tooling, no restore path, no record of where the key was put (Part A step 4). |
+| **Re-wrap properly** | YES (since `ca1d516`) | `lever rewrap`, Part A steps 5–7. The only non-destructive rotation. |
+
+## What this runbook does not cover
+
+Online re-wrap (impossible by construction — ADR 0010, Decision 1); a per-row key version (the
+downgrade path the design refuses); a KMS (deferred, named; and it would not fix process compromise
+anyway); and the Archimedes client's post-rotation 412 behaviour (unbuilt, unverified). A
+process-compromise runbook beyond Part B's table — host hardening, forensics, rebuild tooling — is
+a deployment document and outside this tree.

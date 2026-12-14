@@ -260,7 +260,8 @@ resolved at *delivery* rather than at *submission*.
   attempt budget, the claim lease, the backoff base and cap, the retention, the send timeout — is a
   constant beside its use in `internal/notify`, on `retry.go`'s stated ground that nothing reads them
   as a decision input. A tick is the exception because an operator tuning delivery latency has
-  nothing else to turn, which is `retry.go`'s own ground for exporting `RetryAttempts`. Zero is
+  nothing else to turn, which is `retry.go`'s own ground for exporting `RetryAttempts`
+  (`internal/notify/retry.go:123-135`). Zero is
   REFUSED at load time: zero here means the queue never drains while the route still answers `202`,
   which is the worst possible reading and the opposite of `LEVER_CLAIM_INTERVAL`'s zero.
 

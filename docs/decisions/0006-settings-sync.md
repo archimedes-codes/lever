@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-14
+amended: 2026-12-15
 superseded-by:
 ---
 
@@ -425,3 +426,63 @@ Four things this card owed the record, and where each landed:
   document** (Decision 13); **device-token expiry** (ADR 0002, reaffirmed by ADR 0005); and **the
   DB leg's TLS posture**, which is an operator-topology question beside ADR 0004 rather than
   anything this record decides.
+
+## Addendum — 2026-12-15: three claims above are corrected, and one bullet is qualified
+
+No decision here is reversed. Six statements below and one glyph inconsistency were true (or at
+least unchallenged) when this record was written and are no longer correct, and a reader who meets
+them against the tree will otherwise conclude one of them was ignored. The correction is recorded in
+`docs/decisions/0010-settings-key-rotation-and-re-wrap.md` with its measurements; each superseded
+sentence is quoted here and the corrected position given, because this record's accepted body is
+never edited in place.
+
+**1. "256 KiB is 24x the measured ~2 kB TOAST crossover" (Decision 6).** Quoted: *"256 KiB is 24x the
+measured ~2 kB TOAST crossover, which is a measurement of synthetic data and not a requirement"*.
+The multiplier is false. `262144 / 2032 ≈ 129`, where 2032 is the exact `heaptoast.h` figure
+`docs/research/total-sync-design.md:75` records, and `262144 / 2048 = 128` on the rounded denominator
+the `~2 kB` invites; no pair of numbers in this tree yields 24 on either spelling, so the correction
+names both ratios rather than nominating one as *the* answer. The `~2 kB` crossover itself is
+defensible and independently measured — the multiplier is what was wrong. The 256 KiB bound and its
+status as a constant stand unchanged. (`docs/api-v1.md` and `internal/server/handlers_settings.go`
+carried the same figure and are corrected in place; a companion repair drops two sentences that
+cross-referenced a `maxSettingsBytes` derivation that does not exist.)
+
+**2. The `systemctl show` clause inside the at-rest guarantee's CANNOT sentence, quoted twice below**
+(once in "The at-rest guarantee, verbatim", once in "The key obligation"): *"`systemctl show lever`
+prints EnvironmentFile contents — a surface `lever.service` documents itself"* and, at the second
+location, *"the `EnvironmentFile` is mode 0640 root:lever and that `systemctl show lever` prints its
+contents, so reading the unit's environment is a documented surface and not a hypothetical one."*
+Measured on systemd 262 (Fedora 45): `systemctl show` prints `EnvironmentFiles=<path> (ignore_errors=…)`
+— the PATH — and the file's value is absent, while an inline `Environment=` value IS printed and is
+what systemd.exec(5) exposes to unprivileged clients over D-Bus. The mechanism is false. The
+corrected position: the exposure that matters on a systemd host is anyone who can become the `lever`
+user or root, through `/proc/<pid>/environ` (mode `0400`, owner-only) or `ps eww`, and the env
+file's mode is irrelevant to that — which is what `lever.service`'s `/proc/<pid>/environ`
+parenthetical already says, and it stands uncontradicted. The 0640 advice stays for the file itself
+(a `0644` env file is world-readable by every local user); what the false mechanism wrongly
+justified is removed. `internal/settings/settings.go`'s mirrored copy of the guarantee CANNOT
+sentence is corrected IN PLACE in the same commit — this record's body is not edited — so the two
+mirrored copies agree on what the tree says even though the characters moved in only one of them.
+The measurement's limit travels with the correction: it was taken on systemd 262, and the claim may
+have been true on an older systemd or for a different property name; re-measure on the actual lever
+host before repeating it.
+
+**3. The re-wrap tool and the inventory, in four places.** Quoted: *"**The inventory itself is a
+FUTURE CARD, not an artefact that exists today**: there is no inventory file in this tree, no
+key-state ledger and no runbook"*; *"**A re-wrap path — named, and not built.**"*; *"The tool is a
+later card."*; and *"**key rotation and the re-wrap tool** (possible here, unbuilt)"*. All four are
+superseded: `cmd/lever rewrap` exists (commit `ca1d516`), the key inventory exists at
+`docs/key-inventory.md`, and the compromise runbook exists at
+`docs/runbooks/settings-key-compromise.md`. The half of each sentence that stays true is the half
+this addendum refuses to weaken: there is still **no recovery path** — losing the key loses every
+document, permanently — and what exists now is a **rotation path**, which works only if it is run.
+Changing `LEVER_SETTINGS_MASTER_KEY` without `lever rewrap` first is a data-loss event, not a
+rotation. ADR 0010 carries the full decision (offline re-wrap, two key slots, the re-seal semantics)
+and names the five tree sentences it deliberately does NOT edit, including
+`internal/store/migrations/0006_settings_sync.sql:163-167`'s "no re-wrap path" — a shipped
+migration, immutable by construction, whose sentence stays true in the sense it was written.
+
+**4. A glyph note.** This record writes ratios with a letter `x` ("24x") where
+`internal/server/handlers_sync.go` and `docs/api-v1.md` use the multiplication sign ("~32×") for
+the same kind of figure. Cosmetic, noted here so the two spellings are not read as two different
+measurements; the corrected text in 0010 and the code comments uses the multiplication sign.

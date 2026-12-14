@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"testing"
 	"time"
 
@@ -656,4 +657,141 @@ func provisionSettingsUser(t *testing.T, p *PG, label string) User {
 		t.Fatal("UpsertUser() returned a user with no id, so the settings fixture has no owner")
 	}
 	return user
+}
+
+// TestListUserSettingsAfterWalksEveryRowInKeysetOrder is the re-wrap walk's
+// core property, against a real table: paging through every row in user_id order
+// with limit 2 yields the whole set exactly once — no duplicate, no gap.
+//
+// THE FIXTURE'S RANDOM IDs ARE WHY THE ASSERTION IS "SORTED ORDER", not "insertion
+// order". provisionSettingsUser hands out gen_random_uuid()::text ids, so a
+// random UUID's lexical order is not the order the rows were inserted — the test
+// does not control id order, and pretending otherwise would mean seeding fixed
+// ids by hand (store_notify_queue_integration_test.go:40-47's route), which is
+// only worth it when a specific order matters. Here it does not: what matters is
+// that the walk agrees with the table's own order, so the ids are sorted and the
+// concatenation of the pages is asserted to equal that sorted set exactly.
+//
+// Each provisioned user gets a settings row, because the walk reads user_settings
+// and a users row alone does not appear in it — the fixture's users rows exist so
+// the foreign key is satisfiable, not to be the subject of the walk.
+func TestListUserSettingsAfterWalksEveryRowInKeysetOrder(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+
+	const n = 5
+	ids := make([]string, 0, n)
+	for i := range n {
+		user := provisionSettingsUser(t, p, fmt.Sprintf("walk-%d", i))
+		if _, _, err := p.WriteUserSettings(ctx, user.ID, 0, jsonDoc(settingsDocument)); err != nil {
+			t.Fatalf("seeding the fixture's settings row returned an error: %v", err)
+		}
+		ids = append(ids, user.ID)
+	}
+	// The table's order, taken from the ids themselves rather than assumed from
+	// insertion order: the walk must agree with this list exactly.
+	sort.Strings(ids)
+
+	// Page through with limit 2: 2, 2, 1 for five rows. The cursor is the last
+	// row's UserID, and "" starts the walk.
+	cursor := ""
+	var walked []string
+	for page := 1; ; page++ {
+		rows, err := p.ListUserSettingsAfter(ctx, cursor, 2)
+		if err != nil {
+			t.Fatalf("page %d of the walk returned an error: %v", page, err)
+		}
+		if len(rows) == 0 {
+			break
+		}
+		for _, row := range rows {
+			walked = append(walked, row.UserID)
+		}
+		cursor = rows[len(rows)-1].UserID
+		if page > n { // a walk that never ends is the failure this guard reports
+			t.Fatalf("the walk produced more than %d pages for %d rows", page, n)
+		}
+	}
+
+	if len(walked) != len(ids) {
+		t.Fatalf("the walk returned %d rows, want %d: got %v, want %v", len(walked), len(ids),
+			walked, ids)
+	}
+	for i := range ids {
+		if walked[i] != ids[i] {
+			t.Fatalf("the walk diverged at position %d: got %v, want %v (sorted ids)", i, walked,
+				ids)
+		}
+	}
+	// And no duplicate, stated directly rather than only inferred from the
+	// element-wise equality: the keyset contract is that each row is visited once.
+	seen := make(map[string]bool, len(walked))
+	for _, id := range walked {
+		if seen[id] {
+			t.Errorf("the walk visited %s twice: a keyset walk must visit each row exactly once", id)
+		}
+		seen[id] = true
+	}
+}
+
+// TestListUserSettingsAfterWithAnEmptyCursorReturnsFromTheStart pins the walk's
+// entry point: the empty cursor returns the FIRST page, because user_id greater
+// than the empty string is true for every non-empty id, so the range scan starts
+// at the beginning of the index.
+func TestListUserSettingsAfterWithAnEmptyCursorReturnsFromTheStart(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+
+	// Three rows, and the walk with an empty cursor must return the smallest one
+	// first — the row a full walk would start from.
+	ids := make([]string, 0, 3)
+	for i := range 3 {
+		user := provisionSettingsUser(t, p, fmt.Sprintf("empty-cursor-%d", i))
+		if _, _, err := p.WriteUserSettings(ctx, user.ID, 0, jsonDoc(settingsDocument)); err != nil {
+			t.Fatalf("seeding the fixture's settings row returned an error: %v", err)
+		}
+		ids = append(ids, user.ID)
+	}
+	sort.Strings(ids)
+
+	rows, err := p.ListUserSettingsAfter(ctx, "", 3)
+	if err != nil {
+		t.Fatalf("ListUserSettingsAfter with an empty cursor returned an error: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("the empty-cursor page returned %d rows, want 3", len(rows))
+	}
+	for i := range ids {
+		if rows[i].UserID != ids[i] {
+			t.Errorf("the empty-cursor page returned %v, want the first page of the sorted ids %v",
+				rows, ids)
+		}
+	}
+}
+
+// TestListUserSettingsAfterIsBoundedByItsLimit pins that the LIMIT is real and
+// enforced at the statement: a limit of 1 on a table with more rows than that
+// returns exactly 1. The bound is what substitutes for the ownership predicate —
+// no statement can ask for the whole table — so its enforcement is asserted at
+// the data level rather than left to the SQL text.
+func TestListUserSettingsAfterIsBoundedByItsLimit(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+
+	// More rows than the limit: three, walked one at a time.
+	for i := range 3 {
+		user := provisionSettingsUser(t, p, fmt.Sprintf("bounded-%d", i))
+		if _, _, err := p.WriteUserSettings(ctx, user.ID, 0, jsonDoc(settingsDocument)); err != nil {
+			t.Fatalf("seeding the fixture's settings row returned an error: %v", err)
+		}
+	}
+
+	rows, err := p.ListUserSettingsAfter(ctx, "", 1)
+	if err != nil {
+		t.Fatalf("ListUserSettingsAfter with limit 1 returned an error: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Errorf("ListUserSettingsAfter with limit 1 returned %d rows, want exactly 1: the bound is "+
+			"what stops a caller asking for the whole table in one statement", len(rows))
+	}
 }

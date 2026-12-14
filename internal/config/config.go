@@ -257,9 +257,11 @@ type Config struct {
 	// (Safe() renders [set]/[unset] only), never echoed in a *Error (Error.Error()
 	// renders Value when Value is set, and the load-time validator leaves it
 	// empty), and never written to the journal in any record at any level. Losing
-	// it loses every user's settings document permanently — there is no re-wrap
-	// tool and no recovery path, so it has to be backed up somewhere that is not
-	// this host.
+	// it loses every user's settings document permanently — there is no recovery
+	// path — so it has to be backed up somewhere that is not this host. Rotating
+	// it is a SEPARATE operation that needs `lever rewrap` (cmd/lever/rewrap.go,
+	// ADR 0010) run first; changing the key without it is a data-loss event, not
+	// a rotation.
 	//
 	// There is deliberately NO default for it in load(): a default key would be a
 	// hardcoded secret, which is worse than an unencrypted column. Empty means

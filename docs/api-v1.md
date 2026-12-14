@@ -325,9 +325,11 @@ version 1; zero means "never written", so a push at 0 against a user with no row
 operation and not a stale write. A half-quoted value (`"7`) is malformed rather than lenient.
 
 The body is bounded at **256 KiB**, a constant beside the handler rather than a `LEVER_` variable,
-because nothing branches on the number. It is 24x the measured ~2 kB TOAST crossover — a measurement
-of synthetic data, not a requirement — and the bound exists so one device cannot make every other
-device of that user read a multi-megabyte document.
+because nothing branches on the number. It is ~129× the measured ~2 kB TOAST crossover — or ~128×
+on the rounded 2048-byte denominator; an earlier revision of this file said 24×, which no pair of
+figures yields either way, and ADR 0010 records the correction. It is a measurement of synthetic
+data, not a requirement, and the bound exists so one device cannot make every other device of that
+user read a multi-megabyte document.
 
 **What the server does with the body, in order.** It is read as one JSON object (an array or a scalar
 is refused at the door even though `jsonb` would store it forever — nothing below the HTTP layer would
@@ -406,7 +408,9 @@ keys below:
   bare `null` is NOT `[]` and is refused as the shape error it is.
 - The body is bounded at **`maxSyncPushBytes` = 4 MiB**, applied by `http.MaxBytesReader` inside the
   handler rather than by a middleware, because it bounds ONE push and is this route's property. The
-  derivation is the one `maxSettingsBytes` gives for its own: the largest measured record is 129,491
+  derivation is stated here in full (an earlier revision cross-referenced "the one
+  `maxSettingsBytes` gives for its own", which was false — that constant gives a bare ratio with no
+  derivation; ADR 0010 records the correction): the largest measured record is 129,491
   bytes, which seals to ~172 kB and base64's to ~230 kB, so 4 MiB is ~32× the largest measured SEALED
   record's wire form — a few dozen large records or ~1,700 typical ones. The bound's PURPOSE is the
   settings route's: one device must not make every other device's first pull multi-megabyte.
@@ -975,9 +979,11 @@ There is no merge, no field-level write, no idempotency key and no last-writer-w
   never terminates TLS itself, so whether an intermediary can weaken a strong ETag on a given
   deployment is the operator's topology question, not a property of this contract.
 - **At rest is not the same as end to end.** A storage-layer leak yields ciphertext; anything that
-  reads the lever PROCESS — its memory, its environment (`systemctl show lever` prints
-  `EnvironmentFile` contents), its logs after a bug — yields the plaintext. The verbatim guarantee,
-  and the OWASP citation for the limit, are in ADR 0006 and in `internal/settings/settings.go`.
+  reads the lever PROCESS — its memory, its environment (whoever can become the `lever` user or root
+  reads it through `/proc/<pid>/environ` or `ps eww`, whatever the file's mode), its logs after a bug
+  — yields the plaintext. The verbatim guarantee,
+  and the OWASP citation for the limit, are in ADR 0006 and in `internal/settings/settings.go`; the
+  corrected `systemctl show` mechanism is in ADR 0010.
 - **Nothing here is schema for a key.** No status, no key set and no header in this file depends on a
   key the document contains, so adding a key to a client's document is not an API change.
 

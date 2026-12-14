@@ -83,7 +83,11 @@ import (
 const (
 	// maxSyncPushBytes bounds one push request body: 4 MiB.
 	//
-	// THE DERIVATION, the way maxSettingsBytes derives its own: the largest
+	// THE DERIVATION, stated here in full rather than cross-referenced: an
+	// earlier comment pointed at "the way maxSettingsBytes derives its own",
+	// which was false — maxSettingsBytes gives a bare ratio with no derivation
+	// (ADR 0010 records the correction, and this is the sentence that pointed
+	// at a derivation that did not exist). The largest
 	// measured record is 129,491 bytes (0007's header measurement), which seals
 	// to ~172 kB (nonce + ciphertext + 16-byte GCM tag, per internal/sync's
 	// blob layout) and base64's to ~230 kB. 4 MiB is ~32× the largest measured

@@ -12,9 +12,13 @@
 // therefore yields nothing, PROVIDED the decryption key is not also obtained.
 //
 // It CANNOT: anything about the lever PROCESS. An attacker who reads lever's
-// memory, its environment (`systemctl show lever` prints EnvironmentFile
-// contents — a surface lever.service documents itself), or its logs after a
-// bug, obtains the plaintext.
+// memory, its environment (whoever can become the lever user or root reads it
+// through /proc/<pid>/environ or ps eww — the file's mode is irrelevant to
+// that), or its logs after a bug, obtains the plaintext. (`systemctl show` is
+// NOT that surface: measured on systemd 262 it prints the EnvironmentFile
+// PATH, not its contents — an inline Environment= value is what it prints.
+// Re-measure on the actual lever host before repeating that. ADR 0010 carries
+// the measurement and its limit.)
 //
 // OWASP's Cryptographic Storage Cheat Sheet names the case this is in: "where
 // the KEK and DEK cannot be stored separately, there is limited value to this
@@ -54,8 +58,13 @@
 // other's output, and a downgrade requires reconfiguring the process, not
 // editing a row. Rotation is therefore a process-level RE-WRAP, not a migration;
 // ASVS v5.0.0-11.2.2 (L2) asks that replacement be possible, and this makes it
-// possible. The re-wrap tool is a later card, and a per-row key version is not
-// one — it would be the downgrade path the design refuses.
+// possible. The re-wrap tool is `cmd/lever rewrap` (offline: open each row
+// under the old key, seal the plaintext under the new one, CAS it back at a
+// version bump); a per-row key version is not one, and is not coming — it would
+// be the downgrade path the design refuses. There is still no RECOVERY path:
+// losing the key loses every document, permanently. Rotating it is a separate
+// operation that needs `lever rewrap` first; changing the key without it is a
+// data-loss event, not a rotation. ADR 0010 is the record.
 package settings
 
 import (

@@ -1,13 +1,19 @@
-// The settings store: one document per user, a CAS write, and a reset.
+// The settings store: one document per user, a CAS write, a reset, and an
+// operator-scoped walk for the re-wrap.
 //
-// THREE METHODS, AND THEY ARE ON *PG AND NOT ON THE FOUR-METHOD store.Store
+// FOUR METHODS, AND THEY ARE ON *PG AND NOT ON THE FOUR-METHOD store.Store
 // interface, for the rule every method since 0002 follows and store_users.go's
 // header states: Disabled gains no stub, so "the server boots with no Postgres"
-// holds by construction rather than by three ErrDisabled returns someone could
-// forget to write. store.go's package header and its Store doc both used to say
-// settings sync would add methods to the interface; that sentence predates 0002
-// and every method since it, and this commit corrects both rather than leaving
-// two readings on file.
+// holds by construction rather than by four ErrDisabled returns someone could
+// forget to write. The FOURTH is the odd one out and the difference is why it
+// is named here rather than left to be discovered: the first three are
+// tenant-scoped and every one carries `WHERE user_id = $1`, while
+// ListUserSettingsAfter is the ONE statement with no ownership predicate — an
+// operator-scoped walk for the re-wrap tool, bounded by a required LIMIT and
+// keyset-paged on user_id. store.go's package header and its Store doc both
+// used to say settings sync would add methods to the interface; that sentence
+// predates 0002 and every method since it, and this commit corrects both rather
+// than leaving two readings on file.
 //
 // THE CONCURRENCY MECHANISM IS claimSQL's, VERBATIM IN SPIRIT: zero rows
 // affected is the loss signal, not an error. PostgreSQL re-evaluates the WHERE
@@ -34,7 +40,7 @@
 // would burn a code without creating a device. Each method here is ONE statement,
 // and one statement is atomic by itself, so there is nothing to share and a
 // transaction would only add a round trip and a failure mode — which is also why
-// no BEGIN, COMMIT or ROLLBACK text appears in any of the four statements.
+// no BEGIN, COMMIT or ROLLBACK text appears in any of the five statements.
 //
 // ENCRYPTION IS NOT IN THIS FILE, and that is the boundary a reader is most
 // likely to mistake for an omission. The store stores and returns BYTES:
@@ -47,10 +53,12 @@
 // faithful round trip of an opaque value plus an integer version, and it is
 // internal/settings' job to decide what the value means.
 //
-// THE OWNERSHIP PREDICATE IS IN EVERY STATEMENT, on the rule revokeOwnedDeviceSQL
-// states: it lives in the SQL rather than in a Go check the next caller can
-// forget. There is one row per user (user_id is the primary key), so the
-// predicate is what keeps a write from landing on somebody else's document.
+// THE OWNERSHIP PREDICATE IS IN EVERY TENANT-SCOPED STATEMENT, on the rule
+// revokeOwnedDeviceSQL states: it lives in the SQL rather than in a Go check the
+// next caller can forget. There is one row per user (user_id is the primary
+// key), so the predicate is what keeps a write from landing on somebody else's
+// document. The one exception is ListUserSettingsAfter, whose missing predicate
+// is a decision rather than an oversight — see its doc comment.
 //
 // One subject per file, per AGENTS.md: store_users.go owns users and the
 // ownership-scoped device queries, store_sessions.go owns sessions, and this file
@@ -92,6 +100,36 @@ type SettingsView struct {
 	// UpdatedAt is when the document was last written. It is the database's
 	// clock (now() in writeSQL and firstPushSQL), so it cannot disagree with
 	// the version the store wrote.
+	UpdatedAt time.Time
+}
+
+// UserSettingsRow is one user_settings row as the re-wrap reads it: the owner
+// alongside the document, version and timestamp SettingsView already carries.
+//
+// IT EXISTS BECAUSE SettingsView DELIBERATELY DOES NOT. SettingsView has three
+// fields and TestSettingsViewCarriesNoCredential pins that count AND walks every
+// field name against {"token","hash","secret","code","password","key"}, so adding
+// a User_id field to it would fail two tests to serve one caller. A new type is
+// the additive way: it leaves the device-facing projection exactly as pinned, and
+// the walk that keeps that projection credential-free can be reused here without
+// weakening it.
+//
+// Document is CIPHERTEXT AS STORED, like SettingsView's — this package holds
+// bytes and internal/settings decides what they are. See the file header's
+// "ENCRYPTION IS NOT IN THIS FILE", and ListUserSettingsAfter for why this
+// package must never import internal/settings to find out.
+type UserSettingsRow struct {
+	// UserID is the row's owner. It is the walk's cursor and its keyset: the
+	// rows come back in this order, and the caller feeds the last one into the
+	// next call.
+	UserID string
+	// Document is the stored value as bytes. lever does not parse it; in
+	// production that is internal/settings' sealed ciphertext.
+	Document json.RawMessage
+	// Version is the row's version, so a re-wrap can write back under a CAS
+	// against the version it read.
+	Version int64
+	// UpdatedAt is when the document was last written, the database's clock.
 	UpdatedAt time.Time
 }
 
@@ -211,6 +249,25 @@ RETURNING version, updated_at`
 // settings document has no audit history to keep, and 0006 keys the table on its
 // owner with ON DELETE CASCADE, so the row's life is exactly the owner's.
 const deleteSQL = `DELETE FROM user_settings WHERE user_id = $1`
+
+// listUserSettingsAfterSQL walks user_settings in user_id order, strictly after
+// a cursor.
+//
+// It has NO ownership predicate, deliberately — this is the one exception, and
+// the reasoning lives in ListUserSettingsAfter's doc comment. It carries a
+// required LIMIT so no statement can ask for the whole table, and it is
+// keyset-paged (`user_id > $1`) rather than OFFSET-paged for the reasons there
+// too.
+//
+// THE PLACEHOLDER ARITY IS NOT PINNED HERE. The package-wide walk in
+// store_sql_placeholders_test.go AST-scans this file for $1..$N with a gap, so
+// $1/$2 is checked automatically — that walk exists precisely because "a new
+// statement cannot be forgotten in a registry the way a hand-maintained list
+// can", and duplicating its coverage here would be the registry it replaced.
+const listUserSettingsAfterSQL = `SELECT user_id, settings, version, updated_at FROM user_settings
+ WHERE user_id > $1
+ ORDER BY user_id
+ LIMIT $2`
 
 // ReadUserSettings returns userID's stored document. found is false when the user
 // has no row, and that is not an error: it is the state a first push arrives in.
@@ -366,4 +423,134 @@ func (p *PG) DeleteUserSettings(ctx context.Context, userID string) error {
 		return fmt.Errorf("store: delete user settings: %w", err)
 	}
 	return nil
+}
+
+// ListUserSettingsAfter returns up to limit rows from user_id AFTER the cursor,
+// in user_id order, and is the ONLY settings statement in this package with no
+// ownership predicate.
+//
+// THE MISSING PREDICATE IS A DECISION, NOT AN OVERSIGHT, and it is the first of
+// the eight things this comment has to say because every other one is downstream
+// of it. The other three methods carry `WHERE user_id = $1` because the predicate
+// is user_settings' TENANT BOUNDARY: one row per user, so the predicate is not a
+// filter but the whole address of the row, and revokeOwnedDeviceSQL's rule puts
+// it in the SQL rather than in a Go check the next caller can forget. This
+// statement crosses that boundary on purpose, for one caller: an operator tool —
+// the re-wrap — run with database credentials, which is the one kind of caller
+// that may legitimately be owner-scoped over the whole table. A re-wrap that
+// could not address the other rows could not re-wrap anything, so the alternative
+// to crossing the boundary was not safety, it was no re-wrap at all. The bounds
+// it substitutes for the predicate are the LIMIT below and the fact that the
+// result is ciphertext this package cannot do anything with.
+//
+// A TEST THAT DOES NOT COVER THIS CONSTANT, and the honest reading of it.
+// TestSettingsStatementsOwnTheirUser (store_settings_test.go:471) does NOT sweep
+// the package: it ENUMERATES its constants by name — readSQL, writeSQL and
+// deleteSQL in its loop, plus two literal assertions on firstPushSQL — so this
+// constant is invisible to it BY CONSTRUCTION. The "every statement carries the
+// predicate" invariant is enforced by that list and not by the test, and a future
+// reader should not assume it is guarded; the sweep tests added in
+// store_settings_sweep_test.go are what pin this constant's shape instead. (Its
+// own doc comment says the criterion was written for a future "sweep, count,
+// per-user listing" — this is that future, and it is the documented exception
+// rather than a slipped one.) THE PACKAGE-WIDE PLACEHOLDER SWEEP DOES COVER IT,
+// which is a bonus rather than a hazard: store_sql_placeholders_test.go AST-walks
+// the package's own .go files for $1..$N with a gap, so this statement's $1/$2 is
+// checked with no registry to update and no test to write. Note also that
+// store_settings_test.go:463-465 describes the ownership test as covering "ALL
+// FOUR statements"; that comment was already imprecise before this method
+// existed — four SUBJECTS, three named constants — and this is the fifth
+// statement. The truth is recorded here, in the production code, because that
+// test file is outside this card's scope to edit.
+//
+// NO NEW INDEX, AND WHY THE OBVIOUS MIGRATION IS THE WRONG ONE. The plan a
+// reviewer will reach for is `CREATE INDEX ... ON user_settings (user_id)`, and
+// it is a byte-for-byte duplicate of what already exists: user_id is already
+// `text PRIMARY KEY` (0006_settings_sync.sql:177), so PostgreSQL already
+// maintains a unique B-tree on exactly that column with the default opclass.
+// `WHERE user_id > $1 ORDER BY user_id LIMIT $2` is a range scan over the
+// table's OWN key, which that B-tree serves directly — an index scan with
+// `user_id > $1` as the index condition, in user_id order, stopping at LIMIT. A
+// second index on the same single column has identical selectivity, no reason for
+// the planner to prefer it (the primary key's index is built by the PRIMARY KEY
+// clause during CREATE TABLE, so it is always the older of the two), and its only
+// cost is write amplification on every INSERT and UPDATE of user_id — which never
+// happens, since user_id is the key. The mistake would also be PERMANENT:
+// migrations.Down returns DownUnsupported (runner.go), so there is no rollback to
+// reach for.
+//
+// 0006's REFUSAL STANDS FOR THIS QUERY, and the discharge of its paragraph is
+// this comment rather than a schema object. 0006_settings_sync.sql:113-124's "one
+// index question" is about a DIFFERENT query than this one: its point is that
+// "PostgreSQL does NOT create an index on a referencing column for you, so
+// user_id's foreign key has no index behind it AND A QUERY THAT WALKS THE FK FROM
+// THE PARENT SIDE scans this table" — a users → user_settings join. The re-wrap
+// does not traverse the foreign key from the parent side; it scans user_settings
+// by its own key, which is the primary-key lookup 0006 section 7 already measured
+// at 3 buffers. So the refusal ("add it when a query needs it, not before") is
+// not overridden here, it is honoured.
+//
+// NOT ON store.Store, for the reason store.go:49-79 states: *PG satisfies its
+// consumers' narrow interfaces structurally, so Disabled gains no stub and "the
+// server boots with no Postgres" holds by construction. TestSettingsSweepIsAbsent
+// FromTheStoreInterface pins the absence.
+//
+// limit IS REQUIRED AND ALWAYS PRESENT in the statement, so no caller can ask
+// for the whole table in one statement — the bound substitutes for the ownership
+// predicate rather than the predicate being merely absent. A non-positive limit
+// is a caller bug and is rejected before the statement is built.
+//
+// IT IS KEYSET-PAGED, NOT OFFSET-PAGED, and that is not a style choice: OFFSET
+// counts rows, so a concurrent INSERT ahead of the cursor shifts every later page
+// and makes the walk SKIP or REPEAT a row. `user_id > $1` names a position in the
+// order, which nothing can move under it — the walk is stable across pages even
+// while the table is being written. The cursor is the previous row's UserID, and
+// "" is the start of the walk.
+//
+// statement_timeout BOUNDS ONE STATEMENT, NOT THE WALK. The default is 5s
+// (config_load.go:78, applied as a pooled connection runtime param at
+// store.go:239-258), so a per-row loop of these statements is nowhere near the
+// bound — each page is its own statement with its own budget — but a single
+// unbounded page would be, which is the second reason LIMIT is not optional.
+//
+// Document IS CIPHERTEXT AS STORED, and this package cannot tell it from
+// anything else: the file header's "ENCRYPTION IS NOT IN THIS FILE" holds for
+// every row this statement returns, not only the device's own. This package must
+// NEVER import internal/settings to find out what the bytes mean — the direction
+// is settings over store, never the reverse (ARCHITECTURE.md:34-36) — so a
+// re-wrap here is a move of opaque bytes plus a version, and the caller decides
+// what re-sealing them means.
+//
+// Returns ErrDisabled when no pool exists, after the limit check: a bad limit is
+// a caller bug and a nil pool is a deployment fact, and only the first is the
+// caller's to fix, so it is reported before the second can mask it. Real errors
+// are wrapped with %w; no document and no user id is named in any error.
+func (p *PG) ListUserSettingsAfter(ctx context.Context, cursor string, limit int) ([]UserSettingsRow, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("store: list user settings: limit must be positive, got %d", limit)
+	}
+	if p.pool == nil {
+		return nil, fmt.Errorf("store: list user settings: %w", ErrDisabled)
+	}
+
+	rows, err := p.pool.Query(ctx, listUserSettingsAfterSQL, cursor, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list user settings: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]UserSettingsRow, 0, limit)
+	for rows.Next() {
+		var row UserSettingsRow
+		// The scan targets follow listUserSettingsAfterSQL's projection order:
+		// user_id, settings, version, updated_at.
+		if err := rows.Scan(&row.UserID, &row.Document, &row.Version, &row.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("store: list user settings: scan row: %w", err)
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list user settings: iterate: %w", err)
+	}
+	return out, nil
 }

@@ -12,13 +12,22 @@
 #
 # The EnvironmentFile is mode 0640 root:lever because it carries
 # LEVER_DATABASE_URL, LEVER_SMTP_PASSWORD and LEVER_SETTINGS_MASTER_KEY. Do not
-# chmod it 0644: `systemctl show lever` prints EnvironmentFile contents to
-# anyone who can query the unit, so world-readable file mode hands those secrets
-# to every local user through that systemd-inspection surface. The third of the
-# three is the one worth naming twice: losing it loses every user's settings
-# document PERMANENTLY, because the documents are encrypted under keys derived
-# from it and there is no re-wrap path — so it belongs in a backup that is not
-# this host, and world-readability would hand it to every local user as well.
+# chmod it 0644: a world-readable file mode hands those secrets to every local
+# user directly, whatever the exposure surface is. (An earlier revision of this
+# comment justified 0640 with `systemctl show lever` printing EnvironmentFile
+# contents. Measured on systemd 262 that is false — systemctl show prints the
+# EnvironmentFile PATH, not its contents; an inline Environment= value is what
+# it prints. The 0640 advice stands on the file's own world-readability, and
+# the exposure that actually matters is anyone who can become the lever user or
+# root — /proc/<pid>/environ, ps eww — which the file's mode cannot change.
+# ADR 0010 carries the measurement and its limit; re-measure on the actual
+# lever host before repeating the corrected claim.) The third of the three is
+# the one worth naming twice: losing it loses every user's settings document
+# PERMANENTLY, because the documents are encrypted under keys derived from it
+# and there is no RECOVERY path — but changing the key is a rotation only if
+# `lever rewrap` runs first; without it, it is a data-loss event, not a
+# rotation. The key still belongs in a backup that is not this host, and
+# world-readability would hand it to every local user as well.
 # (This is not about /proc/<pid>/environ — that is mode 0400 owned by the
 # process's uid, so the env file's mode does not change what is readable through
 # that path.)

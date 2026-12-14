@@ -524,12 +524,14 @@ that label a revoked device answers 503 "your credential is fine, lever is broke
 instead of 401. Neither `auth` nor `store` may import the other, and
 `cmd/lever` is the only package that may import both.
 
-**Settings sync is not a seam any more, and the one seam this section still counts
-is the device-token expiry sweep: NONE of what is listed below is under `/v1`, and
-three of the four entries are records of seams that have since CLOSED and are kept
+**Settings sync is not a seam any more, and the two seams this section still counts
+are the device-token expiry sweep and key rotation: NONE of what is listed below is under `/v1`,
+and two of the four entries are records of seams that have since CLOSED and are kept
 because this list is a record rather than a live inventory.** `GET`/`PUT /v1/settings` are
-implemented over `0006_settings_sync.sql`: `*store.PG` carries the three statements
-(`ReadUserSettings`, `WriteUserSettings`, `DeleteUserSettings`) and they are on
+implemented over `0006_settings_sync.sql`: `*store.PG` carries the four statements
+(`ReadUserSettings`, `WriteUserSettings`, `DeleteUserSettings`, and `ListUserSettingsAfter` — the
+fourth is the re-wrap's, and the one with NO ownership predicate: an operator-scoped, LIMIT-bounded,
+keyset-paged walk over `user_id`) and they are on
 `*PG` and NOT on the four-method `Store` interface, so `Disabled` gains no stub and
 the no-database boot property holds by construction; `internal/settings` is the
 AES-256-GCM leaf that seals and opens; `server.SettingsService` pairs the two so no
@@ -541,12 +543,14 @@ the one row per user, the version as a strong `ETag`, the CAS with zero-rows-as-
 412 for stale and 428 for a missing `If-Match`, AES-256-GCM with a per-user DEK and
 the AAD binding — and it carries the verbatim at-rest guarantee, the two places where
 the tree corrected the design, and the open seams this section listed when the
-settings card landed — FOUR of them, of which ONE still stands: notifications and the
-DB leg's TLS have both closed since, and the fourth is key rotation, which is open by
-decision rather than by omission. Each is marked below as open or closed rather than
-removed, because this list is a record:
+settings card landed. **TWO of the four bullets still stand — the device-token expiry sweep and
+key rotation; notifications and the DB leg's TLS have both closed since.** (The prose here used to
+say "FOUR of them, of which ONE still stands" and never closed arithmetically: the settings card's
+own list was four entries and did not include the device-token sweep, which is a fifth entry added
+later, so the prose's "four" and this list's four-plus-one were never the same four.) Each is marked
+below as open or closed rather than removed, because this list is a record:
 
-- **The device-token expiry sweep — OPEN, and the ONE this section counts.** Unchanged and still
+- **The device-token expiry sweep — OPEN, and one of the TWO this section counts.** Unchanged and still
   nothing: no sweeper in
   `cmd/lever` touches `devices`, and ADR 0002's decision stands.
 - **The notifications seam — CLOSED, and recorded here rather than deleted** because
@@ -564,14 +568,19 @@ removed, because this list is a record:
   fork ADR 0004 took for the public leg, where the answer was that the topology is the
   operator's — and it is recorded beside the at-rest guarantee because "TLS in
   transit" is half of what that guarantee claims.
-- **Key rotation — OPEN BY DECISION, not by omission.** `LEVER_SETTINGS_MASTER_KEY` is the first
-  reversible value in the
-  database and there is no re-wrap tool: ASVS v5.0.0-11.2.2 (L2) asks that key
-  replacement be possible, this design makes it possible (the key version is in the
-  AAD and the blob, so a re-wrap is the only way to move a row) and does not build it.
-  Losing the key loses every user's document permanently, because `migrations.Down`
-  refuses. ADR 0006's "The key obligation" section is where the inventory, the
-  two-state model, the re-wrap path and the compromise runbook are written down.
+- **Key rotation — CLOSED as a seam, and the entry the section still counts.** What the code owed
+  this entry has landed and the seam is CLOSED: `cmd/lever rewrap` is the offline re-wrap (open each
+  `user_settings` row under the old master key, seal the plaintext under the new one, CAS it back at
+  a version bump), the two-slot model is ACTIVE/PREVIOUS with no per-row key version, and the key
+  inventory (`docs/key-inventory.md`) and the compromise runbook
+  (`docs/runbooks/settings-key-compromise.md`) exist. ASVS v5.0.0-11.2.2 (L2) asks that key
+  replacement be possible; it is now possible AND built. What keeps this entry on the section's
+  count is a DECISION, not a tool: rotating the key is an operator act — run `lever rewrap` until
+  `failed == 0`, then swap the env file — and lever refuses to do it for you. Losing the key still
+  loses every user's document permanently, because `migrations.Down` refuses and there is no
+  RECOVERY path. ADR 0006's "The key obligation" section is where the inventory, the two-state
+  model, the re-wrap path and the compromise runbook were first written down as owed; ADR 0010
+  (`docs/decisions/0010-settings-key-rotation-and-re-wrap.md`) is where they are decided.
 
 The 501/503 distinction is still the right distinction, but the two halves of it are
 no longer in the same state: **503 is load-bearing today** — an unconfigured

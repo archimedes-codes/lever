@@ -93,7 +93,7 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		// is how long a queued notification can wait before the worker even ASKS for
 		// it. A send timeout and an attempt budget are constants in internal/notify; a
 		// tick is the one number here an operator has a reason to turn, which is
-		// retry.go:88-98's ground for exporting RetryAttempts. See
+		// retry.go:123-135's ground for exporting RetryAttempts. See
 		// Config.NotifyQueueInterval.
 		NotifyQueueInterval: 5 * time.Second,
 	}
@@ -108,8 +108,10 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		return nil
 	})
 	l.field(keyDatabaseURL, func(v string) error {
-		if err := validateDatabaseURL(v); err != nil {
-			return err
+		if err := ValidateDatabaseURL(v); err != nil {
+			// The URL is a secret: drop the value before it can ride into
+			// Error.Value, which Error() renders as "(got %q)".
+			return &Error{Key: keyDatabaseURL, Reason: ReasonInvalid, Detail: err.Error()}
 		}
 		cfg.DatabaseURL = v
 		return nil
@@ -204,14 +206,17 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		cfg.ClaimTimeout = d
 		return nil
 	})
-	// LEVER_DATABASE_TIMEOUT is parsed inline like every other duration key in
-	// this package: there is no shared duration helper here, and inventing one for
-	// this key alone would leave the other four reading differently for no reason.
+	// LEVER_DATABASE_TIMEOUT's rule lives in ParseDatabaseTimeout
+	// (config_database.go), shared with `lever rewrap`'s -new-key-supplied
+	// branch: a helper was NOT invented for this key alone — the other duration
+	// keys have no caller outside this package, so nothing is shared with them.
 	// Zero is ACCEPTED, unlike keyShutdownTimeout's, because zero means "set no
 	// statement_timeout" and PostgreSQL's own default is unbounded too.
 	//
-	// THE FLOOR ABOVE ZERO IS THE ONE THING A VALIDATOR HERE MUST DO, and it is the
-	// only place the rule can live. PostgreSQL's statement_timeout takes a bare
+	// THE FLOOR ABOVE ZERO IS THE ONE THING THE VALIDATOR MUST DO, and it lives
+	// in ParseDatabaseTimeout (config_database.go), the single implementation
+	// config_load.go and `lever rewrap`'s -new-key-supplied branch both call.
+	// PostgreSQL's statement_timeout takes a bare
 	// integer of MILLISECONDS, and store.applyStatementTimeout renders it with
 	// time.Duration.Milliseconds — which TRUNCATES. So a positive duration below
 	// 1ms renders as "0", and PostgreSQL reads statement_timeout = 0 as UNBOUNDED:
@@ -226,18 +231,9 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 	// refusing at the boundary tells the operator their setting was not applied
 	// instead of quietly substituting one.
 	l.field(keyDatabaseTimeout, func(v string) error {
-		d, err := time.ParseDuration(v)
+		d, err := ParseDatabaseTimeout(v)
 		if err != nil {
-			return fmt.Errorf("must be a Go duration such as 5s or 30s")
-		}
-		if d < 0 {
-			return fmt.Errorf("must not be negative")
-		}
-		if d > 0 && d < time.Millisecond {
-			return fmt.Errorf("must be at least 1ms, or 0 to leave statements unbounded: " +
-				"a sub-millisecond value is stored as a whole number of milliseconds, so " +
-				"500us becomes 0 — and PostgreSQL reads statement_timeout = 0 as unbounded, " +
-				"so the bound an operator asked for is the one they do not get")
+			return err
 		}
 		cfg.DatabaseTimeout = d
 		return nil

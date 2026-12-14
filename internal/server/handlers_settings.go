@@ -72,8 +72,11 @@ var (
 // maxSettingsBytes bounds one settings document. A CONSTANT, not a setting,
 // for lastUsedThrottle's stated reason: nothing branches on the value, so a
 // knob would buy configurability for a number no decision reads, at the cost
-// of a LEVER_ variable's eight registration points. 256 KiB is 24x the
-// measured ~2 kB TOAST crossover, which is a measurement of synthetic data
+// of a LEVER_ variable's eight registration points. 256 KiB is ~129× the
+// measured ~2 kB TOAST crossover (~128× on the rounded 2048-byte denominator;
+// an earlier comment here said 24×, which no pair of figures in this tree
+// yields either way — ADR 0010 records the correction), and the crossover
+// itself is a measurement of synthetic data
 // and not a requirement — the bound exists so one device cannot make every
 // other device of that user read a multi-megabyte document.
 const maxSettingsBytes = 256 << 10

@@ -29,7 +29,6 @@ import (
 	"github.com/archimedes-codes/lever/internal/ratelimit"
 	"github.com/archimedes-codes/lever/internal/server"
 	"github.com/archimedes-codes/lever/internal/store"
-	"github.com/archimedes-codes/lever/internal/store/migrations"
 	"github.com/archimedes-codes/lever/internal/web"
 )
 
@@ -49,6 +48,47 @@ func main() {
 		"apply migrations and exit: 'up'. 'down' is accepted and refused: "+
 			"lever has no down migrations, see ARCHITECTURE.md")
 	flag.Parse()
+
+	// THE rewrap SUBCOMMAND, dispatched BEFORE config.Load() and not before
+	// flag.Parse().
+	//
+	// BEFORE flag.Parse(): Go's flag package stops at the first non-flag
+	// argument, so if `rewrap` fell through to flag.CommandLine it would be
+	// treated as a positional and os.Args[2:] would never reach the
+	// subcommand's own FlagSet cleanly. Intercepting the raw argument here is
+	// what lets the subcommand own its flags.
+	//
+	// BEFORE config.Load(): a re-wrap must be runnable in EVERY state the
+	// operator can be in on the day a key leaks — and config.Load() refuses to
+	// boot on a malformed LEVER_SETTINGS_MASTER_KEY, which is exactly one of
+	// the states a fumbling operator arrives in (they may already have written
+	// the new key into the env file by hand). It would also drag in the prod
+	// guard and every other LEVER_ validator, none of which a tool that serves
+	// nothing has any reason to satisfy. lever rewrap must not be able to fail
+	// for a reason that has nothing to do with keys or rows, so config.Load()
+	// is called INSIDE runRewrap and only on the branch that needs it (the
+	// -new-key-absent case). When that branch is not taken, config.Load() is
+	// never called and a broken environment cannot block the tool.
+	//
+	// THE TWO SPELLINGS BELOW BEHAVE DIFFERENTLY, AND THAT IS CORRECT RATHER
+	// THAN A BUG: `lever -migrate up rewrap` parses `-migrate up` and ignores
+	// the positional (flag stops at the first non-flag argument), while
+	// `lever rewrap -migrate up` hands `-migrate up` to the rewrap FlagSet,
+	// which refuses it as an undefined flag. The second is the spelling an
+	// operator would actually type by mistake, and refusing it is right.
+	//
+	// os.Exit lives HERE, in main, per AGENTS.md's rule: runRewrap returns the
+	// error and this block is the only exit. That is mintpair's shape
+	// (internal/cmd/mintpair/main.go:47-58), and it is why runRewrap's own
+	// FlagSet must be ContinueOnError — ExitOnError would os.Exit(2) from
+	// inside flag and bypass this contract.
+	if len(os.Args) > 1 && os.Args[1] == "rewrap" {
+		if err := runRewrap(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "rewrap: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -520,65 +560,5 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	}
 
 	logger.Info("lever stopped")
-	return nil
-}
-
-// migrateDirection is the direction `lever -migrate` was asked to run.
-type migrateDirection string
-
-// The directions the -migrate flag accepts. migrateDown is accepted by the
-// parser and then refused by the runner, so the refusal carries the runner's
-// explanation rather than a flag-parsing error.
-const (
-	migrateUp   migrateDirection = "up"
-	migrateDown migrateDirection = "down"
-)
-
-// runMigrations applies (or refuses to unwind) the embedded schema, then exits.
-//
-// The direction is validated before anything else, so a typo cannot be
-// misread as the other direction and act on a live database.
-func runMigrations(ctx context.Context, cfg *config.Config, logger *slog.Logger, dir migrateDirection) error {
-	switch dir {
-	case migrateUp, migrateDown:
-	default:
-		return fmt.Errorf("lever: unknown migration direction %q: want %q or %q",
-			dir, migrateUp, migrateDown)
-	}
-
-	// Refused before anything else, including the database check: down
-	// migrations are unsupported whether or not a database is configured, and
-	// answering "set LEVER_DATABASE_URL" here would send an operator off to do
-	// something that changes nothing. The error explains why and points at the
-	// docs, so nobody is left guessing whether the schema reverted.
-	if dir == migrateDown {
-		return fmt.Errorf("lever: %w", migrations.DownUnsupported)
-	}
-
-	if !cfg.DatabaseConfigured() {
-		return fmt.Errorf("lever: migrations need a database: set LEVER_DATABASE_URL")
-	}
-
-	st, err := openStore(ctx, cfg, logger)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-
-	poolStore, ok := st.(*store.PG)
-	if !ok {
-		return fmt.Errorf("lever: migrations need a postgres store, got driver %q", st.Driver())
-	}
-	pool := poolStore.Pool()
-
-	applied, err := migrations.Up(ctx, pool)
-	if err != nil {
-		return fmt.Errorf("lever: migrate up: %w", err)
-	}
-	if len(applied) == 0 {
-		logger.Info("migrations: nothing pending, schema is up to date")
-		return nil
-	}
-	logger.Info("migrations: applied", "count", len(applied), "files", applied)
 	return nil
 }

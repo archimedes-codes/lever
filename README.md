@@ -180,7 +180,7 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 | `LEVER_PUSHOVER_USER` | *(unset)* | Pushover's user key. **Both** Pushover variables are required; one without the other is a channel that cannot deliver. Never logged — it names a human. |
 | `LEVER_SESSION_SWEEP_INTERVAL` | `1h` | How often expired session rows are deleted. Any Go duration; must be greater than zero. |
 | `LEVER_SESSION_TTL` | `24h` | How long a signed-in browser's session lives. Any Go duration; must be greater than zero. |
-| `LEVER_SETTINGS_MASTER_KEY` | *(unset)* | The master key the per-user data-encryption keys are derived from, so `user_settings.settings` reaches Postgres as AES-256-GCM ciphertext and never as plaintext. Either a raw 32-byte value or its 44-character base64 encoding (`openssl rand -base64 32`); anything else is a startup error. There is **no default** — a default key would be a hardcoded secret. Unset ⇒ settings sync is un-configured and `GET`/`PUT /v1/settings` answer `503`. Never logged and never echoed in an error. **Losing it loses every user's settings document permanently**: there is no re-wrap tool and no recovery path, so back it up somewhere that is not this host. Note what it does and does not buy — a storage-layer leak (a dump, a snapshot, a replica, a stolen disk) yields ciphertext, but anything that reads the lever *process* (its memory, its environment — `systemctl show lever` prints `EnvironmentFile` contents — or its logs after a bug) yields the plaintext. |
+| `LEVER_SETTINGS_MASTER_KEY` | *(unset)* | The master key the per-user data-encryption keys are derived from, so `user_settings.settings` reaches Postgres as AES-256-GCM ciphertext and never as plaintext. Either a raw 32-byte value or its 44-character base64 encoding (`openssl rand -base64 32`); anything else is a startup error. There is **no default** — a default key would be a hardcoded secret. Unset ⇒ settings sync is un-configured and `GET`/`PUT /v1/settings` answer `503`. Never logged and never echoed in an error. **Losing it loses every user's settings document permanently**: there is no recovery path, so back it up somewhere that is not this host — but rotating it IS possible, via `lever rewrap`, which must run BEFORE the key changes; changing the key without it is a data-loss event, not a rotation (`docs/decisions/0010-settings-key-rotation-and-re-wrap.md`). Note what it does and does not buy — a storage-layer leak (a dump, a snapshot, a replica, a stolen disk) yields ciphertext, but anything that reads the lever *process* (its memory, its environment — whoever can become the `lever` user or root reads it through `/proc/<pid>/environ` or `ps eww`, whatever the file's mode — or its logs after a bug) yields the plaintext. |
 | `LEVER_SHUTDOWN_TIMEOUT` | `10s` | Ceiling on graceful HTTP shutdown. Any Go duration. |
 | `LEVER_TRUSTED_PROXIES` | *(unset)* | Comma-separated CIDR prefixes whose `X-Forwarded-For` lever believes. Unset ⇒ trust nothing, so the client address is the TCP peer. A malformed prefix is a startup error. **This one variable does two jobs at once:** it is what `prod`'s plaintext refusal accepts as "a reverse proxy is in front", *and* it is what makes lever believe `X-Forwarded-For`. So do not set it merely to silence the guard — that re-opens the spoofing class `docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md` closes. Set it to the proxy's real address, or fix the topology instead. |
 | `LEVER_BASE_URL` | `http://localhost:8080` | Externally reachable URL. Recorded in the startup log line; the session cookie's base URL and the website's cross-origin protection use it. Under `LEVER_ENV=prod` it is checked against the listener: plaintext with a non-loopback `LEVER_ADDRESS` and no `LEVER_TRUSTED_PROXIES` fails startup — or set this to an `https://` URL, which is accepted whatever the listener does. Nothing builds a notification or pairing link from it yet. |
@@ -342,6 +342,14 @@ internal/cmd/mintpair/  A developer tool, not a shipped command: mints one
                         OWNERLESS pairing code and prints it to stdout alone, so
                         the no-owner path can be reproduced without a browser, a
                         provider or a session. It adds no flag to lever.
+cmd/lever/rewrap.go     The settings-key rotation tool, a subcommand of lever
+                        itself: `lever rewrap` opens every user_settings row
+                        under the OLD master key, seals the plaintext under the
+                        NEW one, and writes it back at a version bump. Offline,
+                        unlocked, idempotent (a row already under the new key is
+                        skipped), and re-runnable; exit is non-zero when any row
+                        failed. See ADR 0010 and
+                        docs/runbooks/settings-key-compromise.md.
 internal/notify/        The Notifier interface (notifier.go) plus one file per
                         channel: email.go (the SMTP transport, its own unconditional
                         socket deadline) and log.go. retry.go is a DECORATOR over
@@ -352,6 +360,10 @@ internal/store/         The Store interface, the pgx PG implementation (the
                         and Disabled for the no-database case.
 internal/store/migrations/  Embedded .sql files and the small runner that
                         applies them in filename order.
+docs/key-inventory.md  The settings master key's entry in the tree's key-state
+                        ledger: where it lives, what rotates it, and the
+                        permanent loss mode attached to it. Kept beside the code
+                        it documents, not inside ADR prose.
 ```
 
 Dependency direction is one way — `cmd/lever` reaches everything; `server` →

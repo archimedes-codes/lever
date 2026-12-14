@@ -108,15 +108,9 @@ func isHostname(host string) bool {
 	return true
 }
 
-// validateDatabaseURL accepts only PostgreSQL connection strings. pgx parses
-// the URL itself; lever only rejects an obviously wrong scheme early.
-func validateDatabaseURL(v string) error {
-	lower := strings.ToLower(v)
-	if !strings.HasPrefix(lower, "postgres://") && !strings.HasPrefix(lower, "postgresql://") {
-		return fmt.Errorf("must use the postgres:// or postgresql:// scheme")
-	}
-	return nil
-}
+// validateDatabaseURL moved to config_database.go as ValidateDatabaseURL in
+// the review-loop commit: `lever rewrap`'s -new-key-supplied branch validates
+// the same variable with the same implementation, so the rule is exported.
 
 // masterKeyLen is the settings master key's length in BYTES, and it is 32
 // because AES-256 takes a 32-byte key: internal/settings hands it to

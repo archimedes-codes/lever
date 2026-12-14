@@ -232,3 +232,55 @@ func TestTheDatabaseURLGateDecidesWhetherTheStatementBoundMeansAnything(t *testi
 			cfg2.DatabaseTimeout, cfg.DatabaseTimeout)
 	}
 }
+
+// TestValidateDatabaseURLRefusesAWrongSchemeWithoutEchoingTheValue pins the
+// exported scheme rule `lever rewrap`'s -new-key-supplied branch shares with
+// this package's load(). The URL is a secret — its userinfo carries the
+// password — so the refusal must name the SHAPE and never the string, in both
+// the load() path and the shared validator itself.
+func TestValidateDatabaseURLRefusesAWrongSchemeWithoutEchoingTheValue(t *testing.T) {
+	const bad = "mysql://user:s3cret@db.internal/lever"
+
+	// The shared validator: shape named, value never echoed.
+	err := ValidateDatabaseURL(bad)
+	if err == nil {
+		t.Fatalf("ValidateDatabaseURL(%q) returned nil, want a scheme refusal", bad)
+	}
+	if !strings.Contains(err.Error(), "postgres://") || !strings.Contains(err.Error(), "postgresql://") {
+		t.Errorf("ValidateDatabaseURL(%q) said %q, want the accepted schemes named", bad, err)
+	}
+	if strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), bad) {
+		t.Errorf("ValidateDatabaseURL(%q) said %q, want the value (password in userinfo) never echoed", bad, err)
+	}
+
+	// And the load() path that calls it: the typed *Error must carry no Value,
+	// or Error() would render it as "(got %q)".
+	_, loadErr := load(fakeEnv(map[string]string{"LEVER_DATABASE_URL": bad}))
+	if loadErr == nil {
+		t.Fatalf("load() with a mysql:// LEVER_DATABASE_URL returned nil error, want a refusal")
+	}
+	if strings.Contains(loadErr.Error(), "s3cret") || strings.Contains(loadErr.Error(), bad) {
+		t.Errorf("load() with a bad scheme said %q, want the value never echoed", loadErr)
+	}
+}
+
+// TestParseDatabaseTimeoutIsTheOneImplementation pins the shared timeout rule
+// directly: literal zero is unbounded, a positive bound parses, and negative
+// and sub-millisecond values are refused — the same decisions the load()
+// tests above assert, on the function `lever rewrap` calls.
+func TestParseDatabaseTimeoutIsTheOneImplementation(t *testing.T) {
+	d, err := ParseDatabaseTimeout("0s")
+	if err != nil || d != 0 {
+		t.Errorf("ParseDatabaseTimeout(\"0s\") = (%v, %v), want (0, nil): zero means unbounded", d, err)
+	}
+	d, err = ParseDatabaseTimeout("30s")
+	if err != nil || d != 30*time.Second {
+		t.Errorf("ParseDatabaseTimeout(\"30s\") = (%v, %v), want (30s, nil)", d, err)
+	}
+	for _, v := range []string{"-1s", "500us"} {
+		if _, err := ParseDatabaseTimeout(v); err == nil {
+			t.Errorf("ParseDatabaseTimeout(%q) returned nil, want a refusal: negative or "+
+				"sub-millisecond truncates to unbounded", v)
+		}
+	}
+}
