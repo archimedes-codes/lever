@@ -47,8 +47,8 @@ import (
 func TestVaultKeyRoundTrips(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
-	const user = "sync-vault"
-	syncTestUser(t, pg, ctx, user)
+	const userLabel = "sync-vault"
+	user := syncTestUser(t, pg, ctx, userLabel).ID
 
 	const (
 		params1 = `{"iterations":600000}`
@@ -150,11 +150,11 @@ func TestVaultKeyRowIsScopedToItsOwner(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
 	const (
-		owner = "sync-vault-owner"
-		other = "sync-vault-other"
+		ownerLabel = "sync-vault-owner"
+		otherLabel = "sync-vault-other"
 	)
-	syncTestUser(t, pg, ctx, owner)
-	syncTestUser(t, pg, ctx, other)
+	owner := syncTestUser(t, pg, ctx, ownerLabel).ID
+	other := syncTestUser(t, pg, ctx, otherLabel).ID
 
 	saltA := []byte("owner-salt-value!!")
 	saltB := []byte("other-salt-values")
@@ -181,8 +181,8 @@ func TestVaultKeyRowIsScopedToItsOwner(t *testing.T) {
 	}
 
 	// A user who never wrote one is a MISS even though two other users have rows.
-	const absent = "sync-vault-absent"
-	syncTestUser(t, pg, ctx, absent)
+	const absentLabel = "sync-vault-absent"
+	absent := syncTestUser(t, pg, ctx, absentLabel).ID
 	rowAbsent, found, err := pg.ReadVaultKey(ctx, absent)
 	if err != nil {
 		t.Fatalf("ReadVaultKey(absent) returned an error: %v", err)

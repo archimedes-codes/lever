@@ -84,10 +84,12 @@ import (
 // arithmetic depends on and the reason the create arm's value cannot carry a `+
 // 1` of its own.
 //
-// COMPILE-VERIFIED HERE, UNRUN AGAINST A SERVER: the integration file that
-// proves the same block against a real PostgreSQL has never run in this
-// environment, which is how the two ends of this bug stayed apart as long as
-// they did.
+// COMPILE-VERIFIED HERE AND, SINCE 2026-12-14, RUN: the integration file that
+// proves the same block against a real PostgreSQL was unrun for the whole of the
+// feature's four waves — no PostgreSQL existed in this environment, which is how
+// the two ends of this bug stayed apart as long as they did — and now passes
+// against one. Keep BOTH: this file pins the arithmetic with no server and the
+// integration file pins the sequence, and neither subsumes the other.
 func TestSyncAllocationStartsAtVersionOne(t *testing.T) {
 	const n = 3
 

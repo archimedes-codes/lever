@@ -105,6 +105,22 @@ is for, and what CI does.
 Tests that need a database carry `//go:build integration` **and** skip when
 `LEVER_DATABASE_URL` is unset, so the default test command needs no Postgres.
 
+**`make db-up` needs a docker daemon, and podman is a drop-in substitute.** On a
+machine with podman and no docker, the same container by any other name serves
+the suite:
+
+```bash
+podman run -d --name lever-pg -e POSTGRES_USER=lever -e POSTGRES_PASSWORD=lever \
+  -e POSTGRES_DB=lever -p 5432:5432 docker.io/library/postgres:16-alpine
+make migrate-up && make test-integration
+```
+
+`DATABASE_URL` defaults to `postgres://lever:lever@localhost:5432/lever?sslmode=disable`,
+so once the port is bound the Makefile targets need no override. Without this the
+integration suite silently stays unrun: it compiles under `make ci`'s `go vet
+-tags integration` and skips at runtime, which is a green gate that proves nothing
+about the SQL. On 2026-12-14 that blind spot hid a real defect for four waves.
+
 ## Configuration
 
 Everything comes from the environment, prefixed `LEVER_`. There is no config

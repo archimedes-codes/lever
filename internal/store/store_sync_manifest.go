@@ -2,15 +2,18 @@
 // it, and the loop that fills the rows.
 //
 // WHY THIS IS A FILE OF ITS OWN. The manifest is one of the record subject's
-// three reads, so its type (SyncManifestRow) and its method
-// (PG.SyncRecordManifest, the ErrDisabled guard and all) stay in
-// store_sync.go; what is HERE is the read's own machinery — the statement, its
-// bound and the loop that fills the rows — and store_sync.go crossed AGENTS.md's
-// 600-line tripwire in the commit that grew the bound. The seam is the same one
-// store_sync_records_sql.go takes: what a read DOES is the method file's
-// question, and what the statement says and how far it is allowed to go is
-// this one's. store_sync_vault.go is the in-tree precedent for cutting a
-// statement subject out of store_sync.go by the same rule.
+// three reads, so its type (SyncManifestRow) stays in store_sync.go — the type
+// is that subject's vocabulary — while the read itself is all HERE: the
+// statement, its cap, the loop that fills the rows, and the flag-dropping
+// wrapper PG.SyncRecordManifest. That wrapper moved here in the commit that
+// verified the integration suite for the first time, for the same reason this
+// file exists: store_sync.go crossed AGENTS.md's 600-line tripwire the moment
+// the empty page's cursor floor was added, and "what a read DOES is the method
+// file's question" is the seam this file was cut along in the first place. The
+// move was verbatim — nothing about the read changed, only where it is written.
+// The precedent is store_sync_records_sql.go, and store_sync_vault.go is the
+// in-tree precedent for cutting a statement subject out of store_sync.go by the
+// same rule.
 //
 // THE READ IS METADATA-ONLY AND THAT IS THE STATEMENT'S DISCIPLINE, carried over
 // verbatim from store_sync.go's manifest doc: a manifest that carried payloads
@@ -44,6 +47,40 @@ import (
 	"context"
 	"fmt"
 )
+
+// SyncRecordManifest returns the user's records' METADATA and nothing else:
+// record_id, version, updated_at and length(payload) as the size.
+//
+// THE MANIFEST SELECTS NO payload COLUMN, and that is the statement's whole
+// discipline rather than a projection choice: the manifest is how a client
+// decides what to fetch, and a manifest that carried payloads would make the
+// deciding request itself the multi-megabyte fetch the byte bound exists to
+// prevent. TestManifestNeverCarriesThePayload checks the response side; this
+// constant is the statement side.
+//
+// length(payload) is taken BY THE DATABASE so the size and the row cannot
+// disagree — a Go-side length would require the payload, which is the one
+// column this statement must not select.
+//
+// THE READ IS BOUNDED AT maxSyncManifestRows ROWS, and the statement, the cap's
+// derivation and the loop that fills the rows all live in store_sync_manifest.go
+// — this method is the guard and the call. It is bounded because a corpus of the
+// size this file's own header measures (~86,000 records) would otherwise arrive
+// as 86,000 rows in one slice, and the manifest is metadata-only, so what the cap
+// bounds is latency and memory rather than a leak.
+//
+// IT DROPS THE TRUNCATED FLAG, and that is deliberate rather than an oversight:
+// this signature is the one the record subject's other readers and the browser's
+// adapter were written against, and a caller that wants to know whether the store
+// held more uses ReadSyncManifest, which returns it. The flag is NOT invented
+// here from a length comparison — see ReadSyncManifest's doc for why that would
+// be wrong.
+//
+// Returns ErrDisabled when no pool exists.
+func (p *PG) SyncRecordManifest(ctx context.Context, userID string) ([]SyncManifestRow, error) {
+	rows, _, err := p.ReadSyncManifest(ctx, userID)
+	return rows, err
+}
 
 // maxSyncManifestRows is the largest number of metadata rows one manifest read
 // returns: 5,000.

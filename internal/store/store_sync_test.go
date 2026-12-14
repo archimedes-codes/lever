@@ -442,6 +442,14 @@ func TestSyncSourceKeepsTheContractInTheComments(t *testing.T) {
 		{"the keyset measurement", "4.4×"},
 		{"the ErrDisabled precedent, cited by FILE", "store_settings.go:227-229"},
 		{"the manifest's cap derivation", "maxSyncManifestRows"},
+		// The empty page's cursor floor. Pinned as CONTRACT TEXT rather than as
+		// code because internal/store has zero fakes, so no database-less test can
+		// reach SyncRecordsAfter's loop at all — the pool guard returns first. What
+		// this buys is that the sentence a reader must find to understand why
+		// nextCursor is seeded before the loop cannot be deleted in passing. The
+		// behavioural pin is TestKeysetPullOrdersStrictlyIncreasingVersions, which
+		// asserts the echo against a real server.
+		{"the empty page's cursor floor", "THE FLOOR IS THE CURSOR THE CALLER GAVE"},
 	} {
 		if !strings.Contains(src, want.needle) {
 			t.Errorf("the sync record store does not carry %s (%q): the comment IS the "+

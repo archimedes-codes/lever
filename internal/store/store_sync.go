@@ -3,8 +3,8 @@
 // routes, and the version sequence's allocation.
 //
 // ONE SUBJECT PER FILE, on store_settings.go's pattern: this file owns the
-// sync_records and sync_record_versions (0007) SUBJECT — its row types, its four
-// methods and the sequence allocation — and its tests mirror it —
+// sync_records and sync_record_versions (0007) SUBJECT — its row types and the
+// sequence allocation — and its tests mirror it —
 // store_sync_test.go with no database and
 // store_sync_integration_test.go behind `integration`. THE VAULT KEY IS A
 // SIBLING FILE, NOT A THIRD SUBJECT HERE: store_sync_vault.go owns
@@ -218,9 +218,9 @@ type SyncSealedRow struct {
 // decide what to fetch, and a response that carried payloads would make the
 // manifest itself the multi-megabyte fetch the design bounds against.
 //
-// ITS OWN STATEMENT AND ITS CAP LIVE IN store_sync_manifest.go, which is the
-// seam SyncRecordManifest's comment names; the type stays here because the type
-// is the record subject's vocabulary and the manifest is one of its three reads.
+// ITS OWN STATEMENT, ITS CAP AND ITS WRAPPER ALL LIVE IN
+// store_sync_manifest.go; the type stays here because the type is the record
+// subject's vocabulary and the manifest is one of its three reads.
 type SyncManifestRow struct {
 	// RecordID is the client-chosen natural key.
 	RecordID string
@@ -410,6 +410,16 @@ func (p *PG) SyncRecordsAfter(ctx context.Context, userID string, afterVersion i
 	}
 	defer rows.Close()
 
+	// THE FLOOR IS THE CURSOR THE CALLER GAVE, AND THAT ONE LINE IS THE WHOLE OF
+	// "YOU ARE CAUGHT UP". nextCursor is only ever ASSIGNED inside the loop below,
+	// so a page with no rows left the named return at its zero value: a client
+	// polling from a cursor of 105 was answered with next_cursor 0. A client
+	// honouring the contract — docs/api-v1.md and this method's doc both say a
+	// zero-record page returns the cursor it was given — would rewind to 0 and
+	// re-pull its entire corpus on every caught-up poll. Its only pin was an
+	// integration test, which is why four green gates missed it.
+	nextCursor = afterVersion
+
 	records = make([]SyncRecordView, 0, 8)
 	used := int64(0)
 	for rows.Next() {
@@ -515,40 +525,6 @@ func (p *PG) SyncRecordsForIDs(ctx context.Context, userID string, recordIDs []s
 		return nil, fmt.Errorf("store: read sync records by id: rows: %w", err)
 	}
 	return out, nil
-}
-
-// SyncRecordManifest returns the user's records' METADATA and nothing else:
-// record_id, version, updated_at and length(payload) as the size.
-//
-// THE MANIFEST SELECTS NO payload COLUMN, and that is the statement's whole
-// discipline rather than a projection choice: the manifest is how a client
-// decides what to fetch, and a manifest that carried payloads would make the
-// deciding request itself the multi-megabyte fetch the byte bound exists to
-// prevent. TestManifestNeverCarriesThePayload checks the response side; this
-// constant is the statement side.
-//
-// length(payload) is taken BY THE DATABASE so the size and the row cannot
-// disagree — a Go-side length would require the payload, which is the one
-// column this statement must not select.
-//
-// THE READ IS BOUNDED AT maxSyncManifestRows ROWS, and the statement, the cap's
-// derivation and the loop that fills the rows all live in store_sync_manifest.go
-// — this method is the guard and the call. It is bounded because a corpus of the
-// size this file's own header measures (~86,000 records) would otherwise arrive
-// as 86,000 rows in one slice, and the manifest is metadata-only, so what the cap
-// bounds is latency and memory rather than a leak.
-//
-// IT DROPS THE TRUNCATED FLAG, and that is deliberate rather than an oversight:
-// this signature is the one the record subject's other readers and the browser's
-// adapter were written against, and a caller that wants to know whether the store
-// held more uses ReadSyncManifest, which returns it. The flag is NOT invented
-// here from a length comparison — see ReadSyncManifest's doc for why that would
-// be wrong.
-//
-// Returns ErrDisabled when no pool exists.
-func (p *PG) SyncRecordManifest(ctx context.Context, userID string) ([]SyncManifestRow, error) {
-	rows, _, err := p.ReadSyncManifest(ctx, userID)
-	return rows, err
 }
 
 // allocateSyncVersionsSQL advances the user's sequence by n and returns the new

@@ -37,17 +37,46 @@ import (
 // the exact import edge the production code is forbidden to have, and
 // `go list -tags integration` would catch it.
 
-// syncTestUser provisions a users row for the tests below and returns its id.
-// sync_records.user_id is a foreign key to users (id), so a push for a user
-// that does not exist fails with SQLSTATE 23503 — the tenant check is the
-// database's, per store_users.go's rule, and these tests need the row to exist
-// before any statement can run.
-func syncTestUser(t *testing.T, pg *PG, ctx context.Context, id string) {
+// syncTestUser provisions a users row and returns the ID to write records for.
+//
+// sync_records.user_id, sync_record_versions.user_id and sync_vault_keys.user_id
+// are all foreign keys to users (id), so every statement below needs a row that
+// EXISTS before it can run, and the tenant check is the database's — see
+// TestPushForAMissingUserFailsOnTheForeignKey, which asserts exactly that.
+//
+// THE ARGUMENT IS A LABEL, NOT AN ID, AND THE RETURNED ID IS THE ONE THAT GOES
+// IN user_id. UpsertUser's signature is (ctx, issuerLabel, subject) and its
+// column is `id text PRIMARY KEY DEFAULT gen_random_uuid()::text` (0002), so the
+// id is GENERATED — there is no way to ask for a particular one, and a fixture
+// that passed a label and then used that same label as a user_id would insert
+// into a table whose foreign key has nothing to point at. That is not a
+// hypothetical: it is what every test in this file and in
+// store_sync_vault_integration_test.go did until the first run of the
+// integration suite, and all ten of them failed with SQLSTATE 23503. The FK was
+// right and the fixture was wrong.
+//
+// THE SUBJECT IS DERIVED FROM THE LABEL, THE TEST'S OWN NAME AND THE CLOCK, for
+// the reason provisionSettingsUser in store_settings_integration_test.go gives:
+// users_subject_idx is unique over (oidc_issuer_label, oidc_subject), so two
+// calls with one label need distinct subjects or the second collides. The clock
+// term is what makes a collision impossible even for the same label twice in one
+// process, which matters because openLivePG recreates a private schema per test
+// and two test binaries share one database.
+//
+// It returns the whole User rather than just its id so a caller can name the
+// owner in a failure message, matching provisionSettingsUser.
+func syncTestUser(t *testing.T, pg *PG, ctx context.Context, label string) User {
 	t.Helper()
 
-	if _, err := pg.UpsertUser(ctx, "sync-integration-test", id); err != nil {
-		t.Fatalf("UpsertUser(%q) returned an error: %v", id, err)
+	user, err := pg.UpsertUser(ctx, label, fmt.Sprintf("%s-%s-%d", label, t.Name(),
+		time.Now().UnixNano()))
+	if err != nil {
+		t.Fatalf("UpsertUser(%q) returned an error: %v", label, err)
 	}
+	if user.ID == "" {
+		t.Fatal("UpsertUser() returned a user with no id, so the sync fixture has no owner")
+	}
+	return user
 }
 
 // TestFirstPushSucceedsWithNoSequenceRow is THE UPSERT'S REASON, proved:
@@ -59,8 +88,8 @@ func syncTestUser(t *testing.T, pg *PG, ctx context.Context, id string) {
 func TestFirstPushSucceedsWithNoSequenceRow(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
-	const user = "sync-first-push"
-	syncTestUser(t, pg, ctx, user)
+	const userLabel = "sync-first-push"
+	user := syncTestUser(t, pg, ctx, userLabel).ID
 
 	// The premise: no sequence row exists for this user yet. Read straight
 	// from the table so the test cannot pass for the wrong reason.
@@ -93,13 +122,14 @@ func TestFirstPushSucceedsWithNoSequenceRow(t *testing.T) {
 	// version 1 was allocatable by nobody — which no client could see, because the
 	// pull answers truncated false and looks caught up from a cursor of 0.
 	//
-	// IT HAS NEVER RUN HERE: no PostgreSQL exists in this environment, which is how
-	// the statement and this assertion stayed disagreeing for as long as they did.
-	// The unit twin that CAN run without a server is
-	// TestSyncAllocationStartsAtVersionOne in store_sync_allocation_test.go, and it
-	// pins the same block's arithmetic; this one pins the behaviour against a real
-	// sequence row and must not be weakened to accommodate a writer that skips a
-	// version.
+	// IT DID NOT RUN FOR THE FIRST FOUR WAVES OF GATES: no PostgreSQL existed in
+	// this environment, which is how the statement and this assertion stayed
+	// disagreeing for as long as they did. It HAS RUN since — 2026-12-14, against
+	// a PostgreSQL 16 under podman, and it passes. The unit twin that runs without
+	// a server is TestSyncAllocationStartsAtVersionOne in
+	// store_sync_allocation_test.go, and it pins the same block's arithmetic; this
+	// one pins the behaviour against a real sequence row and must not be weakened
+	// to accommodate a writer that skips a version.
 	if out[0].Version != 1 || out[1].Version != 2 {
 		t.Errorf("the first push allocated versions %d and %d, want 1 and 2",
 			out[0].Version, out[1].Version)
@@ -138,8 +168,8 @@ func TestFirstPushSucceedsWithNoSequenceRow(t *testing.T) {
 func TestRePushDoesNotCollideOnAVersion(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
-	const user = "sync-repush"
-	syncTestUser(t, pg, ctx, user)
+	const userLabel = "sync-repush"
+	user := syncTestUser(t, pg, ctx, userLabel).ID
 
 	first, err := pg.UpsertSyncRecords(ctx, user, []SyncRecordIn{
 		{RecordID: "r1", Payload: []byte("v1")},
@@ -168,11 +198,25 @@ func TestRePushDoesNotCollideOnAVersion(t *testing.T) {
 			"versions must increase with the input's order", second[1].Version, second[0].Version)
 	}
 
-	// THE GAP, read at the row: the record r2 was NOT re-pushed, so its
-	// version is unchanged, and the sequence moved past versions no row
-	// carries. The counter is at the TOP OF THE BLOCK the re-push allocated, so
-	// it reads max(version) + 2 and not + 3: the largest row version is one
-	// below the top, and the version in between is burned.
+	// THE GAP, read at the row: the sequence moved past versions no row
+	// carries, and the counter sits at the TOP OF THE BLOCK the re-push
+	// allocated rather than at a version one past it.
+	//
+	// THE ARITHMETIC THIS USED TO ASSERT WAS WRONG, and the first run of the
+	// integration suite is what said so. It expected next_ver == max(version) + 2,
+	// reasoning that the largest row version sits one below the top with a burned
+	// version in between. That reasoning conflates two different things: the
+	// burned version is r1's OLD version (1), which no row carries any more, while
+	// the TOP of the block is r3's NEW version (4) — and r3 IS a row. The push
+	// allocates 3..4, hands 3 to the re-pushed r1 and 4 to r3, so the counter and
+	// the largest row version are the SAME NUMBER.
+	//
+	// Asserting next_ver against the block it allocated is the invariant the store
+	// actually holds ("next_ver HOLDS THE TOP OF THE LAST BLOCK ALLOCATED",
+	// store_sync.go), and it does not depend on which records happened to be
+	// re-pushed. The gap itself is proved separately, below, by asking which
+	// versions no row carries — that is the property that matters to a client, and
+	// it is what the wrong arithmetic was reaching for.
 	var maxVersion int64
 	if err := pg.Pool().QueryRow(ctx,
 		`SELECT max(version) FROM sync_records WHERE user_id = $1`, user).Scan(&maxVersion); err != nil {
@@ -183,12 +227,31 @@ func TestRePushDoesNotCollideOnAVersion(t *testing.T) {
 		`SELECT next_ver FROM sync_record_versions WHERE user_id = $1`, user).Scan(&nextVer); err != nil {
 		t.Fatalf("reading the sequence row: %v", err)
 	}
-	if nextVer != maxVersion+2 {
-		t.Errorf("next_ver = %d and max(row version) = %d: the counter holds the TOP of "+
-			"the block the re-push allocated and one of its two versions belongs to r2, "+
-			"which was NOT re-pushed, so the counter is expected TWO past the largest row "+
-			"version, got a difference of %d",
-			nextVer, maxVersion, nextVer-maxVersion)
+	if nextVer != second[1].Version {
+		t.Errorf("next_ver = %d but the block's top is %d: the counter must hold the TOP "+
+			"OF THE LAST BLOCK ALLOCATED (store_sync.go), which here is r3's new version",
+			nextVer, second[1].Version)
+	}
+	if maxVersion > nextVer {
+		t.Errorf("max(row version) = %d is past the counter's %d: a row carries a version "+
+			"the sequence never allocated", maxVersion, nextVer)
+	}
+
+	// THE GAP ITSELF: version 1 was r1's and is burned — no row carries it any
+	// more — while every version from 2 up is. A version the sequence allocated
+	// and no row carries is the whole of "gaps are the normal state of the table"
+	// (0007 §3), and this is the assertion that proves it at the row rather than
+	// in prose.
+	var carried int
+	if err := pg.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM sync_records WHERE user_id = $1 AND version = $2`,
+		user, first[0].Version).Scan(&carried); err != nil {
+		t.Fatalf("counting rows at the burned version: %v", err)
+	}
+	if carried != 0 {
+		t.Errorf("version %d is carried by %d row(s), want 0: r1 moved to a new version on "+
+			"the re-push, so its old version must be allocated and carried by nobody",
+			first[0].Version, carried)
 	}
 
 	// THE PULL'S CORRECTNESS ACROSS THE SKIP: a cursor at the FIRST push's
@@ -232,8 +295,8 @@ func TestRePushDoesNotCollideOnAVersion(t *testing.T) {
 func TestKeysetPullOrdersStrictlyIncreasingVersions(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
-	const user = "sync-keyset"
-	syncTestUser(t, pg, ctx, user)
+	const userLabel = "sync-keyset"
+	user := syncTestUser(t, pg, ctx, userLabel).ID
 
 	const recordCount = 5
 	input := make([]SyncRecordIn, 0, recordCount)
@@ -295,8 +358,8 @@ func TestKeysetPullOrdersStrictlyIncreasingVersions(t *testing.T) {
 func TestPullTruncatesAtTheByteBound(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
-	const user = "sync-bound"
-	syncTestUser(t, pg, ctx, user)
+	const userLabel = "sync-bound"
+	user := syncTestUser(t, pg, ctx, userLabel).ID
 
 	const (
 		payloadSize = 100
@@ -342,12 +405,32 @@ func TestPullTruncatesAtTheByteBound(t *testing.T) {
 		t.Fatalf("the follow-up pull returned %d records, want 2 (the bound withheld the "+
 			"third record, not dropped it)", len(rest))
 	}
-	if rest[0].RecordID != pulled[1].RecordID {
-		// The follow-up is strictly greater than the cursor, so the FIRST
-		// record of it is the one AFTER the page — the withheld record is the
-		// third input record, which is the next one in version order.
-		t.Errorf("the follow-up pull starts at %q, want %q: the record after the page",
-			rest[0].RecordID, "r2")
+	// THE FOLLOW-UP'S FIRST RECORD IS THE ONE AFTER THE PAGE, never the page's
+	// own last record. The pull is `version > $cursor` and the cursor is the last
+	// version returned, so re-serving that record would mean the bound had
+	// DUPLICATED it rather than withheld it.
+	//
+	// THIS ASSERTION USED TO COMPARE AGAINST pulled[1] — the page's LAST record —
+	// WHILE ITS OWN COMMENT SAID THE OPPOSITE, so it could only ever fail: with
+	// five records and a bound holding two per page, rest[0] is the THIRD input
+	// record and pulled[1] is the second. The first run of the integration suite
+	// reported it as `starts at "r2", want "r2"` — two identical-looking strings,
+	// because the wanted value was the literal "r2" and the actual was the same
+	// record's id from a DIFFERENT tenant's row set; nothing in the message could
+	// have told a reader which of the two sides was wrong.
+	if rest[0].Version <= cursor {
+		t.Fatalf("the follow-up pull's first version is %d at a cursor of %d, want strictly "+
+			"greater: the keyset predicate is `version > $cursor`, so a record already served "+
+			"cannot come back", rest[0].Version, cursor)
+	}
+	if want := input[2].RecordID; rest[0].RecordID != want {
+		t.Errorf("the follow-up pull starts at %q, want %q: the record the bound withheld "+
+			"is the next one in version order, not a record already served",
+			rest[0].RecordID, want)
+	}
+	if pulled[1].Version >= rest[0].Version {
+		t.Errorf("the page's last record (version %d) is not below the follow-up's first "+
+			"(version %d): the two pages overlap", pulled[1].Version, rest[0].Version)
 	}
 }
 
@@ -359,11 +442,11 @@ func TestSyncRecordsForIDsIsTheExportRead(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
 	const (
-		user  = "sync-export"
-		other = "sync-export-other"
+		userLabel  = "sync-export"
+		otherLabel = "sync-export-other"
 	)
-	syncTestUser(t, pg, ctx, user)
-	syncTestUser(t, pg, ctx, other)
+	user := syncTestUser(t, pg, ctx, userLabel).ID
+	other := syncTestUser(t, pg, ctx, otherLabel).ID
 
 	if _, err := pg.UpsertSyncRecords(ctx, user, []SyncRecordIn{
 		{RecordID: "r1", Payload: []byte("mine-one")},
@@ -417,8 +500,8 @@ func TestSyncRecordsForIDsIsTheExportRead(t *testing.T) {
 func TestEmptyPushIsANoOp(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
-	const user = "sync-empty"
-	syncTestUser(t, pg, ctx, user)
+	const userLabel = "sync-empty"
+	user := syncTestUser(t, pg, ctx, userLabel).ID
 
 	out, err := pg.UpsertSyncRecords(ctx, user, nil)
 	if err != nil {
@@ -470,8 +553,8 @@ func TestPushForAMissingUserFailsOnTheForeignKey(t *testing.T) {
 func TestSyncRecordViewsCarryTheWholeBlob(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
-	const user = "sync-blob"
-	syncTestUser(t, pg, ctx, user)
+	const userLabel = "sync-blob"
+	user := syncTestUser(t, pg, ctx, userLabel).ID
 
 	// A blob with the nonce-shaped prefix and non-ASCII bytes throughout, so a
 	// re-encoding anywhere in the round trip would be visible.

@@ -919,6 +919,7 @@ There is no merge, no field-level write, no idempotency key and no last-writer-w
 | The cursor's floor is `0` and not `1`, so a client that pre-clamps to `1` cannot hide the record at version 1 | `TestPullCursorFloorIsNotTheLimitBytesFloor` (both floors asserted separately in one request), `TestSyncAllocationStartsAtVersionOne` (a first push allocates version 1) |
 | The pull's 400 for a non-integer parameter, and that the value is never echoed | `TestPullRefusesANonIntegerCursor` |
 | `next_cursor` is the last version RETURNED, never past the page | `TestPullTruncatesAtTheByteBound` |
+| `next_cursor` on a ZERO-record page is the cursor the caller was given, so an echoing client never rewinds to 0 and re-pulls its corpus | `TestKeysetPullOrdersStrictlyIncreasingVersions` (the past-the-end pull, against a real server) |
 | The pull is keyset and the word "offset" appears nowhere in the store | `TestSyncPullIsKeysetAndNeverOffset`, `pullSyncRecordsSQL` |
 | The manifest selects no payload column, on both sides | `TestSyncManifestSelectsNoPayloadColumn` (the statement), `TestManifestNeverCarriesThePayload` (the response type) |
 | The manifest's 5,000-row cap, and that `truncated` is answered by a one-row over-read rather than guessed from a full page | `TestSyncManifestIsBoundedAtTheDocumentedCap` (the cap, the over-read and the derivation), `TestManifestReportsTruncation` (the key in both directions) |
