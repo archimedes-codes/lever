@@ -122,6 +122,49 @@ find . -name '*.go' -not -path './.git/*' | xargs wc -l | sort -n | tail -20
   dependency, and the option that WOULD have cost one (a real KMS or Vault) is deferred in
   `docs/decisions/0006-settings-sync.md` as a board decision rather than a code one.
 
+## Branches and worktrees
+
+A worktree is a tool for running work concurrently, and this repo has no remote — so a
+merged feature branch is **dead weight that reads like live work**. `git branch
+--no-merged main` lists eight of them here, and every one was in fact already shipped:
+squash-merging produces a new commit that is not an ancestor of the branch tip, so git
+reports a merged branch as unmerged. **Do not read that list as "eight unfinished
+features."** It is stale bookkeeping, and a card that greps it starts from a false premise.
+
+The rule: **prune a feature branch and its worktree in the commit that lands it**, not in a
+later hygiene card. The order is `git worktree remove <dir>` (then `git worktree prune`)
+*before* `git branch -d` — git refuses to delete a branch a worktree holds.
+
+Before pruning, prove the content landed rather than trusting the branch name:
+
+```bash
+mb=$(git merge-base main <branch>)
+git diff --name-status "$mb" <branch> | while read st f; do
+  # an 'A' file with no main counterpart is content that exists ONLY on the branch
+  git cat-file -e "main:$f" 2>/dev/null || echo "ONLY-ON-BRANCH: $f"
+done
+```
+
+That check is what earns the prune. On 2026-12-14 it found exactly one such file across
+eight branches — `docs/research/production-hardening.md`, 683 lines, whose commit
+`f559c91` was never merged while its findings shipped to `main` as `dfcbc63`. The card's
+`research` artifact pointed at that path, so the board's pointer resolved to nothing. It is
+restored as `c1122fd`; a prune that had run before the audit would have destroyed it.
+
+Two things to leave alone, because they are not stale:
+
+- **A worktree with no commits and no dirt is a live card, not debris.** `feature/total-sync`
+  was created from `main` at the start of card #31's session; deleting it deletes the tree
+  that session is meant to work in. Check `git log --oneline main..HEAD` *and* the reflog's
+  creation time before calling a clean tree abandoned.
+- **An untracked scratch directory is not a reason to skip the audit**, but it is a reason to
+  read it before reaching for `--force`. `git worktree remove` refuses on untracked files, and
+  forcing past that is fine only once you have looked at what is in there.
+
+Archive a pruned tip with an annotated tag (`archive/<branch-with-dashes>`) if anything in it
+is not already on `main`. Tags survive a branch deletion and make the prune reversible; the
+`archive/*` tags from 2026-12-14 are the eight tips listed above.
+
 ## Standing answers
 
 Pre-answered decisions for agent sessions in this repo. One fork per line:
