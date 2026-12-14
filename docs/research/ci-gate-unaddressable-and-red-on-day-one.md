@@ -7,6 +7,32 @@ task: tsk_4a0d2803-5f88-406d-9169-61a9232f216b
 
 # Not "no CI" but "an unaddressable CI definition" — and it is red on day one
 
+> **CORRECTION — 2026-12-15, after this document was written.** This is a research record and its
+> body is deliberately NOT rewritten; read it as of `cdbb051` on `feature/43-ci-gate-never-runs`.
+> Four of its claims were superseded by the work that landed the document, and card #43's
+> `corrections-2026-12-15` artifact is the measurement behind each:
+>
+> 1. **"It has never executed once" — was true when written, is false now.** Run `49371555933`
+>    (`push`, head `054e7cb`) concluded `success` in 2m25s, and four runs on `main` have since been
+>    green. The remote is `github.com/archimedes-codes/lever`, public; `CI` is a required check
+>    enforced by ruleset `require-ci`. See
+>    [`docs/decisions/0011`](../decisions/0011-ci-runs-on-a-public-github-remote-and-blocks-merges.md).
+> 2. **"It would go red on its first run, at step 9 of 10, on card #44's fixture" — the fixture half
+>    never happened.** Card #44 (`a2176c1`) had already fixed the 33-character keys and moved them
+>    into an *untagged* test, so the integration suite ran to **1899 PASS / 0 FAIL / 0 SKIP** and
+>    `TestRewrapWalkMovesEveryRowUnderTheNewKeyAgainstALiveDatabase` passed on its first ever
+>    execution. The prediction was reasonable against `cdbb051` and wrong against `main`.
+> 3. **The `ci.yml` line numbers throughout are against a 109-line file.** It is now **198** — the
+>    lint step moved to `:188-198`, the self-test was added at `:103-125`, and `timeout-minutes: 20`
+>    at `:58`. Re-locate before citing.
+> 4. **Gap 2's "unverified in all three files" is now four**, because ADR 0011 repeats the
+>    "v2.15 is the first release whose analysis core can decode this toolchain's export data" claim.
+>    Still unverified; filed as CONSOLIDATION item 23. Likewise `Makefile:165`'s drifted figure has
+>    been corrected (95 / 101, dated), so Gap 6 no longer stands.
+>
+> What survives untouched is the document's actual thesis — that the gap was never "there is no CI"
+> but a workflow nothing could address — and that reading is why this card exists.
+
 **Research question, settled in one sentence:** card #43's two premises are dead, so this asked what
 actually survives — and specifically whether the one gap the corrections artifact named ("no git
 remote, so `make ci` never runs on push") is the right statement of what is wrong.
