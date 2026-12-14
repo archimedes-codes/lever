@@ -407,3 +407,48 @@ func TestMigrationNamePattern(t *testing.T) {
 		})
 	}
 }
+
+// TestNoMigrationUsesGoStyleComments is the guard whose absence let
+// 0009_notification_queue.sql ship broken.
+//
+// PostgreSQL has no `//` comment. The runner hands a migration file to tx.Exec
+// verbatim over the simple query protocol (see applyOne), so a `//` line is not
+// ignored and not merely ugly — it is SQLSTATE 42601, and because applyOne
+// wraps the file and its bookkeeping row in ONE transaction, the whole migration
+// fails. Measured, not theorised: this exact defect stopped `./bin/lever
+// -migrate up` on 0009 against a real PostgreSQL 16, which means lever did not
+// boot against a real database at all. It was invisible for the length of the
+// card because every unit test in the tree reads .sql files as TEXT, and no
+// no-database test sends one to a server.
+//
+// The failure mode is deliberately a hard one: a schema change that only a live
+// database can validate is a schema change the unit suite cannot vouch for, so
+// the check that CAN run without a database has to be the cheap syntactic one.
+// ONE spelling is refused, and that narrowness is deliberate. The tempting second
+// check — a `--` comment with SQL stranded after it on the same line — was written
+// first and thrown away: these files are mostly prose, and prose contains
+// parentheses and semicolons, so it fired on 100-odd correct comment lines in the
+// eight healthy migrations. A guard that cries wolf on a correct file gets
+// weakened or deleted by the next reader, which is worse than not having it.
+func TestNoMigrationUsesGoStyleComments(t *testing.T) {
+	all, err := All()
+	if err != nil {
+		t.Fatalf("All() returned an error: %v", err)
+	}
+	if len(all) == 0 {
+		t.Fatal("All() returned no migrations, so this test proved nothing")
+	}
+
+	for _, m := range all {
+		for i, line := range strings.Split(m.SQL, "\n") {
+			lineNo := i + 1
+
+			if i := strings.Index(line, "//"); i >= 0 {
+				t.Errorf("%s:%d uses a Go-style `//` comment, which PostgreSQL cannot "+
+					"parse: the file is sent to the server verbatim and the migration "+
+					"fails with SQLSTATE 42601, taking its whole transaction with it.\n"+
+					"    %s\nuse `--`", m.Name, lineNo, strings.TrimSpace(line))
+			}
+		}
+	}
+}

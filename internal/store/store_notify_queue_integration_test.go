@@ -521,11 +521,26 @@ func TestPurgeNotificationsRemovesFinalisedRowsOlderThanTheCutoffAndLeavesPendin
 	// store_pairing_sweep_integration_test.go refuses.
 	// The loop is the CLAIM half of the pair: every store method stamps now(), so both
 	// rows must be claimed before the direct SQL below backdates them. It ranges over
+	// The loop is the CLAIM half of the pair: every store method stamps now(), so both
+	// rows must be claimed before the direct SQL below backdates them. It ranges over
 	// the slice rather than naming a count because the two ids are the two rows the
 	// backdate and the purge assertion both depend on.
+	//
+	// THE LIMIT IS 1, NOT 10, AND THE THIRD ROW IS WHAT PROVES WHY. The claim is a BATCH
+	// by design — production claims QueueBatchLimit (20) rows per pass, and the ORDER BY
+	// not_before, id makes that deterministic — so a limit of 10 here claimed all THREE
+	// rows including the `pending` one this test exists to protect, and the assertion
+	// below saw it at `sending`. That is a test bug, not a store bug: the store was
+	// answering exactly the question it is asked. Setup that means "lease this one row"
+	// asks for one row.
 	for range []string{sent, dead} {
-		if _, err := p.ClaimNotifications(ctx, 10, time.Minute); err != nil {
+		claimed, err := p.ClaimNotifications(ctx, 1, time.Minute)
+		if err != nil {
 			t.Fatalf("ClaimNotifications() returned an error: %v", err)
+		}
+		if len(claimed) != 1 {
+			t.Fatalf("the setup claim returned %d row(s), want 1: this loop claims one row per "+
+				"pass so the third row stays untouched", len(claimed))
 		}
 	}
 	if err := p.CompleteNotification(ctx, sent); err != nil {
@@ -641,12 +656,15 @@ func TestAnExpiredLeaseIsReclaimedAndALiveOneIsNot(t *testing.T) {
 		t.Fatalf("EnqueueNotification() for the live row: %v", err)
 	}
 
-	// Both rows are claimed by "the worker that is about to die". The first claim
-	// takes the older row and the second takes the newer one, each under its own
-	// lease, and NEITHER is completed or rescheduled — which is exactly what a crash
-	// between ClaimNotifications and the terminal statement leaves behind.
+	// Both rows are claimed by "the worker that is about to die". Each claim takes ONE
+	// row under its own lease — the limit is 1 and not 10 because the claim is a batch
+	// by design (production claims QueueBatchLimit (20) per pass), so a larger limit
+	// took both rows on the FIRST iteration and the second iteration then got zero,
+	// which is the failure this assertion is written to report. Neither row is
+	// completed or rescheduled — which is exactly what a crash between
+	// ClaimNotifications and the terminal statement leaves behind.
 	for _, id := range []string{abandoned, live} {
-		claimed, err := p.ClaimNotifications(ctx, 10, time.Minute)
+		claimed, err := p.ClaimNotifications(ctx, 1, time.Minute)
 		if err != nil {
 			t.Fatalf("the setup ClaimNotifications() returned an error: %v", err)
 		}

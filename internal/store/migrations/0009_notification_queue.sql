@@ -340,10 +340,10 @@
 -- is owed cannot vanish because someone rolled back a schema) is the reason the table is here at
 -- all rather than in a process-local buffer.
 
-// THE TWO INDEXES AND WHAT EACH ONE IS FOR. Both have a reader in the claim and neither
-// has one anywhere else in the tree, and saying so is the point: `locked_until` used to
-// be written by three statements and read by NONE, which is the same as saying the lease
-// was decoration and a worker death orphaned its row forever.
+-- THE TWO INDEXES AND WHAT EACH ONE IS FOR. Both have a reader in the claim and neither
+-- has one anywhere else in the tree, and saying so is the point: `locked_until` used to
+-- be written by three statements and read by NONE, which is the same as saying the lease
+-- was decoration and a worker death orphaned its row forever.
 CREATE TABLE IF NOT EXISTS notification_queue (
     id                uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id           text        NOT NULL REFERENCES users (id) ON DELETE CASCADE,

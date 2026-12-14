@@ -111,6 +111,7 @@ make vet              # go vet, including -tags integration
 make lint             # golangci-lint run ./...
 make ci               # fmt-check -> vet -> lint -> test-race  ← the gate
 make test-integration DATABASE_URL=postgres://user:pass@localhost:5432/lever
+make verify-integration  # the same, counting PASS/FAIL/SKIP instead of printing 'ok'
 make migrate-up       # apply pending migrations
 make migrate-down     # refuses, with the reason (there are no down migrations)
 make db-up / db-down  # a throwaway postgres:16-alpine for the integration tests
@@ -124,21 +125,27 @@ is for, and what CI does.
 Tests that need a database carry `//go:build integration` **and** skip when
 `LEVER_DATABASE_URL` is unset, so the default test command needs no Postgres.
 
-**`make db-up` needs a docker daemon, and podman is a drop-in substitute.** On a
-machine with podman and no docker, the same container by any other name serves
-the suite:
+**`make db-up` uses docker or podman, whichever it finds.** `CONTAINER_RUNTIME` is
+discovered from `PATH` and the targets go through it, so a podman-only machine needs
+no override and no hand-written `podman run`:
 
 ```bash
-podman run -d --name lever-pg -e POSTGRES_USER=lever -e POSTGRES_PASSWORD=lever \
-  -e POSTGRES_DB=lever -p 5432:5432 docker.io/library/postgres:16-alpine
-make migrate-up && make test-integration
+make db-up && make verify-integration     # podman is picked up automatically
+make db-up CONTAINER_RUNTIME=docker       # to choose explicitly
 ```
 
 `DATABASE_URL` defaults to `postgres://lever:lever@localhost:5432/lever?sslmode=disable`,
-so once the port is bound the Makefile targets need no override. Without this the
-integration suite silently stays unrun: it compiles under `make ci`'s `go vet
--tags integration` and skips at runtime, which is a green gate that proves nothing
-about the SQL. On 2026-12-14 that blind spot hid a real defect for four waves.
+which is what the container publishes, so once the port is bound no target needs an
+override.
+
+Without a database the integration suite stays unrun, and the reason that is
+*dangerous* rather than merely inconvenient is that `t.Skip` is invisible in the
+summary line: `go test` prints `ok` for a package whose tests all skipped, exactly as
+it does for one that passed. (It is not silent in every direction — an unreachable
+URL with the integration tag on fails 97 tests loudly — the quiet case is specifically
+the unset variable, which is what a machine with no runtime produces.) Use
+`make verify-integration` to count PASS/FAIL/SKIP rather than reading `ok`.
+On 2026-12-14 that blind spot hid a real defect for four waves.
 
 ## Configuration
 

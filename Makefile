@@ -153,24 +153,71 @@ migrate-down: ## Refuse to unwind migrations, with the reason (there are no down
 # The integration tests skip without LEVER_DATABASE_URL, so this container is a
 # convenience, never a requirement. internal/store/*_integration_test.go points
 # at `make db-up` by name, so the target exists.
+#
+# THE RUNTIME IS DISCOVERED, NOT ASSUMED, AND THAT IS THE POINT OF THE CHANGE.
+# These targets hard-coded `docker`, and the box that wrote the notification-queue
+# integration tests had podman and no docker. `make db-up` therefore failed, the
+# tests skipped, and the suite that proves the durable queue's retry cycle went
+# unrun for the whole card.
+#
+# WHY THAT IS QUIET, stated precisely, because the obvious story is wrong. It is
+# NOT that a failed database connection reports as a pass: with the integration
+# tag and an unreachable URL, 97 tests FAIL loudly (measured). The quiet case is
+# the `t.Skip` one — every one of these tests calls t.Skip when LEVER_DATABASE_URL
+# is UNSET, and `go test` prints `ok` for a package whose tests all skipped, exactly
+# as it does for one that passed. A skipped test is indistinguishable from a green
+# one in the summary line, and 'ok' is what a reader skimming for trouble looks for.
+# So the two habits that matter are: run `make db-up` first, and count PASSes with
+# `make verify-integration` rather than reading `ok`.
+
+# CONTAINER_RUNTIME is the first of docker/podman that is on PATH. Override it:
+# `make db-up CONTAINER_RUNTIME=podman`. It is exported-usable and every target
+# below goes through it, so adding a third runtime means editing one line.
+CONTAINER_RUNTIME ?= $(shell command -v docker >/dev/null 2>&1 && echo docker || \
+                         command -v podman >/dev/null 2>&1 && echo podman || echo none)
 
 .PHONY: db-up
 db-up: ## Start a throwaway PostgreSQL 16 for the integration tests.
-	@echo "==> docker run postgres:16-alpine on :5432 (user/pass/db: lever)"
+	@test "$(CONTAINER_RUNTIME)" != none || { \
+		echo "no container runtime found: need docker or podman on PATH."; \
+		echo "The integration tests SKIP without a database, which looks exactly like"; \
+		echo "passing in 'go test ./...' output — so run them against a real Postgres"; \
+		echo "before trusting anything that depends on it."; \
+		exit 1; }
+	@echo "==> $(CONTAINER_RUNTIME) run postgres:16-alpine on :5432 (user/pass/db: lever)"
 	# Idempotency: --rm only cleans up on exit, so a container stopped some
-	# other way still holds the name "lever-pg" and the docker run below would
+	# other way still holds the name "lever-pg" and the run below would
 	# fail with a name conflict. Remove any stale container first; tolerate the
 	# common case where none exists.
-	-docker rm -f lever-pg >/dev/null 2>&1
-	docker run -d --name lever-pg --rm \
+	-$(CONTAINER_RUNTIME) rm -f lever-pg >/dev/null 2>&1
+	$(CONTAINER_RUNTIME) run -d --name lever-pg --rm \
 		-e POSTGRES_USER=lever -e POSTGRES_PASSWORD=lever -e POSTGRES_DB=lever \
-		-p 5432:5432 postgres:16-alpine
+		-p 5432:5432 docker.io/library/postgres:16-alpine
 	@echo "    then: make test-integration  (DATABASE_URL defaults to this container)"
 
 .PHONY: db-down
 db-down: ## Stop the throwaway PostgreSQL started by db-up.
-	@echo "==> docker stop lever-pg"
-	docker stop lever-pg
+	@echo "==> $(CONTAINER_RUNTIME) stop lever-pg"
+	-$(CONTAINER_RUNTIME) stop lever-pg
+
+# verify-integration is the countermeasure named above: it runs the same suite but
+# counts PASS/FAIL/SKIP instead of letting a reader interpret 'ok'.
+.PHONY: verify-integration
+verify-integration: ## Run the integration tests and prove they actually ran.
+	@echo "==> go test -tags integration -count=1 -v ./... (counting PASSes, not trusting 'ok')"
+	@LEVER_DATABASE_URL='$(DATABASE_URL)' go test -tags integration -count=1 -v ./... \
+		> /tmp/lever-integration.log 2>&1; \
+		status=$$?; \
+		passed=$$(grep -c -- '--- PASS' /tmp/lever-integration.log || true); \
+		failed=$$(grep -c -- '--- FAIL' /tmp/lever-integration.log || true); \
+		skipped=$$(grep -c -- '--- SKIP' /tmp/lever-integration.log || true); \
+		echo "    $$passed PASS, $$failed FAIL, $$skipped SKIP  (log: /tmp/lever-integration.log)"; \
+		if [ "$$skipped" -gt 0 ]; then \
+			echo "    $$skipped test(s) SKIPPED — a database was expected and not found."; \
+			echo "    A skip is not a pass. Run 'make db-up' first."; \
+		fi; \
+		if [ "$$failed" -gt 0 ]; then grep -- '--- FAIL' /tmp/lever-integration.log; fi; \
+		exit $$status
 
 # ---- Container --------------------------------------------------------------
 

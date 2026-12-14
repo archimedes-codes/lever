@@ -1,14 +1,28 @@
 //go:build integration
 
-// HONESTY NOTE, as of the commit that added it: THIS FILE HAS NEVER BEEN EXECUTED. The
-// box that wrote it had no Postgres, no docker and no postgres binaries — all three
-// were checked — so the integration suite it belongs to has never run here and this
-// test's green is UNPROVEN. It is the proof of this card's CENTRAL feature (the retry
-// cycle: claim -> reschedule -> the wait elapses -> claim again with attempts = 2), so
-// do not trust it until `make test-integration` has been run against a real database
-// and this file's tests have actually passed. Nothing below is weakened for that
-// reason: the test is written to be right, and the note is the only honest way to say
-// it has not been seen to be.
+// EXECUTED, on a real PostgreSQL 16, and it found a bug on the way.
+//
+// This file shipped with the opposite note: "THIS FILE HAS NEVER BEEN EXECUTED — the box
+// that wrote it had no Postgres, no docker and no postgres binaries." That is now false.
+// The suite has been run against PostgreSQL 16.16 (podman, `postgres:16-alpine`, the same
+// image `make db-up` names), and
+// TestReschedulePutsTheRowBackInTheQueueAndItIsClaimedASecondTime — the proof of this
+// card's central feature, claim → reschedule → the wait elapses → claim again with
+// attempts = 2 — PASSES.
+//
+// THE RUN WAS NOT A RUBBER STAMP. It failed first, and the failures were the point:
+//   - migration 0009 had four `//` comment lines, which PostgreSQL cannot parse, so
+//     `migrate up` could not create notification_queue AT ALL and lever did not boot
+//     against a real database;
+//   - rescheduleNotificationSQL numbered its placeholders $1/$3/$4, so every reschedule
+//     failed with SQLSTATE 42P18 and the whole retry policy was unreachable in production
+//     while every unit test over it stayed green.
+// Both are fixed, and both now have a guard that runs WITHOUT a database. Neither was
+// findable by reading: the first is a syntax error only a server reports, the second is a
+// binding rule that lives in the server's parser rather than in the string.
+//
+// The lesson the next card in this area should take is the narrow one — a no-database test
+// can pin a statement's text and still miss that the server refuses it.
 
 package store
 

@@ -178,12 +178,25 @@ RETURNING q.id, q.user_id, q.kind, q.attempts`
 // double-count and park a notification at half its budget. The counter is a property
 // of CLAIMS and not of outcomes, so this statement writes four columns and not five.
 //
-// `not_before` IS $3 AND IT IS THE CALLER'S. This is the one place in the tree where
+// `not_before` IS $2 AND IT IS THE CALLER'S. This is the one place in the tree where
 // a Go clock legitimately enters a timestamp column, and the difference from
 // EnqueueNotification's refused `notBefore` parameter is that HERE the delay is a
 // DECISION — exponential backoff with jitter, computed from an attempt count — and
 // the caller is the only thing that knows it. EnqueueNotification's refused parameter
 // would have been a Go `time.Now()` standing in for a column default.
+//
+// THE PLACEHOLDERS ARE $1, $2, $3 AND THE NUMBERING IS LOAD-BEARING. pgx binds
+// positional arguments by ORDER, so the i-th argument becomes $i whatever digits the
+// text happens to use: a statement that skips a number asks for an argument nobody
+// passes, and PostgreSQL refuses it with SQLSTATE 42P18 ("could not determine data
+// type of parameter $2") rather than binding NULL. This statement shipped as
+// $1/$3/$4 — the numbering of a five-argument draft, kept after `attempts` was dropped
+// from the SET list — so EVERY reschedule failed and the retry policy never reached
+// the row. Found by running the integration suite against a real PostgreSQL for the
+// first time; no no-database test can see it, because a placeholder's arity is a
+// property of the SERVER's parser and not of the string.
+// TestStoreStatementsUseContiguousPlaceholders is the guard, and it reads the SQL text,
+// which is why it runs without a database.
 //
 // `last_error_class` IS A CLASS AND NEVER err.Error(), and the citation is
 // 0009's section 2 plus notifications_log_test.go's own reason: `url.Error.Error()`
@@ -192,8 +205,8 @@ RETURNING q.id, q.user_id, q.kind, q.attempts`
 // line; this column is the same rule at rest.
 const rescheduleNotificationSQL = `UPDATE notification_queue
      SET status = 'pending',
-         not_before = $3,
-         last_error_class = $4,
+         not_before = $2,
+         last_error_class = $3,
          locked_until = NULL
    WHERE id = $1
      AND status = 'sending'`
