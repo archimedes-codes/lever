@@ -118,9 +118,32 @@ make db-up / db-down  # a throwaway postgres:16-alpine for the integration tests
 make docker-build     # needs a docker daemon
 ```
 
+**`.github/workflows/ci.yml` exists and has run.** One workflow, one job (`test`), on every push and
+pull request targeting `main`, against a real `postgres:16-alpine` service — so the integration suite
+runs there rather than skipping. Its steps are, in order: a **gofmt self-test** that plants a
+misformatted file and asserts `gofmt -l .` names it, `gofmt check`, `go vet` under both tag sets,
+`go build`, `make build`, `go test -v ./...` with no database on purpose, `go test -race ./...`,
+`go test -tags integration -v ./...`, and **two** `golangci-lint` invocations pinned at `v2.15` —
+untagged and `--build-tags integration`, because 22 of the module's 290 Go files carry
+`//go:build integration` and an untagged-only run is a 268-of-290 gate. **`CI` is now a required
+status check on `main`**, enforced by the repository ruleset `require-ci`; `make ci` above is still
+the *local* gate and neither one substitutes for the other. The evidence is the first run,
+**49371555933** on 2026-12-15 at `054e7cb`: conclusion `success`, job `test` in 2m25s, every step
+green. It is recorded in full, including what the gate does **not** verify, in
+[`docs/decisions/0011-ci-runs-on-a-public-github-remote-and-blocks-merges.md`](docs/decisions/0011-ci-runs-on-a-public-github-remote-and-blocks-merges.md).
+
 `go test ./...` exits 0 even when a package has no test files, so prove the tests
 ran by counting `--- PASS` in the verbose output — that is what `make test-unit`
-is for, and what CI does.
+is for. **CI does not do this.** `.github/workflows/ci.yml` runs the suite
+verbosely, so the `--- PASS` lines are in its log, but nothing in the workflow
+counts them, asserts a non-zero count or fails on zero — a run in which every
+package reported `[no test files]` would go green. The warning is unchanged and
+now aimed at the right place: **a green CI run does not by itself prove a test
+ran.** Measured 2026-12-15 at `054e7cb`, `go test -count=1 -v ./...` is 970
+top-level `--- PASS` (anchored `^--- PASS`) across 13 packages, 0 FAIL and
+0 SKIP; `make verify-integration` against a live Postgres is 1899 PASS, 0 FAIL,
+0 SKIP. The workflow's gofmt self-test is not an answer to this either — it
+proves the *formatting* gate can fail, not that any test ran.
 
 Tests that need a database carry `//go:build integration` **and** skip when
 `LEVER_DATABASE_URL` is unset, so the default test command needs no Postgres.
@@ -142,7 +165,11 @@ Without a database the integration suite stays unrun, and the reason that is
 *dangerous* rather than merely inconvenient is that `t.Skip` is invisible in the
 summary line: `go test` prints `ok` for a package whose tests all skipped, exactly as
 it does for one that passed. (It is not silent in every direction — an unreachable
-URL with the integration tag on fails 97 tests loudly — the quiet case is specifically
+URL with the integration tag on fails **95 or 101** tests loudly depending on how
+it is invoked — measured 2026-12-15 at `054e7cb`: **95** via `make test-integration`,
+**101** forced with `-count=1`, the difference being that `go test` caches results
+per package set (the figure read "97" until it was re-measured, and an undated
+number is what let it drift). The quiet case is specifically
 the unset variable, which is what a machine with no runtime produces.) Use
 `make verify-integration` to count PASS/FAIL/SKIP rather than reading `ok`.
 On 2026-12-14 that blind spot hid a real defect for four waves.

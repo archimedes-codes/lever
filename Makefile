@@ -167,7 +167,12 @@ migrate-down: ## Refuse to unwind migrations, with the reason (there are no down
 #
 # WHY THAT IS QUIET, stated precisely, because the obvious story is wrong. It is
 # NOT that a failed database connection reports as a pass: with the integration
-# tag and an unreachable URL, 97 tests FAIL loudly (measured). The quiet case is
+# tag and an unreachable URL, the tests FAIL loudly. Measured 2026-12-15 at
+# 054e7cb: 95 via `make test-integration`, 101 forced with -count=1 — the two
+# differ because `go test` caches results per package set, and neither figure
+# should be quoted without its date and its commit. (This comment read "97
+# (measured)" until it was re-measured; "(measured)" with no date and no commit
+# attached is what let it drift.) The quiet case is
 # the `t.Skip` one — every one of these tests calls t.Skip when LEVER_DATABASE_URL
 # is UNSET, and `go test` prints `ok` for a package whose tests all skipped, exactly
 # as it does for one that passed. A skipped test is indistinguishable from a green

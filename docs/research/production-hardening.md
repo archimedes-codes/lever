@@ -25,6 +25,26 @@ task: tsk_c21f9ffe-f58b-49ca-ac0f-bbf46bf1c7b9
 > the reasoning behind the shipped fixes stays legible. The verdicts are not re-verified;
 > §5's items were closed by `dfcbc63` and the two follow-up commits after it.
 
+> **Correction note (added 2026-12-15, card #43):** four claims in §5a and Gaps 3 do not hold
+> against the tree as it now stands, and they are corrected here rather than in place because
+> `docs/research/` is a record. (1) **The golangci-lint pin is `v2.15`, not `v2.13`** — measured
+> against a 181-line `.github/workflows/ci.yml` at `054e7cb`: `version: v2.15` at `:174` and `:180`
+> (two invocations, the second `--build-tags integration`), with `golangci/golangci-lint-action@v9`
+> at `:172` and `:178`. The action version this report called "correct" is still correct; the pin it
+> called stale was already bumped. (2) **Every `ci.yml` line number §5a quotes has moved** — `:103`
+> and `:105` are now `:172`/`:174` and `:178`/`:180`, because the file gained the gofmt self-test,
+> `timeout-minutes` and the second lint invocation. (3) **`.golangci.yml`'s `version: "2"` is at
+> line 8, not line 9.** (4) **The `README.md:43-49` pointer does not resolve.** This report cites it
+> twice (`:500-501` and Gaps 3, `:667`) as recording that local `make lint` is broken by the
+> `nodwarf5` toolchain quirk; `grep -niE 'nodwarf|cannot type-check' README.md` returns **zero
+> matches**, so there is no such note to cite. **The quirk itself is also no longer a blocker:
+> `make lint` exits 0 on this box** against `go1.27.5-X:nodwarf5` (both invocations, `0 issues.`,
+> measured 2026-12-15), and the runner's own two lint steps were green in CI run 49371555933. Full
+> measurements and the delivery/CI facts they belong to are in card #43's
+> `corrections-2026-12-15` artifact and in ADR 0011
+> (`docs/decisions/0011-ci-runs-on-a-public-github-remote-and-blocks-merges.md`); the verdicts above
+> stand as written against `f8d7079`.
+
 # Production hardening & deferred debt cleanup — research
 
 The settled question, in one sentence: **for each gap filed against lever's foundation
