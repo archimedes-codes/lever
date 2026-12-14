@@ -110,18 +110,21 @@ is a **268-of-290 gate that goes green while every integration test sits unlinte
 
 Both invocations therefore run, on both sides of the divide: `make lint` runs
 `golangci-lint run ./...` and then `golangci-lint run --build-tags integration ./...`, and `ci.yml`
-carries the mirrored step pair (`.github/workflows/ci.yml:171-181`). **Both print `0 issues.`** The
+carries the mirrored step pair (`.github/workflows/ci.yml:188-198`). **Both print `0 issues.`** The
 two cannot share one `args:` — the action takes one flag set per invocation, so a combined invocation
 would be one run with a stray positional argument, not two runs. They live in the Makefile as well as
 the workflow because a local gate and CI that disagree is the drift this pair exists to close.
 
-The pin is `version: v2.15` at **both** invocations (`:174` and `:180`, measured against a 181-line
-`ci.yml`), with `golangci/golangci-lint-action@v9` at `:172` and `:178`. The pin is a floor rather
+The pin is `version: v2.15` at **both** invocations (`:191` and `:197`), with
+`golangci/golangci-lint-action@v9` at `:189` and `:195`. **Every line number in this ADR is
+measured against the 198-line `ci.yml` at `05ab4bb`** — the file was 109 lines when this card
+started and grew by 89, so a citation taken mid-run is wrong at the commit that lands it, which is
+the same defect this record exists to remove. The pin is a floor rather
 than a taste: v2.15 is the first release whose embedded analysis core can decode the export data
 `go.mod`'s toolchain writes, and anything older type-checks nothing and so reports nothing — a green
 gate that linted nothing.
 
-The job also carries **`timeout-minutes: 20`** (`:41`), with a comment naming the warm-cache
+The job also carries **`timeout-minutes: 20`** (`:58`), with a comment naming the warm-cache
 measurement and naming **fulcrum alone** as the precedent: `archimedes` and `pi-archimedes` set it
 nowhere, so the siblings must not be cited as agreeing.
 
@@ -148,8 +151,8 @@ rather than assumed, and each is a thing a green `CI` run does **not** prove:
 5. **It does not build or verify a release.** There is no `release.yml`, no artifact upload, no
    signing, no version stamping beyond `make build`'s ldflags.
 
-Point 4 is the one with a shape worth carrying forward: the workflow's **self-test** step (first in
-the workflow, `:86-108`) proves the *gofmt* gate can fail, by planting a misformatted file and
+Point 4 is the one with a shape worth carrying forward: the workflow's **self-test** step (the first step,
+`:103-125`) proves the *gofmt* gate can fail, by planting a misformatted file and
 asserting `gofmt -l .` names it. That is real evidence that a gate is wired to something — and it is
 evidence about **formatting only**. It does not prove a test ran, and a reader who takes it that
 far has made the same inference the `README.md` sentence made.
