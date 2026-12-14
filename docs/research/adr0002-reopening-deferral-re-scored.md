@@ -7,6 +7,23 @@ task: tsk_699964b3-3fdb-4d3d-bb1a-715373beea8c
 
 > **Citation banner (added 2026-12-13):** `file.go:NNN` citations in this report are to the tree as at its research date. Since then `internal/auth/pairing.go` was split into `pairing.go` + `service.go` (the `PairingService` symbols now live in `service.go`); cite the symbol, not the line. Line citations into other files may also have drifted.
 
+> **Correction note (added 2026-12-15, card #43):** three things in Gaps 7 do not hold against the
+> tree as it now stands, and they are corrected here rather than in place because
+> `docs/research/` is a record. (1) **The `README.md:43-49` pointer does not resolve.** Gaps 7 cites
+> it as recording that golangci-lint cannot type-check against the local `go1.27.5-X:nodwarf5`
+> toolchain; `grep -niE 'nodwarf|cannot type-check' README.md` returns **zero matches**. (2) **"which
+> is what CI uses" was false when written and is now observable.** There was no remote then, so
+> `.github/workflows/ci.yml` could not run at all; it has now run — run **49371555933**, head
+> `054e7cb`, conclusion `success`, 2026-12-15 — and both `golangci-lint` invocations printed
+> `0 issues.` on the runner. Locally, `make lint` also **exits 0** against the `nodwarf5` toolchain
+> (measured 2026-12-15), so the quirk Gaps 7 reports as a blocker is not one. (3) **"all nine
+> packages" is stale: the module has 13.** `go list ./... | wc -l` → **13** (measured 2026-12-15 at
+> `054e7cb`), and `go test -count=1 -v ./...` is green across all 13 with **970** top-level
+> `--- PASS`, **0** FAIL and **0** SKIP. The report's other claims — the deferral survives, on other
+> grounds — are untouched by any of this. Full measurements are in card #43's
+> `corrections-2026-12-15` artifact and in ADR 0011
+> (`docs/decisions/0011-ci-runs-on-a-public-github-remote-and-blocks-merges.md`).
+
 # ADR 0002's deferral survives, but not on the grounds it gives
 
 Research for card `tsk_699964b3` — "Open registration fires ADR 0002's reopening condition." ADR 0002

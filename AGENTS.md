@@ -152,12 +152,19 @@ find . -name '*.go' -not -path './.git/*' | xargs wc -l | sort -n | tail -20
 
 ## Branches and worktrees
 
-A worktree is a tool for running work concurrently, and this repo has no remote — so a
-merged feature branch is **dead weight that reads like live work**. `git branch
---no-merged main` lists eight of them here, and every one was in fact already shipped:
-squash-merging produces a new commit that is not an ancestor of the branch tip, so git
-reports a merged branch as unmerged. **Do not read that list as "eight unfinished
-features."** It is stale bookkeeping, and a card that greps it starts from a false premise.
+A worktree is a tool for running work concurrently, and a merged feature branch is
+**dead weight that reads like live work** whether or not a remote exists — with one now
+(`origin` = `github.com/archimedes-codes/lever`, recorded in
+[`docs/decisions/0011`](docs/decisions/0011-ci-runs-on-a-public-github-remote-and-blocks-merges.md))
+it also accumulates on `github.com`, where no local prune will ever reach it.
+`git branch --no-merged main` lists **three** here as at `054e7cb` on 2026-12-15 —
+`feature/43-ci-gate-never-runs` (one commit, the research doc that landed as `54caa81`),
+`feature/ci-gate-addressable-task4` and `feature/ci-required-check-name` (the same one commit
+between them, carried as PR #1) — and none of the three is unfinished work waiting to be
+shipped. Squash-merging produces a new commit that is not an ancestor of the branch tip, so git
+reports a merged branch as unmerged, and a card that greps that list starts from a false premise.
+(The count is dated on purpose. This paragraph used to say "eight" with no date, and an undated
+figure is what let it sit next to a remote claim that had quietly stopped being true.)
 
 The rule: **prune a feature branch and its worktree in the commit that lands it**, not in a
 later hygiene card. The order is `git worktree remove <dir>` (then `git worktree prune`)
@@ -191,7 +198,9 @@ Two things to leave alone, because they are not stale:
 
 Archive a pruned tip with an annotated tag (`archive/<branch-with-dashes>`) if anything in it
 is not already on `main`. Tags survive a branch deletion and make the prune reversible; the
-`archive/*` tags from 2026-12-14 are the eight tips listed above.
+`archive/*` tags are the pruned tips, and a **prune now has to cover the remote too** — a local
+`git branch -d` leaves the branch on `github.com` in place, so the pair is `git push origin
+--delete <branch>` alongside it, and the tag is what makes a remote deletion reversible.
 
 ## Standing answers
 
@@ -206,7 +215,15 @@ approval: auto-approve
 after-tasks: review-loop
 ```
 
-`after-tasks: review-loop` was recorded 2026-12-12, after the OIDC front door run. Its delivery
-decision is **`merge`** — this repo has no git remote, so there is no PR and no CI to open; a run
-that reaches the fork merges locally per the squash-merge rule above. `open-pr` is not available
-until a remote exists.
+`after-tasks: review-loop` was recorded 2026-12-12, after the OIDC front door run, and its
+**meaning is unchanged**: once every task is complete, run the review loop rather than stopping.
+What changed underneath it is the delivery sentence this paragraph used to hand-write, which read
+that a git remote did not exist and so there was no PR and no CI to open, with `open-pr`
+unavailable until one did. That was true when it was written and is false now: `origin` exists
+(`github.com/archimedes-codes/lever`), `CI` is a required check on `main`, and a pull request can
+be opened and merged. **This paragraph deliberately does not say which of the two the repo does**,
+because the registry already has keys for exactly that fork — `delivery` (`open-pr` | `merge`) and
+`merge-mode` (`pr-then-merge` | `direct`) — and hand-writing the answer here is how the last one
+went stale. **Neither key is present, and adding one is an owner decision, not a doc correction**:
+it changes what every future session does without asking. ADR 0011 records why the omission is
+deliberate. Until one of them is written, ask — do not infer the answer from a remote's existence.
