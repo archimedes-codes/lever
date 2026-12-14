@@ -13,11 +13,18 @@
 // count: the four methods below are one thing (a token hash in, a device out, and
 // a stamp), and nothing else in the tree shares it.
 //
+// WHY THE SCOPED LOOKUP IS THE ONE THAT GROWS, when it grows: it is the only one
+// of the two on the auth path, so a fact every authenticated request needs
+// belongs in its statement rather than in a second query on every request. The
+// owner id is the first such fact, and it arrives the way the scope does — as
+// another string of the same row — which is why deviceSQLScope reads
+// COALESCE(user_id, '') while deviceSQLName stays exactly as narrow as it was.
+//
 // THE DEPENDENCY RULE IS THE SAME ONE store_pairing.go states, and it holds here
 // for the same reason: no import of internal/auth, ever. *PG satisfies
 // auth.PairingStore STRUCTURALLY, so every method here names only string,
 // time.Time and error — types both packages already have. The two lookups differ
-// only in the third string they return, and that third string is why
+// only in the strings they return AFTER the name, and those extra strings are why
 // DeviceScopeByTokenHash is a NEW method rather than a widened DeviceByTokenHash:
 // widening would drag an auth type across the seam. The shapes of all five methods
 // are pinned by the reflect assertion in store_pairing_test.go, which is where a
@@ -60,7 +67,21 @@ const deviceSQLName = `SELECT id, name FROM devices WHERE token_hash = $1 AND re
 // DeviceScopeByTokenHash for why both exist. Same revoked filter for the same
 // reason: a revoked device's token is dead, so its scope must not be handed to a
 // verifier.
-const deviceSQLScope = `SELECT id, name, scope FROM devices WHERE token_hash = $1 AND revoked_at IS NULL`
+//
+// THE FOURTH COLUMN IS THE DEVICE'S OWNER. It is read here rather than by a
+// second statement because this is the statement the auth path already runs on
+// every request: auth.Device.UserID — the value an owner-scoped route scopes
+// itself by — comes out of the authenticating device's OWN ROW, so a handler
+// cannot reach it from a path, a body or a header. That is the whole of the
+// ownership guarantee, and it is why no UserOfDevice method was added beside it:
+// a second query per request would buy the same number and move the derivation
+// out of the statement that needs it.
+//
+// The tree's existing NULL convention is not new either: claimedCodeSQL reads a
+// nullable owner back with COALESCE over user_id and an empty-string default, and
+// ""-means-no-owner is the contract MintPairingCode already honours for an
+// operator-run mintpair. A NULL is an UNOWNED device, and it is not an error.
+const deviceSQLScope = `SELECT id, name, scope, COALESCE(user_id, '') FROM devices WHERE token_hash = $1 AND revoked_at IS NULL`
 
 // touchLastUsedSQL stamps last_used_at, and its WHERE clause IS the throttle: the
 // stamp is written on first use and then at most once per window. On most
@@ -142,8 +163,8 @@ func (p *PG) DeviceByTokenHash(ctx context.Context, tokenHash string) (id, name 
 	return id, name, nil
 }
 
-// DeviceScopeByTokenHash returns the id, name and scope of the ACTIVE device whose
-// stored token hash matches.
+// DeviceScopeByTokenHash returns the id, name, scope and OWNER of the ACTIVE
+// device whose stored token hash matches.
 //
 // WHY THIS IS A SECOND METHOD BESIDE DeviceByTokenHash RATHER THAN A WIDENING OF
 // IT, and why both stay. They are not both on the hot path: DeviceByTokenHash is
@@ -152,11 +173,21 @@ func (p *PG) DeviceByTokenHash(ctx context.Context, tokenHash string) (id, name 
 // internal/auth out of this package — a shape the reflect assertion in
 // store_pairing_test.go pins, so widening it here would not compile the sibling
 // packages that were written against the interface. DeviceScopeByTokenHash is what
-// the scope verifier calls: it needs the scope next to the id, and returning three
-// strings from a NEW method costs nothing the old one was paying. Nothing should
-// replace the other; if a future card wants one lookup instead of two, the answer
-// is to change auth.PairingStore and this file together, not to widen the return
-// in place.
+// the scope verifier calls: it needs the scope next to the id, and returning the
+// extra strings from a NEW method costs nothing the old one was paying. Nothing
+// should replace the other; if a future card wants one lookup instead of two, the
+// answer is to change auth.PairingStore and this file together, not to widen the
+// return in place.
+//
+// THE FOURTH STRING IS THE DEVICE'S OWNER — devices.user_id of this very row —
+// and it is here rather than behind a second query because THIS is the statement
+// every authenticated request already runs. auth.Device.UserID is derived from the
+// authenticating device's own row in SQL, never from a path, a body or a header,
+// which is what makes an owner-scoped route self-scoped by construction; a
+// UserOfDevice method called per request would return the same number and put the
+// derivation in Go instead of in the statement that needs it. A NULL owner
+// (deviceSQLScope's COALESCE) arrives as "", the tree's existing convention for
+// "no owner", and is NOT an error.
 //
 // THIS METHOD STAMPS last_used_at, AND DeviceByTokenHash DOES NOT. The stamp moved
 // because THIS is the method the authenticated path runs: auth's PairingService.
@@ -180,14 +211,14 @@ func (p *PG) DeviceByTokenHash(ctx context.Context, tokenHash string) (id, name 
 // wrapped with %w — cmd/lever/pairing.go matches that sentinel to turn a miss into a
 // 401, and a different shape here would put revoked devices back on 503. Match it
 // with errors.Is, never with ==, because pgx.ErrNoRows is a proxy error.
-func (p *PG) DeviceScopeByTokenHash(ctx context.Context, tokenHash string) (id, name, scope string, err error) {
+func (p *PG) DeviceScopeByTokenHash(ctx context.Context, tokenHash string) (id, name, scope, userID string, err error) {
 	if p.pool == nil {
-		return "", "", "", fmt.Errorf("store: device scope by token hash: %w", ErrDisabled)
+		return "", "", "", "", fmt.Errorf("store: device scope by token hash: %w", ErrDisabled)
 	}
 
 	row := p.pool.QueryRow(ctx, deviceSQLScope, tokenHash)
-	if scanErr := row.Scan(&id, &name, &scope); scanErr != nil {
-		return "", "", "", fmt.Errorf("store: no active device for token: %w", scanErr)
+	if scanErr := row.Scan(&id, &name, &scope, &userID); scanErr != nil {
+		return "", "", "", "", fmt.Errorf("store: no active device for token: %w", scanErr)
 	}
 
 	// THE ONE STAMP ON THE AUTH PATH. Best effort, and the request still succeeds:
@@ -204,7 +235,7 @@ func (p *PG) DeviceScopeByTokenHash(ctx context.Context, tokenHash string) (id, 
 		p.logger.Warn("store: could not stamp last_used_at",
 			"device_id", id, "error", err)
 	}
-	return id, name, scope, nil
+	return id, name, scope, userID, nil
 }
 
 // RevokeDevice stamps revoked_at on a device so its token stops working. The row

@@ -1,9 +1,10 @@
-// Error sentinels for the pairing store.
+// Error sentinels for the pairing store, and for settings sync.
 //
-// These mirror auth.ErrCodeExpired / ErrCodeConsumed / ErrCodeUnknown, and they
-// exist because internal/store must not import internal/auth: store's only
-// non-stdlib import is pgx, and auth's only non-stdlib surface is net/http,
-// crypto and encoding (ARCHITECTURE.md, "The dependency rule").
+// The four ErrCode* sentinels mirror auth.ErrCodeExpired / ErrCodeConsumed /
+// ErrCodeUnknown, and they exist because internal/store must not import
+// internal/auth: store's only non-stdlib import is pgx, and auth's only
+// non-stdlib surface is net/http, crypto and encoding
+// (ARCHITECTURE.md, "The dependency rule").
 //
 // The translation happens ONE LAYER UP, in internal/server, which is the one
 // package that imports store and the only one the design assigns status mapping
@@ -27,6 +28,11 @@
 // Nothing above the HTTP layer may branch on these by string. Every error this
 // package returns is wrapped with %w, never %v, so errors.Is stays transparent
 // through every layer.
+//
+// ErrSettingsConflict is the fifth and the first whose subject is not a pairing
+// code. It sits here for the same rule rather than a shared subject: it is a
+// value a caller above the HTTP layer branches on, and this file is where those
+// values are declared.
 
 package store
 
@@ -58,3 +64,24 @@ var ErrCodeUnknown = errors.New("store: pairing code is not claimable")
 // either (no auth -> store import), so it passes through unlabelled and is
 // collapsed by the handler exactly as ErrCodeUnknown is.
 var ErrCodeNotFound = errors.New("store: pairing code not found")
+
+// ErrSettingsConflict means the CAS lost: another device wrote a newer version
+// between the reader's GET and this PUT. Zero rows affected is the signal, and
+// it is the same mechanism claimSQL documents — PostgreSQL re-evaluates the
+// WHERE clause against the newest committed tuple version (EvalPlanQual).
+//
+// It is the fifth sentinel in this file and the first whose subject is not a
+// pairing code, and the reason it sits here beside the other four is the one rule
+// this file exists to enforce: every value a caller above the HTTP layer may
+// branch on is declared here, wrapped with %w and never with %v, so errors.Is
+// stays transparent through every layer. Callers above it cannot tell "stale"
+// from "created" by message — they tell by identity — and nothing above the HTTP
+// layer may branch on these by string.
+//
+// IT IS NOT THE LABEL FOR EVERY FAILED WRITE. A first push that loses a
+// primary-key conflict and a first push whose owner does not exist both arrive as
+// SQLSTATE 23503; neither is returned wrapped in this sentinel, and
+// WriteUserSettings' doc comment is where that decision is recorded, because
+// telling a client its version is stale when no tenant exists is a lie about a
+// state the store can see.
+var ErrSettingsConflict = errors.New("store: settings version conflict")

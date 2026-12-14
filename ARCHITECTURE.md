@@ -1,8 +1,8 @@
 # Architecture
 
-What each package owns, the one rule that keeps them honest, and the three
-procedures a contributor repeats: add an endpoint, add a notification channel,
-add a migration.
+What each package owns, the one rule that keeps them honest, and the procedures
+a contributor repeats: add an endpoint, add a route-scoped middleware, add a
+notification channel, add a migration.
 
 **[AGENTS.md](AGENTS.md)** is binding and owns the file-size rule (a file that
 crosses ~600 lines gets split, not appended to) and the settled stack decisions.
@@ -17,12 +17,24 @@ cmd/lever ─┬→ internal/server ─┬→ internal/auth       (imports nothi
            │                   └→ internal/ratelimit ─→ internal/config
            ├→ internal/web ────┬→ internal/oidc ─────→ (go-oidc)
            │                   └→ internal/config
+           ├→ internal/settings → (stdlib only)      leaf: a cipher, imports nothing of ours
            ├→ internal/store ──→ (pgx)
            └→ internal/store/migrations ─→ (pgx)     (only -migrate reaches this)
 
 internal/config — leaf: imports nothing of ours; everything may import it.
 internal/oidc  — leaf too: nothing of ours; its only external library is go-oidc,
                  and discovery is the ONE place that library is used.
+internal/settings — a leaf in the same standing, and the newest one: it holds the
+                 AES-256-GCM cipher and the HKDF-SHA-256 derivation over
+                 LEVER_SETTINGS_MASTER_KEY, and every import is the standard
+                 library, so the direct-dependency count does not move. Its
+                 importers are internal/server (handlers_settings.go and
+                 settings_service.go, which name settings.ErrUndecryptable and
+                 settings.Service) and cmd/lever's settings.go, which builds it;
+                 internal/web never names it and internal/store must never import
+                 it — the direction is settings over store, never the reverse,
+                 which is why store.SettingsView is declared in the store package
+                 rather than imported.
 internal/web   — imports internal/config and internal/oidc only. It never names
                  internal/store, internal/auth or internal/server, so every seam it
                  needs is declared in it and adapted in cmd/lever.
@@ -81,6 +93,7 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 | `internal/server` | The chi router, middleware, handlers (including the two device self-management routes), JSON responses. | Business rules; persistence. |
 | `internal/web` | The website: HTML views, the human session, CSRF, and the human routes — login, the per-provider start, the callback, logout, the devices page and the mint form (`POST /mint`, the mint route's home). Imports `config` and `oidc` only. | `/v1`: every JSON route stays in `internal/server`, and the website never names `store` or `auth` — its seams are declared here and adapted in `cmd/lever`. |
 | `internal/oidc` | The OIDC client: discovery, PKCE, state and nonce, ID-token verification, the provider registry. Pure: imports nothing of ours; go-oidc is used for discovery only. | Session or user concerns — it ends at a verified identity. |
+| `internal/settings` | The at-rest cipher: AES-256-GCM over one HKDF-SHA-256-derived key per user, the AAD binding (`user_id`, key version, format version), the two sentinels (`ErrNotConfigured`, `ErrUndecryptable`). Pure: every import is the standard library, so the direct-dependency count does not move. | HTTP: it renders no status and knows nothing of `chi`. It also never canonicalises — that is `internal/server`'s `SettingsService.Put`, and `Seal` encrypts the bytes it is given. |
 | `internal/auth` | Codes, tokens, hashing, `RequireDeviceToken`, `TokenVerifier`, the device self-read service, and `UserService.Provision` — the writer that populates `users`. | The router: it returns middleware, not routes. |
 | `internal/ratelimit` | The attempt budgets — the claim one and the login one, both from `config.AttemptBudget`: bucket parameters, the per-address key, `Decision`. | HTTP. It never writes a response and renders no status. |
 | `internal/notify` | The `Notifier` seam and one file per channel. | Who decides to notify, or when. |
@@ -90,10 +103,22 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 to `notify.Log`), `Pairing`, `Devices` and `Verifier` (the three nil together
 when `LEVER_DATABASE_URL` is unset ⇒ `POST /v1/pairing/claim` and the two
 `/v1/devices/current` routes answer 503 and protected routes answer 503 with a
-bearer token), `Web` (the website as a plain `http.Handler`, nil with no
+bearer token), `Settings` (the collaborator the two `/v1/settings` routes reach,
+nil with no database OR no `LEVER_SETTINGS_MASTER_KEY` ⇒ those two routes answer
+503), `Web` (the website as a plain `http.Handler`, nil with no
 database ⇒ the mount is skipped and everything outside `/v1` and `/healthz`
 answers the JSON 404), and the build identity. `New` validates only what would
 otherwise nil-dereference in a request goroutine.
+
+`Settings` is an interface — `server.SettingsStore`, with exactly one
+implementation, `*SettingsService` — where `Pairing` and `Devices` are concrete
+pointers. Both shapes keep the property that matters, a real nil a handler can
+test for, and the difference is what each has to be driven through in a test: the
+settings routes' 412, 500 and undecryptable arms are unreachable over a poolless
+`*store.PG`, which answers `store.ErrDisabled` for both statements, and a concrete
+field could not be substituted for one. Do not add a second implementation: the
+seam exists for the arms above, not because a second production store is
+foreseeable.
 
 `Limiter` (nil ⇒ `POST /v1/pairing/claim` carries no attempt budget) is the one
 collaborator mounted on a single route rather than a group, and it is the only
@@ -106,12 +131,24 @@ mounted on the `/auth/login` leaf by `internal/web`'s own route table.
 
 1. **Handler** in `internal/server/handlers_<subject>.go` — a new file once the
    subject is new, not another method on the existing pile. Reach collaborators
-   through `s.deps`, never through a `pgx` import.
+   through `s.deps`, never through a `pgx` import. Where a handler needs to pair a
+   store with something else — `settings_service.go` pairs `*store.PG` with
+   `internal/settings` — the pairing is a collaborator beside the handlers, so no
+   handler ever holds an intermediate value it might log.
 2. **Route** in `internal/server/routes.go`, inside the `Group` for its subject —
    one line. Protected routes go in a group that already `Use`s
-   `s.requireDeviceToken()`.
+   `s.requireDeviceToken()`, and each subject gets its OWN group: a group-level
+   `r.Use` wraps every sibling, so adding to `routeDevices` would silently change
+   what that route table claims.
 3. **Test** in `handlers_<subject>_test.go`, driving `srv.Router()` through
    `httptest` — the real chain, no socket.
+4. **Declare the scope**, one line in `internal/server/scope_resolver.go`'s
+   `routeScopes`, or the route answers 503 "route scope is not declared" to every
+   caller including one holding a valid token. The key is the pattern `chi.Walk`
+   reports, so a nested `r.Route("/v1/x")` + `Get("/")` will not match a flat
+   `"/v1/x"` entry — `TestEveryProtectedRouteHasADeclaredScope` compares `Walk`'s
+   pattern against the table, and `routeSettings` in `routes.go` carries the measured
+   table of the four registration forms.
 
 Already handled for you, so do not re-implement it: the request id, the request
 log record, panic→500, and JSON `404`/`405`. Answer with `respondJSON` /
@@ -291,8 +328,8 @@ device-token expiry sweep, which nothing runs — the four background sweepers
 SESSION rows and lapsed pairing codes, and no sweeper touches `devices`.
 
 The mint seam is closed. `POST /v1/pairing/code` is gone from `/v1` and answers
-the router's JSON 404; its real handler is `POST /mint` in `internal/web`,
-behind `RequireHumanSession`, minting for the signed-in human — the mint route
+the router's JSON 404; its real handler is `POST /mint` in `internal/web`, behind
+`RequireHumanSession`, minting for the signed-in human — the mint route
 this file used to list as open, in the shape ADR 0002's Consequences named as
 its reopening trigger. The writer behind it exists too:
 `auth.UserService.Provision` populates `users` over `store.UpsertUser`, scoped
@@ -370,6 +407,42 @@ so the adapter in `cmd/lever/pairing.go` labels it `auth.ErrInvalidToken`. Witho
 that label a revoked device answers 503 "your credential is fine, lever is broken"
 instead of 401. Neither `auth` nor `store` may import the other, and
 `cmd/lever` is the only package that may import both.
+
+**Settings sync is not a seam any more, and the four that remain are named here so
+this section's opening sentence stays true.** `GET`/`PUT /v1/settings` are
+implemented over `0006_settings_sync.sql`: `*store.PG` carries the three statements
+(`ReadUserSettings`, `WriteUserSettings`, `DeleteUserSettings`) and they are on
+`*PG` and NOT on the four-method `Store` interface, so `Disabled` gains no stub and
+the no-database boot property holds by construction; `internal/settings` is the
+AES-256-GCM leaf that seals and opens; `server.SettingsService` pairs the two so no
+handler ever holds a plaintext byte; and `cmd/lever`'s `settings.go` decides whether
+there is a key and whether there is a store. Each half is nil with no database OR
+no `LEVER_SETTINGS_MASTER_KEY`, and then the two routes answer 503 rather than
+storing plaintext. ADR 0006 (`docs/decisions/0006-settings-sync.md`) is the record —
+the one row per user, the version as a strong `ETag`, the CAS with zero-rows-as-signal,
+412 for stale and 428 for a missing `If-Match`, AES-256-GCM with a per-user DEK and
+the AAD binding — and it carries the verbatim at-rest guarantee, the two places where
+the tree corrected the design, and this section's four open seams:
+
+- **The device-token expiry sweep.** Unchanged and still nothing: no sweeper in
+  `cmd/lever` touches `devices`, and ADR 0002's decision stands.
+- **The notifications seam.** `POST /v1/notifications/test` still answers 501, and
+  503 behind authentication until a verifier is wired.
+- **The DB leg's TLS.** `internal/store/store.go` passes `LEVER_DATABASE_URL` straight
+  to `pgxpool.ParseConfig`, `sslmode` is neither enforced nor defaulted by lever, and
+  every example URL in the tree uses `sslmode=disable`. ASVS v5.0.0-12.3.1 (L2) asks
+  for TLS on all connections including databases. This is a property of the whole
+  database leg rather than of settings sync, so it is a card of its own — the same
+  fork ADR 0004 took for the public leg, where the answer was that the topology is the
+  operator's — and it is recorded beside the at-rest guarantee because "TLS in
+  transit" is half of what that guarantee claims.
+- **Key rotation.** `LEVER_SETTINGS_MASTER_KEY` is the first reversible value in the
+  database and there is no re-wrap tool: ASVS v5.0.0-11.2.2 (L2) asks that key
+  replacement be possible, this design makes it possible (the key version is in the
+  AAD and the blob, so a re-wrap is the only way to move a row) and does not build it.
+  Losing the key loses every user's document permanently, because `migrations.Down`
+  refuses. ADR 0006's "The key obligation" section is where the inventory, the
+  two-state model, the re-wrap path and the compromise runbook are written down.
 
 The 501/503 convention is unchanged and still load-bearing: a route WIRED to a
 seam answers 501 or 503 — never a plausible fake, never a 404. That distinction

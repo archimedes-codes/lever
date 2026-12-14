@@ -151,7 +151,7 @@ func (s *revokedStore) DeviceByTokenHash(_ context.Context, tokenHash string) (s
 }
 
 // DeviceScopeByTokenHash is the same two branches as DeviceByTokenHash, with the
-// scope in the third position.
+// scope in the third position and the OWNER in the fourth.
 //
 // This is the one that matters in production: auth.PairingService.VerifyDeviceToken
 // reaches the store through it, so it is the lookup the 401 for a revoked laptop
@@ -159,12 +159,16 @@ func (s *revokedStore) DeviceByTokenHash(_ context.Context, tokenHash string) (s
 // deviceSQLName's `AND revoked_at IS NULL` makes a revoked row a miss in either
 // query — and it returns auth.ScopeDevice for the resolved device, because a
 // resolved device with no scope covers nothing and the middleware would answer
-// 403 instead of letting the live-device control reach its handler.
-func (s *revokedStore) DeviceScopeByTokenHash(_ context.Context, tokenHash string) (string, string, string, error) {
+// 403 instead of letting the live-device control reach its handler. The fourth
+// string, "user-1", is that device's owner, and it is real rather than empty
+// because a settings route in a later wave authenticates through this store and
+// scopes itself by Device.UserID: an ownerless device would make every such
+// assertion assert about nobody.
+func (s *revokedStore) DeviceScopeByTokenHash(_ context.Context, tokenHash string) (string, string, string, string, error) {
 	if s.live && tokenHash == auth.HashToken(liveDeviceToken) {
-		return "device-under-test", "work-laptop", auth.ScopeDevice, nil
+		return "device-under-test", "work-laptop", auth.ScopeDevice, "user-1", nil
 	}
-	return "", "", "", errRevokedDeviceMiss
+	return "", "", "", "", errRevokedDeviceMiss
 }
 
 // InsertPairingCode fails loudly: nothing here mints.

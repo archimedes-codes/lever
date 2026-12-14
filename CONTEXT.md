@@ -94,6 +94,18 @@ than of a trust root, and they diverge across proxy re-hosting and Google's sche
 variance, which is exactly why the key is not built from one. The raw `iss` claim is still
 stored, in an audit column that is never keyed.
 
+**Machine-local settings**:
+Settings a device keeps for itself and never pushes, because their meaning depends on where the
+device is — a path, a socket, a display. The boundary is enforced by the **client**, not by lever:
+lever stores one opaque document per user and cannot tell a machine-local value from any other, so
+a client that pushes one has pushed it.
+_Avoid_: **scope** — `devices.scope` is ADR 0005's credential permission and that ADR explicitly
+rejected putting a settings taxonomy inside it; setting tier, setting class, sync class — each
+implies a ranking, and there is none, only travels / does-not-travel. Note also that
+`user` / `machine` / `machine-overridable`, cited in `docs/research/pairing-codes-device-login.md`
+as VS Code's model, is not VS Code's scope set: `ConfigurationScope` has seven members and no
+`user` (`user` is a `ConfigurationTarget`, a write destination).
+
 **Scope** (`devices.scope`):
 The permission dimension a device token carries, checked against what the route it names
 requires. It is a closed `resource:action` string, not a list a client picks from, and every

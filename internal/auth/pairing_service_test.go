@@ -480,3 +480,94 @@ func TestPairingServiceDrivesTheRealMiddleware(t *testing.T) {
 		t.Errorf("status = %d, want 401 (body %q)", rec.Code, rec.Body.String())
 	}
 }
+
+// TestDeviceCarriesTheOwnerIDFromTheScopedLookup pins the one field the whole
+// settings-sync design rests on: a Device resolved from an OWNED row carries that
+// row's owner id, and an UNOWNED row yields "" rather than an error.
+//
+// WHY THE OWNER IS NOT READ SOMEWHERE ELSE. The design's done-when is "one user's
+// devices can never read or overwrite another user's settings", and the answer is
+// that the owner is derived FROM THE AUTHENTICATING DEVICE'S OWN ROW, IN SQL, on
+// every request. This test drives that derivation through the only path that
+// performs it — PairingService.VerifyDeviceTokenWithScope — which reads four
+// strings out of one PairingStore.DeviceScopeByTokenHash call and assembles the
+// Device. The real store's fourth string is the devices row's user_id, read
+// through COALESCE with an empty-string default, which is why "" is a value and
+// not a failure here.
+//
+// THIS IS ALSO THE FIRST DIRECT ASSERTION ON VerifyDeviceTokenWithScope IN THE
+// TREE. Every reference to the method before this file was a comment: the verify
+// tests above go through VerifyDeviceToken, which DELEGATES to it, so they prove
+// the delegation and nothing about the scoped lookup's own assembly. A reader who
+// wants to know what that method returns has had to read its body; now there is a
+// test that says so.
+func TestDeviceCarriesTheOwnerIDFromTheScopedLookup(t *testing.T) {
+	tests := []struct {
+		name       string
+		userID     string
+		wantUserID string
+	}{
+		{
+			// The owned case: a code minted for a human, claimed, then presented.
+			// The owner is recorded on the code at MINT time and inherited by the
+			// device at claim time — which is exactly the chain devices.user_id has
+			// in the database — so the id the mint named is the id the verified
+			// device must carry.
+			name:       "an owned device carries its owner's id",
+			userID:     "user-1",
+			wantUserID: "user-1",
+		},
+		{
+			// The unowned case, and it is NOT an error: ""-means-no-owner is the
+			// tree's existing convention (claimedCodeSQL reads a nullable owner
+			// back with COALESCE(user_id, '')), and an operator-run `mintpair`
+			// mints with "" today. An unowned device authenticates and simply has
+			// no owner to scope by.
+			name:       "an unowned device carries the empty owner",
+			userID:     "",
+			wantUserID: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, fake := newTestService()
+
+			code, err := svc.MintPairingCode(t.Context(), tc.userID, "laptop")
+			if err != nil {
+				t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
+			}
+			token, err := svc.ClaimPairingCode(t.Context(), code)
+			if err != nil {
+				t.Fatalf("ClaimPairingCode() returned an unexpected error: %v", err)
+			}
+
+			// The SCOPED method, called directly rather than through its
+			// VerifyDeviceToken alias: it is the one that assembles the Device, and
+			// an alias would let a regression in either half hide behind the other.
+			got, err := svc.VerifyDeviceTokenWithScope(t.Context(), token)
+			if err != nil {
+				t.Fatalf("VerifyDeviceTokenWithScope() returned an unexpected error: %v", err)
+			}
+			if got.UserID != tc.wantUserID {
+				t.Errorf("Device.UserID = %q, want %q (the owner is read from the device's own row, in SQL)", got.UserID, tc.wantUserID)
+			}
+
+			// The identity the same lookup already carried must survive the widening:
+			// the owner arrives ALONGSIDE the id, name and scope of one row, and a
+			// positional change that shuffled them would compile.
+			if got.ID != "dev-1" || got.Name != "laptop" || got.Scope != ScopeDevice {
+				t.Errorf("Device = %+v, want ID dev-1, name laptop and scope %q beside the owner", got, ScopeDevice)
+			}
+
+			// ONE query on the path, still. The owner was added as a COLUMN of the
+			// statement that already runs, and a second per-request lookup for it —
+			// a UserOfDevice method, say — is the alternative this design rejected.
+			// This counter is how that stays true.
+			if got := fake.calls["scope lookup"]; got != 1 {
+				t.Errorf("the scoped lookup ran %d time(s), want exactly 1: the owner is a column of the "+
+					"statement that already runs, not a second query per request", got)
+			}
+		})
+	}
+}

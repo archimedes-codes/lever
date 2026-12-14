@@ -321,6 +321,40 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		return nil
 	})
 
+	// LEVER_SETTINGS_MASTER_KEY, the at-rest master key. It validates SHAPE ALONE
+	// — exactly 32 bytes once decoded — and nothing about whether the key is any
+	// good, because nothing in this package could tell: only a Seal or an Open can
+	// do that, and both live behind internal/settings.
+	//
+	// THE ERROR IS BUILT BY HAND AND CARRIES NO VALUE, AND THAT IS THE WHOLE
+	// REASON THIS BLOCK IS NOT A ONE-LINER. loader.field's fallback is
+	// `&Error{Key: key, Value: value, …}` — it puts the offending value on the
+	// error — and Error.Error() renders Value when it is set. So letting this key's
+	// validator return a plain error would print the master key into the startup
+	// failure, into the journal, and into whatever an operator pasted next to it.
+	// Returning a *Error from inside the setter is what opts out: field's
+	// errors.As branch then adopts it as-is and Value stays empty.
+	// config_oidc.go's provider parser is the in-tree precedent, for the same
+	// reason and in the same words ("Deliberately no Value in the error: the group
+	// contains a client secret").
+	//
+	// There is deliberately NO entry in load()'s defaults literal either: a default
+	// master key would be a hardcoded secret, which is worse than an unencrypted
+	// column. Empty means un-configured — SettingsConfigured() reports that and the
+	// route answers 503 — which is the same answer LEVER_DATABASE_URL gets when it
+	// is absent.
+	l.field(keySettingsMasterKey, func(v string) error {
+		if err := validateSettingsMasterKey(v); err != nil {
+			return &Error{
+				Key:    keySettingsMasterKey,
+				Reason: ReasonInvalid,
+				Detail: err.Error(),
+			}
+		}
+		cfg.SettingsMasterKey = v
+		return nil
+	})
+
 	if l.err == nil && cfg.SMTP.Host != "" && cfg.SMTP.From == "" {
 		l.err = &Error{Key: keySMTPFrom, Reason: ReasonMissing,
 			Detail: "is required when LEVER_SMTP_HOST is set"}

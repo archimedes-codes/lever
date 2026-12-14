@@ -48,6 +48,8 @@ import (
 	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/oidc"
 	"github.com/archimedes-codes/lever/internal/ratelimit"
+	"github.com/archimedes-codes/lever/internal/server"
+	"github.com/archimedes-codes/lever/internal/settings"
 	"github.com/archimedes-codes/lever/internal/store"
 	"github.com/archimedes-codes/lever/internal/web"
 )
@@ -158,14 +160,125 @@ func (a provisionerAdapter) Provision(ctx context.Context, issuerLabel, subject 
 	return user.ID, nil
 }
 
-// Compile-time pins: the three adapters really are the seams internal/web
+// settingsAdapter is *store.PG plus the at-rest cipher seen as web.SettingsReader.
+//
+// IT IS THE FOURTH ADAPTER AND THE FIRST WHOSE TWO HALVES LIVE IN DIFFERENT
+// PACKAGES. web.SettingsReader needs a document's metadata, and the two halves of
+// that are store.ReadUserSettings (the row) and settings.Service.Open (the proof
+// the sealed value decrypts). Neither alone is enough and neither is the website's
+// to import, so cmd/lever holds both — the same reason deviceListAdapter and
+// provisionerAdapter exist.
+//
+// THE METADATA IS ALL THAT COMES BACK, AND THE OPEN IS A PROOF RATHER THAN A READ.
+// SettingsStatus has no field a document could live in, so the plaintext this
+// adapter obtains is dropped: it is opened to prove the row is intact, and the
+// value is then discarded rather than returned, logged or rendered. That is the
+// one place a document touches this package's edge, and it is worth stating
+// because the alternative — handing the plaintext up, the way
+// server.SettingsService.Get does — would put user JSON one careless template away
+// from a page.
+//
+// AN UNDECRYPTABLE ROW IS AN ERROR, NOT AN EMPTY PAGE. settings.ErrUndecryptable
+// means the value was written under a different key or is corrupt, which is a
+// server-side fact: the handler logs it and answers 500. Answering "never synced"
+// for it would tell the human their settings are gone when they are only
+// unreadable, and a reset offered against such a row would destroy the one copy
+// that a key change might still have made readable.
+type settingsAdapter struct {
+	// pg is the store the row is read from and deleted by. A concrete *store.PG
+	// for the reason deviceListAdapter's is: the three settings statements live
+	// on *store.PG rather than on the four-method store.Store interface.
+	pg *store.PG
+	// cipher opens the sealed value, and the OPEN IS THE ONLY REASON IT IS HERE:
+	// the store cannot tell a sealed document from arbitrary JSON, and a row that
+	// cannot be opened is a server-side fact worth hearing about rather than
+	// rendering as if it were fine. Non-nil whenever the adapter is built, because
+	// settingsViewFor returns nil when either half is missing.
+	cipher *settings.Service
+}
+
+// SettingsStatusFor returns userID's synced-settings METADATA — never the document.
+//
+// THE OPEN IS THE LOAD-BEARING LINE AND THE DISCARD IS ITS OTHER HALF: the
+// plaintext is proved to decrypt and then dropped — not returned, not logged, not
+// rendered, not measured. "Dropped" MEANS UNREACHABLE, NOT ERASED, and the word
+// is not doing quiet work here: Go keeps a slice on the stack until it goes out
+// of scope, there is no memclr on this path, and AES-GCM over a few hundred bytes
+// is not a value worth a memory-clearing pass. web.SettingsStatus has no field a
+// document could live in, so the guarantee that matters is the TYPE-LEVEL one —
+// the only way one reaches a page is a future edit that returns it, and
+// internal/web's TestSettingsPageNeverRendersTheDocument is the assertion that
+// fails when that happens.
+//
+// The errors are returned as they come, wrapped with context and carrying no
+// document: a store failure and settings.ErrUndecryptable are both server-side
+// facts the handler answers 500 for, and neither is a client fact.
+func (a settingsAdapter) SettingsStatusFor(ctx context.Context, userID string) (web.SettingsStatus, error) {
+	view, found, err := a.pg.ReadUserSettings(ctx, userID)
+	if err != nil {
+		return web.SettingsStatus{}, fmt.Errorf("lever: read settings status: %w", err)
+	}
+	if !found {
+		// No row is the state a first push arrives in, not a failure — the same
+		// answer store.ReadUserSettings gives with found == false, and the reason
+		// the page has an empty state rather than a 500.
+		return web.SettingsStatus{}, nil
+	}
+
+	// The proof: open the value so a corrupt or re-keyed row is heard about
+	// rather than rendered as if it were fine. The plaintext is DISCARDED below —
+	// nothing between here and the return holds it, and the blank assignment is a
+	// statement a reader can see rather than an assumption about the compiler.
+	//
+	// err SHADOWS the outer one, deliberately and inside the same function: the
+	// outer err is store.ReadUserSettings' and has already been handled, so what
+	// this branch reports is the OPEN's failure and nothing else. A reader who
+	// wonders whether the store error can surface here can see that it cannot.
+	plaintext, err := a.cipher.Open(ctx, userID, view.Document)
+	if err != nil {
+		// view.Document is deliberately NOT named in the wrap: the value is the
+		// one thing this feature exists to keep out of an error's text.
+		return web.SettingsStatus{}, fmt.Errorf("lever: open settings document: %w", err)
+	}
+	// The document is proved and dropped: plaintext goes out of scope at the end
+	// of this block and is never returned, logged, rendered or measured, because
+	// web.SettingsStatus has no field for it. That is why this line is the last
+	// place a document exists on this route. (Deliberately NOT `plaintext = nil`:
+	// Go rejects a self-assignment of an unused variable as "declared and not
+	// used", so the blank assignment a reader could see is the _ blank
+	// identifier below, which the compiler accepts and which still says the
+	// value is dropped rather than carried.)
+	_ = plaintext
+
+	return web.SettingsStatus{
+		HasSettings: true,
+		Version:     view.Version,
+		UpdatedAt:   view.UpdatedAt,
+	}, nil
+}
+
+// ResetSettings deletes userID's row and forwards the store's answer untouched.
+//
+// No mapping is needed and none is wanted: the ownership predicate is in the
+// store's SQL (`WHERE user_id = $1`, no second predicate), and "there was nothing
+// to delete" is nil there — so the enumeration defence the handler relies on is
+// the store's contract rather than a second policy here.
+func (a settingsAdapter) ResetSettings(ctx context.Context, userID string) error {
+	if err := a.pg.DeleteUserSettings(ctx, userID); err != nil {
+		return fmt.Errorf("lever: reset settings: %w", err)
+	}
+	return nil
+}
+
+// Compile-time pins: the four adapters really are the seams internal/web
 // declares. A rename or a signature change on either side fails HERE, at the
 // composition root, rather than silently at a seam — session_seam.go's pattern
-// pointed at the website's own three.
+// pointed at the website's own four.
 var (
-	_ web.Minter       = minterAdapter{}
-	_ web.DeviceLister = deviceListAdapter{}
-	_ web.Provisioner  = provisionerAdapter{}
+	_ web.Minter         = minterAdapter{}
+	_ web.DeviceLister   = deviceListAdapter{}
+	_ web.Provisioner    = provisionerAdapter{}
+	_ web.SettingsReader = settingsAdapter{}
 )
 
 // --- the builders ------------------------------------------------------------
@@ -307,6 +420,73 @@ func (a userStoreAdapter) UserByID(ctx context.Context, id string) (auth.User, b
 // either side fails here rather than at the wiring site.
 var _ auth.UserStore = userStoreAdapter{}
 
+// settingsViewFor builds the website's settings seam over the two halves, or
+// returns nil when either is missing.
+//
+// WHY IT EXISTS RATHER THAN A LITERAL IN buildWeb. WebsiteConfig.Settings is an
+// INTERFACE, and a literal would have to be written as an if/else to keep a nil
+// half from becoming a TYPED nil — a non-nil interface holding a nil
+// settingsAdapter, which would pass the handler's `cfg.Settings == nil` check and
+// panic on the first call instead of answering 503. buildSettingsService's doc
+// names that failure mode for server.SettingsService, and this is the same hazard
+// one layer down: the fix is one function whose nil branch is the only way to get
+// a nil, so the property is visible at the call site rather than assumed.
+//
+// IT TAKES THE CONCRETE *server.SettingsService AND NOT THE SettingsStore
+// INTERFACE, for the same reason: the service is the value that KNOWS whether the
+// deployment has a settings collaborator at all, and it is already built with
+// buildSettingsService over the same *store.PG. Taking the interface would mean
+// re-deriving that fact from a type assertion and re-deciding a decision
+// NewSettingsService already made.
+//
+// THE ADAPTER HOLDS *store.PG AND *settings.Service RATHER THAN THE SERVICE
+// ITSELF, and the reason is the document rather than the wiring:
+// server.SettingsService.Get opens the document and returns its PLAINTEXT to its
+// caller, which is exactly right for PUT's response and exactly wrong for a page
+// that must never render it. settings.Service.Open is the same call, so holding
+// the cipher means the proof and the discard happen in one place — in this
+// adapter, where the value is DROPPED, which means UNREACHABLE rather than
+// erased (see SettingsStatusFor's doc) — rather than in a method whose contract is
+// to hand the plaintext up. The pair is what Deps.Settings already holds
+// internally, and NewSettingsService's nil rule is what makes "either half missing
+// means no collaborator" a property rather than a hope.
+//
+// A nil settings service means one of the two causes Deps.Settings names — no
+// database or no LEVER_SETTINGS_MASTER_KEY — and the website's settings view
+// answers 503 for both, without distinguishing them: this page has no way to say
+// which, and a second message would put a hint about the deployment's key
+// configuration in front of a browser.
+//
+// THE CIPHER IS BUILT HERE RATHER THAN REACHED FOR, and that is the one cost of
+// this shape worth naming. server.SettingsService's cipher field is unexported, so
+// the only way to hold a *settings.Service beside the *store.PG is to build one —
+// and buildSettings is deterministic over the configuration, so the value is the
+// SAME key buildSettingsService handed the service: same master key, same key
+// version, same derivation. settings.New copies the key
+// (append([]byte(nil), masterKey...)), so the two instances share no slice and
+// neither can be mutated through the other.
+//
+// The alternative was an exported accessor on server.SettingsService, which would
+// change internal/server's public API to serve a composition-root detail, and the
+// other alternative — calling server.SettingsService.Get — would hand this package
+// the PLAINTEXT, which is the one thing the settings view is built not to hold.
+//
+// IT TAKES NO LOGGER, for the reason buildSettings' doc gives: neither this
+// function nor the adapter it builds logs anything, so a logger here would be an
+// argument with no reader. buildWeb still holds one — the router needs it — and
+// simply does not pass it down.
+func settingsViewFor(pg *store.PG, svc *server.SettingsService, cfg *config.Config) web.SettingsReader {
+	if pg == nil || svc == nil {
+		return nil
+	}
+	// settings.New returns no error and never a nil: a wrong-length key is refused
+	// at load time, and a keyless deployment reports Configured() false, so Open
+	// answers ErrNotConfigured and the handler logs it and answers 500. That is
+	// the same answer a keyless deployment gets on the API's route, which is the
+	// point of handing the same buildSettings value to both.
+	return settingsAdapter{pg: pg, cipher: buildSettings(cfg)}
+}
+
 // buildWeb assembles the website handler, or nil when there is nothing to serve.
 //
 // IT RETURNS NIL ONLY WHEN THERE IS NO DATABASE, and that is narrower than it
@@ -347,6 +527,7 @@ func buildWeb(
 	sessions *web.SessionService,
 	registry *oidc.Registry,
 	pairing *auth.PairingService,
+	settings *server.SettingsService,
 	loginLimiter ratelimit.Limiter,
 	cfg *config.Config,
 	logger *slog.Logger,
@@ -386,6 +567,18 @@ func buildWeb(
 		Protection:  protection,
 		LoginBudget: loginBudget,
 		Logger:      logger,
+		// Settings is nil EXACTLY WHEN the API's settings collaborator is nil,
+		// because it is the same value: buildApp builds one
+		// *server.SettingsService and hands it to both Deps.Settings and here,
+		// and NewSettingsService returns an untyped nil for both of its causes.
+		// The adapter is then built over the SAME *store.PG the device adapter
+		// has, so the website and the API cannot disagree about whether there is
+		// a settings collaborator — which is what the two-cause property in
+		// Deps.Settings' doc is about. It sits after the plain collaborators
+		// because gofmt aligns a run of keys per comment group: a comment between
+		// Devices and Protection splits that run in two and the literal stops
+		// reading as one list.
+		Settings: settingsViewFor(pg, settings, cfg),
 	})
 	return router, nil
 }

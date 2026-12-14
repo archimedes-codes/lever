@@ -77,6 +77,11 @@ type fakePairingStore struct {
 
 // fakeCode is one row of the fake's pairing_codes table.
 type fakeCode struct {
+	// userID is the owner the code was minted for, "" when it was minted for no
+	// one. The fake's devices table copies it onto the device at claim time,
+	// which is the shape devices.user_id has: the owner is recorded on the code
+	// and inherited by the row the claim creates.
+	userID string
 	// deviceName is the name the row was minted with.
 	deviceName string
 	// expiresAt is the row's expiry, compared against the test's clock.
@@ -104,7 +109,7 @@ func (f *fakePairingStore) InsertPairingCode(_ context.Context, userID, codeHash
 	}
 	// The fake stores the key it was handed and never re-hashes it: the
 	// service is the layer that hashes, so the key is already a hash.
-	f.codes[codeHash] = fakeCode{deviceName: deviceName, expiresAt: expiresAt}
+	f.codes[codeHash] = fakeCode{userID: userID, deviceName: deviceName, expiresAt: expiresAt}
 	return nil
 }
 
@@ -139,11 +144,13 @@ func (f *fakePairingStore) ClaimPairingCode(_ context.Context, codeHash string) 
 	}
 	row.consumed = true
 	f.codes[codeHash] = row
-	// Scope is stamped here because this is the ONLY construction site for a
-	// device the fake hands out: a second one would silently produce an empty
-	// scope, and an empty scope covers nothing, so the middleware would 403 a
-	// device the test believes it just claimed.
-	f.devices[HashToken(tok)] = Device{ID: "dev-1", Name: row.deviceName, Scope: ScopeDevice}
+	// Scope and UserID are stamped here because this is the ONLY construction site
+	// for a device the fake hands out: a second one would silently produce an
+	// empty scope, and an empty scope covers nothing, so the middleware would
+	// 403 a device the test believes it just claimed. UserID carries the owner the
+	// MINT recorded — row.userID — so a device the fake resolves is owned by
+	// whoever minted its code, and "" when the mint named no one.
+	f.devices[HashToken(tok)] = Device{ID: "dev-1", Name: row.deviceName, Scope: ScopeDevice, UserID: row.userID}
 	f.mints = append(f.mints, tok)
 	return "dev-1", tok, nil
 }
@@ -166,23 +173,27 @@ func (f *fakePairingStore) DeviceByTokenHash(_ context.Context, tokenHash string
 	return d.ID, d.Name, nil
 }
 
-func (f *fakePairingStore) DeviceScopeByTokenHash(_ context.Context, tokenHash string) (string, string, string, error) {
+func (f *fakePairingStore) DeviceScopeByTokenHash(_ context.Context, tokenHash string) (string, string, string, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.record("scope lookup")
 	f.lookups = append(f.lookups, tokenHash)
 	if f.lookupErr != nil {
-		return "", "", "", f.lookupErr
+		return "", "", "", "", f.lookupErr
 	}
 	d, ok := f.devices[tokenHash]
 	if !ok {
 		// The same not-found-or-revoked shape as DeviceByTokenHash: the real
 		// store runs one query for both, so a revoked device is not returned
 		// here either.
-		return "", "", "", ErrInvalidToken
+		return "", "", "", "", ErrInvalidToken
 	}
-	return d.ID, d.Name, d.Scope, nil
+	// UserID comes back with the rest of the row, because that is the shape the
+	// real statement has: one SELECT, four columns. A device the fake built at
+	// claim time carries the owner the mint recorded — which is "" for the
+	// operator-run mint, the unowned case.
+	return d.ID, d.Name, d.Scope, d.UserID, nil
 }
 
 func (f *fakePairingStore) RevokeDevice(_ context.Context, deviceID string) error {

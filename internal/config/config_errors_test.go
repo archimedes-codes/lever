@@ -67,6 +67,24 @@ func TestLoadErrors(t *testing.T) {
 			wantMsg:    "must use the postgres:// or postgresql:// scheme",
 		},
 		{
+			// The at-rest master key, in the loader's own table so the "every
+			// variable load() can reject" claim in this file's header stays true.
+			// THE FULL TABLE IS config_settings_test.go's
+			// TestSettingsMasterKeyMustBe32Bytes, and this row is deliberately the
+			// WEAKER of the two: it pins that load() refuses a wrong-length key and
+			// names the variable, which is what this table's runner asserts for
+			// every key in the tree. The leak half — that the rendered error carries
+			// no fragment of the rejected key and that Error.Value stays empty — is
+			// asserted there and not here, because this table's runner has no way to
+			// express it and duplicating it here would give two places to keep one
+			// rule.
+			name:       "a wrong-length settings master key is rejected",
+			env:        map[string]string{"LEVER_SETTINGS_MASTER_KEY": "too-short"},
+			wantKey:    "LEVER_SETTINGS_MASTER_KEY",
+			wantReason: ReasonInvalid,
+			wantMsg:    "must decode to 32 bytes",
+		},
+		{
 			name:       "unknown environment name is rejected",
 			env:        map[string]string{"LEVER_ENV": "staging"},
 			wantKey:    "LEVER_ENV",

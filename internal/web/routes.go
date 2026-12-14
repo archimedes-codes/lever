@@ -37,6 +37,10 @@ const (
 	devicesPath = "/devices"
 	// mintPath is the mint form.
 	mintPath = "/mint"
+	// settingsPath is the settings view: the signed-in human's last-synced
+	// metadata and its reset. The reset POSTS to settingsPath+"/reset", so the
+	// pair is declared together rather than as two unrelated literals.
+	settingsPath = "/settings"
 	// loginPath is the login page and the prefix of the per-provider start and
 	// the callback.
 	loginPath = "/auth/login"
@@ -81,6 +85,15 @@ type WebsiteConfig struct {
 	// Minter mints pairing codes for the signed-in human. Nil means the mint
 	// form answers 503.
 	Minter Minter
+	// Settings reads and resets the signed-in human's synced settings. Nil means
+	// the settings view answers 503 on both of its routes.
+	//
+	// It is nil in exactly the two configurations the API's settings route is
+	// nil in — no database, or no LEVER_SETTINGS_MASTER_KEY — because the
+	// composition root builds both from the same buildSettingsService value, so
+	// the website and the API can never disagree about whether there is a
+	// settings collaborator.
+	Settings SettingsReader
 	// Users provisions a user from a verified federated identity. Nil means the
 	// callback cannot complete a login and answers the indistinguishable
 	// failure response.
@@ -276,6 +289,12 @@ func NewRouter(cfg WebsiteConfig) http.Handler {
 	r.With(session, csrf).Post(devicesPath+"/revoke", revokeDeviceHandler(cfg))
 	r.With(session).Get(mintPath, mintHandler(cfg))
 	r.With(session, csrf).Post(mintPath, mintHandler(cfg))
+	// The settings view and its reset. The middleware order is session THEN csrf
+	// on the POST, matching the two state-changing routes above: the reset is
+	// keyed on the caller's user id, so it must not run for a browser that is not
+	// signed in.
+	r.With(session).Get(settingsPath, settingsHandler(cfg))
+	r.With(session, csrf).Post(settingsPath+"/reset", resetSettingsHandler(cfg))
 
 	r.NotFound(notFoundPage)
 

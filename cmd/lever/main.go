@@ -122,6 +122,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	loginLimiter := buildLoginLimiter(cfg, logger)
 	pairing, verifier := buildPairing(st, logger)
 	devices := buildDevices(st, logger)
+	settings := buildSettingsService(st, cfg)
 	sessions := buildSessions(st, cfg, logger)
 
 	// The boot context is threaded into the registry builder and consumed
@@ -139,7 +140,13 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	// un-configured — that case has to answer a real 503 from a real handler,
 	// because an unmounted /auth/login would answer 404 and a 404 says the website
 	// does not exist. See buildWeb for the two conditions and why they differ.
-	webHandler, err := buildWeb(st, sessions, registry, pairing, loginLimiter, cfg, logger)
+	//
+	// The settings argument is the SAME value Deps.Settings gets, built by the one
+	// buildSettingsService above: the website's settings view is then nil in
+	// exactly the two deployment states Deps.Settings is nil in — no database, or
+	// no master key — and the two can never disagree about whether there is a
+	// settings collaborator.
+	webHandler, err := buildWeb(st, sessions, registry, pairing, settings, loginLimiter, cfg, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -178,6 +185,14 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 			// server-side fact the handler answers with a 500, not a 401. A
 			// second adapter would be a second policy.
 			Devices: devices,
+			// Settings pairs the cipher buildSettings built with the SAME
+			// *store.PG buildDevices received, and it is nil for either of
+			// the two causes Deps.Settings names: no database, or no
+			// LEVER_SETTINGS_MASTER_KEY. Both halves are built together or
+			// neither is, which is what server.NewSettingsService's nil
+			// branch enforces — so GET and PUT /v1/settings answer 503 for
+			// exactly those two deployment states and for nothing else.
+			Settings: settings,
 			// The attempt budget is built from configuration alone, so it is
 			// NOT tied to the database the way the three above are: "no budget"
 			// is a stated configuration (a zero LEVER_CLAIM_BURST or

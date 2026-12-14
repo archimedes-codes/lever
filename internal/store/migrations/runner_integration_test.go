@@ -66,7 +66,12 @@ func TestUpAppliesTheBaseline(t *testing.T) {
 	// A migration file is a multi-statement script. "Every statement ran, not
 	// just the first" is the property a hand-rolled runner is most likely to get
 	// wrong, so it is asserted against a live database.
-	for _, table := range []string{"schema_migrations", "devices", "pairing_codes"} {
+	//
+	// user_settings is in this list because 0006_settings_sync.sql is the file whose
+	// existence it is proving: it references users (id), so a fresh-database run is the
+	// only place an ordering slip inside that file would show up as 42P01 rather than
+	// passing on a database that already has both tables.
+	for _, table := range []string{"schema_migrations", "devices", "pairing_codes", "user_settings"} {
 		if !tableExists(ctx, t, pool, table) {
 			t.Errorf("table %q does not exist after Up(), the migration did not fully apply", table)
 		}
@@ -291,6 +296,138 @@ func TestMigrationSequenceHasNoDuplicates(t *testing.T) {
 			t.Errorf("two migrations share the sequence %s: %v", prefix, names)
 		}
 		seen[prefix] = true
+	}
+}
+
+// TestUserSettingsCascadeWithTheOwnerUser proves 0006_settings_sync.sql's ON DELETE
+// CASCADE against a live catalog, which is the one decision in that file a comment cannot
+// prove: the column is `PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE`, and the
+// asymmetry it draws with devices.user_id's SET NULL (0002_users_and_owner.sql) is only a
+// decision until a DELETE shows what actually happens.
+//
+// Both directions are asserted, because the devices column proves the other half: deleting
+// a user must remove their settings row and must leave the device row standing, unowned. A
+// CASCADE that took the device with it would be a second, undocumented deletion path, and
+// 0002_users_and_owner.sql records the device side as "the only option that keeps a claim
+// working".
+//
+// ONE DELETE PROVES BOTH HALVES, AND THAT IS A CONSEQUENCE OF THE SCHEMA, not a compromise:
+// devices.user_id is a foreign key with ON DELETE SET NULL, so the device must have an owner
+// for the SET NULL to have anything to null — an ownerless device would make the unowned
+// assertion below true before the DELETE ever ran. The two columns therefore answer for the
+// SAME deleted row, and what distinguishes them is still the whole of the proof: one action
+// removes the row outright, the other keeps it and clears one column. What would falsify the
+// asymmetry is equally visible here — a cascade that took the device with it fails the row
+// count, and a SET NULL that also took the settings fails the settings count.
+func TestUserSettingsCascadeWithTheOwnerUser(t *testing.T) {
+	pool := testPool(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	if _, err := Up(ctx, pool); err != nil {
+		t.Fatalf("Up() returned an error: %v", err)
+	}
+
+	// The settings owner is also the device's owner, and both are a `users` row:
+	// 0002_users_and_owner.sql:97-99 gives devices.user_id `REFERENCES users (id) ON DELETE
+	// SET NULL`, so an id with no users row cannot own a device at all — measured: the
+	// insert is refused with SQLSTATE 23503, devices_user_id_fkey. A second, ownerless id
+	// here would not have been an independent fact, it would have been a constraint
+	// violation.
+	const settingsUser = "user-cascade-probe"
+
+	// ON CONFLICT DO NOTHING is the shape the store's own integration fixtures use, so a
+	// second run against a database another test left behind is not a failure here.
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO users (id, oidc_subject) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+		settingsUser, "user-cascade-probe-subject",
+	); err != nil {
+		t.Fatalf("insert the probe user: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO user_settings (user_id, settings) VALUES ($1, '{"theme":"dark"}')`, settingsUser,
+	); err != nil {
+		t.Fatalf("insert the probe user's settings: %v", err)
+	}
+	// The settings row's own defaults are worth one assertion each while they are here,
+	// because they are the two claims 0006's comments make and neither is visible in the
+	// file text: version starts at zero ("never written") and updated_at is stamped by the
+	// row's creation rather than left NULL.
+	var version int64
+	var updatedAt any
+	if err := pool.QueryRow(ctx,
+		`SELECT version, updated_at FROM user_settings WHERE user_id = $1`, settingsUser,
+	).Scan(&version, &updatedAt); err != nil {
+		t.Fatalf("read the probe user's settings row: %v", err)
+	}
+	if version != 0 {
+		t.Errorf("a freshly inserted settings row has version %d, want 0 — zero is what a "+
+			"first push's CAS compares against", version)
+	}
+	if updatedAt == nil {
+		t.Error("a freshly inserted settings row has a NULL updated_at, want the DEFAULT now() " +
+			"to have stamped it: the row is created by the push, so that default is known truth")
+	}
+	// The device is the other half of the asymmetry, and its token hash is a placeholder:
+	// nothing here authenticates, and the column only has to be UNIQUE. `scope` is not
+	// named because 0005_devices_scope.sql defaults it. The owner is the probe user, so
+	// the device starts OWNED and the SET NULL below has something to act on; its owner is
+	// asserted before the DELETE, because an unowned device would satisfy the unowned
+	// assertion whether or not the SET NULL ever ran.
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO devices (id, name, token_hash, user_id) VALUES ($1, $2, $3, $4)`,
+		"device-cascade-probe", "cascade probe", "cascade-probe-token-hash", settingsUser,
+	); err != nil {
+		t.Fatalf("insert the probe device: %v", err)
+	}
+	var deviceOwner *string
+	if err := pool.QueryRow(ctx,
+		`SELECT user_id FROM devices WHERE id = $1`, "device-cascade-probe",
+	).Scan(&deviceOwner); err != nil {
+		t.Fatalf("read the probe device's owner: %v", err)
+	}
+	if deviceOwner == nil || *deviceOwner != settingsUser {
+		t.Errorf("the probe device's user_id is %v, want %q: the SET NULL assertion below only "+
+			"proves anything about a device that starts owned", deviceOwner, settingsUser)
+	}
+
+	if _, err := pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, settingsUser); err != nil {
+		t.Fatalf("delete the probe user: %v", err)
+	}
+
+	// The one-line DELETE/count assertion: the settings row is gone with its owner.
+	var settingsRows int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM user_settings WHERE user_id = $1`, settingsUser,
+	).Scan(&settingsRows); err != nil {
+		t.Fatalf("count the orphaned settings rows: %v", err)
+	}
+	if settingsRows != 0 {
+		t.Errorf("%d user_settings rows survived the deletion of their user, want 0: 0006's "+
+			"ON DELETE CASCADE is what makes a settings document for a user who no longer "+
+			"exists go away with them", settingsRows)
+	}
+
+	// And the devices side survives the same DELETE the settings row did not, which is the
+	// asymmetry stated rather than assumed: the row is still there AND its owner column is
+	// now NULL, which is what SET NULL means — two different answers to one deletion, on
+	// the one row that was deleted.
+	var deviceRows, unowned int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*), count(*) FILTER (WHERE user_id IS NULL) FROM devices WHERE id = $1`,
+		"device-cascade-probe",
+	).Scan(&deviceRows, &unowned); err != nil {
+		t.Fatalf("count the probe device rows: %v", err)
+	}
+	if deviceRows != 1 {
+		t.Errorf("the probe device survived %d rows after its owner was deleted, want 1: "+
+			"devices.user_id is ON DELETE SET NULL, so the device keeps its row and becomes "+
+			"unowned", deviceRows)
+	}
+	if unowned != 1 {
+		t.Errorf("the probe device has user_id %v after its owner was deleted, want NULL: it "+
+			"keeps its row as an unowned device, which 0002_users_and_owner.sql records as the "+
+			"only choice that keeps a claim working", unowned)
 	}
 }
 

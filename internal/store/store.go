@@ -8,8 +8,12 @@
 // run` on a machine with no database at all.
 //
 // Later features add methods here (pairing, settings sync) and implement them
-// on PG. Feature packages should not import this package's pgx types: they take
-// a Store or a narrow interface of their own, per ARCHITECTURE.md.
+// on PG, WITHOUT adding them to this interface: every method since 0002 lives on
+// *PG alone, so Disabled gains no stub and "the server boots with no Postgres"
+// holds by construction. Feature packages reach those through a narrow
+// capability interface they declare themselves, or through *PG where the seam is
+// structural, as the pairing and settings seams are. Feature packages must not
+// import this package's pgx types.
 package store
 
 import (
@@ -44,10 +48,18 @@ var errNegativeTimeout = errors.New("store: statement timeout must not be negati
 
 // Store is the persistence seam the feature packages depend on.
 //
-// It is intentionally tiny today — connectivity and lifecycle only. Pairing
-// adds device and pairing-code methods; settings sync adds its own. Handlers
-// must not import pgx: everything they need is a method on this interface,
-// which is what lets the server be constructed against Disabled in tests.
+// It is intentionally tiny today — connectivity and lifecycle only, and it has
+// stayed four methods while every other subject in this package was added.
+// Pairing and settings sync each put their methods on *PG ALONE rather than
+// here: *PG satisfies auth.PairingStore, internal/web's SessionStore and
+// cmd/lever's capability interfaces STRUCTURALLY, so no stub on Disabled is ever
+// needed and "the server boots with no Postgres" holds by construction rather
+// than by four ErrDisabled returns someone could forget to write. (This
+// paragraph used to say settings sync would add methods to THIS interface; it
+// predates 0002 and every method since, and the tree is the answer.) Handlers
+// must not import pgx: everything they need is a method on this interface or on
+// a narrow one they declare, which is what lets the server be constructed
+// against Disabled in tests.
 type Store interface {
 	// Ping reports whether the underlying database is reachable. Disabled
 	// returns an error wrapping ErrDisabled rather than pretending.

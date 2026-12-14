@@ -22,7 +22,10 @@ func TestEveryTemplateParses(t *testing.T) {
 	// The four PAGES, not the base: base.html is the layout every page is
 	// parsed over, and parsing it alone leaves its {{template "content"}}
 	// undefined — which is the layout mechanism working, not a bug.
-	pages := []string{"login.html", "devices.html", "mint.html"}
+	//
+	// (This comment said "the four PAGES" while naming three: it was one short
+	// from the day the settings page landed, and the list below is now the four.)
+	pages := []string{"login.html", "devices.html", "mint.html", "settings.html"}
 	for _, page := range pages {
 		t.Run(page, func(t *testing.T) {
 			rendered, err := renderPage(page, pageData{})

@@ -52,6 +52,13 @@ func TestResolverResolvesEachProtectedRoute(t *testing.T) {
 	}{
 		{http.MethodGet, "/v1/devices/current", auth.ScopeSet{auth.ScopeDevice}},
 		{http.MethodPost, "/v1/notifications/test", auth.ScopeSet{auth.ScopeDevice}},
+		// BOTH settings verbs, asserted separately, because the route is
+		// registered FLAT (routes.go's routeSettings doc carries the measured
+		// chi.Walk table): a nested r.Route("/v1/settings") + r.Get("/") would
+		// make the table lookup here miss on the trailing slash and fail this
+		// row while the nested form still passed chi's own Find.
+		{http.MethodGet, "/v1/settings", auth.ScopeSet{auth.ScopeDevice}},
+		{http.MethodPut, "/v1/settings", auth.ScopeSet{auth.ScopeDevice}},
 	} {
 		t.Run(rt.method+" "+rt.path, func(t *testing.T) {
 			got, ok := resolveOn(t, srv, rt.method, rt.path)
@@ -361,7 +368,7 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 	if len(keys) == 0 {
 		t.Fatal("chi.Walk found no route behind the device-token middleware, so this " +
 			"test would pass without asserting anything: routes.go mounts " +
-			"requireDeviceToken on two groups and this router should show their leaves")
+			"requireDeviceToken on three groups and this router should show their leaves")
 	}
 
 	for _, key := range keys {
@@ -384,15 +391,23 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 		}
 	}
 
-	// The three routes the two protected groups register today, asserted to have
+	// The five routes the three protected groups register today, asserted to have
 	// been FOUND. This is not a second hand-maintained list to keep in step with
 	// routes.go: each name is checked against what the walk actually reported, so
 	// it cannot drift into being one. If chi's shape changes, or the leaves move,
 	// these fail loudly instead of the test shrinking to nothing and passing.
+	//
+	// The two settings rows are asserted as the FLAT spelling: chi.Walk reports
+	// what the route registered, and the nested r.Route("/v1/settings") +
+	// r.Get("/") form reports "/v1/settings/" — these two rows would then fail
+	// with the pattern the nested form produces, which is the failure mode this
+	// list exists to name.
 	for _, want := range []string{
 		http.MethodGet + " /v1/devices/current",
 		http.MethodDelete + " /v1/devices/current",
 		http.MethodPost + " /v1/notifications/test",
+		http.MethodGet + " /v1/settings",
+		http.MethodPut + " /v1/settings",
 	} {
 		if !protected[want] {
 			t.Errorf("the walk did not report %s as device-token protected, so the "+
@@ -450,9 +465,9 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 				"routeScopes", key)
 		}
 	}
-	if len(protected) != 3 {
+	if len(protected) != 5 {
 		t.Errorf("the mounted website changed the device-token protected set to %v, want "+
-			"the same three /v1 leaves the unmounted router reports: a website route has "+
+			"the same five /v1 leaves the unmounted router reports: a website route has "+
 			"become readable as protected", protected)
 	}
 }
@@ -463,17 +478,17 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 // internal/web is mounted at "/" and authenticates a BROWSER with a session
 // cookie through its own middleware; a device-token scope for a browser is not
 // a policy, it is dead config that reads like one. So the table's keys are
-// checked against the device routes and the notifications route and against
+// checked against the device, notification and settings routes and against
 // nothing else — the check is that no entry lives outside internal/server's own
-// /v1 device and notification surface.
+// /v1 device, notification and settings surface.
 func TestUndeclaredRouteScopeTableHasNoWebEntries(t *testing.T) {
 	for pattern := range routeScopes {
 		switch pattern {
-		case "/v1/devices/current", "/v1/notifications/test":
+		case "/v1/devices/current", "/v1/notifications/test", "/v1/settings":
 		default:
 			t.Errorf("routeScopes carries %q, which is not a device-token route: this table "+
-				"is consulted by auth.RequireDeviceToken alone, mounted on routeNotifications "+
-				"and routeDevices and nowhere else. A website route behind "+
+				"is consulted by auth.RequireDeviceToken alone, mounted on routeNotifications, "+
+				"routeDevices and routeSettings and nowhere else. A website route behind "+
 				"RequireHumanSession belongs in no map here", pattern)
 		}
 	}
@@ -506,6 +521,15 @@ func resolveOn(t *testing.T, srv *Server, method, path string) (auth.ScopeSet, b
 		r.Route("/v1/notifications", func(r chi.Router) {
 			r.Post("/test", notificationTestHandler)
 		})
+		// FLAT, on the group rather than inside an r.Route("/v1/settings")
+		// wrapper — the same registration routes.go's routeSettings uses, for
+		// the same reason: the table is keyed on what chi.Walk reports, and only
+		// the flat form makes Walk and Find agree on "/v1/settings". The leaf
+		// has to exist here or the Fatalf below fires on a 404 for a path this
+		// scratch router never registered, which would read as a resolver bug
+		// rather than as a missing fixture.
+		r.Get("/v1/settings", notificationTestHandler)
+		r.Put("/v1/settings", notificationTestHandler)
 	})
 
 	req := httptest.NewRequest(method, path, nil)

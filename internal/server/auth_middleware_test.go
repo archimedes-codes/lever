@@ -239,13 +239,18 @@ type liveDeviceStore struct {
 // route names, so a fake handing back "" would 403 every request and the 501 the
 // notifications tests assert would become unreachable. It returns the real
 // ScopeDevice for the same reason auth.PairingService does.
-func (s *liveDeviceStore) DeviceScopeByTokenHash(_ context.Context, tokenHash string) (string, string, string, error) {
+//
+// It returns "user-1" as the fourth string, the device's OWNER, because a
+// settings route in a later wave authenticates through this store and a route
+// scoped by Device.UserID must be able to find an owner. A fake answering "" here
+// would make every owner-scoped assertion in those tests assert about nobody.
+func (s *liveDeviceStore) DeviceScopeByTokenHash(_ context.Context, tokenHash string) (string, string, string, string, error) {
 	s.hashes = append(s.hashes, tokenHash)
 
 	if tokenHash == auth.HashToken(liveDeviceToken) {
-		return s.id, s.name, auth.ScopeDevice, nil
+		return s.id, s.name, auth.ScopeDevice, "user-1", nil
 	}
-	return "", "", "", errDeviceMiss
+	return "", "", "", "", errDeviceMiss
 }
 
 // DeviceByTokenHash stays as it is, because auth.PairingStore kept the method

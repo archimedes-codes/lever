@@ -82,10 +82,10 @@ func (s ScopeSet) String() string { return strings.Join(s, " ") }
 //
 // These are why the resolver lives on the server side, and they were measured
 // on a router shaped like lever's — a GROUP-level r.Use, which is how
-// routeNotifications and routeDevices mount this middleware. A router-level Use
-// behaves differently and does not prove any of this. Symbols are cited by
-// name, not by line: chi is a third-party module and its pin has already moved
-// once.
+// routeNotifications, routeDevices and routeSettings mount this middleware. A
+// router-level Use behaves differently and does not prove any of this. Symbols
+// are cited by name, not by line: chi is a third-party module and its pin has
+// already moved once.
 //
 //  1. In a group-level middleware, chi.RouteContext(ctx).RoutePattern() is NOT
 //     empty before next.ServeHTTP. It returns the MOUNT PREFIX —
@@ -117,13 +117,15 @@ type ScopeResolver func(r *http.Request) (ScopeSet, bool)
 // the scoped method this one calls — is pinned by
 // TestPairingStoreMethodShapesArePinned's reflect assertion on *store.PG. There
 // is exactly ONE query on this path: store's DeviceScopeByTokenHash selects id,
-// name and scope in a single statement, and DeviceByTokenHash is not called here
-// at all.
+// name, scope and the device's OWNER id in a single statement, and
+// DeviceByTokenHash is not called here at all.
 //
 // The scope arrives as the third string of PairingStore.DeviceScopeByTokenHash
 // rather than as a Device, for the same reason: neither side of the boundary
 // names a type from the other. The service assembles the Device, exactly as
-// VerifyDeviceToken does.
+// VerifyDeviceToken does. So does the OWNER, the fourth string of that same
+// statement — devices.user_id of the authenticating device's own row, which is
+// why this method needs no second query to know whose device it is.
 //
 // The error contract is VerifyDeviceToken's and is not re-derived here: a device
 // the store will not return — unknown or revoked — is ErrInvalidToken, which the
@@ -135,7 +137,7 @@ func (s *PairingService) VerifyDeviceTokenWithScope(ctx context.Context, token s
 	}
 
 	tokenHash := HashToken(token)
-	id, name, scope, err := s.store.DeviceScopeByTokenHash(ctx, tokenHash)
+	id, name, scope, userID, err := s.store.DeviceScopeByTokenHash(ctx, tokenHash)
 	if err != nil {
 		// The store reports a refusal to authenticate — unknown or revoked —
 		// as ErrInvalidToken, and that is a 401. Any OTHER error means the
@@ -171,9 +173,11 @@ func (s *PairingService) VerifyDeviceTokenWithScope(ctx context.Context, token s
 
 	// The scope is logged beside the id because it is identity-adjacent, not a
 	// credential: it says what a device may do, never whether it is allowed to
-	// be. The token itself is never here.
-	s.logger.Debug("verified device token", "device_id", id, "scope", scope)
-	return Device{ID: id, Name: name, Scope: scope}, nil
+	// be. The token itself is never here. The owner id is the same class —
+	// identity, not a credential — so it goes in beside them, and it is the ONE
+	// field of the four a handler can scope a request by.
+	s.logger.Debug("verified device token", "device_id", id, "scope", scope, "user_id", userID)
+	return Device{ID: id, Name: name, Scope: scope, UserID: userID}, nil
 }
 
 // insufficientScope answers a request whose credential is valid but whose scope

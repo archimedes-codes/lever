@@ -14,6 +14,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/url"
@@ -115,6 +116,114 @@ func validateDatabaseURL(v string) error {
 		return fmt.Errorf("must use the postgres:// or postgresql:// scheme")
 	}
 	return nil
+}
+
+// masterKeyLen is the settings master key's length in BYTES, and it is 32
+// because AES-256 takes a 32-byte key: internal/settings hands it to
+// aes.NewCipher, whose only legal sizes are 16, 24 and 32, and 32 is the one
+// this tree picks. A shorter key is not "weaker settings", it is a different
+// algorithm, and there is no truncation-and-hope path here.
+const masterKeyLen = 32
+
+// masterKeyBase64Len is the length of the base64 spelling of masterKeyLen bytes:
+// 32 bytes encode to 44 characters in standard encoding WITH padding
+// (ceil(32/3)*4 = 44, the last group padded with one "="). It is computed rather
+// than written as a literal because a literal would be a second place to update
+// if the key length ever changed, and a stale one would read a wrong-length value
+// as a base64 spelling and refuse it for the wrong reason.
+const masterKeyBase64Len = (masterKeyLen/3 + 1) * 4
+
+// validateSettingsMasterKey accepts the at-rest master key in either of its two
+// spellings and validates SHAPE ALONE — it never checks that the key is good,
+// because nothing could: only a Seal or an Open can do that, and both live behind
+// internal/settings.
+//
+// THE TWO SPELLINGS ARE TOLD APART BY LENGTH, WHICH IS WHY THE RULE IS SAFE:
+//
+//   - a value of exactly 32 characters is a RAW key. Raw bytes are the shape an
+//     operator gets from `openssl rand -raw 32` into a binary env file, and it is
+//     also the only spelling that can carry the four non-alphanumeric characters
+//     base64 cannot represent — so it is accepted rather than assumed away.
+//   - a value of exactly 44 characters is a base64 key, decoded with
+//     base64.StdEncoding, and the DECODED value must then be exactly
+//     masterKeyLen bytes. Decoding alone is not the test: 44 characters are valid
+//     base64 for any of 33 bytes, so a value that decodes but does not land on
+//     masterKeyLen is refused for its own reason rather than accepted as a key of
+//     some other size. 44 hex characters are the case that matters, because they
+//     are 44 characters OF THE RIGHT SHAPE that decode to 33 bytes -- the
+//     AES-192 key length, which is a legal key size for aes.NewCipher and so a
+//     mistake nothing downstream can catch.
+//   - anything else is rejected, and a base64 spelling that does not decode, or
+//     decodes to the wrong number of bytes, is rejected too.
+//
+// No length decodes as both, so the two spellings can never be confused: the
+// rule set is {32 raw, 44 base64 that decodes to 32 bytes} and 32 != 44. A
+// wrong-length value is refused at startup rather than hashed down to 32 bytes,
+// because a truncated key is a secret derived from a secret and reads as
+// configured.
+//
+// It returns a plain error rather than a *Error, and the caller must NOT let
+// loader.field wrap it: field's fallback sets Error.Value to the offending value,
+// and Error.Error() renders Value when it is set — which would print the master
+// key into the startup failure. config_oidc.go's provider parser is the in-tree
+// precedent for returning a *Error with Value deliberately empty for the same
+// reason, and load() does exactly that for this key.
+//
+// WHY THIS IS A SECOND IMPLEMENTATION AND NOT A CALL TO settings.DecodeMasterKey.
+// The rule above is now implemented twice, once here and once in
+// internal/settings, and that is a dependency decision rather than an oversight:
+// this package is "env parsing only; a leaf package everything may import", and
+// importing a crypto package to share one line of arithmetic would invert a
+// settled dependency direction for the benefit of a shape check. So this stays
+// SHAPE-ONLY — it never decodes anything into a key, it only says whether the value
+// could be one — and settings.DecodeMasterKey owns the decode.
+//
+// WHAT KEEPS THE TWO IN STEP is a test, not a shared constant:
+// config_settings_agreement_test.go's TestConfigAndSettingsAgreeOnEveryMasterKeyShape
+// feeds one table of values to BOTH rules and fails if they ever disagree about
+// one, and TestConfigAndSettingsAgreeOnTheLengthConstants probes every length from
+// 1 to 50 so a moved constant fails too. Edit either side and that test is what
+// tells you.
+func validateSettingsMasterKey(v string) error {
+	switch len(v) {
+	case masterKeyLen:
+		// Raw bytes: accepted verbatim. There is nothing to validate beyond the
+		// length the switch already established.
+		return nil
+	case masterKeyBase64Len:
+		decoded, err := base64.StdEncoding.DecodeString(v)
+		if err != nil {
+			return fmt.Errorf("must decode to %d bytes: this is the right number of characters "+
+				"for a base64-encoded key but is not valid base64 — supply either a raw "+
+				"%d-byte key or its base64 encoding (openssl rand -base64 32)",
+				masterKeyLen, masterKeyLen)
+		}
+		// The length switch established the CHARACTER count; only a decode can
+		// establish the byte count, and the two are not the same number for every
+		// 44-character string. Requiring decoded == masterKeyLen is what stops a
+		// value that is valid base64 and valid-shaped from being accepted as a key
+		// of some other size, which is the mistake that reaches the cipher: 44 hex
+		// characters decode to 33 bytes, an AES-192 length, so aes.NewCipher would
+		// take it and settings.New would call it configured. The message is the
+		// not-base64 one's, minus the sentence that would be a lie here — this IS
+		// valid base64.
+		if len(decoded) != masterKeyLen {
+			return fmt.Errorf("must decode to %d bytes: this is the right number of characters "+
+				"for a base64-encoded key, but it decodes to %d bytes — supply either a raw "+
+				"%d-byte key or its base64 encoding (openssl rand -base64 32)",
+				masterKeyLen, len(decoded), masterKeyLen)
+		}
+		return nil
+	default:
+		// The rejected value is NOT echoed here, and not only because Error.Value
+		// would render it: every word below is a length, so the message states the
+		// rule without ever quoting the secret. A rejected master key is still a
+		// secret, and a startup failure is read out loud, pasted into tickets and
+		// written to the journal.
+		return fmt.Errorf("must decode to %d bytes: supply either a raw %d-byte key or its "+
+			"%d-character base64 encoding (openssl rand -base64 32)",
+			masterKeyLen, masterKeyLen, masterKeyBase64Len)
+	}
 }
 
 // validateBaseURL requires an absolute http(s) URL.

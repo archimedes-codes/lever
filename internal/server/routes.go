@@ -53,6 +53,7 @@ func (s *Server) buildRouter() http.Handler {
 	s.routePairing(r)
 	s.routeNotifications(r)
 	s.routeDevices(r)
+	s.routeSettings(r)
 
 	// The website mounts LAST and at "/", so every route registered above still
 	// wins: chi's trie puts a registered pattern ahead of a mounted subtree, and
@@ -203,6 +204,74 @@ func (s *Server) routeDevices(r chi.Router) {
 			r.Get("/current", s.handleCurrentDevice)
 			r.Delete("/current", s.revokeCurrentDevice)
 		})
+	})
+}
+
+// routeSettings registers the two settings-sync endpoints. They are the third group
+// behind RequireDeviceToken and the first whose handler holds a collaborator that
+// pairs a store with a cipher.
+//
+// THREE things about this group are decisions rather than defaults, and the first
+// two are the shape routeDevices' own three-bullet block established.
+//
+//   - A NEW r.Group, not a line added to routeDevices. A group-level r.Use wraps
+//     every sibling, so mounting these routes there would silently change what
+//     routeDevices' doc claims ("the second group behind RequireDeviceToken") and
+//     would put a document round trip on the same throttle and the same group
+//     identity as a device read. Same argument routeNotifications' move made when
+//     the device routes were split out of it.
+//
+//   - Its own ThrottleBacklog line, because the concurrency throttle is
+//     PER-GROUP and does not carry across groups. Same three constants as its
+//     three siblings.
+//
+//   - s.claimBudget is NOT mounted here, for routeDevices' stated reason: the
+//     budget exists for POST /v1/pairing/claim, the one /v1 route an
+//     unauthenticated client can reach, and spending a client's claim budget on a
+//     device-authenticated route would be self-inflicted denial of service.
+//
+// THE LEAVES ARE FLAT AND THAT IS THE SINGLE MOST CONSEQUENTIAL ROUTING FACT
+// ABOUT THIS GROUP, so it is written out rather than left to be rediscovered.
+//
+// r.Get("/v1/settings", …) directly on the group, and NOT
+// r.Route("/v1/settings", func(r chi.Router) { r.Get("/", …) }). The two forms
+// DISAGREE, and the disagreement is what chi reports about the pattern:
+//
+//	form                              chi.Walk reports     Routes.Find for the path   GET /v1/settings/
+//	r.Route("/v1/settings") + Get("/") GET /v1/settings/   "/v1/settings"             200
+//	flat Get("/v1/settings")           GET /v1/settings    "/v1/settings"             404
+//
+// routeScopes is keyed on what CHI.WALK reports, not on what Routes.Find returns:
+// walkProtected in scope_resolver_test.go builds its keys as method+" "+pattern
+// from the Walk callback, and TestEveryProtectedRouteHasADeclaredScope looks each
+// one up in the table. The nested form therefore reports "/v1/settings/", finds no
+// table key, and FAILS that test — while the flat form makes Walk and Find agree
+// on "/v1/settings", which is the one key the table can carry.
+//
+// The trailing-slash behaviour above is a CONSEQUENCE of the flat form, not the
+// argument for it, and what it answers depends on the composition: on an
+// unmounted router — what newTestServer builds, so what every internal/server test
+// sees — GET /v1/settings/ answers this router's JSON 404, the same as
+// GET /v1/devices/current/; in a composition that mounts the website at "/" both
+// resolve to the mount's "/*" pattern instead. Neither is a 503 and neither is a
+// settings-route response, and settings_routing_test.go's
+// TestSettingsPathIsRegisteredFlatAndNotNested asserts both spellings so a future
+// "tidy" that reintroduces the wrapper fails a NAMED test rather than silently
+// changing what a trailing slash reaches.
+//
+// A fourth form was measured and is worse: r.Get("", …) inside an r.Route PANICS
+// at construction with `chi: routing pattern must begin with '/'`. The flat form
+// avoids that entirely, and nobody needs to retry it.
+func (s *Server) routeSettings(r chi.Router) {
+	r.Group(func(r chi.Router) {
+		r.Use(
+			chimw.ThrottleBacklog(apiThrottle, apiThrottleBacklog, apiThrottleBacklogTimeout),
+			s.requireDeviceToken(),
+		)
+		// FLAT, not r.Route("/v1/settings", …) + r.Get("/", …): Walk and Find
+		// must agree on the table key, and only the flat form makes them.
+		r.Get("/v1/settings", s.handleGetSettings)
+		r.Put("/v1/settings", s.handlePutSettings)
 	})
 }
 

@@ -117,13 +117,17 @@ func (a *pairingStoreAdapter) DeviceByTokenHash(ctx context.Context, tokenHash s
 // that matters.
 //
 // The scope is forwarded untouched: it is a plain string, the middleware compares
-// it against what the route names, and labelling it is not this layer's job.
-func (a *pairingStoreAdapter) DeviceScopeByTokenHash(ctx context.Context, tokenHash string) (id, name, scope string, err error) {
-	id, name, scope, err = a.lookup.DeviceScopeByTokenHash(ctx, tokenHash)
+// it against what the route names, and labelling it is not this layer's job. The
+// owner id is forwarded untouched too, and for a stronger reason — it is the value
+// an owner-scoped route scopes itself by, and translating it here would put a
+// second, Go-side derivation of who owns a device in front of the one the store's
+// statement already made. Nothing happens to it in this method.
+func (a *pairingStoreAdapter) DeviceScopeByTokenHash(ctx context.Context, tokenHash string) (id, name, scope, userID string, err error) {
+	id, name, scope, userID, err = a.lookup.DeviceScopeByTokenHash(ctx, tokenHash)
 	if err == nil {
-		return id, name, scope, nil
+		return id, name, scope, userID, nil
 	}
-	return id, name, scope, deviceMissError(err)
+	return id, name, scope, userID, deviceMissError(err)
 }
 
 // deviceMissError applies the miss translation both lookups share: a device miss
@@ -190,7 +194,9 @@ func (a *pairingStoreAdapter) RevokeDevice(ctx context.Context, deviceID string)
 type tokenVerifier struct {
 	// pairing is the service whose device lookups went through the adapter in
 	// productionSetPairingStore — both of them, since VerifyDeviceToken reaches
-	// the store through VerifyDeviceTokenWithScope and DeviceScopeByTokenHash.
+	// the store through VerifyDeviceTokenWithScope and DeviceScopeByTokenHash. The
+	// scope AND the device's owner id travel through that seam, so widening either
+	// here is a compile error rather than a runtime miss.
 	pairing *auth.PairingService
 }
 

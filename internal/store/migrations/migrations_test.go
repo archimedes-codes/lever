@@ -179,10 +179,10 @@ func TestProvisioningMigrationIsDiscovered(t *testing.T) {
 		t.Fatalf("Names() = %v, want it to include %s", names, provisioningMigration)
 	}
 
-	if len(names) != 5 {
-		t.Errorf("Names() has %d migrations (%v), want 5 — the schema is 0001..0005, and a "+
-			"file that is not in that run means a card landed out of order. Five is the "+
-			"expected count, not an anomaly: 0005_devices_scope.sql is the fifth file and "+
+	if len(names) != 6 {
+		t.Errorf("Names() has %d migrations (%v), want 6 — the schema is 0001..0006, and a "+
+			"file that is not in that run means a card landed out of order. Six is the "+
+			"expected count, not an anomaly: 0006_settings_sync.sql is the sixth file and "+
 			"the assertion moves with every card that adds a migration", len(names), names)
 	}
 }
@@ -386,5 +386,79 @@ func TestMigrationNamePattern(t *testing.T) {
 				t.Errorf("migrationName.MatchString(%q) = %v, want %v", tc.file, got, tc.want)
 			}
 		})
+	}
+}
+
+// settingsSyncMigration is the file 0006 adds. It is named rather than discovered here for
+// the same reason TestReadProvisioningMigration names its own: these assertions are about
+// WHAT THIS FILE DECLARES, and the scope-shaped ones — a column that must not be added, a
+// dimension that must stay on one table — are where migrations_scope_test.go enumerates
+// Names() instead, because a test that reads one named file cannot see the next card's.
+const settingsSyncMigration = "0006_settings_sync.sql"
+
+func TestReadSettingsSyncMigration(t *testing.T) {
+	sql, err := Read(settingsSyncMigration)
+	if err != nil {
+		t.Fatalf("Read(%s) returned an error: %v", settingsSyncMigration, err)
+	}
+
+	// Each of these is a separate failure with a different blast radius, which is why they
+	// are listed rather than folded into one "contains DDL" check. The two column-shape
+	// needles carry their internal spacing on purpose: `jsonb       NOT NULL` and
+	// `bigint      NOT NULL DEFAULT 0` are the DDL's own alignment, so reflowing the
+	// CREATE TABLE block fails here rather than silently.
+	for _, want := range []struct {
+		what, needle string
+	}{
+		{"the table, created additively so a re-run applies nothing", "CREATE TABLE IF NOT EXISTS user_settings"},
+		{"the owner is the key, so one document per user is the whole shape", "PRIMARY KEY"},
+		{"the owner is the users row, not a free-text id", "REFERENCES users (id)"},
+		{"settings for a deleted user do not outlive them", "ON DELETE CASCADE"},
+		{"the blob cannot be NULL, because jsonb_set on NULL discards the write and reports UPDATE 1", "jsonb       NOT NULL"},
+		{"version 0 means \"never written\", which is what a CAS compares against", "bigint      NOT NULL DEFAULT 0"},
+		{"the row's own timestamp, whose default is known truth on a row the first push creates", "timestamptz NOT NULL DEFAULT now()"},
+	} {
+		if !strings.Contains(sql, want.needle) {
+			t.Errorf("%s is missing %s: %q", settingsSyncMigration, want.what, want.needle)
+		}
+	}
+
+	// THE FORBIDDEN SET, AND THE REASONS ARE NOT SYMMETRIC.
+	//
+	// "FOR UPDATE" is the retired concurrency instinct, and this table is the place it
+	// would come back: a push that reads the version and then writes it looks exactly like
+	// a read-modify-write. It is not one — the CAS is `UPDATE ... WHERE user_id = $1 AND
+	// version = $2`, where zero rows is the loss signal and PostgreSQL re-evaluates the
+	// WHERE clause against the newest committed tuple version (EvalPlanQual), the argument
+	// store_pairing.go already makes about claimSQL. A row lock held across a device's
+	// network latency is the objection lever already levels at caching and at SERIALIZABLE.
+	//
+	// "DROP TABLE" is the no-down-migration footer made executable: migrations.Down returns
+	// DownUnsupported, so a drop here would be a table lever cannot take back, and the
+	// reset path is a DELETE, not DDL.
+	//
+	// "ADD COLUMN" is the shape guard. This file's subject is a NEW TABLE, and a migration
+	// that grows one instead widens a file another card owns — ARCHITECTURE.md, "Do not
+	// widen a file for a new feature" — and would also put a second scope-column candidate
+	// in the tree, which migrations_scope_test.go counts across every embedded migration
+	// and pins to 0005_devices_scope.sql alone.
+	//
+	// "DEFAULT 'lever:device'" is 0005's constant. `devices.scope` is ADR 0005's credential
+	// permission and its default is byte-identical to auth.ScopeDevice and to store's
+	// defaultDeviceScope; a second copy of that string under a settings table is a second
+	// spelling of a constant three packages share, which is the drift ADR 0005's
+	// constant-duplication bullet exists to prevent. It is also, structurally, the `scope`
+	// column this file must not have.
+	for _, unwanted := range []string{
+		"FOR UPDATE",
+		"DROP TABLE",
+		"ADD COLUMN",
+		"DEFAULT 'lever:device'",
+	} {
+		if strings.Contains(sql, unwanted) {
+			t.Errorf("%s contains %q, which the design rejects; see the comment above the "+
+				"forbidden set for the reason each one fails:\n%s",
+				settingsSyncMigration, unwanted, sql)
+		}
 	}
 }

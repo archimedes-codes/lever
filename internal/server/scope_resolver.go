@@ -24,10 +24,10 @@ import (
 //
 // This map is the ONLY place a protected route's requirement is declared. The
 // file that registers the routes is internal/server/routes.go, and it says
-// nothing about scopes: routeDevices and routeNotifications each mount
-// s.requireDeviceToken() on their group, and a leaf added under either group is
-// protected the moment it is registered. If that leaf has no entry here it
-// answers 503 "route scope is not declared" to EVERY caller, including one
+// nothing about scopes: routeNotifications, routeDevices and routeSettings each
+// mount s.requireDeviceToken() on their group, and a leaf added under any of the
+// three is protected the moment it is registered. If that leaf has no entry here
+// it answers 503 "route scope is not declared" to EVERY caller, including one
 // holding a perfectly valid token.
 //
 // The 503 is deliberate. It is the fail-closed branch of ADR 0005's 401/403/503
@@ -47,9 +47,11 @@ import (
 //
 // One key covers every verb registered on that pattern: GET and DELETE
 // /v1/devices/current share "/v1/devices/current" and therefore share one
-// requirement. That is by design today, because both verbs are the same
-// self-scoped operation on the caller's own device and chi's Find returns the
-// same pattern for both. It is also a limit worth naming: ADR 0005 names
+// requirement, and GET and PUT /v1/settings share "/v1/settings" for the same
+// reason. That is by design today, because both pairs are the same
+// self-scoped operation on the caller's own device or the caller's own document
+// and chi's Find returns the same pattern for both. It is also a limit worth
+// naming: ADR 0005 names
 // devices:revoke as a future member of the scope enum, and the day a route needs
 // a different requirement per verb this key cannot express it. Widening that is
 // an auth.ScopeResolver contract change — the callback would have to be told the
@@ -60,8 +62,9 @@ import (
 // # This is device-token scope and nothing else
 //
 // The table is consulted by auth.RequireDeviceToken ALONE, which is mounted on
-// two groups in this package — routeNotifications and routeDevices — and nowhere
-// else. internal/web is mounted at "/" and registers its own five routes
+// three groups in this package — routeNotifications, routeDevices and
+// routeSettings — and nowhere else. internal/web is mounted at "/" and
+// registers its own five routes
 // (GET /, GET /devices, POST /devices/revoke, GET /mint, POST /mint) behind
 // RequireHumanSession: a browser session cookie, a separate middleware in a
 // separate package that may not even import internal/auth. A /mint or
@@ -69,12 +72,14 @@ import (
 // worse, it invites the next reader to invent a device scope for a browser. Do
 // not add one.
 //
-// # Both entries are {auth.ScopeDevice}, and that is the honest state
+// # Every entry is {auth.ScopeDevice}, and that is the honest state
 //
-// The two protected IMPLEMENTED routes are self-scoped by construction — the
-// device id comes from the request context, never from a path — and the
-// notifications route is a 501 seam. Do NOT "finish the job" by splitting them
-// into devices:read, devices:revoke or notifications:write yet. ADR 0005 names
+// The three protected IMPLEMENTED routes are self-scoped by construction — the
+// device id comes from the request context, never from a path, and the settings
+// document is addressed by the authenticated device's OWNER id, which comes from
+// the same place — and the notifications route is a 501 seam. Do NOT "finish the
+// job" by splitting them into devices:read, devices:revoke or
+// notifications:write yet. ADR 0005 names
 // that enum as the vocabulary, but every device in existence holds only
 // lever:device, so declaring a narrower scope on a route would make
 // DELETE /v1/devices/current answer 403 for every real caller — a live lockout,
@@ -88,6 +93,19 @@ import (
 var routeScopes = map[string]auth.ScopeSet{
 	"/v1/devices/current":    {auth.ScopeDevice},
 	"/v1/notifications/test": {auth.ScopeDevice},
+	// ONE key for both verbs, which is this map's documented semantics: GET and
+	// PUT /v1/settings are the same self-scoped operation on the caller's own
+	// document, and chi's Find returns "/v1/settings" for either. Per-verb scope is
+	// an auth.ScopeResolver contract change, not an edit to this map — see "The key
+	// is a PATTERN, not a pattern plus a method" above.
+	//
+	// The key is the FLAT pattern, and the route that declares it is registered
+	// flat for exactly this reason: a nested r.Route("/v1/settings") + r.Get("/")
+	// would make chi.Walk report "/v1/settings/", which is not this key, and
+	// TestEveryProtectedRouteHasADeclaredScope compares Walk's pattern against the
+	// table rather than Find's. routes.go's routeSettings doc carries the measured
+	// table.
+	"/v1/settings": {auth.ScopeDevice},
 }
 
 // resolveRouteScopes is the auth.ScopeResolver RequireDeviceToken is handed: it
@@ -96,8 +114,8 @@ var routeScopes = map[string]auth.ScopeSet{
 //
 // The resolution runs on a SCRATCH route context, which is the only shape that
 // does not corrupt the request. Three findings, measured on a router shaped like
-// this one — a GROUP-level r.Use, which is how both protected groups mount the
-// middleware — and re-verified against chi v5.5.0 (the current pin) by the scope
+// this one — a GROUP-level r.Use, which is how all three protected groups mount
+// the middleware — and re-verified against chi v5.5.0 (the current pin) by the scope
 // card's first task on 2026-12-13. Symbols are cited by name, not by line: chi
 // is a third-party module and its pin has already moved once.
 //

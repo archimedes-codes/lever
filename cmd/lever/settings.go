@@ -1,0 +1,197 @@
+// The at-rest cipher's construction: the one line of the composition root that
+// turns LEVER_SETTINGS_MASTER_KEY into something a route can use. The variable is
+// named here rather than only in internal/config because this file is the place a
+// reader looks for "where does the key go", and the answer is: nowhere else — it is
+// decoded below and handed to settings.New, and it is never logged.
+//
+// WHY IT IS A FILE OF ITS OWN. AGENTS.md's rule is one subject per file, named for
+// its subject, and the subject here is the settings cipher. main.go is 581 lines
+// and cmd/lever/web.go:4-7 already calls it "close to AGENTS.md's 600-line
+// breakpoint", so a feature that will grow (the pairing half arrives one wave
+// later, in buildSettingsService) gets its own file rather than more lines in the
+// composition root. buildOIDC, buildWeb and buildUsers took the same path out of
+// web.go for the same reason.
+//
+// WHY IT DOES NOT IMPORT internal/server, AND WHY THAT CHANGED IN A LATER WAVE.
+// When this file was written server.SettingsService did not exist yet, so a builder
+// here returning or naming it would not have compiled in its own worktree — and a
+// later wave editing an earlier wave's file is fine while the reverse is not. The
+// pairing of the cipher with the store is buildSettingsService below, added by the
+// task that mounts the route, and THAT is where the two nil causes — "no database"
+// and "no key" — become one answer.
+//
+// WHAT IS NOT HERE, AND WHY. There is no key derivation and no crypto in this
+// file: internal/settings owns the derivation (one DEK per user, HKDF-SHA-256 from
+// the master key, AES-256-GCM, the user id bound into the AAD) AND the decode rule
+// that turns the configured value into 32 bytes, and internal/config owns the
+// shape check and the masking. What is left for the composition root is exactly
+// the thing only the composition root can do: decide whether the key is present,
+// and hand the key to the leaf that uses it. decodeMasterKey below is the thin
+// caller of settings.DecodeMasterKey, and it is here for one reason only — this
+// is the file a reader opens to find out where the key goes, so the sentence
+// "the value is decoded here and handed to settings.New" has to be true of this
+// file rather than of a package two directories away.
+//
+// The key is never logged here, never logged anywhere else, and never rendered in
+// an error: config.Safe() masks it as [set]/[unset], the load-time validator leaves
+// Error.Value empty for it, and this file has no log line at all — see the
+// buildSettings doc for why that is a decision rather than an omission.
+
+package main
+
+import (
+	"github.com/archimedes-codes/lever/internal/config"
+	"github.com/archimedes-codes/lever/internal/server"
+	"github.com/archimedes-codes/lever/internal/settings"
+	"github.com/archimedes-codes/lever/internal/store"
+)
+
+// The two spellings of the master key, as lengths in CHARACTERS. They are the
+// same two numbers internal/config's validateSettingsMasterKey enforces at load
+// time and settings.DecodeMasterKey decodes by, duplicated rather than exported:
+// exporting them would put an AES key length in config's public API, and the
+// decode rule itself no longer lives here.
+//
+// WHAT STILL READS THEM: the tests, and only the tests. TestBuildSettingsDecodes
+// EitherSpellingOfTheKey in this package and
+// TestConfigAndSettingsAgreeOnEveryMasterKeyShape in internal/config both build
+// their fixtures by LENGTH — a raw value is settingsMasterKeyLen characters and a
+// base64 one is settingsMasterKeyBase64Len — so a fixture that drifted out of the
+// shape the rule accepts fails loudly instead of quietly testing nothing. No
+// production code in this package reads them any more; decodeMasterKey delegates
+// the whole rule.
+const (
+	// settingsMasterKeyLen is a raw key: 32 bytes is AES-256's key size.
+	settingsMasterKeyLen = 32
+	// settingsMasterKeyBase64Len is the same 32 bytes in base64 WITH padding:
+	// ceil(32/3)*4 = 44.
+	settingsMasterKeyBase64Len = (settingsMasterKeyLen/3 + 1) * 4
+)
+
+// buildSettings builds the at-rest cipher over the configured master key, or
+// returns nil when no key is configured.
+//
+// IT TAKES NO STORE, AND THAT IS DELIBERATE EVEN THOUGH buildSettingsService
+// below takes one. THE ONE NIL CASE IS !cfg.SettingsConfigured(), and the check
+// order matters.
+// earlier draft of this file asserted the store first, which made the "no key" case
+// unreachable: a builder that took a store would answer nil for a keyless
+// deployment with a database, and no test could tell the two apart. The key is
+// checked first because it is the case a test can reach with any store at all,
+// including the zero-value *store.PG the wiring tests use. Keeping the store OUT of
+// buildSettings is what keeps that property testable with no database at all.
+//
+// The pairing of this cipher with the store is buildSettingsService below, and
+// that is where the two nil causes — "no database" and "no key" — become one
+// answer.
+//
+// settings.New returns no error, so there is no error path here at all: a wrong
+// length is refused at load time (config.validateSettingsMasterKey), which is why
+// this function has no failure mode to report.
+//
+// THE NIL IS NOT LOGGED, for the same reason buildDevices' is not: config.Load has
+// already reported the key as [unset] on the startup line through Safe(), and a
+// second line would be the same fact twice. It is ALSO not logged when the key IS
+// present, which is the part worth stating: logStartup prints the masked map at
+// Info on every boot, and a second line naming the key — even as a length or a
+// prefix — would put a fragment of the master key in the journal, which is the one
+// leak this feature cannot recover from.
+//
+// THERE IS NO LOGGER PARAMETER, and the reason is that there is nothing for one to
+// do. An earlier draft carried one on the theory that internal/settings held it
+// "for its own diagnostics"; that theory was false — the package had a logger
+// FIELD and no log call site, so the parameter was a dead argument behind a
+// comment that claimed otherwise. settings.Service now takes only the master key,
+// and this function takes only the config, so a caller cannot pass a logger here
+// and be told nothing happened.
+func buildSettings(cfg *config.Config) *settings.Service {
+	if !cfg.SettingsConfigured() {
+		return nil
+	}
+	// The key is handed to the leaf decoded by LENGTH: a
+	// settingsMasterKeyBase64Len-character value is base64, a
+	// settingsMasterKeyLen-character value is raw bytes. That is the SAME rule
+	// config.validateSettingsMasterKey applied at load time, and decodeMasterKey
+	// below says why the decode lives in the composition root rather than inside
+	// internal/settings.
+	return settings.New(decodeMasterKey(cfg.SettingsMasterKey))
+}
+
+// buildSettingsService is the composition root's one line for the settings
+// collaborator: the cipher from buildSettings above, over the SAME *store.PG
+// buildDevices received. Both nil together, or neither — which is the two-cause
+// property server.Deps.Settings' doc names, and it is the reason this function
+// exists rather than a call to server.NewSettingsService inline in buildApp: the
+// store type assertion is the "no database" half and buildSettings is the "no key"
+// half, and only the composition root has both arguments in hand.
+//
+// IT RETURNS THE CONCRETE TYPE AND NOT server.SettingsStore, AND THAT IS A
+// DECISION WITH A NAME. Deps.Settings is the interface, so this function's value is
+// assignable to it either way — but returning *server.SettingsService keeps the nil
+// a REAL nil. A nil *SettingsService returned as an interface would be a TYPED nil:
+// a non-nil interface holding a nil pointer, which would fail the handler's
+// `deps.Settings == nil` check and panic on the first call instead of answering
+// 503. NewSettingsService returns an untyped nil for both of its halves, so the
+// concrete return type is what makes that unreachability visible at the call site
+// rather than a property of a constructor three files away.
+//
+// WHY server.SettingsService IS EXPORTED. cmd/lever names it here, and an
+// unexported type in internal/server cannot be named from another package.
+// cmd/lever/web.go's compile-time pin block is the precedent for a composition
+// root naming a feature package's type.
+//
+// The two nil causes are NOT collapsed here and are NOT re-decided here:
+// NewSettingsService returns nil when either half is nil, and buildSettings
+// returns nil when no key is configured. This function adds only the type
+// assertion, and its nil branch is buildDevices' — a store.Store that is not a
+// *store.PG cannot back the three settings statements, which live on *store.PG.
+//
+// The nil is not logged, for the same reason buildDevices' and buildSettings' are
+// not: store.Open has already warned at Warn level that LEVER_DATABASE_URL is
+// unset and config.Safe() has already reported the key as [unset] on the boot
+// line. A third line would be the same fact twice, and a line about the key at
+// all is the one leak this feature cannot recover from.
+//
+// IT TAKES NO LOGGER EITHER, for the reason buildSettings' doc gives: nothing
+// below it logs, so a parameter would be an argument with no reader. Callers that
+// still hold a logger — buildApp does — simply do not pass one here.
+func buildSettingsService(st store.Store, cfg *config.Config) *server.SettingsService {
+	pg, ok := st.(*store.PG)
+	if !ok {
+		return nil
+	}
+	return server.NewSettingsService(pg, buildSettings(cfg))
+}
+
+// decodeMasterKey turns the configured value into the 32 bytes the cipher uses.
+//
+// IT IS A THIN CALLER, and it used to be the rule. The branch — 32 characters is
+// raw bytes, 44 is base64 that must decode to exactly 32 — lives in
+// settings.DecodeMasterKey now, because internal/settings is the package that
+// owns "what a master key is" and the rule was implemented in three places with
+// only two of them agreeing on why. The drift that would cost is silent and
+// severe: a value config accepts and this decodes differently yields a DIFFERENT
+// but valid 32-byte key, every existing document becomes undecryptable, and the
+// only symptom is a 500.
+//
+// The nil answer is still this function's and still not dead code. settings.New
+// reports Configured() == false for a nil key and every Seal and Open answers
+// ErrNotConfigured, so a value that should never have reached here — load()
+// refuses one at startup — becomes a 503 rather than a wrong-length key handed to
+// aes.NewCipher, which would panic in a request goroutine.
+//
+// WHY config's SHAPING RULE IS NOT THIS CALL. internal/config must not import
+// internal/settings: AGENTS.md documents config as "env parsing only; a leaf
+// package everything may import", and turning a leaf into a dependent of a crypto
+// package to share one line of arithmetic would invert a settled dependency
+// direction. So config keeps its own shape-only check, and what keeps the two in
+// step is a TEST rather than a shared implementation:
+// TestConfigAndSettingsAgreeOnEveryMasterKeyShape in internal/config runs both
+// rules over one table and fails if they ever disagree about a value.
+func decodeMasterKey(value string) []byte {
+	key, ok := settings.DecodeMasterKey(value)
+	if !ok {
+		return nil
+	}
+	return key
+}

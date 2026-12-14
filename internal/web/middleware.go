@@ -188,15 +188,15 @@ func respondHTML(w http.ResponseWriter, status int, message string) {
 //     rather than of the deployment that matters — but it is a limitation, and it
 //     is written here rather than waved away.
 //
-// MOUNTED, ON THE STATE-CHANGING ROUTES AND ON NO OTHER. The state-changing routes
-// — POST /devices/revoke and POST /mint — are registered by this package's
-// route table, and both carry this middleware through r.With(...) beside
-// RequireHumanSession, never in place of an authorisation check. (It shipped
-// here, in internal/web, because these routes do; the sentence this comment
-// used to carry — "a later card mounts the value on routes that do not exist
-// yet" — described the tree before the website landed.) Do NOT reach for
-// golang.org/x/net/xsrftoken, which is legacy and SHA-1-based; golang.org/x/csrf
-// does not exist.
+// MOUNTED, ON THE THREE STATE-CHANGING ROUTES AND ON NO OTHER. They are
+// POST /devices/revoke, POST /mint and POST /settings/reset — all three
+// registered by this package's route table, and all three carry this middleware
+// through r.With(...) beside RequireHumanSession, never in place of an
+// authorisation check. (It shipped here, in internal/web, because these routes
+// do; the sentence this comment used to carry — "a later card mounts the value
+// on routes that do not exist yet" — described the tree before the website
+// landed.) Do NOT reach for golang.org/x/net/xsrftoken, which is legacy and
+// SHA-1-based; golang.org/x/csrf does not exist.
 type CrossOriginProtection = http.CrossOriginProtection
 
 // NewCrossOriginProtection returns the protection lever mounts on
@@ -240,9 +240,15 @@ func originOf(rawURL string) string {
 	return u.Scheme + "://" + u.Host
 }
 
-// CrossOriginMiddleware returns a func(http.Handler) http.Handler for the later
-// card to mount, so that card does not have to know that the stdlib type is
-// mounted with .Handler rather than being itself a middleware.
+// CrossOriginMiddleware returns a func(http.Handler) http.Handler for the route
+// table to mount, so the route table does not have to know that the stdlib type
+// is mounted with .Handler rather than being itself a middleware.
+//
+// IT IS MOUNTED ON THREE ROUTES TODAY, by this package's own route table: the
+// revoke, the mint, and the settings reset. It is exported rather than called
+// only from inside because the composition root hands the built protection over
+// through WebsiteConfig, and the wrapper is what turns a nil one into a visible
+// 503 rather than a pass-through.
 //
 // A nil protection answers 503 rather than passing everything through: a route
 // wired to a defence that was never constructed would be a plausible fake, which

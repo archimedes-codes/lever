@@ -45,10 +45,11 @@ func notificationTestHandler(w http.ResponseWriter, _ *http.Request) {
 // verifier with 503 instead of pretending the token was bad.
 //
 // The second argument is s.resolveRouteScopes, because a Group cannot know a
-// per-endpoint requirement — RequireDeviceToken is Used on TWO groups,
-// routeNotifications and routeDevices — so the requirement comes from the
-// package that owns the route table. A route absent from routeScopes resolves to
-// false and the middleware answers 503 for it: fail closed, never open.
+// per-endpoint requirement — RequireDeviceToken is Used on THREE groups,
+// routeNotifications, routeDevices and routeSettings — so the requirement comes
+// from the package that owns the route table. A route absent from routeScopes
+// resolves to false and the middleware answers 503 for it: fail closed, never
+// open.
 func (s *Server) requireDeviceToken() func(http.Handler) http.Handler {
 	return auth.RequireDeviceToken(s.deps.Verifier, s.resolveRouteScopes)
 }

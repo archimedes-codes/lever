@@ -200,6 +200,26 @@ type Config struct {
 	// accepted as "off": a sweep that never runs IS the defect this setting exists
 	// to close.
 	PairingSweepInterval time.Duration
+	// SettingsMasterKey is the master key the per-user data-encryption keys are
+	// derived from (AES-256-GCM, one DEK per user, the user id bound into the
+	// AAD — internal/settings). It is the SECOND secret in this tree and the
+	// FIRST REVERSIBLE one — LEVER_DATABASE_URL and the OIDC client secrets can
+	// be re-issued, this cannot — and the loss is permanent: it is NEVER logged
+	// (Safe() renders [set]/[unset] only), never echoed in a *Error (Error.Error()
+	// renders Value when Value is set, and the load-time validator leaves it
+	// empty), and never written to the journal in any record at any level. Losing
+	// it loses every user's settings document permanently — there is no re-wrap
+	// tool and no recovery path, so it has to be backed up somewhere that is not
+	// this host.
+	//
+	// There is deliberately NO default for it in load(): a default key would be a
+	// hardcoded secret, which is worse than an unencrypted column. Empty means
+	// settings sync is un-configured, and SettingsConfigured() reports that; the
+	// route answers 503 for it (Task 6), the way it answers 503 for a missing
+	// LEVER_DATABASE_URL. AGENTS.md's "the server must run with no Postgres and
+	// no SMTP configured" covers this key for the same reason, and that is also
+	// why config_prod.go gains no rule for it.
+	SettingsMasterKey string
 }
 
 // IsProd reports whether this instance runs in the production environment.
@@ -207,6 +227,13 @@ func (c Config) IsProd() bool { return c.Env == EnvProd }
 
 // DatabaseConfigured reports whether a database URL was supplied.
 func (c Config) DatabaseConfigured() bool { return c.DatabaseURL != "" }
+
+// SettingsConfigured reports whether a settings master key was supplied. It is
+// the same class of answer as DatabaseConfigured's and it answers the same
+// question: is this optional dependency present? A deployment with no key boots
+// (the key has no default, for the reason Config.SettingsMasterKey states), the
+// settings routes answer 503, and nothing else changes.
+func (c Config) SettingsConfigured() bool { return c.SettingsMasterKey != "" }
 
 // Level resolves LogLevel to a slog level. LogLevel is validated at load time;
 // an unknown value falls back to LevelInfo rather than failing here.
@@ -260,6 +287,12 @@ func (c Config) Safe() map[string]string {
 		"LEVER_SESSION_TTL":            c.SessionTTL.String(),
 		"LEVER_SESSION_SWEEP_INTERVAL": c.SessionSweepInterval.String(),
 		"LEVER_PAIRING_SWEEP_INTERVAL": c.PairingSweepInterval.String(),
+
+		// The at-rest master key. Masked through the same `secret` closure as
+		// LEVER_DATABASE_URL and LEVER_SMTP_PASSWORD rather than rendered at all,
+		// because a length or a prefix would tell an attacker which key to try
+		// and logStartup prints this map at Info on every boot.
+		"LEVER_SETTINGS_MASTER_KEY": secret(c.SettingsConfigured()),
 	}
 }
 
@@ -307,4 +340,10 @@ const (
 	// so the session sweeper's hourly cadence would query a table that almost never
 	// holds a lapsed row.
 	keyPairingSweepInterval = "LEVER_PAIRING_SWEEP_INTERVAL"
+
+	// keySettingsMasterKey is the at-rest master key. It sits with the sweep keys
+	// rather than the front door's because it backs neither: it belongs to the
+	// user_settings table, and it is the only LEVER_ variable in this tree whose
+	// loss is unrecoverable rather than merely annoying.
+	keySettingsMasterKey = "LEVER_SETTINGS_MASTER_KEY"
 )

@@ -153,9 +153,11 @@ func (*fakeDevicePairingStore) DeviceByTokenHash(context.Context, string) (strin
 // call it for the same reason they never call DeviceByTokenHash: verification is
 // the middleware's, over the fakeDeviceVerifier above, and nothing a handler can
 // reach verifies a token. The method exists because auth.PairingStore was
-// widened with a scoped lookup, not because a device route grew one.
-func (*fakeDevicePairingStore) DeviceScopeByTokenHash(context.Context, string) (string, string, string, error) {
-	return "", "", "", errors.New("fake: DeviceScopeByTokenHash must not be called by the device routes")
+// widened with a scoped lookup, not because a device route grew one. Its four
+// strings are the scoped lookup's whole shape, owner id included, so the miss is
+// four empties.
+func (*fakeDevicePairingStore) DeviceScopeByTokenHash(context.Context, string) (string, string, string, string, error) {
+	return "", "", "", "", errors.New("fake: DeviceScopeByTokenHash must not be called by the device routes")
 }
 
 // devicesServer bundles the server under test with the doubles whose state a test

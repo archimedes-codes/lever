@@ -68,6 +68,10 @@ type pageData struct {
 	Providers []providerView
 	// Devices is the devices page's list, newest first.
 	Devices []Device
+	// Settings is the settings view's metadata: the last push and the version.
+	// It carries NO document — settings_view.go's header is why — so a template
+	// rendering it cannot leak user JSON into HTML.
+	Settings SettingsStatus
 	// Code is the plaintext pairing code, rendered ONCE on the mint page and
 	// never persisted. Empty when no code has been minted this request.
 	Code string

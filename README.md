@@ -22,7 +22,12 @@ Three features, in build order:
    lever mints; the claim yields a long-lived device token. There are no
    passwords anywhere in lever.
 2. **Settings sync.** Push and pull Archimedes settings so they survive a machine
-   change.
+   change. `GET`/`PUT /v1/settings` carry one opaque document per user, versioned
+   so a `PUT` under `If-Match` is a compare-and-swap, and the document is
+   encrypted with AES-256-GCM before it reaches Postgres under
+   `LEVER_SETTINGS_MASTER_KEY` — one data-encryption key per user, derived from
+   that master key, with the user id bound into the authenticated additional data.
+   Unset key ⇒ the routes answer `503` rather than storing plaintext.
 3. **Notifications.** Tell a human when a task or session has a question or
    finishes. Email first; Discord, Slack and Pushover follow as further
    `notify.Notifier` implementations.
@@ -128,6 +133,7 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 | `LEVER_PAIRING_SWEEP_INTERVAL` | `24h` | How often lapsed, unclaimed pairing codes are deleted. Any Go duration; must be greater than zero, because a sweep that never runs leaves expired rows behind forever. |
 | `LEVER_SESSION_SWEEP_INTERVAL` | `1h` | How often expired session rows are deleted. Any Go duration; must be greater than zero. |
 | `LEVER_SESSION_TTL` | `24h` | How long a signed-in browser's session lives. Any Go duration; must be greater than zero. |
+| `LEVER_SETTINGS_MASTER_KEY` | *(unset)* | The master key the per-user data-encryption keys are derived from, so `user_settings.settings` reaches Postgres as AES-256-GCM ciphertext and never as plaintext. Either a raw 32-byte value or its 44-character base64 encoding (`openssl rand -base64 32`); anything else is a startup error. There is **no default** — a default key would be a hardcoded secret. Unset ⇒ settings sync is un-configured and `GET`/`PUT /v1/settings` answer `503`. Never logged and never echoed in an error. **Losing it loses every user's settings document permanently**: there is no re-wrap tool and no recovery path, so back it up somewhere that is not this host. Note what it does and does not buy — a storage-layer leak (a dump, a snapshot, a replica, a stolen disk) yields ciphertext, but anything that reads the lever *process* (its memory, its environment — `systemctl show lever` prints `EnvironmentFile` contents — or its logs after a bug) yields the plaintext. |
 | `LEVER_SHUTDOWN_TIMEOUT` | `10s` | Ceiling on graceful HTTP shutdown. Any Go duration. |
 | `LEVER_TRUSTED_PROXIES` | *(unset)* | Comma-separated CIDR prefixes whose `X-Forwarded-For` lever believes. Unset ⇒ trust nothing, so the client address is the TCP peer. A malformed prefix is a startup error. **This one variable does two jobs at once:** it is what `prod`'s plaintext refusal accepts as "a reverse proxy is in front", *and* it is what makes lever believe `X-Forwarded-For`. So do not set it merely to silence the guard — that re-opens the spoofing class `docs/decisions/0004-tls-terminated-by-a-reverse-proxy.md` closes. Set it to the proxy's real address, or fix the topology instead. |
 | `LEVER_BASE_URL` | `http://localhost:8080` | Externally reachable URL. Recorded in the startup log line; the session cookie's base URL and the website's cross-origin protection use it. Under `LEVER_ENV=prod` it is checked against the listener: plaintext with a non-loopback `LEVER_ADDRESS` and no `LEVER_TRUSTED_PROXIES` fails startup — or set this to an `https://` URL, which is accepted whatever the listener does. Nothing builds a notification or pairing link from it yet. |
@@ -138,8 +144,8 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 | `LEVER_SMTP_FROM` | *(unset)* | From address. Required when `LEVER_SMTP_HOST` is set. |
 
 The startup log line prints the whole table with `LEVER_DATABASE_URL`,
-`LEVER_SMTP_PASSWORD` and every OIDC client secret masked as `[set]`/`[unset]`, so
-that line is safe to paste into an incident thread.
+`LEVER_SMTP_PASSWORD`, `LEVER_SETTINGS_MASTER_KEY` and every OIDC client secret
+masked as `[set]`/`[unset]`, so that line is safe to paste into an incident thread.
 
 Every request is logged as one JSON record — `method`, `path` (never the query
 string, so a token in a URL cannot reach the log), `status`, `duration`,

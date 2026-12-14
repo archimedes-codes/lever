@@ -141,6 +141,13 @@ type Device struct {
 	// Scope is the permission dimension the token carries, e.g. "lever:device". It is
 	// identity-adjacent, never a credential, and safe to log alongside ID and Name.
 	Scope string
+	// UserID is the users.id of the human who owns this device, or "" when the
+	// device is unowned. It is IDENTITY, never a credential, and it is safe to
+	// log beside ID and Name. It is read from devices.user_id of the
+	// AUTHENTICATING device's own row, in SQL, so no handler can reach it from a
+	// path, a body or a header — which is what makes an owner-scoped route
+	// self-scoped by construction.
+	UserID string
 }
 
 // String renders the device for logging. It exists so a device can never be
@@ -148,7 +155,11 @@ type Device struct {
 //
 // It deliberately renders only ID and Name, and Scope is NOT added to it: the
 // point of the method is that logging a device goes through a fixed pair of
-// fields rather than through whatever the struct happens to hold.
+// fields rather than through whatever the struct happens to hold. UserID is
+// absent from it for the same reason: ADR 0005's "adding a field to it would
+// undo the one thing it is for" is about the renderer staying a closed set, and
+// a caller who wants the owner names it as its own log field —
+// VerifyDeviceTokenWithScope does, as "user_id".
 func (d Device) String() string { return fmt.Sprintf("device %s (%s)", d.ID, d.Name) }
 
 // contextKey is unexported so no other package can collide with our keys.
@@ -428,16 +439,22 @@ type PairingStore interface {
 	DeviceByTokenHash(ctx context.Context, tokenHash string) (id, name string, err error)
 
 	// DeviceScopeByTokenHash looks up the device whose stored token hash matches,
-	// returning its id, name and scope. A device that must not authenticate any
+	// returning its id, name, scope and OWNER. A device that must not authenticate any
 	// more (revoked_at set) is not returned at all, and neither is an unknown
 	// hash: return a non-nil error, which the service reports as ErrInvalidToken.
 	// That is the same contract DeviceByTokenHash carries.
 	//
+	// The fourth string is devices.user_id of that row, read in the SAME statement
+	// rather than by a second query, because it is the owner an owner-scoped route
+	// scopes itself by and the derivation must live where the row is already read:
+	// never in a path, a body or a header. "" means the device is UNOWNED, which is
+	// not an error — the tree's NULL convention, the one claimedCodeSQL uses.
+	//
 	// It exists beside DeviceByTokenHash rather than replacing it, and returns
-	// three strings rather than a Device, for the reason in the interface doc
+	// strings rather than a Device, for the reason in the interface doc
 	// above: the persistence layer must satisfy this interface without importing
 	// auth.
-	DeviceScopeByTokenHash(ctx context.Context, tokenHash string) (id, name, scope string, err error)
+	DeviceScopeByTokenHash(ctx context.Context, tokenHash string) (id, name, scope, userID string, err error)
 
 	// RevokeDevice sets revoked_at on a device so its token stops working. The
 	// row stays: audit history survives revocation.

@@ -80,6 +80,48 @@ type Deps struct {
 	// interface, so the nil the handler tests for can only ever be a real nil.
 	Devices *auth.DeviceService
 
+	// Settings reads and writes one user's sealed settings document, and is the
+	// collaborator the two /v1/settings routes reach. When nil, GET and PUT
+	// /v1/settings answer 503: there is no database to read the row from OR no
+	// LEVER_SETTINGS_MASTER_KEY to open the row with, and those are the two facts
+	// that make it nil — server.NewSettingsService returns nil when either half is
+	// missing, and cmd/lever's buildSettingsService decides whether there is a key
+	// at all.
+	//
+	// IT IS AN INTERFACE, AND THAT IS A DELIBERATE DEPARTURE FROM Pairing AND
+	// Devices above, which are concrete pointers "so the nil the handler tests for
+	// can only ever be a real nil". Two things forced it, and neither is
+	// testability-as-a-excuse:
+	//
+	//   - There is exactly ONE implementation, *SettingsService, and it is the
+	//     one the routes use. The interface exists so a test can drive the arms a
+	//     real service cannot reach from a unit test: a stale CAS (412), an
+	//     undecryptable row, a store failure after authentication. Every one of
+	//     those is a real status the plan names, and every one of them is
+	//     unreachable over a poolless *store.PG, which answers ErrDisabled for
+	//     both statements.
+	//
+	//   - The alternative — a concrete field — cannot be substituted at all, and
+	//     the two workarounds were measured rather than assumed. Embedding does
+	//     not help, because Deps.Settings is a *SettingsService and a struct that
+	//     embeds it is a DIFFERENT type; and a test-only setter on the production
+	//     type would put a back door in the package that ships, which is the one
+	//     thing this repo's seams exist to avoid.
+	//
+	// THE NIL IS STILL A REAL NIL, which is the property the concrete fields above
+	// were buying: buildSettingsService returns nil when either half is missing,
+	// and nothing else in the tree can produce a non-nil interface value, so a
+	// deployment with no database or no key answers 503 rather than panicking. The
+	// one hazard an interface adds is a TYPED nil — a non-nil interface holding a
+	// nil *SettingsService — and NewSettingsService's nil return is what keeps
+	// that unreachable: it returns an untyped nil for both halves.
+	//
+	// It is also the one collaborator that pairs TWO things — the store and the
+	// cipher — and holding them together is the point: the handler then never sees
+	// a plaintext byte, because Get opens and hands the document to the response
+	// writer inside one call and Put seals before the store sees anything.
+	Settings SettingsStore
+
 	// Limiter bounds how many claim attempts one client address may make, and
 	// is consulted on POST /v1/pairing/claim ONLY. When nil the claim route
 	// carries no budget at all — the same degrade as Pairing and Verifier, and

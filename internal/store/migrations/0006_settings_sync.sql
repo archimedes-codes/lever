@@ -1,0 +1,181 @@
+-- 0006_settings_sync.sql — one opaque settings document per user, encrypted at rest.
+--
+-- Design: docs/research/settings-sync-design.md, on the evidence base
+-- docs/research/settings-sync-schema-contract-and-secrets.md. Planning started from the
+-- schema fork on purpose, because migrations.Down refuses and `users` is still empty, so
+-- every shape decision is free now and none is reversible later.
+--
+-- Four columns and no index, each choice load-bearing. The comments are the deliverable as
+-- much as the DDL is: `users` is empty and there is no rollback, so a reader who opens only
+-- this file has to be able to tell why each column is what it is.
+
+-- 1. WHAT THIS TABLE IS: ONE OPAQUE DOCUMENT PER USER, KEYED BY ITS OWNER.
+--
+-- lever is a dumb store here and stays one. It does not parse the document, does not know
+-- its keys, and cannot tell a machine-local value from any other. That boundary is
+-- CONTEXT.md's "Machine-local settings" entry, and it is the CLIENT's boundary, not
+-- lever's: lever's job is to store the document faithfully and to imply no guarantee it
+-- cannot keep, so a client that pushes a path, a socket or a display name has pushed it and
+-- lever has done nothing wrong. There is therefore no per-key column, no key name and no
+-- taxonomy in this file — a per-setting column would be schema for a query that does not
+-- exist, which 0002_users_and_owner.sql ("Add one when a query needs it, not before") and
+-- 0005_devices_scope.sql both refuse. The word "scope" is not used for anything here; see
+-- point 8.
+
+-- 2. ON DELETE CASCADE, AND WHY THIS CANNOT LAND ON THE DEVICES SIDE OF THE ASYMMETRY.
+--
+-- 0004_users_provisioning_and_sessions.sql states the transferable test: is the row
+-- MEANINGLESS without its owner? A session for a deleted user authenticates a browser as
+-- somebody who no longer exists, so it must not survive them, and it cascades; a device
+-- whose owner was deleted keeps its row and becomes unowned, which 0002_users_and_owner.sql
+-- records as the only choice that keeps a claim working. Settings lands on the sessions
+-- side: a settings document for a user who no longer exists has nothing to be about.
+--
+-- The asymmetry with devices.user_id's `ON DELETE SET NULL` is structural and is NOT a
+-- difference of taste, so it cannot be "fixed" by making the two columns agree: for
+-- `devices`, "no owner" is a COLUMN VALUE, and a column value is something you can set; for
+-- a table keyed by user, "no owner" is the ABSENCE OF THE ROW, and the absence of a row is
+-- not something an ON DELETE action can write. A PRIMARY KEY column is implicitly NOT NULL,
+-- so `ON DELETE SET NULL` on `user_id` below is not a rejected option — it is not
+-- expressible, and PostgreSQL refuses it at parse time. Two columns, two answers, both
+-- deliberate; the third column of the three that reference `users` is the one where the
+-- question does not arise.
+
+-- 3. `settings jsonb NOT NULL`, AND THE MEASUREMENT THAT MAKES NOT NULL LOAD-BEARING.
+--
+-- NOT NULL is not tidiness. A nullable blob here is a write-loss bug that reports success:
+-- measured on PG 16.16, `jsonb_set(NULL::jsonb, '{a}', '1')` returns NULL, and an UPDATE
+-- that writes a NULL into a NULL column reports `UPDATE 1` while leaving the column NULL.
+-- The same class of failure has two more arms — `jsonb_set(s, path, NULL)` nulls the whole
+-- value, and `create_if_missing = true` does NOT create a missing intermediate object — but
+-- the one that matters is the first: a client that pushed a setting would be told the write
+-- landed. A column that cannot hold NULL cannot lose a write silently, which is the whole
+-- reason for the constraint.
+
+-- 4. WHY `jsonb` AND NOT `text` OR `bytea`, WHEN WHAT THE COLUMN HOLDS IS A BASE64
+-- CIPHERTEXT STRING. This is the paragraph a future reader will otherwise "fix", so the
+-- honest answer is recorded in full and its first part is NOT the one the design gave.
+--
+-- (a) The column holds a JSON STRING, so `jsonb` is a CONTAINER here and not a document
+-- store: nothing downstream of lever queries into this value, and no key inside it is
+-- addressable. What it buys is that the value must be JSON — a write that is not valid JSON
+-- is rejected at the door instead of being stored and discovered on the next read — and
+-- lever has no other constraint that would reject a malformed payload. `text` would accept
+-- anything and `bytea` would accept anything at all, so neither gives the check that makes
+-- the type worth its storage cost.
+--
+-- (b) `jsonb` NORMALISATION DOES NOT MAKE TWO DEVICES' PUSHES CONVERGE, and this comment
+-- says so rather than repeating the claim docs/research/settings-sync-design.md makes.
+-- Normalisation reorders object KEYS and drops whitespace and duplicate keys (PostgreSQL 16
+-- section 8.14); a JSON string has no keys to reorder, so there is nothing for normalisation
+-- to act on. Two devices sealing the same settings do NOT produce the same stored bytes,
+-- because encryption is non-deterministic by construction: every Seal draws a fresh nonce
+-- (crypto/cipher.NewGCMWithRandomNonce), so the ciphertext differs on every write and
+-- always will.
+--
+-- (c) Convergence is therefore earned BEFORE sealing, by server.SettingsService.Put
+-- canonicalising the document — encoding/json sorts map keys on Marshal — and card Task 6
+-- step 1 is where that canonicalisation is specified. A reader checking whether "pull the
+-- same settings back identically" holds must look there, not here: this column can preserve
+-- a canonical byte string and nothing more. `version` stays a real bigint beside it so the
+-- CAS push is an integer comparison in the WHERE clause and needs no decode of the value at
+-- all.
+
+-- 5. `version bigint NOT NULL DEFAULT 0` — AND WHY `updated_at`'s DEFAULT SITS ON THE
+-- OTHER SIDE OF THE LINE 0003 DREW.
+--
+-- Zero means "never written", which is a convention this repo's predecessors already state:
+-- Firefox SyncStorage 2.0 says "resources that do not exist are considered to have a
+-- last-modified version number of zero", and Vault KV v2 uses `cas: 0` for create-only.
+-- The default claims nothing false — a row that does not exist has no version, and 0 says
+-- exactly that — so it does not repeat 0003_devices_last_used_at.sql's refusal of
+-- `DEFAULT now()`. bigint rather than int because a CAS counter is compared, not summed, and
+-- a client that echoes the version back must never meet an overflow on a long-lived row.
+--
+-- `updated_at timestamptz NOT NULL DEFAULT now()` is the SAME column shape 0003 refuses, and
+-- the difference is which side of that line it falls on. 0003 refuses a default on
+-- `last_used_at` because a pre-existing row would assert "this device was just seen", which
+-- is a claim about data the column cannot know. `updated_at` on a row CREATED BY THE FIRST
+-- PUSH is not that claim: the row did not exist before the push, so "written at this
+-- instant" is known truth, and it is the same argument that makes 0001_init.sql's
+-- `created_at ... DEFAULT now()` correct. A nullable, default-less timestamp is right for a
+-- column describing an event that may never have happened to a row that already existed; it
+-- is not right for a timestamp on a row the write itself creates.
+
+-- 6. NO `last_synced_at`, DELIBERATELY. A pull is already an authenticated request, and
+-- devices.last_used_at is stamped on every one of them, so a second column would record a
+-- strict subset of a fact already recorded. That is the duplication 0005_devices_scope.sql
+-- refuses — its "NO pairing_scope COLUMN 'FOR THE FUTURE'" paragraph, and the rule both
+-- lean on: schema for a query that does not exist. `updated_at` is the one timestamp here
+-- with an obvious reader, a human comparing two devices, and `last_used_at` is that
+-- human's answer already.
+
+-- 7. NO INDEX, under 0002_users_and_owner.sql's rule: "an index on a column that is NULL
+-- for every row today would be pure write amplification. Add one when a query needs it, not
+-- before." 0003 and 0005 restate it. The pull, the CAS push and the first-push upsert are
+-- all PRIMARY KEY lookups — measured, 3 buffers and 0.104 ms — and there is no second
+-- predicate to serve.
+--
+-- THE ONE INDEX QUESTION, named so it is not rediscovered: PostgreSQL does NOT create an
+-- index on a referencing column for you, so `user_id`'s foreign key has no index behind it
+-- and a query that walks the FK from the parent side scans this table. That becomes
+-- justified when a sweep or a user-deletion path appears, and lever has neither — there is
+-- no user deletion in the tree at all, which is also why the CASCADE below is unobservable
+-- today. Add it when a query needs it, not before.
+
+-- 8. NO `scope` COLUMN, DELIBERATELY. `devices.scope` is ADR 0005's credential permission
+-- (docs/decisions/0005-device-token-scope.md), and that ADR rejected putting a settings
+-- taxonomy inside it: "adopting them would put a settings-sync taxonomy inside a bearer
+-- credential". The settings-side exception is named and lives in CONTEXT.md's
+-- "Machine-local settings" entry, and the word "scope" stays ADR 0005's. It is also pinned:
+-- migrations_scope_test.go's TestDevicesScopeColumnIsAddedOnceAndNowhereElse counts
+-- scope-column declarations across every embedded migration and fails unless the count is
+-- exactly one and the file is 0005_devices_scope.sql, so a scope column here would not be a
+-- modelling choice — it would be a lever that does not boot.
+
+-- 9. THE FOOTER BELOW IS POINT 9. It is unnumbered in 0003 and 0005, and the
+--    five-line block below — the marker, the separator and the footer — carries
+--    it here, with the footer itself in the three-line form 0003 and 0005 use.
+--    It OCCUPIES position 9: there is no missing section between 8 and 10, and
+--    nothing was ever deleted from this file.
+
+-- 10. THE KEY OBLIGATION, IN ADR 0005's SHAPE: NAME IT, SAY WHY IT EXISTS, SAY WHAT BREAKS,
+-- SAY THE CONSEQUENCE IN THE STRONGEST HONEST TERMS, AND POINT AT THE FILE THAT RECORDS IT.
+--
+-- The key is LEVER_SETTINGS_MASTER_KEY, read from the environment at boot, and it is why
+-- this file exists at all: `settings` holds ciphertext, so a leak of the storage layer — a
+-- pg_dump, a snapshot, a WAL archive, a replica, a read-only role — yields ciphertext and
+-- therefore yields nothing, provided the key is not obtained with it.
+--
+-- THIS IS THE FIRST REVERSIBLE VALUE IN THE DATABASE, and that is the fact the obligation
+-- rests on. Every secret lever stores today is a SHA-256 hash — devices.token_hash,
+-- pairing_codes.code_hash, sessions.id_hash — or the OIDC client secret, which lives in the
+-- environment and is never persisted, so 0001_init.sql's promise that "a database dump does
+-- not hand out anything an attacker can present" holds UNCONDITIONALLY today. With this
+-- table it becomes CONDITIONAL ON KEY SEPARATION, because SHA-256 is one-way and AES-GCM is
+-- not. OWASP's Cryptographic Storage Cheat Sheet is the citation for the limit rather than a
+-- caveat: "where the KEK and DEK cannot be stored separately, there is limited value to this
+-- approach, as an attacker is likely to be able to obtain both of the keys at the same
+-- time." An env key on the lever host is exactly that case. It defeats a dump-only leak,
+-- which is 0001's own stated threat, and it must never be described as protecting against
+-- compromise of the lever process.
+--
+-- THE CONSEQUENCE, IN THE STRONGEST TERMS THIS FILE HAS: lose LEVER_SETTINGS_MASTER_KEY and
+-- every user's settings is gone permanently, because there is no down migration and no
+-- re-wrap path. That is the same shape of statement 0005_devices_scope.sql makes about a
+-- scope lockout, with the worse half attached — a lockout can be repaired by the next
+-- migration, and this cannot, because the data it would decrypt is unreadable.
+--
+-- internal/settings/settings.go is where a reader looks to learn what the encryption does
+-- and does not buy, including the part this file cannot promise: the plaintext passes
+-- through lever's process, so the guarantee stops at the storage boundary.
+
+-- There is NO down migration. migrations.Down returns DownUnsupported (runner.go), so this
+-- table is permanent and rolling back is a forward-fixing migration. Card
+-- tsk_935a89c0 owns this file, and the no-down policy is tsk_013d394a's.
+CREATE TABLE IF NOT EXISTS user_settings (
+    user_id    text        PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+    settings   jsonb       NOT NULL,
+    version    bigint      NOT NULL DEFAULT 0,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);

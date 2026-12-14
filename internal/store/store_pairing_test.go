@@ -128,8 +128,16 @@ func TestPairingStoreMethodShapesArePinned(t *testing.T) {
 	// VerifyDeviceToken delegates to VerifyDeviceTokenWithScope, which calls it),
 	// so a widened or reordered return here is a 503 on every protected route in
 	// internal/server before any of this package's tests could say why.
-	if scoped := reflect.TypeOf(p.DeviceScopeByTokenHash); scoped != wantStringStringStringError {
-		t.Errorf("DeviceScopeByTokenHash has type %v, want %v", scoped, wantStringStringStringError)
+	//
+	// FOUR strings, not three, and the fourth is the reason: auth.Device.UserID is
+	// devices.user_id of the authenticating device's own row, read in this one
+	// statement so that no handler can reach an owner from a path, a body or a
+	// header. It is the value an owner-scoped route scopes itself by, so its
+	// POSITION is part of the contract too — reflect cannot see names, and a
+	// four-string return with the owner in the third slot compiles cleanly and
+	// silently hands every request someone else's scope.
+	if scoped := reflect.TypeOf(p.DeviceScopeByTokenHash); scoped != wantStringStringStringStringError {
+		t.Errorf("DeviceScopeByTokenHash has type %v, want %v", scoped, wantStringStringStringStringError)
 	}
 
 	// The sweep is pinned beside the five rather than left to compile, because
@@ -154,11 +162,13 @@ var (
 	})
 	wantStringError = reflect.TypeOf(func(context.Context, string) error { return nil })
 
-	// The scoped lookup's shape: three strings and an error, because the scope is
-	// what the verifier needs next to the id and widening DeviceByTokenHash's
-	// two-string return would drag an auth type into this package.
-	wantStringStringStringError = reflect.TypeOf(func(context.Context, string) (string, string, string, error) {
-		return "", "", "", nil
+	// The scoped lookup's shape: FOUR strings and an error. The third is the scope
+	// the verifier needs next to the id, the fourth is the device's OWNER
+	// (auth.Device.UserID, read out of the same row in the same statement), and
+	// widening DeviceByTokenHash's two-string return would drag an auth type into
+	// this package instead.
+	wantStringStringStringStringError = reflect.TypeOf(func(context.Context, string) (string, string, string, string, error) {
+		return "", "", "", "", nil
 	})
 
 	// The sweep's shape, which is DeleteExpiredSessions' exactly: the `now` is

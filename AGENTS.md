@@ -18,13 +18,16 @@ internal/web/           the website: HTML views, human sessions, the front door,
 internal/oidc/          the OIDC client: discovery, PKCE, state, nonce, ID-token
                         verification, and the provider registry. A leaf: imports
                         nothing of ours.
+internal/settings/      the at-rest cipher for synced settings documents:
+                        AES-256-GCM over a per-user key derived from
+                        LEVER_SETTINGS_MASTER_KEY. A leaf too, and stdlib-only.
 internal/auth/          pairing codes, device tokens, RequireDeviceToken middleware
 internal/notify/        Notifier interface + one file per channel (email.go, log.go, …)
 internal/store/         Store interface, the pgx implementation, migrations/
 ```
 
 Dependency direction is one way: `cmd/lever` reaches everything; `server` →
-features (`auth`, `notify`, `ratelimit`) and `store`; `web` → `oidc` and
+features (`auth`, `notify`, `ratelimit`, `settings`) and `store`; `web` → `oidc` and
 `config`. The website is NOT an import of `server` — it rides in as a plain
 `http.Handler` field on `server.Deps`. Handlers never import `pgx`. `store`
 never imports `server`. No cycles.
@@ -112,6 +115,12 @@ find . -name '*.go' -not -path './.git/*' | xargs wc -l | sort -n | tail -20
   They are the library's dependencies, not lever's, and `go.mod`'s comment block records
   the same count. `docs/decisions/0003-human-session-and-
   federated-subject-scoping.md` is the record of why the library was added and what it costs.
+  Settings sync landed a crypto feature and the count **stays at four**, which is a fact a future
+  reader would otherwise have to re-derive from `go.mod`: every import in `internal/settings` is the
+  standard library — `crypto/aes`, `crypto/cipher`, `crypto/hkdf`, `crypto/sha256`,
+  `encoding/base64`, `encoding/json` — so AES-256-GCM over a per-user HKDF-derived key costs no
+  dependency, and the option that WOULD have cost one (a real KMS or Vault) is deferred in
+  `docs/decisions/0006-settings-sync.md` as a board decision rather than a code one.
 
 ## Standing answers
 

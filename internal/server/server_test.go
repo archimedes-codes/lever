@@ -224,6 +224,17 @@ func TestRouterServesAllRegisteredGroups(t *testing.T) {
 		{http.MethodGet, "/v1/devices/current", http.StatusUnauthorized},
 		{http.MethodDelete, "/v1/devices/current", http.StatusUnauthorized},
 		{http.MethodPost, "/v1/notifications/test", http.StatusUnauthorized},
+		// The two settings routes, added by the settings-sync card, and for the
+		// SAME reason as the three above: serve() carries no Authorization header
+		// and auth.RequireDeviceToken's bearer check runs before the verifier, so
+		// 401 is the stronger of the two answers — it proves the group is
+		// registered AND that it sits behind RequireDeviceToken. Note that this
+		// row can NOT prove the handler's 503: with testDeps() supplying no
+		// Verifier the middleware answers before Deps.Settings is ever read, so
+		// the nil-collaborator 503 needs a wired verifier, which is what
+		// settings_routing_test.go builds.
+		{http.MethodGet, "/v1/settings", http.StatusUnauthorized},
+		{http.MethodPut, "/v1/settings", http.StatusUnauthorized},
 	}
 
 	for _, r := range routes {

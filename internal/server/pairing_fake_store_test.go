@@ -96,10 +96,12 @@ func (*fakePairingStore) RevokeDevice(_ context.Context, _ string) error {
 
 // DeviceScopeByTokenHash implements auth.PairingStore. The claim route never
 // verifies, so it is never called — and it must not be, which is why the body
-// says so rather than answering a device. Its three neighbours above are written
-// the same way, and the claim tests depend on those bodies staying unreachable.
-func (*fakePairingStore) DeviceScopeByTokenHash(_ context.Context, _ string) (string, string, string, error) {
-	return "", "", "", errors.New("fake: DeviceScopeByTokenHash must not be called by the claim route")
+// says so rather than answering a device. The other methods of that interface are
+// written the same way, and the claim tests depend on those bodies staying
+// unreachable. The fourth string is the device's owner id, which the scoped
+// lookup carries beside the scope, so a miss is four empties.
+func (*fakePairingStore) DeviceScopeByTokenHash(_ context.Context, _ string) (string, string, string, string, error) {
+	return "", "", "", "", errors.New("fake: DeviceScopeByTokenHash must not be called by the claim route")
 }
 
 // storeClaimErr wraps one of internal/store's own exported claim sentinels the

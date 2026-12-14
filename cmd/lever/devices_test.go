@@ -220,10 +220,41 @@ func deviceIDForToken(t *testing.T, pg *store.PG, token string) string {
 // The returned *app is carried so the caller may close the store it owns; the
 // chain test drops it because buildMigratedLiveApp's cleanup already closes
 // the pool underneath it.
+//
+// It is a ONE-LINE CALLER of buildLiveAppOverWithConfig, and the split exists so a
+// test can inject configuration the fixture cannot know about. buildLiveAppOver
+// built its own config from testConfig() internally and never received one from
+// the caller, so a settings master key could not be set through it at all — and
+// without a key Deps.Settings is nil and every settings route answers 503. The
+// database URL is the one thing this fixture must set itself, because the private
+// schema rewrite is this file's business and no caller should have to remember it.
 func buildLiveAppOver(t *testing.T, pg *store.PG) (*app, *auth.PairingService, *auth.UserService) {
 	t.Helper()
+	return buildLiveAppOverWithConfig(t, pg, testConfig())
+}
 
-	cfg := testConfig()
+// buildLiveAppOverWithConfig is buildLiveAppOver with the configuration supplied
+// by the caller, which is the only way a test can reach a collaborator that
+// buildApp builds from a field testConfig() leaves empty.
+//
+// WHY THE CONFIG COMES IN RATHER THAN testConfig() GROWING A FIELD: testConfig()
+// has 26 call sites in package main (and there is a second, unrelated testConfig()
+// in internal/server/server_test.go), so changing its signature or its contents to
+// serve one test would be a 26-file diff — and a master key in the shared fixture
+// would silently turn every unit test that builds an app into an encrypted one.
+// buildLiveAppOver itself has exactly one call site and this whole file carries
+// //go:build integration, so reducing it to a caller of this function cannot affect
+// `make ci`.
+//
+// The caller does NOT decide the database URL: this function OVERWRITES
+// cfg.DatabaseURL with the private-schema rewrite, so a config handed in with a
+// DatabaseURL of its own is ignored rather than merged. A pool over the wrong
+// schema would make every assertion below read a different database from the one
+// the caller holds, and that failure presents as a missing row rather than as a
+// misconfiguration.
+func buildLiveAppOverWithConfig(t *testing.T, pg *store.PG, cfg *config.Config) (*app, *auth.PairingService, *auth.UserService) {
+	t.Helper()
+
 	cfg.DatabaseURL = devicesTestURL(os.Getenv("LEVER_DATABASE_URL"))
 	app, err := buildApp(t.Context(), cfg, quietLogger())
 	if err != nil {

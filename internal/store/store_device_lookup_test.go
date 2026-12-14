@@ -282,6 +282,12 @@ func TestScopedLookupIsTheOneSiteThatStampsLastUsedAt(t *testing.T) {
 		production.WriteString("\n")
 
 		body := string(src)
+		// These two strings are found by their OPENING line only — the return list
+		// comes after the `(` they stop at, so a widened signature is still found.
+		// That is what they are for: they name a METHOD, not a shape. The shape of
+		// the scoped one (four strings, the last being the device's owner id) is
+		// pinned by type in store_pairing_test.go's reflect assertion, where a
+		// changed return list cannot compile past it.
 		for _, signature := range []string{
 			"func (p *PG) DeviceScopeByTokenHash(",
 			"func (p *PG) DeviceByTokenHash(",
@@ -339,6 +345,10 @@ func TestScopedLookupIsTheOneSiteThatStampsLastUsedAt(t *testing.T) {
 func splitLookups(t *testing.T, concatenated string) (scoped, plain string) {
 	t.Helper()
 
+	// Found by the signature's OPENING line, and the return list is not part of it:
+	// the scoped lookup's four-string shape is pinned by type in
+	// store_pairing_test.go, not by text here. Widening the return must not make
+	// this helper unable to find the method it splits on.
 	const scopedSignature = "func (p *PG) DeviceScopeByTokenHash("
 	start := strings.Index(concatenated, scopedSignature)
 	if start < 0 {

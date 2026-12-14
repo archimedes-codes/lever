@@ -273,3 +273,56 @@ func sessionCookieHeader(t *testing.T, sessionID string) *http.Cookie {
 	}
 	return cookies[0]
 }
+
+// fakeSettingsReader is an in-memory SettingsReader. It is keyed by owner and
+// records the id every call was made with, for the reason fakeDeviceLister is:
+// several acceptance criteria are about the ARGUMENT the handler passes down, and
+// "the reset is scoped to the caller" is only observable through that argument.
+//
+// The two rows are independent, so a test can hold settings for one human while
+// another human has never pushed — the second case in handlers_settings_test.go.
+type fakeSettingsReader struct {
+	mu        sync.Mutex
+	rows      map[string]SettingsStatus // owner user id -> metadata
+	resets    []string                  // the user ids ResetSettings was asked about
+	statusErr error
+	resetErr  error
+}
+
+// newFakeSettingsReader builds an empty fake: no owner has pushed.
+func newFakeSettingsReader() *fakeSettingsReader {
+	return &fakeSettingsReader{rows: map[string]SettingsStatus{}}
+}
+
+// set seeds one owner's metadata.
+func (f *fakeSettingsReader) set(userID string, status SettingsStatus) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rows[userID] = status
+}
+
+// SettingsStatusFor returns the owner's metadata. A user with no row gets the
+// zero value — HasSettings false, version 0, zero time — and no error, which is
+// the contract store.ReadUserSettings documents and the reason the page has an
+// empty state rather than a failure.
+func (f *fakeSettingsReader) SettingsStatusFor(_ context.Context, userID string) (SettingsStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.statusErr != nil {
+		return SettingsStatus{}, f.statusErr
+	}
+	return f.rows[userID], nil
+}
+
+// ResetSettings records the user id and answers nil for EVERY id, including one
+// with no row: whether "there was nothing to delete" and "the row was deleted"
+// collapse is the HANDLER's property to prove, and the fake answers the way
+// store.DeleteUserSettings does — a miss is not an error — so a handler that
+// branched on the answer could not tell the two states apart even in principle.
+func (f *fakeSettingsReader) ResetSettings(_ context.Context, userID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resets = append(f.resets, userID)
+	delete(f.rows, userID)
+	return f.resetErr
+}

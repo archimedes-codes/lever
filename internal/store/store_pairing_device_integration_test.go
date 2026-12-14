@@ -320,9 +320,10 @@ func TestDeviceLookupStampsLastUsedAtOncePerWindow(t *testing.T) {
 	// DeviceScopeByTokenHash stamps last_used_at; DeviceByTokenHash does not, so
 	// calling the scoped one is what lets `first == nil` below mean what it says:
 	// step 2 proved this column is NULL, so a stamp after this call can only have
-	// come from here. The scope is the third string and is discarded — the
-	// assertion is about the row, not about the scope's value.
-	gotID, gotName, _, err := p.DeviceScopeByTokenHash(ctx, hashToken(token))
+	// come from here. The scope is still the third string and the FOURTH is the
+	// device's owner id — both are discarded here, because the assertion is about
+	// the row, not about what the lookup reads out of it.
+	gotID, gotName, _, _, err := p.DeviceScopeByTokenHash(ctx, hashToken(token))
 	if err != nil {
 		t.Fatalf("DeviceScopeByTokenHash() on an active device returned an error: %v", err)
 	}
@@ -347,7 +348,7 @@ func TestDeviceLookupStampsLastUsedAtOncePerWindow(t *testing.T) {
 	// is the same scoped lookup for the same reason as the first: the touch hangs
 	// off DeviceScopeByTokenHash, so that is the lookup whose second call exercises
 	// the throttle on the path that ships.
-	if _, _, _, err := p.DeviceScopeByTokenHash(ctx, hashToken(token)); err != nil {
+	if _, _, _, _, err := p.DeviceScopeByTokenHash(ctx, hashToken(token)); err != nil {
 		t.Fatalf("the second DeviceScopeByTokenHash() returned an error: %v", err)
 	}
 	second := lastUsedAt(t, p, deviceID)
