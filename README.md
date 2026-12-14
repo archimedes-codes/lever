@@ -108,7 +108,7 @@ make test-race        # go test -race ./...
 make cover            # coverage.out + a one-line total
 make fmt / fmt-check  # gofmt
 make vet              # go vet, including -tags integration
-make lint             # golangci-lint run ./...
+make lint             # golangci-lint, twice: untagged, then --build-tags integration
 make ci               # fmt-check -> vet -> lint -> test-race  ← the gate
 make test-integration DATABASE_URL=postgres://user:pass@localhost:5432/lever
 make verify-integration  # the same, counting PASS/FAIL/SKIP instead of printing 'ok'
