@@ -300,8 +300,29 @@ internal/ratelimit/     The attempt budgets — the claim one and the login one,
                         client address over golang.org/x/time/rate, plus the
                         sweeper that evicts idle ones. It returns a Decision; it
                         never writes a response.
+internal/settings/      The at-rest cipher for synced settings documents:
+                        AES-256-GCM over a per-user key derived from
+                        LEVER_SETTINGS_MASTER_KEY, with the user id bound into the
+                        AAD. A leaf, and stdlib-only, so it costs nothing against
+                        the settled direct-dependency count. It renders no status
+                        and never canonicalises.
+internal/sync/          The end-to-end encryption seam for total sync: the vault
+                        key's PBKDF2-HMAC-SHA-256 derivation and the record seal
+                        (AES-256-GCM with `user_id` and `record_id` in the AAD),
+                        plus the two byte layouts that make browser and server
+                        agree on the wire format. A leaf, stdlib-only — and
+                        NOTHING IMPORTS IT, which is the point rather than a gap:
+                        it is the SPECIFICATION the browser's WebCrypto copy is
+                        checked against (ADR 0007), so it must stay unimported.
+internal/cmd/mintpair/  A developer tool, not a shipped command: mints one
+                        OWNERLESS pairing code and prints it to stdout alone, so
+                        the no-owner path can be reproduced without a browser, a
+                        provider or a session. It adds no flag to lever.
 internal/notify/        The Notifier interface (notifier.go) plus one file per
-                        channel: email.go, log.go. A new channel is a new file.
+                        channel: email.go (the SMTP transport, its own unconditional
+                        socket deadline) and log.go. retry.go is a DECORATOR over
+                        the interface rather than a channel, and cmd/lever wraps
+                        the email branch in it. A new channel is a new file.
 internal/store/         The Store interface, the pgx PG implementation (the
                         device self-read, the users and sessions rows included),
                         and Disabled for the no-database case.
@@ -310,8 +331,9 @@ internal/store/migrations/  Embedded .sql files and the small runner that
 ```
 
 Dependency direction is one way — `cmd/lever` reaches everything; `server` →
-`auth`/`notify`/`ratelimit`/`store` (store for its `Store` seam and its
-configuration); `web` → `oidc`/`config` — with `config` a leaf everything may
+`auth`/`config`/`notify`/`ratelimit`/`settings`/`store` (store for its `Store`
+seam and its configuration, settings for the at-rest cipher the settings routes
+seal through); `web` → `oidc`/`config` — with `config` a leaf everything may
 import, and the website reaching the router as a plain `http.Handler` on
 `server.Deps` rather than an import. Handlers never
 import `pgx`. The rules, the full graph, how to add an endpoint / a route-scoped
@@ -343,6 +365,30 @@ plans live on the task board, never in the repo.
   SIGTERM without escalation. CI does not build the image; `make docker-build`
   is the local proof.
 - systemd: `lever.service`, with hardening and install instructions at the top.
+
+### Sending mail: two settings that must agree
+
+A paired device's notification reaches a human only if **both** of these are true, and neither one
+fails loudly when it is not:
+
+1. **`LEVER_SMTP_HOST` and `LEVER_SMTP_FROM` are set.** Unset ⇒ notifications go to the **log**
+   instead of the air, which is why lever boots and works end to end before mail is configured.
+2. **Your OIDC provider sends `email_verified: true` for the human.** lever does not accept a
+   notification recipient from a device — it resolves the owning human's address from `users.email`
+   and delivers only when that address is **verified**. ADR 0008
+   (`docs/decisions/0008-users-email-and-the-oidc-email-scope.md`) is the record of that gate and of
+   its cost. This is the one that bites: **authentik from 2025.10 ships `email_verified` as
+   `false` by default**, so a deployment built from lever's own documented example provider sends
+   **no mail at all**, silently, with every request answering `204 No Content`.
+
+`204` is deliberately indistinguishable whether the mail went or the recipient could not be
+resolved — the alternative would tell a caller which humans have unverified addresses — so **a
+`204` is not evidence that mail was sent.** When lever appears to send nothing, check the provider's
+address-verification setting **before** checking lever's code or its SMTP settings; the lookup logs
+nothing about the recipient either, by the same rule.
+
+To check the transport independently of all that, `POST /v1/notifications/test` takes an address in
+its request body, so it verifies SMTP without a provisioned human or a verified `users` row.
 
 The supported topology is **TLS terminated by a reverse proxy you operate**, which forwards to
 `LEVER_ADDRESS` (`:8080` by default). lever never terminates TLS: it has no certificate setting,
