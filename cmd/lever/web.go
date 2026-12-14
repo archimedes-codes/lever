@@ -6,7 +6,7 @@
 // than being appended to it — the same instruction that split internal/config's
 // config.go and internal/server's claim_budget_test.go. pairing.go is the
 // precedent for a composition-root TYPE in its own file, and this file is that
-// precedent pointed at five more — three for the website's own seams, one for
+// precedent pointed at six more — four for the website's own seams, one for
 // auth.UserStore, and one more for the session store, which session_seam.go pins
 // at compile time and needs no adapter.
 //
@@ -23,7 +23,7 @@
 // *store.PG or auth.UserService — the implementations behind its Minter,
 // DeviceLister and Provisioner seams. cmd/lever is the only package that may name
 // all of them, which makes it the only place the translations can live. THREE of
-// the four are NOT one-liners: the store's device rows are a different TYPE from
+// the five are NOT one-liners: the store's device rows are a different TYPE from
 // the website's devices, the user service returns a struct where the website wants
 // an id, and *store.PG does not satisfy auth.UserStore at all (see userStoreAdapter
 // for the measured reason).
@@ -54,7 +54,7 @@ import (
 	"github.com/archimedes-codes/lever/internal/web"
 )
 
-// --- the four adapters -------------------------------------------------------
+// --- the five adapters -------------------------------------------------------
 
 // minterAdapter is auth.PairingService seen as web.Minter.
 //
@@ -270,15 +270,16 @@ func (a settingsAdapter) ResetSettings(ctx context.Context, userID string) error
 	return nil
 }
 
-// Compile-time pins: the four adapters really are the seams internal/web
+// Compile-time pins: the five adapters really are the seams internal/web
 // declares. A rename or a signature change on either side fails HERE, at the
 // composition root, rather than silently at a seam — session_seam.go's pattern
-// pointed at the website's own four.
+// pointed at the website's own five.
 var (
 	_ web.Minter         = minterAdapter{}
 	_ web.DeviceLister   = deviceListAdapter{}
 	_ web.Provisioner    = provisionerAdapter{}
 	_ web.SettingsReader = settingsAdapter{}
+	_ web.SyncReader     = syncReaderAdapter{}
 )
 
 // --- the builders ------------------------------------------------------------

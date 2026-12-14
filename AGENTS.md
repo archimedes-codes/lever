@@ -9,7 +9,9 @@ tools (device pairing, settings sync, notifications).
 cmd/lever/              main: config → store → router → serve → graceful shutdown.
                         The composition root: web.go (the website's adapters and
                         builders), login_budget.go (the second attempt budget),
-                        sweepers.go (the sweepers and the joins).
+                        sweepers.go (the background sweeper SET and the joins),
+                        sweeper_claim.go (ONE limiter's eviction — the `sweeper`
+                        capability interface and runSweeper, the claim budget's).
 internal/config/        env parsing only; a leaf package everything may import
 internal/server/        chi router, middleware, HTTP handlers
 internal/web/           the website: HTML views, human sessions, the front door,
@@ -21,6 +23,20 @@ internal/oidc/          the OIDC client: discovery, PKCE, state, nonce, ID-token
 internal/settings/      the at-rest cipher for synced settings documents:
                         AES-256-GCM over a per-user key derived from
                         LEVER_SETTINGS_MASTER_KEY. A leaf too, and stdlib-only.
+internal/sync/          the vault key's derivation and the record seal:
+                        PBKDF2-HMAC-SHA-256 over a user-supplied password,
+                        AES-256-GCM with user_id and record_id in the AAD. A
+                        leaf too, and stdlib-only — and nothing imports it,
+                        which is the point rather than a gap: this package is
+                        the SPECIFICATION of the wire format (the blob layout
+                        nonce(12) ‖ ciphertext ‖ tag(16), the AAD layout, the
+                        PBKDF2 parameters), and internal/web/static/sync.js
+                        re-implements it in WebCrypto because a browser cannot
+                        import Go. It must STAY unimported — no Go code may
+                        become the framing's only source of truth while the
+                        browser keeps its own copy, and a framing change made
+                        here ships as a browser that reports "wrong password"
+                        on every record.
 internal/auth/          pairing codes, device tokens, RequireDeviceToken middleware
 internal/notify/        Notifier interface + one file per channel (email.go, log.go, …)
 internal/store/         Store interface, the pgx implementation, migrations/
@@ -121,6 +137,18 @@ find . -name '*.go' -not -path './.git/*' | xargs wc -l | sort -n | tail -20
   `encoding/base64`, `encoding/json` — so AES-256-GCM over a per-user HKDF-derived key costs no
   dependency, and the option that WOULD have cost one (a real KMS or Vault) is deferred in
   `docs/decisions/0006-settings-sync.md` as a board decision rather than a code one.
+  Total sync landed a SECOND crypto feature — a PBKDF2-derived vault key and an
+  AES-256-GCM record seal in `internal/sync` — and the count **still stays at four**.
+  The reason is the same and worth restating because it is the fact a future reader
+  would otherwise re-derive: every import in `internal/sync` is the standard library —
+  NINE of them, and the list is the whole of the package's imports, `vault.go`'s:
+  `crypto/aes`, `crypto/cipher`, `crypto/pbkdf2`, `crypto/rand`, `crypto/sha256`,
+  `encoding/binary`, `errors`, `fmt`, `unicode/utf8` — so end-to-end encryption costs
+  lever nothing against the settled four. The option that WOULD have cost one is named
+  and refused: a memory-hard KDF (Argon2 or scrypt) is not in the standard library, and
+  `golang.org/x/crypto/pbkdf2` — which takes a sixth funckdf argument the stdlib's does
+  not — is not imported anywhere in the tree. A FIFTH direct dependency is a board
+  decision, not an implementation one.
 
 ## Branches and worktrees
 

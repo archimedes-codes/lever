@@ -16,7 +16,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -123,6 +122,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	pairing, verifier := buildPairing(st, logger)
 	devices := buildDevices(st, logger)
 	settings := buildSettingsService(st, cfg)
+	sync := buildSyncService(st)
 	sessions := buildSessions(st, cfg, logger)
 
 	// The boot context is threaded into the registry builder and consumed
@@ -193,6 +193,16 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 			// branch enforces — so GET and PUT /v1/settings answer 503 for
 			// exactly those two deployment states and for nothing else.
 			Settings: settings,
+			// Sync is the total-sync collaborator over the SAME *store.PG
+			// buildDevices received. It is nil for ONE cause — no database —
+			// and that is the interesting fact: there is NO SECOND nil cause
+			// and NO new env var and NO new secret, because the server holds
+			// CIPHERTEXT ONLY on this route. The records are sealed
+			// client-side under a vault key the client derives (ADR 0007),
+			// so unlike Settings there is no LEVER_SYNC_MASTER_KEY to forget
+			// and nothing for this line to decode: the absence of a key is
+			// the design, not an omission.
+			Sync: sync,
 			// The attempt budget is built from configuration alone, so it is
 			// NOT tied to the database the way the three above are: "no budget"
 			// is a stated configuration (a zero LEVER_CLAIM_BURST or
@@ -349,71 +359,6 @@ func newServer(cfg *config.Config, logger *slog.Logger, deps server.Deps) (*serv
 		return nil, fmt.Errorf("lever: build server: %w", err)
 	}
 	return srv, nil
-}
-
-// sweeper is the capability cmd/lever needs in order to own a limiter's
-// eviction. ratelimit.Limiter does not declare Run, and adding it there would
-// have meant editing internal/ratelimit/limiter.go, which this change did not
-// own — so the composition root names the method it needs instead of asserting
-// on a concrete type.
-type sweeper interface {
-	ratelimit.Limiter
-	Run(ctx context.Context) error
-}
-
-// runSweeper owns the claim budget's sweeper for as long as ctx lives: it
-// starts ratelimit.Memory.Run in a goroutine and JOINs it before returning, so
-// nothing outlives the process.
-//
-// cmd/lever owns this goroutine for the same reason it owns the store: the
-// server cannot close what it did not open ("whoever opened the store closes
-// it", internal/server/server.go), and internal/server must not start a
-// goroutine on the hot path of a collaborator it merely holds a nil-able
-// reference to. Sweep is O(live addresses), so the alternative — sweeping once
-// per claim — would put that cost on the one route in /v1 an unauthenticated
-// client can reach with no session and no device token, which is the opposite
-// of what an abuse budget is for.
-//
-// Run is NOT a member of ratelimit.Limiter, so the method is reached through a
-// local capability interface rather than a type assertion on ratelimit.Memory.
-// That keeps the dependency on the METHOD, not on Memory's concrete shape, lets
-// a test double stand in, and matches this package's existing habit of an
-// adapter type at the composition root (tokenVerifier, cmd/lever/pairing.go).
-//
-// A nil limiter is the "no budget" answer; a limiter without Run is a wiring bug
-// worth an Error line rather than a silent no-op.
-func runSweeper(ctx context.Context, limiter ratelimit.Limiter, logger *slog.Logger) {
-	if limiter == nil {
-		// No budget, so no entries and nothing to evict. Log it once: an
-		// operator who expects eviction to be happening should be able to see
-		// that it is not, and the reason is a config value.
-		logger.Info("claim budget: sweeper not started (LEVER_CLAIM_BURST or LEVER_CLAIM_INTERVAL is zero)")
-		return
-	}
-
-	sw, ok := limiter.(sweeper)
-	if !ok {
-		// Fail loudly rather than silently: the budget is enforcing, the
-		// eviction is not, and an operator cannot see that from a health check.
-		// Do NOT invent a per-request sweep here to compensate.
-		logger.Error("claim budget: sweeper not started, limiter has no Run",
-			"type", fmt.Sprintf("%T", limiter))
-		return
-	}
-
-	// Buffered by one so the goroutine can never block on its send, which would
-	// defeat the join this function exists to perform.
-	done := make(chan error, 1)
-	go func() { done <- sw.Run(ctx) }()
-
-	// The join. Run returns ctx.Err(), so context.Canceled is the expected value
-	// on the shutdown path.
-	err := <-done
-	if err != nil && !errors.Is(err, context.Canceled) {
-		// Anything else means the sweeper stopped while the process was still
-		// up, so the budget's memory is now unbounded until the next restart.
-		logger.Error("claim budget: sweeper stopped before shutdown", "error", err)
-	}
 }
 
 // logStartup records the build identity and the whole configuration, with every

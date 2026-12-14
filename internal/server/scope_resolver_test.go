@@ -391,7 +391,7 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 		}
 	}
 
-	// The five routes the three protected groups register today, asserted to have
+	// The TEN routes the four protected groups register today, asserted to have
 	// been FOUND. This is not a second hand-maintained list to keep in step with
 	// routes.go: each name is checked against what the walk actually reported, so
 	// it cannot drift into being one. If chi's shape changes, or the leaves move,
@@ -402,12 +402,25 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 	// r.Get("/") form reports "/v1/settings/" — these two rows would then fail
 	// with the pattern the nested form produces, which is the failure mode this
 	// list exists to name.
+	//
+	// THE FIVE /v1/sync ROWS WERE ADDED WITH routeSync, and this list is the
+	// enumeration's anti-drift mechanism: the claim above ("the five routes the
+	// three protected groups register today") became false the moment the sync
+	// group landed, and the test would still have PASSED without this edit —
+	// nothing else would catch the stale claim. Five handlers, ten method rows,
+	// because POST and GET /v1/sync/records and GET and PUT /v1/sync/vault are
+	// separate leaves on three patterns.
 	for _, want := range []string{
 		http.MethodGet + " /v1/devices/current",
 		http.MethodDelete + " /v1/devices/current",
 		http.MethodPost + " /v1/notifications/test",
 		http.MethodGet + " /v1/settings",
 		http.MethodPut + " /v1/settings",
+		http.MethodPost + " /v1/sync/records",
+		http.MethodGet + " /v1/sync/records",
+		http.MethodGet + " /v1/sync/manifest",
+		http.MethodGet + " /v1/sync/vault",
+		http.MethodPut + " /v1/sync/vault",
 	} {
 		if !protected[want] {
 			t.Errorf("the walk did not report %s as device-token protected, so the "+
@@ -465,9 +478,9 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 				"routeScopes", key)
 		}
 	}
-	if len(protected) != 5 {
+	if len(protected) != 10 {
 		t.Errorf("the mounted website changed the device-token protected set to %v, want "+
-			"the same five /v1 leaves the unmounted router reports: a website route has "+
+			"the same ten /v1 leaves the unmounted router reports: a website route has "+
 			"become readable as protected", protected)
 	}
 }
@@ -484,12 +497,13 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 func TestUndeclaredRouteScopeTableHasNoWebEntries(t *testing.T) {
 	for pattern := range routeScopes {
 		switch pattern {
-		case "/v1/devices/current", "/v1/notifications/test", "/v1/settings":
+		case "/v1/devices/current", "/v1/notifications/test", "/v1/settings",
+			"/v1/sync/records", "/v1/sync/manifest", "/v1/sync/vault":
 		default:
 			t.Errorf("routeScopes carries %q, which is not a device-token route: this table "+
 				"is consulted by auth.RequireDeviceToken alone, mounted on routeNotifications, "+
-				"routeDevices and routeSettings and nowhere else. A website route behind "+
-				"RequireHumanSession belongs in no map here", pattern)
+				"routeDevices, routeSettings and routeSync and nowhere else. A website route "+
+				"behind RequireHumanSession belongs in no map here", pattern)
 		}
 	}
 }

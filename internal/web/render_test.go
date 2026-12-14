@@ -1,10 +1,19 @@
-// The response contract for HTML: one template tree per page, the one
-// Content-Type this package writes, and the security headers every rendered
-// page carries.
+// The response contract for HTML: one template tree per page, the Content-Type
+// every PAGE in this package writes, and the security headers every rendered page
+// carries.
 //
-// These tests drive the REAL exported surface — renderPage through a router
-// built by NewRouter — so a contract change that quietly drops a header or a
-// charset fails here rather than in a browser.
+// These tests drive the REAL exported surface — renderPage through a router built
+// by NewRouter — so a contract change that quietly drops a header or a charset
+// fails here rather than in a browser.
+//
+// THE CONTENT-TYPE CLAIM IN THIS FILE IS NARROWED, AND IT IS NARROWED HERE BECAUSE
+// NOTHING ELSE WOULD FAIL WHEN IT WENT FALSE. Every PAGE answers text/html;
+// charset=utf-8. Total sync added exactly two non-HTML responses and neither is a
+// page: the same-origin .js asset (application/javascript; charset=utf-8) and the
+// download of the caller's own ciphertext (application/jsonl; charset=utf-8).
+// handlers_sync_test.go pins both, and middleware.go's htmlContentType doc names
+// them too — a reader who concludes the package regressed from this file alone
+// would be reading a stale sentence.
 package web
 
 import (
@@ -18,14 +27,23 @@ import (
 // TestEveryTemplateParses is the first contract: every embedded page parses
 // over its own base tree. A template that does not parse is a panic at boot,
 // so the failure has to be a test failure with the page name in it.
+//
+// THE ZERO pageData IS THE OTHER HALF OF WHAT THIS TEST PROVES, and sync.html is
+// the page that makes it load-bearing rather than a formality. It renders
+// pageData{} — a zero value, so Sync is a NIL *SyncManifest — and a template that
+// dereferenced .Sync outside an {{if .Sync}} guard would panic here instead of in
+// a browser. Every other page renders plain values, where a field the handler did
+// not fill is an empty string or a nil slice and renders as nothing.
 func TestEveryTemplateParses(t *testing.T) {
-	// The four PAGES, not the base: base.html is the layout every page is
-	// parsed over, and parsing it alone leaves its {{template "content"}}
-	// undefined — which is the layout mechanism working, not a bug.
+	// THE FIVE PAGES, not the base: base.html is the layout every page is parsed
+	// over, and parsing it alone leaves its {{template "content"}} undefined —
+	// which is the layout mechanism working, not a bug.
 	//
 	// (This comment said "the four PAGES" while naming three: it was one short
-	// from the day the settings page landed, and the list below is now the four.)
-	pages := []string{"login.html", "devices.html", "mint.html", "settings.html"}
+	// from the day the settings page landed, and the list below is now the four.
+	// It went one short again when sync.html landed, which is the standing
+	// argument for deriving this list from the embed rather than typing it out.)
+	pages := []string{"login.html", "devices.html", "mint.html", "settings.html", "sync.html"}
 	for _, page := range pages {
 		t.Run(page, func(t *testing.T) {
 			rendered, err := renderPage(page, pageData{})
@@ -39,8 +57,15 @@ func TestEveryTemplateParses(t *testing.T) {
 	}
 }
 
-// TestRenderedPageCarriesTheHTMLContentType is the one Content-Type this
-// package writes: text/html; charset=utf-8, and nothing else.
+// TestRenderedPageCarriesTheHTMLContentType pins the Content-Type every PAGE in
+// this package answers with: text/html; charset=utf-8.
+//
+// IT NO LONGER CLAIMS TO BE THE ONLY ONE, and the claim was narrowed rather than
+// deleted because it is still true of every page. The two exceptions are the
+// same-origin .js asset and the ciphertext download, both non-HTML and neither a
+// page; handlers_sync_test.go's TestExportSetsContentDispositionAndJSONLines
+// ContentType and TestTheStaticAssetIsServedAndNothingElseIs are the pins that
+// name them.
 func TestRenderedPageCarriesTheHTMLContentType(t *testing.T) {
 	rec := httptest.NewRecorder()
 	if err := renderPageResponse(rec, "devices.html", pageData{}); err != nil {

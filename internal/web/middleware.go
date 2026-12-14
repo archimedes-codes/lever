@@ -36,10 +36,26 @@ const (
 	sessionMisconfiguredMessage = "lever is misconfigured: no login route is set"
 )
 
-// htmlContentType is what this package answers with. It is the whole reason
-// internal/web exists as its own package: internal/server's contract is one
-// Content-Type for every route, the 404 and the 405 included, and a
-// browser-facing front door answers text/html. See ADR 0003.
+// htmlContentType is what this package answers with for every PAGE and every
+// fixed message. It is the whole reason internal/web exists as its own package:
+// internal/server's contract is one Content-Type for every route, the 404 and the
+// 405 included, and a browser-facing front door answers text/html. See ADR 0003.
+//
+// IT IS NOT THE PACKAGE'S WHOLE VOCABULARY ANY MORE, AND THE TWO ADDITIONS ARE
+// NAMED HERE SO THIS COMMENT CANNOT MISLEAD. Total sync added exactly two
+// non-HTML responses, and neither is a page:
+//
+//   - javascriptContentType (application/javascript; charset=utf-8) — the one
+//     same-origin .js asset, static/sync.js, which exists because the browser
+//     decrypts the records and `script-src 'self'` forbids doing that inline.
+//   - jsonlContentType (application/jsonl; charset=utf-8) — GET /sync/export, a
+//     download of the caller's OWN CIPHERTEXT, saved to the caller's own disk.
+//
+// What did NOT change: no response is untyped, nothing here is JSON served as an
+// API (that stays internal/server's /v1 contract), and no plaintext body is ever
+// written. Both content types live in handlers_sync.go and both are pinned by
+// TestExportSetsContentDispositionAndJSONLinesContentType and
+// TestTheStaticAssetIsServedAndNothingElseIs.
 const htmlContentType = "text/html; charset=utf-8"
 
 // contextKeyHuman is the key a Human travels under. The type is unexported so

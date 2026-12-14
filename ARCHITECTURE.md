@@ -35,6 +35,19 @@ internal/settings — a leaf in the same standing, and the newest one: it holds 
                  it — the direction is settings over store, never the reverse,
                  which is why store.SettingsView is declared in the store package
                  rather than imported.
+internal/sync  — a leaf in the SAME standing as internal/settings and with ONE
+                 difference worth stating, because the graph above does not draw
+                 it: NOTHING IMPORTS IT YET. `go list -f '{{.ImportPath}}:
+                 {{join .Imports " "}}' ./... | grep internal/sync` returns the
+                 package's own line and no importer's. That is deliberate and not
+                 an oversight — total sync's server side holds CIPHERTEXT ONLY, so
+                 no lever package has a Seal or an Open to call, and the browser
+                 that does the sealing is not in this tree (ADR 0007 Decision 10a).
+                 The package exists so the wire format is pinned by code the client
+                 can be checked against rather than by prose. Every import is the
+                 standard library — crypto/aes, crypto/cipher, crypto/pbkdf2,
+                 crypto/rand, crypto/sha256, encoding/binary, errors, fmt,
+                 unicode/utf8 — so the direct-dependency count stays at four.
 internal/web   — imports internal/config and internal/oidc only. It never names
                  internal/store, internal/auth or internal/server, so every seam it
                  needs is declared in it and adapted in cmd/lever.
@@ -91,9 +104,10 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 | `cmd/lever` | Composition root; `-migrate`; signal handling; process exit; the website's adapters, the login budget's middleware and the four background sweepers (the claim budget, the login budget, expired SESSION rows and lapsed pairing codes). | Any handler or SQL statement. |
 | `internal/config` | `LEVER_*` parsing, validation, `Safe()` masking. | Defaults for other packages. |
 | `internal/server` | The chi router, middleware, handlers (including the two device self-management routes), JSON responses. | Business rules; persistence. |
-| `internal/web` | The website: HTML views, the human session, CSRF, and the human routes — login, the per-provider start, the callback, logout, the devices page and the mint form (`POST /mint`, the mint route's home). Imports `config` and `oidc` only. | `/v1`: every JSON route stays in `internal/server`, and the website never names `store` or `auth` — its seams are declared here and adapted in `cmd/lever`. |
+| `internal/web` | The website: HTML views, the human session, CSRF, and the human routes — login, the per-provider start, the callback, logout, the devices page, the mint form (`POST /mint`, the mint route's home), the settings view and reset, and the total-sync browser surface (`GET /sync`, `GET /sync/export`, the one same-origin `.js` asset). Imports `config` and `oidc` only. | `/v1`: every JSON route stays in `internal/server`, and the website never names `store` or `auth` — its seams are declared here and adapted in `cmd/lever`. |
 | `internal/oidc` | The OIDC client: discovery, PKCE, state and nonce, ID-token verification, the provider registry. Pure: imports nothing of ours; go-oidc is used for discovery only. | Session or user concerns — it ends at a verified identity. |
 | `internal/settings` | The at-rest cipher: AES-256-GCM over one HKDF-SHA-256-derived key per user, the AAD binding (`user_id`, key version, format version), the two sentinels (`ErrNotConfigured`, `ErrUndecryptable`). Pure: every import is the standard library, so the direct-dependency count does not move. | HTTP: it renders no status and knows nothing of `chi`. It also never canonicalises — that is `internal/server`'s `SettingsService.Put`, and `Seal` encrypts the bytes it is given. |
+| `internal/sync` | The end-to-end encryption seam: the vault key's PBKDF2-HMAC-SHA-256 derivation from a user-supplied password, the record seal (AES-256-GCM with `user_id` and `record_id` bound into the AAD), the two byte layouts that make browser and server agree on the wire format, and the two sentinels (`ErrShortPassword`, `ErrUnopenable`). Pure: every import is the standard library, so the direct-dependency count does not move. | HTTP: it renders no status and knows nothing of `chi`. It also holds no route and touches no `Store` — the five `/v1/sync` handlers move opaque bytes and never call `Seal` or `Open`, because the records are sealed client-side (ADR 0007). |
 | `internal/auth` | Codes, tokens, hashing, `RequireDeviceToken`, `TokenVerifier`, the device self-read service, and `UserService.Provision` — the writer that populates `users`. | The router: it returns middleware, not routes. |
 | `internal/ratelimit` | The attempt budgets — the claim one and the login one, both from `config.AttemptBudget`: bucket parameters, the per-address key, `Decision`. | HTTP. It never writes a response and renders no status. |
 | `internal/notify` | The `Notifier` seam and one file per channel. | Who decides to notify, or when. |
@@ -105,20 +119,33 @@ when `LEVER_DATABASE_URL` is unset ⇒ `POST /v1/pairing/claim` and the two
 `/v1/devices/current` routes answer 503 and protected routes answer 503 with a
 bearer token), `Settings` (the collaborator the two `/v1/settings` routes reach,
 nil with no database OR no `LEVER_SETTINGS_MASTER_KEY` ⇒ those two routes answer
-503), `Web` (the website as a plain `http.Handler`, nil with no
+503), `Sync` (the collaborator the five `/v1/sync` routes reach, nil with no
+database and with NO second cause ⇒ those five routes answer 503), `Web` (the
+website as a plain `http.Handler`, nil with no
 database ⇒ the mount is skipped and everything outside `/v1` and `/healthz`
 answers the JSON 404), and the build identity. `New` validates only what would
 otherwise nil-dereference in a request goroutine.
 
-`Settings` is an interface — `server.SettingsStore`, with exactly one
-implementation, `*SettingsService` — where `Pairing` and `Devices` are concrete
-pointers. Both shapes keep the property that matters, a real nil a handler can
-test for, and the difference is what each has to be driven through in a test: the
-settings routes' 412, 500 and undecryptable arms are unreachable over a poolless
-`*store.PG`, which answers `store.ErrDisabled` for both statements, and a concrete
-field could not be substituted for one. Do not add a second implementation: the
-seam exists for the arms above, not because a second production store is
-foreseeable.
+`Settings` and `Sync` are both interfaces — `server.SettingsStore` and
+`server.SyncStore`, each with exactly one implementation, `*SettingsService` and
+`*SyncService` — where `Pairing` and `Devices` are concrete pointers. Both shapes
+keep the property that matters, a real nil a handler can test for, and the
+difference is what each has to be driven through in a test: the settings routes'
+412, 500 and undecryptable arms, and the sync routes' truncated pull and
+missing-vault-key arms, are unreachable over a poolless `*store.PG`, which answers
+`store.ErrDisabled` for every statement, and a concrete field could not be
+substituted for one. Do not add a second implementation: the seam exists for the
+arms above, not because a second production store is foreseeable.
+
+`Sync` differs from `Settings` in ONE way that is a decision rather than an
+accident, and it is the way the end-to-end guarantee is enforced structurally:
+`SettingsStore`'s implementation pairs a store with a CIPHER, while
+`SyncStore`'s pairs a store with NOTHING. There is no key field on `*SyncService`
+and there must never be one — the records are sealed client-side (ADR 0007), and
+a `Seal` or an `Open` call on this route would be adding a decrypt path to a route
+whose contract is that the server cannot read the records. `internal/sync` is the
+package that would supply those calls, and the fact that no lever package imports
+it is the guarantee, stated as a graph edge rather than as a comment.
 
 `Limiter` (nil ⇒ `POST /v1/pairing/claim` carries no attempt budget) is the one
 collaborator mounted on a single route rather than a group, and it is the only
@@ -344,8 +371,15 @@ against a requirement table `internal/server` owns — `auth` receives a
 `ScopeResolver` callback, so it still returns middleware and still owns no
 route. A route that declares no requirement answers 503 rather than serving the
 request, and a token whose scope does not cover the route answers 403 with
-`error="insufficient_scope"`. Both protected groups require the one scope the
-tree ships, `{lever:device}`, so the 403 arm has no traffic yet. ADR 0005
+`error="insufficient_scope"`. FOUR protected groups require the one scope the
+tree ships, `{lever:device}` — `routeNotifications`, `routeDevices`,
+`routeSettings` and, since total sync, `routeSync` — so the 403 arm has no
+traffic yet. (The count used to read "both protected groups", which stopped being
+true the day the device routes were split out of `routeNotifications` and has been
+wrong twice since; the scope claim beside it never was. `grep -c 'requireDeviceToken()'
+internal/server/routes.go` is the count, and
+`TestEveryProtectedRouteHasADeclaredScope` is what walks the four groups' leaves
+and fails when one has no `routeScopes` entry.) ADR 0005
 (`docs/decisions/0005-device-token-scope.md`) is the record, and it supersedes
 ADR 0002 in full on the scope half only: expiry is reaffirmed on new grounds,
 and the mint seam above stays closed.

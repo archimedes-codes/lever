@@ -1,0 +1,55 @@
+{{define "title"}}your records{{end}}
+{{define "content"}}
+<h1>your records</h1>
+{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+
+{{if .Sync}}
+{{if .Sync.Records}}
+<p>{{len .Sync.Records}} records, {{.Sync.TotalSize}} bytes sealed.</p>
+{{if .Sync.Truncated}}<p>showing the first {{len .Sync.Records}} of more records than this page renders.</p>
+{{end}}
+<table>
+<thead><tr><th>Record</th><th>Size</th><th>Version</th><th>Last synced</th></tr></thead>
+<tbody>
+{{range .Sync.Records}}
+<tr data-record-id="{{.RecordID}}">
+<td>{{.RecordID}}</td>
+<td>{{.Size}}</td>
+<td>{{.Version}}</td>
+<td>{{.UpdatedAt.Format "2006-01-02 15:04"}}</td>
+</tr>
+{{end}}
+</tbody>
+</table>
+{{if .Sync.HasVaultKey}}
+<div id="sync-kdf-params" hidden>{{.Sync.KDFParams}}</div>
+<div id="sync-kdf-version" hidden>{{.Sync.KDFVersion}}</div>
+<div id="sync-kdf-salt" hidden>{{.Sync.KDFSalt}}</div>
+<form>
+<label for="sync-password">Encryption password</label>
+<input type="password" id="sync-password" autocomplete="off"
+       data-user-id="{{$.Human.ID}}">
+<button type="button" id="sync-unlock">Unlock in this tab</button>
+<button type="button" id="sync-lock" hidden>Lock</button>
+<button type="button" id="sync-open">Open the records above</button>
+<p>The password is used only to derive the key in this tab. It is never sent to lever.</p>
+</form>
+{{else}}
+<p>You have not enrolled an encryption password on any device yet.</p>
+{{end}}
+<form method="get" action="{{$.BaseURL}}/sync/export">
+{{range .Sync.Records}}<input type="hidden" name="records" value="{{.RecordID}}">
+{{end}}
+<button type="submit">Export a snapshot to a file</button>
+<p>The file holds CIPHERTEXT. Your encryption password is never sent to lever.</p>
+</form>
+{{else}}
+<p>You have not synced any records yet.</p>
+{{end}}
+{{else}}
+<p>Your records could not be read.</p>
+{{end}}
+
+<p id="sync-status" role="status"></p>
+<script src="{{$.BaseURL}}/static/sync.js" defer></script>
+{{end}}

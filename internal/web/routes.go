@@ -28,8 +28,8 @@ import (
 )
 
 // The website's fixed paths. They are constants because the login page, the
-// middleware's redirect and the composition root all have to agree on them, and
-// a literal repeated in four files is four places to get one wrong.
+// middleware's redirect, the templates and the composition root all have to agree
+// on them, and a literal repeated in four files is four places to get one wrong.
 const (
 	// homePath is where a signed-in human lands, and where logout sends them.
 	homePath = "/"
@@ -41,6 +41,29 @@ const (
 	// metadata and its reset. The reset POSTS to settingsPath+"/reset", so the
 	// pair is declared together rather than as two unrelated literals.
 	settingsPath = "/settings"
+	// syncPath is the total-sync browser surface: the metadata table of the
+	// signed-in human's sealed records.
+	//
+	// syncExportPath IS WRITTEN OUT RATHER THAN BUILT AS syncPath+"/export", and
+	// that is deliberate: chi panics at boot if a pattern is registered twice, so
+	// deriving one from the other would put a string operation between two
+	// registrations and turn a typo into a startup failure. They are declared
+	// adjacent instead, which is the same protection the comment above gives for
+	// keeping them together.
+	syncPath = "/sync"
+	// syncExportPath is the download: JSON Lines of the caller's own CIPHERTEXT,
+	// saved to the caller's own disk. It is a GET because it changes nothing
+	// server-side, so it carries no CSRF token — see handlers_sync.go's header.
+	syncExportPath = "/sync/export"
+	// staticPath is the one same-origin JavaScript asset, served from the embedded
+	// tree by writeStaticJS.
+	//
+	// IT IS AN EXACT PATH AND NEVER A PATTERN. `script-src 'self'` forbids an
+	// inline script, so the browser surface has to load an external file, and it
+	// has to be same-origin or the policy blocks it. writeStaticJS compares the
+	// request's path against this constant and answers 404 for anything else, so
+	// there is no directory to traverse and no path parameter to resolve.
+	staticPath = "/static/sync.js"
 	// loginPath is the login page and the prefix of the per-provider start and
 	// the callback.
 	loginPath = "/auth/login"
@@ -94,6 +117,18 @@ type WebsiteConfig struct {
 	// the website and the API can never disagree about whether there is a
 	// settings collaborator.
 	Settings SettingsReader
+	// Sync reads the signed-in human's sealed-record metadata and their ciphertext,
+	// for the total-sync browser surface: GET /sync's metadata table and GET
+	// /sync/export's ciphertext download. Nil means both answer 503, and the asset
+	// route still serves the .js — the script is embedded and needs no
+	// collaborator, and a page that answers 503 must still be able to say so in
+	// its own status line rather than in a browser console.
+	//
+	// IT IS NIL IN EXACTLY ONE CONFIGURATION, which is narrower than Settings is:
+	// there is no database. Total sync needs no master key and no cipher, because
+	// the server holds ciphertext it cannot open — cmd/lever's syncViewFor returns
+	// nil for the one cause and needs one argument rather than settings' three.
+	Sync SyncReader
 	// Users provisions a user from a verified federated identity. Nil means the
 	// callback cannot complete a login and answers the indistinguishable
 	// failure response.
@@ -295,6 +330,22 @@ func NewRouter(cfg WebsiteConfig) http.Handler {
 	// signed in.
 	r.With(session).Get(settingsPath, settingsHandler(cfg))
 	r.With(session, csrf).Post(settingsPath+"/reset", resetSettingsHandler(cfg))
+	// The total-sync browser surface: the metadata table, the ciphertext download,
+	// and the one same-origin asset the page loads.
+	//
+	// THE EXPORT IS A GET WITH NO CSRF MOUNT AND THAT IS CORRECT rather than an
+	// omission. It changes nothing server-side — it reads rows the caller owns and
+	// writes them to the caller's own disk — so there is no state to forge a request
+	// against, and the rule this file states ("any new state-changing route must
+	// carry csrf") does not reach it. The asset is a GET for the same reason twice
+	// over.
+	//
+	// ALL THREE SIT BEHIND session: the table is the human's own metadata, the
+	// download is the human's own ciphertext, and the script only ever does anything
+	// on a page that renders behind the session.
+	r.With(session).Get(syncPath, syncHandler(cfg))
+	r.With(session).Get(syncExportPath, syncExportHandler(cfg))
+	r.With(session).Get(staticPath, syncStaticHandler())
 
 	r.NotFound(notFoundPage)
 

@@ -1,5 +1,5 @@
 // The website's wiring at the composition root: what gets built, what the two
-// conditions mean, and the four adapters that make internal/web's seams hold.
+// conditions mean, and the five adapters that make internal/web's seams hold.
 //
 // This is cmd/lever/web.go's mirror (AGENTS.md — "tests mirror their production
 // file"), and it is the only place in the tree that can name internal/web,
@@ -652,13 +652,14 @@ func TestSettingsAdapterAnswersTheDisabledStoreWithAWrappedError(t *testing.T) {
 	}
 }
 
-// compile-time pins: the four adapters really are the seams internal/web
+// compile-time pins: the five adapters really are the seams internal/web
 // declares, so a future edit to either signature fails HERE rather than at the
 // wiring site. This is session_seam.go's pattern pointed at the website's own
-// four seams.
+// five seams.
 var (
 	_ web.Minter         = minterAdapter{}
 	_ web.DeviceLister   = deviceListAdapter{}
 	_ web.Provisioner    = provisionerAdapter{}
 	_ web.SettingsReader = settingsAdapter{}
+	_ web.SyncReader     = syncReaderAdapter{}
 )

@@ -3,7 +3,9 @@
 lever is the Go control plane for the Archimedes family of tools: it pairs a device,
 synchronises its settings, and notifies a human when a session has a question or
 finishes. There are no passwords anywhere — a device proves itself with a token lever
-minted.
+minted. Total sync amends that guarantee rather than quietly dropping it: the one password in
+lever is the **encryption password**, held by the user and never by the server, and ADR 0007 is
+the record of that change.
 
 ## Language
 
@@ -115,3 +117,54 @@ granting anything.
 _Avoid_: permission, role, capability, entitlement — and note that ADR 0001's Consequences
 names VS Code's `user` / `machine` / `machine-overridable` model, which is a *setting* scope
 deciding what syncs, not a credential permission; ADR 0005 is the vocabulary that shipped.
+
+**Sync record**:
+The unit total sync stores and exchanges: one opaque, sealed, server-unreadable payload with a
+client-chosen id, a kind, and a server-assigned version. It is the generalisation of what
+`user_settings` already is — one row, one blob, one validator — from *one document per user* to
+*N documents per user*. The version is the server's to assign and never to interpret, and one
+monotonic sequence per user stamps every write, so a version a client has seen is followed by no
+predictable version: it is opaque, not a counter. ADR 0007 records the shape.
+_Avoid_: **record** alone (ambiguous against `messages`, which are rows in a transcript); **row**
+(it implies something lever queries into); **object** (it implies mutability).
+
+**Vault key**:
+The user-held key that seals every sync record, derived from the encryption password by
+PBKDF2-HMAC-SHA256 in the client, and never sent anywhere. It is **not** a credential: it
+authenticates nothing, unlocks nothing except ciphertext, and lever cannot check it.
+_Avoid_: **password** (that is the *user's input*; the key is derived from it and is a different
+thing with a different lifetime); **master key** (`LEVER_SETTINGS_MASTER_KEY` is an operator
+secret on the server, and today's model has exactly one of them — the two must never blur);
+**DEK** (that name is taken by ADR 0006's per-user *server-side* key, which this design replaces
+rather than extends).
+
+**Encryption password**:
+The secret a human types, on a device or in a browser, to derive the vault key. It is the first
+user-held secret in lever, and its existence is the direct consequence of the E2EE decision:
+`CONTEXT.md`'s "There are no passwords anywhere" is hereby **amended, deliberately and with a
+record**, rather than quietly contradicted. ADR 0007 is that record. Enrollment costs a password
+entry on every new machine and buys no second device credential: the user types the password on
+each device rather than a device holding a key of its own, because a second credential with its
+own lifetime and revocation story is the exact conflation the **Device token** and **Human
+session** entries above exist to prevent — which is why those two entries are unchanged by any of
+this.
+_Avoid_: **account password** (lever has none — OIDC is the account); **passphrase** (it implies
+words; this is arbitrary); **recovery key** (a different thing — see **Recovery key** below).
+
+**Snapshot**:
+A named, immutable point-in-time capture of one machine's syncable state, identified by a
+client-chosen id. It is the unit a restore names and the unit the website lists.
+_Avoid_: **backup** (it implies a schedule and a rotation policy, neither of which v1 has);
+**archive**; **export** (that is the act, not the thing).
+
+**Recovery key**:
+The wrapped vault key held server-side in `sync_vault_keys`, shown once at password-set time, so
+a forgotten encryption password does not destroy the corpus. It buys a recovery path and nothing
+more: the wrapped key is ciphertext the server cannot open but *can* deliver to a device that
+authenticates, so it is **not** a zero-knowledge claim lever gets to make in full. It is also not
+openable from its bytes alone — the per-user salt and the KDF's round count travel in the same row
+(`kdf_salt`, and `kdf_version` beside `kdf_params`), and the **salt is not a secret**: it is stored
+in the clear and returned to any of the user's own clients, because a value that is public by
+design cannot be rotated without orphaning every key derived with it.
+_Avoid_: **master key** (that is `LEVER_SETTINGS_MASTER_KEY`, an operator secret); **backup code**
+(it implies a printed artifact and a rotation story lever has neither).

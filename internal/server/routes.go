@@ -54,6 +54,7 @@ func (s *Server) buildRouter() http.Handler {
 	s.routeNotifications(r)
 	s.routeDevices(r)
 	s.routeSettings(r)
+	s.routeSync(r)
 
 	// The website mounts LAST and at "/", so every route registered above still
 	// wins: chi's trie puts a registered pattern ahead of a mounted subtree, and
@@ -272,6 +273,50 @@ func (s *Server) routeSettings(r chi.Router) {
 		// must agree on the table key, and only the flat form makes them.
 		r.Get("/v1/settings", s.handleGetSettings)
 		r.Put("/v1/settings", s.handlePutSettings)
+	})
+}
+
+// routeSync registers the five total-sync endpoints. They are the fourth group
+// behind RequireDeviceToken and the first whose collaborator holds ciphertext
+// and nothing else — no cipher, because the records are sealed client-side
+// (ADR 0007).
+//
+// The group's shape is routeSettings' shape and for routeSettings' three stated
+// reasons: a NEW r.Group rather than a line added to routeSettings (a
+// group-level r.Use wraps every sibling, so mounting these routes there would
+// silently change what routeSettings' doc claims and would put a corpus round
+// trip on the same group identity as a one-document read), its own
+// ThrottleBacklog line (the concurrency throttle is PER-GROUP), and no
+// s.claimBudget (the budget exists for the one route an unauthenticated client
+// can reach).
+//
+// THE LEAVES ARE FLAT, not r.Route("/v1/sync", …): scope_resolver.go's key is
+// a chi.Walk pattern and only the flat form makes it match. routeSettings' doc
+// carries the measured Walk/Find table; the same disagreement applies verbatim
+// to a nested /v1/sync — Walk would report "/v1/sync/records/" and the table
+// would find no key, and TestEveryProtectedRouteHasADeclaredScope would fail
+// the leaf rather than the table.
+//
+// NO NEW SCOPE rides on this group: every leaf requires {auth.ScopeDevice},
+// which is what every existing device holds. A distinct scope cannot be ISSUED
+// (store_pairing.go hard-codes defaultDeviceScope; 0005 pins the column
+// DEFAULT), so a lever:sync entry here would 403 every device in existence —
+// the live lockout scope_resolver.go's header and ADR 0005's Decision 12 both
+// warn against. A distinct scope is follow-up work — board card #39, a scope
+// parameter on the mint path.
+func (s *Server) routeSync(r chi.Router) {
+	r.Group(func(r chi.Router) {
+		r.Use(
+			chimw.ThrottleBacklog(apiThrottle, apiThrottleBacklog, apiThrottleBacklogTimeout),
+			s.requireDeviceToken(),
+		)
+		// FLAT patterns, not r.Route("/v1/sync", …): scope_resolver.go's key is
+		// a chi.Walk pattern and only the flat form makes it match.
+		r.Post("/v1/sync/records", s.handlePushSyncRecords)
+		r.Get("/v1/sync/records", s.handlePullSyncRecords)
+		r.Get("/v1/sync/manifest", s.handleSyncManifest)
+		r.Get("/v1/sync/vault", s.handleGetVault)
+		r.Put("/v1/sync/vault", s.handlePutVault)
 	})
 }
 

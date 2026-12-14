@@ -62,9 +62,9 @@ import (
 // # This is device-token scope and nothing else
 //
 // The table is consulted by auth.RequireDeviceToken ALONE, which is mounted on
-// three groups in this package — routeNotifications, routeDevices and
-// routeSettings — and nowhere else. internal/web is mounted at "/" and
-// registers its own five routes
+// four groups in this package — routeNotifications, routeDevices,
+// routeSettings and routeSync — and nowhere else. internal/web is mounted at
+// "/" and registers its own five routes
 // (GET /, GET /devices, POST /devices/revoke, GET /mint, POST /mint) behind
 // RequireHumanSession: a browser session cookie, a separate middleware in a
 // separate package that may not even import internal/auth. A /mint or
@@ -74,16 +74,20 @@ import (
 //
 // # Every entry is {auth.ScopeDevice}, and that is the honest state
 //
-// The three protected IMPLEMENTED routes are self-scoped by construction — the
-// device id comes from the request context, never from a path, and the settings
-// document is addressed by the authenticated device's OWNER id, which comes from
-// the same place — and the notifications route is a 501 seam. Do NOT "finish the
-// job" by splitting them into devices:read, devices:revoke or
-// notifications:write yet. ADR 0005 names
+// The protected IMPLEMENTED routes are self-scoped by construction — the
+// device id comes from the request context, never from a path, the settings
+// document is addressed by the authenticated device's OWNER id, which comes
+// from the same place, and every /v1/sync leaf moves the owner's own sealed
+// records — and the notifications route is a 501 seam. Do NOT "finish the job"
+// by splitting them into devices:read, devices:revoke or notifications:write
+// yet — or by inventing a sync scope for the /v1/sync leaves. ADR 0005 names
 // that enum as the vocabulary, but every device in existence holds only
 // lever:device, so declaring a narrower scope on a route would make
-// DELETE /v1/devices/current answer 403 for every real caller — a live lockout,
-// invisible to the middleware's own tests because those hand back a scope.
+// DELETE /v1/devices/current answer 403 for every real caller — a live
+// lockout, invisible to the middleware's own tests because those hand back a
+// scope. A lever:sync scope would be the same lockout on the sync surface:
+// the scope CANNOT BE ISSUED (see the /v1/sync* entries below), so the route
+// would 403 every device in existence.
 //
 // The follow-up that makes a second scope value reachable is widening the CLAIM:
 // minting a code that carries a scope (a parameter on MintPairingCode and a
@@ -106,6 +110,30 @@ var routeScopes = map[string]auth.ScopeSet{
 	// table rather than Find's. routes.go's routeSettings doc carries the measured
 	// table.
 	"/v1/settings": {auth.ScopeDevice},
+
+	// THE THREE /v1/sync* KEYS, one per flat pattern, and FIVE HANDERS NEED
+	// THREE KEYS AND THAT IS NOT AN OVERSIGHT TO "FIX". routeScopes is keyed on
+	// the PATTERN, not the pattern plus a method — the rule this file's
+	// "The key is a PATTERN, not a pattern plus a method" section states, and
+	// the GET/PUT /v1/settings pair above is the precedent. POST and GET
+	// /v1/sync/records share one key and GET and PUT /v1/sync/vault share one,
+	// because chi's Find returns the same pattern for both verbs of each and
+	// the requirement is the same {auth.ScopeDevice} either way.
+	//
+	// NO FOURTH SCOPE EXISTS OR MAY BE INVENTED: a distinct sync scope cannot be
+	// ISSUED — PairingService.MintPairingCode takes no scope parameter and
+	// store_pairing.go hard-codes defaultDeviceScope — so a lever:sync entry
+	// here would 403 every device in existence. A distinct scope is follow-up
+	// work — board card #39, a scope parameter on the mint path — and until the
+	// claim widens, the table has exactly one value to offer, as this file's
+	// "Every entry is {auth.ScopeDevice}" section states.
+	//
+	// The keys are the FLAT patterns, for routeSettings' stated reason: a
+	// nested r.Route("/v1/sync") would make chi.Walk report trailing-slash
+	// patterns that are not these keys.
+	"/v1/sync/records":  {auth.ScopeDevice},
+	"/v1/sync/manifest": {auth.ScopeDevice},
+	"/v1/sync/vault":    {auth.ScopeDevice},
 }
 
 // resolveRouteScopes is the auth.ScopeResolver RequireDeviceToken is handed: it

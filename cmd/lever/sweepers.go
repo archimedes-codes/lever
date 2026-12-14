@@ -2,8 +2,16 @@
 // one function that owns and JOINS every goroutine cmd/lever starts.
 //
 // SPLIT OUT OF web.go for the reason login_budget.go's header states, and the
-// seam is the same one: main.go's runSweeper is the precedent for a sweeper owner
-// in its own file, and this file is that precedent extended to four.
+// seam is the same one: runSweeper is the precedent for a sweeper owner in its own
+// file, and this file is that precedent extended to four.
+//
+// THE PRECEDENT IS NOW sweeper_claim.go, AND IT WAS sweeper.go — renamed because
+// two files one letter apart claimed the same subject in navigation. THE SUBJECTS
+// WERE NEVER THE SAME and this file's name was the half that overclaimed: what is
+// HERE is the background sweeper SET and the joins, while sweeper_claim.go is ONE
+// limiter's eviction (the claim budget's capability interface and runSweeper), which
+// is the shape this file's runBackgroundSweepers does NOT call — it starts the claim
+// and login limiters itself, from the two ratelimit.Limiter fields below.
 //
 // WHY internal/server MUST NEVER START ONE OF THESE. It holds a nil-able reference
 // to each collaborator, and "whoever opened it owns it" is the rule that put the
@@ -128,8 +136,8 @@ func sweepSessions(ctx context.Context, logger *slog.Logger, service sessionSwee
 }
 
 // sessionSweeper is the capability runSessionSweeper needs in order to own a
-// session sweep, and it is the same move main.go's sweeper interface makes for
-// ratelimit.Memory.Run: depend on the METHOD, not on a concrete type. *web.
+// session sweep, and it is the same move sweeper_claim.go's sweeper interface makes
+// for ratelimit.Memory.Run: depend on the METHOD, not on a concrete type. *web.
 // SessionService satisfies it, a test double satisfies it, and neither package
 // has to know about the other.
 type sessionSweeper interface {

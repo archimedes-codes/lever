@@ -18,6 +18,18 @@ go 1.27.4
 // therefore FOUR — chi/v5, pgx/v5, x/time and go-oidc/v3 — as AGENTS.md states;
 // the research's five counted go-oidc's own requirements as lever's, and
 // `go mod tidy` draws the line the other way.
+//
+// The second crypto feature lands the same way. internal/sync — the vault key
+// derivation and the record seal — adds NO dependency, because every one of its
+// imports is the standard library: crypto/aes, crypto/cipher, crypto/pbkdf2,
+// crypto/rand, crypto/sha256, encoding/binary, errors, fmt and unicode/utf8.
+// PBKDF2-HMAC-SHA-256 is crypto/pbkdf2 and AES-256-GCM is crypto/cipher, so an
+// end-to-end encrypted vault costs lever nothing against the settled four, exactly
+// as internal/settings' AES-256-GCM over an HKDF-derived key cost nothing. The
+// option that WOULD have cost one — the pbkdf2 in golang.org/x/crypto, which takes
+// a sixth funckdf argument the stdlib's does not have — is not taken: a fifth
+// direct dependency is a board decision, not an implementation one. That module is
+// named nowhere else in this file and appears in no require block.
 require (
 	github.com/coreos/go-oidc/v3 v3.22.0
 	// The router. lever is a JSON API and not a browser app, so chi is a

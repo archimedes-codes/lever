@@ -1,8 +1,13 @@
 // Package web — the response contract for HTML, stated once.
 //
 // The response contract for HTML, stated once: the embedded template tree, the
-// one Content-Type this package writes, the security headers every response
-// carries, and the minimal HTML bodies the fixed messages answer with.
+// Content-Type this package writes for every PAGE, the security headers every
+// response carries, and the minimal HTML bodies the fixed messages answer with.
+//
+// "EVERY PAGE" IS NOT "EVERY RESPONSE", AND THE DISTINCTION IS TOTAL SYNC'S. The
+// package's vocabulary is text/html for pages and fixed messages, plus exactly two
+// non-HTML responses that are not pages — a same-origin .js asset and a download of
+// the caller's own ciphertext. Both are named below, where they are written.
 //
 // EMBEDDING IS NOT MERELY CONVENIENT, IT IS THE ONLY OPTION. The Dockerfile
 // uses gcr.io/distroless/static-debian12:nonroot and says "lever writes nothing
@@ -26,9 +31,26 @@
 // browser hitting a mistyped /v1/... path sees {"error":"route not found"} as
 // page text, and internal/server's recoverer answers a panicking HTML page with
 // JSON. This task cannot fix the recoverer from inside internal/web; the
-// API-contract card owns that resolution. What THIS file can do, and does, is
-// keep its own package's contract single: text/html; charset=utf-8 for every
-// response internal/web writes, the 404 and the 503 included.
+// API-contract card owns that resolution.
+//
+// THE SINGLE-CONTRACT CLAIM ABOVE IS NARROWED, AND THE NARROWING IS PART OF THE
+// FILE'S CONTRACT RATHER THAN A CONCESSION. text/html; charset=utf-8 is what this
+// package answers with for every PAGE and every fixed message — the 404 and the
+// 503 included — and it is still the reason internal/web exists as its own
+// package beside internal/server, whose contract is one Content-Type for every
+// route. It is no longer the package's WHOLE vocabulary: total sync added exactly
+// TWO non-HTML responses, and neither is a page.
+//
+//   - application/javascript; charset=utf-8 — static/sync.js, the one same-origin
+//     asset, which exists because the browser decrypts the records and
+//     `script-src 'self'` forbids doing that inline.
+//   - application/jsonl; charset=utf-8 — GET /sync/export, a download of the
+//     caller's OWN CIPHERTEXT, saved to the caller's own disk.
+//
+// Both are named where they are written (javascriptContentType, jsonlContentType)
+// and both are pinned by handlers_sync_test.go. What still holds without change:
+// nothing this package writes is JSON served as an API, no response is untyped,
+// and no plaintext body is ever written — the export carries ciphertext only.
 package web
 
 import (
@@ -45,6 +67,38 @@ import (
 //
 //go:embed templates/*.html
 var templatesFS embed.FS
+
+// staticFS is the embedded asset tree: the one same-origin JavaScript file the
+// browser surface loads.
+//
+// IT IS A SECOND EMBED AND IT IS THE ONLY OPTION, for the reason the file header
+// gives of the first one. The Dockerfile is
+// gcr.io/distroless/static-debian12:nonroot and "lever writes nothing to disk
+// today", so a runtime file read would break the image — the asset is compiled in
+// and served from memory exactly as the templates are.
+//
+// WHY A SEPARATE PATTERN RATHER THAN ONE `templates/*` OR `static/*` DIRECTIVE:
+// `//go:embed templates/*.html` does not match a `.js`, and widening either
+// pattern would pull a file type its reader does not expect into the tree it is
+// parsed from. Two patterns, two embed.FS values, two readers.
+//
+// WHY THE BROWSER DECRYPTS AT ALL, WHICH IS WHY THIS FILE EXISTS. Under E2EE the
+// server holds ciphertext and cannot open it, so the only party that can render a
+// record for its owner is the owner's browser — which means lever has to serve a
+// .js, and `script-src 'self'` in securityHeaders is what makes it have to be an
+// external same-origin file rather than an inline block.
+//
+//go:embed static/*.js
+var staticFS embed.FS
+
+// staticAssetSyncJS is the one asset this package serves, and the path it is
+// served from is staticPath in routes.go.
+//
+// IT IS A CONSTANT LIST OF ONE ON PURPOSE. writeStaticJS matches the request's
+// path against this and answers 404 for everything else, so the asset is reached
+// by an exact comparison and never by resolving a request against a directory —
+// which is what makes a traversal attempt a 404 rather than a question.
+const staticAssetSyncJS = "static/sync.js"
 
 // htmlTemplateCache holds one parsed tree per page, built on first render.
 //
@@ -72,6 +126,20 @@ type pageData struct {
 	// It carries NO document — settings_view.go's header is why — so a template
 	// rendering it cannot leak user JSON into HTML.
 	Settings SettingsStatus
+	// Sync is the total-sync browser surface's manifest, and it is a POINTER for a
+	// reason a template author has to know about: a nil *SyncManifest is a legal
+	// value of this field, and {{range .Sync.Records}} outside a {{if .Sync}} guard
+	// panics on it. TestEveryTemplateParses renders a ZERO pageData over every page
+	// in its list, so sync.html's guard is what keeps that test green rather than a
+	// convention.
+	//
+	// It is a per-page view type inside the shared struct, which is the shape
+	// Providers []providerView and Devices []Device already set: one struct for
+	// every page, one field per page's own view. It carries METADATA ONLY — record
+	// ids, sealed sizes, versions, timestamps — and no ciphertext and no plaintext;
+	// sync_view.go's header is why, and the sealed blobs reach the browser through
+	// the export route rather than through this field.
+	Sync *SyncManifest
 	// Code is the plaintext pairing code, rendered ONCE on the mint page and
 	// never persisted. Empty when no code has been minted this request.
 	Code string
@@ -126,13 +194,18 @@ func pageTemplate(page string) (*template.Template, error) {
 	return actual.(*template.Template), nil
 }
 
-// renderPageResponse renders one page and writes it with the one Content-Type
-// this package writes.
+// renderPageResponse renders one page and writes it with the Content-Type every
+// PAGE in this package answers with.
 //
 // The body is rendered BEFORE any header is written, so a template failure
 // produces a clean 500 rather than a half-written response carrying
 // text/html and a truncated body — the same marshalling-before-headers rule
 // internal/server/respond.go follows for JSON.
+//
+// syncExportHandler's writeExport follows the same rule for the one response here
+// whose body is not a rendered template, and for a sharper reason: a failure
+// half-way through a DOWNLOAD leaves a file on the user's disk that looks like a
+// snapshot.
 func renderPageResponse(w http.ResponseWriter, page string, data pageData) error {
 	body, err := renderPage(page, data)
 	if err != nil {
@@ -152,11 +225,21 @@ func renderPageResponse(w http.ResponseWriter, page string, data pageData) error
 // regression, not a defence. (unrolled/secure advertises it; that dependency is
 // not added.)
 //
-// The Content-Security-Policy allows no inline scripts, because this package
-// renders none: every page is server-rendered HTML with no <script> at all.
+// The Content-Security-Policy allows no INLINE scripts, and that sentence is
+// still true and now carries more work than it used to. Every page but one is
+// server-rendered HTML with no <script> at all; sync.html carries exactly one,
+// `<script src=".../static/sync.js" defer>`, and `script-src 'self'` ALLOWS an
+// external same-origin file while forbidding an inline block and inline event
+// handlers. So the policy did NOT change when the browser surface landed — it is
+// the reason the browser surface had to be an external .js, and loosening it to
+// admit an inline script would be the first regression this feature could make.
 // default-src 'self' plus the explicit script-src/object-src/frame-ancestors/
 // base-uri/form-action lines is the conservative reading of "no inline scripts"
 // — form-action 'self' matters because the mint and revoke forms post back here.
+//
+// Note what is NOT added for the asset: no `script-src 'self' https:` or a hash,
+// no `connect-src`. The asset is same-origin, and static/sync.js fetches the
+// export route same-origin too, so default-src 'self' already covers it.
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -169,8 +252,53 @@ func securityHeaders(next http.Handler) http.Handler {
 }
 
 // notFoundPage answers an unmatched path with a fixed HTML message. It is a
-// 404 in HTML, not JSON: this package's contract is one Content-Type for every
-// route it writes, and the /v1 JSON contract is internal/server's.
+// 404 in HTML, not JSON: every PAGE this package writes answers
+// text/html; charset=utf-8 — the 404 and the 503 included — and the /v1 JSON
+// contract is internal/server's. The two non-HTML responses are named in the file
+// header: the JS asset and the ciphertext download, and neither is a page.
 func notFoundPage(w http.ResponseWriter, _ *http.Request) {
 	respondHTML(w, http.StatusNotFound, "page not found")
+}
+
+// writeStaticJS writes the one embedded JavaScript asset, and answers 404 for
+// anything that is not it.
+//
+// WHY AN EXACT COMPARISON AND NOT A DIRECTORY READ. The request's path is compared
+// against staticAssetSyncJS and nothing else is resolved: there is no path
+// parameter on the route and no filepath.Join here, so "/static/..%2frender.go"
+// does not name a file to open, it names a path that is not the constant. An
+// embed.FS would answer that question too, but only after a traversal has been
+// parsed, and a package whose whole surface is one asset has no reason to build a
+// resolver.
+//
+// WHY THE CACHE CONTROL IS WHAT IT IS. `public, max-age=300` because the asset is
+// identical for every browser and changes only when lever is redeployed, and 300
+// seconds rather than a year because the filename carries no content hash — a
+// long max-age on an unhashed URL is a page that runs stale JavaScript after an
+// upgrade, and static/sync.js is the file that decides whether a vault key can be
+// derived. Five minutes is the cost of an upgrade landing.
+//
+// THE CONTENT TYPE IS SET BEFORE THE FIRST WRITE and nosniff is on every response
+// including this one (securityHeaders), so the explicit type is what makes the
+// browser accept the file as a script rather than refusing it.
+func writeStaticJS(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != staticPath {
+		respondHTML(w, http.StatusNotFound, syncStaticMessage)
+		return
+	}
+	body, err := staticFS.ReadFile(staticAssetSyncJS)
+	if err != nil {
+		// The asset is compiled in, so this is a build failure rather than a
+		// request-time one — but it is answered rather than panicked on, per
+		// AGENTS.md's no-panic rule. The error names an embedded path, which is
+		// safe to log and unsafe to render.
+		respondHTML(w, http.StatusInternalServerError, syncStaticMessage)
+		return
+	}
+	w.Header().Set("Content-Type", javascriptContentType)
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.WriteHeader(http.StatusOK)
+	// The status line is already sent, so a failed write has no useful response
+	// left to make; respondHTML says the same of its own body.
+	_, _ = w.Write(body)
 }

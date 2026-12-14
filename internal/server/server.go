@@ -122,6 +122,30 @@ type Deps struct {
 	// writer inside one call and Put seals before the store sees anything.
 	Settings SettingsStore
 
+	// Sync is the total-sync collaborator: N sealed records per user, one
+	// monotonic version sequence per user, and one wrapped recovery key per
+	// user — the collaborator the five /v1/sync routes reach. When nil, every
+	// /v1/sync route answers 503: there is no database to read the records
+	// from, and that is the ONE fact that makes it nil — unlike Settings
+	// there is no second cause, because the server holds CIPHERTEXT ONLY on
+	// this route and needs no key of its own.
+	//
+	// IT IS AN INTERFACE FOR Settings' REASON AND WITH Settings' SHAPE:
+	// exactly one implementation, *SyncService, and the interface exists so a
+	// unit test can drive the arms a real poolless *store.PG cannot reach — a
+	// truncated pull, a store failure after authentication (500, never 401),
+	// a missing vault key. The nil is still a real nil: NewSyncService returns
+	// an untyped nil when pg == nil, so the typed-nil hazard this struct's
+	// Settings field documents cannot arise here either.
+	//
+	// WHAT IT HOLDS AND WHAT IT DOES NOT: *store.PG and nothing else. There is
+	// no cipher field and there must never be one — the records are sealed
+	// client-side (ADR 0007) and the server's whole job is to move opaque
+	// bytes. Adding a Seal or an Open call on this route would be adding a
+	// decrypt path to a route whose contract is that the server cannot read
+	// the records; sync_service.go's file header is the guard.
+	Sync SyncStore
+
 	// Limiter bounds how many claim attempts one client address may make, and
 	// is consulted on POST /v1/pairing/claim ONLY. When nil the claim route
 	// carries no budget at all — the same degrade as Pairing and Verifier, and
