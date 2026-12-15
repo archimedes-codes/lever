@@ -21,6 +21,15 @@
 // and a fourteen-parameter function is a call site that cannot be read without counting
 // arguments. The struct is unexported, has exactly one construction site and one
 // reader, and every field's doc points at the buildApp line that fills it.
+//
+// WHAT IS STILL HERE AND WHAT MOVED NEXT. The `server.Deps` LITERAL and
+// serverDepsArgs stayed in this file; what MOVED OUT on the remote-control card is
+// the builder that assembles the ControlDeps half — buildControlDeps in
+// presence_control_deps.go, beside the authorizer and the sweeper it wires — because
+// main.go had 36 lines of headroom against AGENTS.md's tripwire and the composition
+// root's own rule is "if this does not fit, extract rather than append". This file
+// is the in-tree precedent for that extraction: it was split out of main.go on the
+// card that landed the notification queue, for the same reason.
 
 package main
 
@@ -29,6 +38,7 @@ import (
 
 	"github.com/archimedes-codes/lever/internal/auth"
 	"github.com/archimedes-codes/lever/internal/notify"
+	"github.com/archimedes-codes/lever/internal/presence"
 	"github.com/archimedes-codes/lever/internal/ratelimit"
 	"github.com/archimedes-codes/lever/internal/server"
 	"github.com/archimedes-codes/lever/internal/store"
@@ -58,6 +68,18 @@ type serverDepsArgs struct {
 	notifyEnqueue server.NotificationQueue
 	// limiter is the claim attempt budget, built from configuration alone.
 	limiter ratelimit.Limiter
+	// presence is the ONE lease registry the process holds, and it is handed to two
+	// consumers: server.Deps.Control.Presence through the `control` field below, and
+	// the website's Presence seam through buildWeb's argument. It is a concrete
+	// *presence.Memory for the reason the other collaborators are: presence.New is
+	// the sole constructor and buildApp builds one value.
+	presence *presence.Memory
+	// control is the remote-control collaborator set: the authorizer, the ledger, the
+	// registry above and the re-check interval. It is a struct rather than four
+	// arguments because Deps.Control is one — a partially wired control surface is not
+	// a state server.Deps' own doc will represent, so the whole set is built in one
+	// place (buildControlDeps in presence_control_deps.go) and passed in whole.
+	control server.ControlDeps
 	// web is the website, mounted at "/" by buildRouter. It is a plain http.Handler
 	// rather than a *web.Router, on Deps.Web's stated ground: the website is NOT an
 	// import of internal/server.
@@ -167,6 +189,19 @@ func buildServerDeps(args serverDepsArgs) server.Deps {
 		// nil Limiter means POST /v1/pairing/claim carries no budget at all
 		// (see buildLimiter).
 		Limiter: args.limiter,
+		// Control is the remote-control collaborator set, and it is built as ONE
+		// value by buildControlDeps in presence_control_deps.go rather than field by
+		// field here, because Deps.Control is a struct and a partially wired control
+		// surface is not a state internal/server's own doc will represent. The registry
+		// inside it is the SAME *presence.Memory the website's Presence seam is built
+		// over — args.presence and buildWeb's argument are one value from one line in
+		// buildApp — so the API and the page cannot disagree about which registry is
+		// live.
+		//
+		// It is a zero ControlDeps when there is no database: controlReady() then
+		// reports false and every /v1/control route answers 503, which is the same
+		// answer Pairing, Verifier and Devices already give for the same cause.
+		Control: args.control,
 		// Web is the website, mounted at "/" by buildRouter. Nil means the
 		// mount is skipped and every path outside /v1 and /healthz answers
 		// the JSON 404, which is what keeps the no-database boot property

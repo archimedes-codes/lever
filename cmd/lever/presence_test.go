@@ -1,0 +1,473 @@
+// The presence subject's tests: the adapter's mapping, the sweeper's three rules, and
+// the assertion that the seam it fills is not satisfied by accident.
+//
+// MIRRORED PRODUCTION FILE. presence.go holds three subjects — the lease mapping, the
+// sweeper, the authorizer — and this file follows it rather than splitting further,
+// because the three meet at one value: the registry buildApp builds once and hands to
+// both consumers. presence_control_deps.go's subject (which collaborators a control
+// surface gets) is pinned here too, by the test whose only collaborator is the registry
+// this file already builds.
+//
+// THE DOUBLES ARE MINIMAL ON PURPOSE. The registry is the REAL *presence.Memory rather
+// than a double, because the property under test is the mapping between two types this
+// package owns and a fake would prove nothing about the types. The authorizer's three
+// assertions are about its SOURCE and not about a query being run: there is no database
+// in this suite and inventing a poolless *store.PG to reach a driver error would be a
+// second way of saying nothing.
+//
+// NO TEST SLEEPS TO PROVE A PERIOD. Every interval here is milliseconds and every wait
+// is bounded by the same 1–2 s ceilings the other sweeper tests use, because a test that
+// waits for a real period is a test that gets deleted rather than fixed.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/archimedes-codes/lever/internal/config"
+	"github.com/archimedes-codes/lever/internal/presence"
+	"github.com/archimedes-codes/lever/internal/server"
+	"github.com/archimedes-codes/lever/internal/store"
+	"github.com/archimedes-codes/lever/internal/web"
+)
+
+// ---------------------------------------------------------------------------
+// THE ADAPTER
+// ---------------------------------------------------------------------------
+
+// TestPresenceRegistryAdapterMapsEveryField: the mapping is four field copies, and the
+// test is the assertion that none of them was dropped, crossed or recomputed.
+//
+// WHY THIS IS A TEST AND NOT A COMMENT. deviceListAdapter's analogue exists because the
+// two types hold the same fields with different names, and a crossed pair — a DeviceID
+// written into Name, a Will written into ExpiresAt — compiles cleanly and reads as a
+// page showing the wrong thing. The owner is the fifth field and the one the website's
+// type deliberately does NOT carry, so the assertions have two halves: the four that
+// arrive, and the premise that the seam has no fifth to arrive in.
+func TestPresenceRegistryAdapterMapsEveryField(t *testing.T) {
+	registry := presence.New()
+	const (
+		deviceID = "device-1"
+		userID   = "user-1"
+		name     = "kitchen tablet"
+		will     = "offline"
+		ttl      = 45 * time.Second
+	)
+	// A FIXED INSTANT rather than time.Now(), for the reason every presence method takes
+	// `now` as an argument: the expiry this test asserts on has to be the one the beat
+	// computed, and a wall-clock read would make the assertion a tolerance.
+	beatAt := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+
+	expiresAt, err := registry.Beat(context.Background(), deviceID, userID, name, will, beatAt, ttl)
+	if err != nil {
+		t.Fatalf("Beat: %v", err)
+	}
+
+	adapter := presenceRegistryAdapter{registry: registry}
+	// LiveForUser takes no `now`, so the adapter reads the clock itself. The lease's TTL
+	// is 45 s, which is long enough that the mapping can be asserted without racing the
+	// lease's expiry — and that is the ONE thing this test depends on about the clock.
+	got, err := adapter.LiveForUser(context.Background(), userID)
+	if err != nil {
+		t.Fatalf("LiveForUser: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("LiveForUser returned %d lease(s), want 1: the registry holds the one this test "+
+			"wrote\n%+v", len(got), got)
+	}
+
+	lease := got[0]
+	if lease.DeviceID != deviceID {
+		t.Errorf("DeviceID = %q, want %q", lease.DeviceID, deviceID)
+	}
+	if lease.Name != name {
+		t.Errorf("Name = %q, want %q", lease.Name, name)
+	}
+	if lease.Will != will {
+		t.Errorf("Will = %q, want %q", lease.Will, will)
+	}
+	// ExpiresAt is the registry's arithmetic and not this adapter's: it is beat + ttl, and
+	// a mapping that wrote the BEAT instead would report every Target as expiring the
+	// instant it appeared.
+	if !lease.ExpiresAt.Equal(expiresAt) || !lease.ExpiresAt.Equal(beatAt.Add(ttl)) {
+		t.Errorf("ExpiresAt = %v, want the registry's %v (beat %v + ttl %v): the adapter copies the "+
+			"lease's expiry rather than recomputing one", lease.ExpiresAt, expiresAt, beatAt, ttl)
+	}
+
+	// THE PREMISE, stated as an assertion rather than a comment: web.Presence has four
+	// fields and no owner. A fifth appearing on the seam is a decision about what a page
+	// may render or what a log line may copy, and presence.Lease's UserID is the one
+	// deliberately left where the registry keeps it.
+	if fields := reflect.TypeOf(web.Presence{}).NumField(); fields != 4 {
+		t.Errorf("web.Presence has %d fields, want 4: the seam grew a field, so every field on it "+
+			"is now a value a template or a log line can reach", fields)
+	}
+}
+
+// TestPresenceRegistryAdapterIsNotStructuralIsTheAssertionTaskSixsContextNamed: nothing
+// in the tree proved web.PresenceReader was not satisfied by accident, so a rename on
+// either side would fail at a SEAM rather than at the composition root. This is the same
+// complaint web_test.go's TestDeviceListAdapterIsNotStructural makes about the device
+// lister, and it sits beside that test in spirit for the same reason.
+//
+// THE TWO ASSERTIONS ARE NOT REDUNDANT. The first says the registry does NOT satisfy the
+// website's reader today, so the adapter is load-bearing rather than a reflex — and if
+// that ever flips, the adapter is redundant and should be deleted rather than kept. The
+// second says the ADAPTER does satisfy it, which is the half that fails on a rename.
+func TestPresenceRegistryAdapterIsNotStructural(t *testing.T) {
+	var candidate any = presence.New()
+	if _, ok := candidate.(web.PresenceReader); ok {
+		t.Error("*presence.Memory satisfies web.PresenceReader structurally: the lease-mapping " +
+			"adapter is now redundant and should be deleted rather than kept")
+	}
+	var adapter any = presenceRegistryAdapter{}
+	if _, ok := adapter.(web.PresenceReader); !ok {
+		t.Error("presenceRegistryAdapter stopped satisfying web.PresenceReader: either side's " +
+			"signature moved, and the compile-time pin in web.go's var block should have caught " +
+			"it first")
+	}
+}
+
+// TestControlAuthorizerOwnsAndRecheckAreTheSameQuestion: the seam asks two questions and
+// the adapter answers them with one statement, which is the property that keeps an
+// ownership rule from having two copies.
+//
+// It is a SOURCE assertion rather than a runtime one, and it is honest about being one:
+// it sees no query being run. There is no database in this suite and no way to build a
+// *store.PG with a pool without one, so the two methods' forwarding is the pure half
+// that can be pinned — internal/store's funcBody precedent is the idiom, and the claim
+// it makes is about the source a reviewer reads.
+func TestControlAuthorizerOwnsAndRecheckAreTheSameQuestion(t *testing.T) {
+	src := productionSource(t, "presence.go")
+	for _, method := range []string{"OwnsTarget", "RecheckTarget"} {
+		body, ok := funcBodyOf(src, "func (a controlAuthorizerAdapter) "+method+"(")
+		if !ok {
+			t.Fatalf("presence.go has no %s method on controlAuthorizerAdapter", method)
+		}
+		if !strings.Contains(body, "deviceIsDrivable(") {
+			t.Errorf("%s does not forward to deviceIsDrivable, so the ownership rule has a second "+
+				"copy that can drift:\n%s", method, body)
+		}
+	}
+
+	// The predicate is ONE statement and it is owner-scoped: `user_id` binds FIRST, per
+	// the owner-scoping rule store_control.go's bind order records, and a revoked device
+	// is refused by the same statement rather than by a Go check a caller can forget.
+	if !strings.HasPrefix(controlDeviceOwnerSQL, "SELECT true FROM devices") {
+		t.Errorf("the ownership statement does not read from devices: %q", controlDeviceOwnerSQL)
+	}
+	ownerIdx := strings.Index(controlDeviceOwnerSQL, "user_id = $1")
+	idIdx := strings.Index(controlDeviceOwnerSQL, "id = $2")
+	switch {
+	case ownerIdx < 0 || idIdx < 0:
+		t.Errorf("the ownership statement does not bind user_id as $1 and id as $2: %q", controlDeviceOwnerSQL)
+	case ownerIdx > idIdx:
+		t.Errorf("the id predicate precedes the owner predicate, so the binding order a caller "+
+			"reads off the statement is the reverse of the scoping rule: %q", controlDeviceOwnerSQL)
+	}
+	if !strings.Contains(controlDeviceOwnerSQL, "revoked_at IS NULL") {
+		t.Errorf("the ownership statement does not refuse a revoked device, so a revoked Target "+
+			"keeps answering yes: %q", controlDeviceOwnerSQL)
+	}
+}
+
+// TestControlAuthorizerAdapterFillsTheSeamServerDeclared: the runtime half of the
+// compile-time pin, and the assertion that a reader can make without opening web.go's
+// var block.
+func TestControlAuthorizerAdapterFillsTheSeamServerDeclared(t *testing.T) {
+	var candidate any = controlAuthorizerAdapter{}
+	authorizer, ok := candidate.(server.ControlAuthorizer)
+	if !ok {
+		t.Fatal("controlAuthorizerAdapter does not satisfy server.ControlAuthorizer")
+	}
+	if _, err := authorizer.OwnsTarget(context.Background(), "user-1", "device-1"); err == nil {
+		t.Log("OwnsTarget answered (false, nil) over a zero adapter: a miss is not yours, not found " +
+			"and revoked in ONE answer, per ControlAuthorizer's owner-scoping rule")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// THE SWEEPER
+// ---------------------------------------------------------------------------
+
+// TestRunPresenceSweeperWithNoRegistryIsANoOpAndLogsOnce: a nil registry starts no
+// goroutine and says so in one line.
+//
+// It is the shape runSweeper and runSessionSweeper already have, and it matters for the
+// same reason theirs do: runBackgroundSweepers joins on a channel that is only ever sent
+// to by a goroutine that started, so a nil that started one anyway would hang the boot
+// rather than degrade it.
+func TestRunPresenceSweeperWithNoRegistryIsANoOpAndLogsOnce(t *testing.T) {
+	logger, buf := capturingLogger()
+	before := runtime.NumGoroutine()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runPresenceSweeper(t.Context(), nil, time.Minute, logger)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runPresenceSweeper with a nil registry blocked instead of returning")
+	}
+
+	if got := strings.Count(buf.String(), "presence sweeper: not started"); got != 1 {
+		t.Errorf("the no-op was logged %d time(s), want exactly 1: %s", got, buf.String())
+	}
+	// THE COUNT IS THE SECOND HALF OF "NO GOROUTINE", and it is the tree's own idiom
+	// rather than a sleep-and-hope.
+	if after := waitForGoroutines(t, before); after > before {
+		t.Errorf("runtime.NumGoroutine() rose to %d from %d: a nil registry started a goroutine", after, before)
+	}
+}
+
+// TestRunPresenceSweeperIsJoinedBeforeItReturns: the goroutine is stopped and waited for,
+// and NOTHING is still writing to the registry afterwards.
+//
+// THE OBSERVATION IS THE REGISTRY RATHER THAN A COUNT, and it is the stronger of the two:
+// a count says "nothing is running" and this says "nothing is running AND nothing is
+// still evicting". A lease written EXPIRED after the join would be removed within one tick
+// by a sweeper that outlived it, so the bounded wait below is looking for an absence —
+// which is the only way to see a goroutine that kept going.
+func TestRunPresenceSweeperIsJoinedBeforeItReturns(t *testing.T) {
+	registry := presence.New()
+	ctx, cancel := context.WithCancel(t.Context())
+
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		runPresenceSweeper(ctx, registry, 5*time.Millisecond, quietLogger())
+	}()
+
+	// Let the ticker run at least once, so the goroutine is unambiguously started before
+	// the join is asserted on.
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runPresenceSweeper did not return after cancellation")
+	}
+
+	if _, err := registry.Beat(t.Context(), "device-late", "user-1", "late", "",
+		time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
+		t.Fatalf("Beat: %v", err)
+	}
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		_, live, err := registry.LiveFor(t.Context(), "device-late", time.Now())
+		if err == nil && !live {
+			t.Error("the presence sweeper evicted a lease AFTER runPresenceSweeper returned: the " +
+				"goroutine outlived the join, which is the one thing ARCHITECTURE.md forbids")
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestRunPresenceSweepLoopWithAZeroIntervalDoesNotPanicAndStillSweeps: runSessionSweep-
+// Loop's zero-interval branch, because time.NewTicker(0) PANICS and a hand-built Config
+// can carry a zero.
+//
+// A registry that never sweeps does not fail closed, it fails STALE — internal/presence's
+// sweepInterval says so at length — so the branch sweeps once on the way out rather than
+// waiting for a ticker that can never fire.
+func TestRunPresenceSweepLoopWithAZeroIntervalDoesNotPanicAndStillSweeps(t *testing.T) {
+	registry := presence.New()
+	if _, err := registry.Beat(t.Context(), "device-1", "user-1", "laptop", "",
+		time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
+		t.Fatalf("Beat: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	returned := make(chan error, 1)
+	go func() { returned <- runPresenceSweepLoop(ctx, quietLogger(), registry, 0) }()
+
+	// Nothing ticks, so the only sweep is the shutdown one. Cancel and wait for it.
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-returned:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("runPresenceSweepLoop with a zero interval returned %v, want context.Canceled: "+
+				"joinSweeper tolerates only a cancellation", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runPresenceSweepLoop with a zero interval did not return")
+	}
+
+	if _, live, err := registry.LiveFor(t.Context(), "device-1", time.Now()); err != nil {
+		t.Errorf("LiveFor: %v", err)
+	} else if live {
+		t.Error("the expired lease survived a zero-interval shutdown: a zero interval means no " +
+			"TICKER, not no sweep")
+	}
+}
+
+// TestRunPresenceSweepLoopSweepsAtTheConfiguredIntervalIsTheDeadKeyMadeLive: the registry
+// ticks at the interval it is handed, which is LEVER_PRESENCE_SWEEP_INTERVAL and NOT a TTL
+// halved.
+//
+// THIS IS THE RECONCILIATION THE CARD MADE, and the test is the assertion that holds it.
+// internal/presence's Memory.Run derives its own period as ttl/2, which is why the key was
+// parsed, validated and rendered by Safe() and read by NOTHING: with the 45 s TTL default
+// the registry ticked at 22.5 s while the configuration said 15 s. This loop drives the
+// registry's exported Sweep at the interval it is given, so the two numbers are one number
+// again — and the acceptance criterion is met by the sweeper's own period rather than by a
+// second ticker somewhere.
+//
+// THE PROOF IS THAT A SWEEP HAPPENS AT ALL, not a wall-clock claim about 15 s: the lease is
+// already expired and the period is 5 ms, so what is measured is "the configured interval
+// produced a sweep".
+func TestRunPresenceSweepLoopSweepsAtTheConfiguredInterval(t *testing.T) {
+	registry := presence.New()
+	if _, err := registry.Beat(t.Context(), "device-1", "user-1", "laptop", "", time.Now(), time.Nanosecond); err != nil {
+		t.Fatalf("Beat: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	returned := make(chan error, 1)
+	go func() { returned <- runPresenceSweepLoop(ctx, quietLogger(), registry, 5*time.Millisecond) }()
+
+	if !waitForSweep(t, func() bool {
+		_, live, err := registry.LiveFor(t.Context(), "device-1", time.Now())
+		return err != nil || !live
+	}) {
+		cancel()
+		t.Fatal("the configured interval never produced a sweep: the registry's period is not the " +
+			"one LEVER_PRESENCE_SWEEP_INTERVAL set")
+	}
+
+	cancel()
+	select {
+	case err := <-returned:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("runPresenceSweepLoop returned %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runPresenceSweepLoop did not return after cancellation")
+	}
+}
+
+// TestSweepPresenceLeasesLogsTheCountAndNothingElse: the `> 0` convention, and the secret
+// policy that follows from it.
+//
+// A lease names a device and its owner, and neither is needed to answer "did anything
+// expire", so the only value in the record is the count. An idle deployment is silent,
+// which is what keeps a healthy process's journal readable.
+func TestSweepPresenceLeasesLogsTheCountAndNothingElse(t *testing.T) {
+	idleLogger, idle := capturingLogger()
+	sweepPresenceLeases(idleLogger, presence.New(), time.Now())
+	if strings.TrimSpace(idle.String()) != "" {
+		t.Errorf("an idle sweep logged %q, want silence: the count is logged only when it is "+
+			"non-zero", idle.String())
+	}
+
+	registry := presence.New()
+	if _, err := registry.Beat(t.Context(), "device-secret", "user-secret", "tablet", "offline",
+		time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
+		t.Fatalf("Beat: %v", err)
+	}
+	busyLogger, buf := capturingLogger()
+	sweepPresenceLeases(busyLogger, registry, time.Now())
+
+	out := buf.String()
+	if !strings.Contains(out, `"evicted":1`) {
+		t.Errorf("the sweep did not log the count: %s", out)
+	}
+	for _, secret := range []string{"device-secret", "user-secret", "tablet"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("the sweep logged %q: a lease's ids and name are not a count, and the record's "+
+				"only value is the number\n%s", secret, out)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// THE COLLABORATOR SET
+// ---------------------------------------------------------------------------
+
+// TestBuildControlDepsIsZeroWithoutADatabase: the no-database answer is a ZERO set, so
+// controlReady reports false and every /v1/control route answers 503 rather than
+// half-serving — and over a real store, the set carries all three collaborators, the
+// SAME registry the website is handed, and the interval config supplied.
+func TestBuildControlDepsIsZeroWithoutADatabase(t *testing.T) {
+	cfg := &config.Config{ControlRecheckInterval: 30 * time.Second}
+
+	zero := buildControlDeps(store.NewDisabled(), presence.New(), cfg, quietLogger())
+	if zero.Auth != nil || zero.Store != nil || zero.Presence != nil {
+		t.Errorf("buildControlDeps filled collaborators over a disabled store: %+v — a partially "+
+			"wired control surface is the state server.ControlDeps' own doc refuses to represent", zero)
+	}
+
+	// The three nil-able fields over a poolless *store.PG: store.NewDisabled is not a
+	// *store.PG, so the assertion that fails there is the same assertion that fails in a
+	// no-database deployment. What is pinned here is the OTHER half — that a *store.PG is
+	// enough — and it needs no pool, because nothing in buildControlDeps touches one.
+	pg := &store.PG{}
+	registry := presence.New()
+	wired := buildControlDeps(pg, registry, cfg, quietLogger())
+	if wired.Auth == nil || wired.Store == nil || wired.Presence == nil {
+		t.Errorf("buildControlDeps left a collaborator nil over a *store.PG: %+v", wired)
+	}
+	if wired.Presence != presence.Registry(registry) {
+		t.Error("ControlDeps.Presence is not the registry buildApp built: the API and the website " +
+			"could disagree about which registry is live")
+	}
+	if wired.RecheckInterval != cfg.ControlRecheckInterval {
+		t.Errorf("ControlDeps.RecheckInterval = %v, want the configured %v: the interval must come "+
+			"from config rather than from a package constant", wired.RecheckInterval, cfg.ControlRecheckInterval)
+	}
+	// A nil Rate is the STATED answer and not an oversight: ControlDeps.Rate needs a
+	// period as well as LEVER_CONTROL_COMMAND_BURST and no config key supplies one, so
+	// the field is left nil — which server's own doc says means no bound is applied, and
+	// which agrees with the reading a zero burst already has.
+	if wired.Rate != nil {
+		t.Error("ControlDeps.Rate is filled: the control command budget needs a period no config " +
+			"key supplies, and a half-configured bound is worse than none (see presence.go's " +
+			"closing paragraph)")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// THE TWO HELPERS
+// ---------------------------------------------------------------------------
+
+// productionSource reads one of this package's own production files. Tests run in their
+// package's directory, so the relative path is the one every tool in the tree assumes.
+func productionSource(t *testing.T, name string) string {
+	t.Helper()
+	src, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	return string(src)
+}
+
+// funcBodyOf returns the text of one method body, keyed on its signature line. It is
+// internal/store's funcBody idiom under a name this package's tests can call, and the
+// claim it supports is about the SOURCE a reviewer reads rather than about a running
+// call chain.
+func funcBodyOf(src, signature string) (string, bool) {
+	start := strings.Index(src, signature)
+	if start < 0 {
+		return "", false
+	}
+	rest := src[start:]
+	if end := strings.Index(rest, "\nfunc "); end >= 0 {
+		return rest[:end], true
+	}
+	return rest, true
+}
