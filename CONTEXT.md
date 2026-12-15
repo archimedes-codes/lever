@@ -5,7 +5,11 @@ synchronises its settings, and notifies a human when a session has a question or
 finishes. There are no passwords anywhere — a device proves itself with a token lever
 minted. Total sync amends that guarantee rather than quietly dropping it: the one password in
 lever is the **encryption password**, held by the user and never by the server, and ADR 0007 is
-the record of that change.
+the record of that change. Remote control adds a second kind of caller without amending anything
+above: a signed-in party driving a Session on another machine is a **Controller**, the install being
+driven is a **Target**, the connection between them is a **Control session**, and the five entries
+at the foot of this file are where those words became lever's language rather than a design
+document's. `docs/api-v1.md`'s Control section is the contract they land in.
 
 ## Language
 
@@ -246,3 +250,82 @@ environment** (ADR 0009), pinned to a host inside `internal/notify` so a URL can
 and **none of them is a URL a client registered** — a device still cannot choose a destination,
 which is the property the word was standing in for); **email** as a synonym for the thing — email
 is today's CHANNEL, and `Notifier` exists so the channel can change.
+
+**Controller**:
+A signed-in party driving a Session on another machine. Two kinds, and the distinction is
+load-bearing rather than descriptive: a **human Controller** (a browser holding a **human
+session**) and a **device Controller** (an Archimedes install holding a **device token**). Only
+the first may answer a **Permission prompt** — R3, and the route that accepts an answer is `POST
+/control/decisions` on the website, while this API's `POST /v1/control/decisions` exists to
+refuse. The wire cannot tell the two kinds apart beyond which middleware authenticated the
+request: `auth.Device` is `{ID, Name, Scope, UserID}` and carries nothing about who holds the
+token (`internal/server/control_wire.go`, `internal/server/handlers_control_decisions_denied.go`).
+_Avoid_: **peer**, **remote**, **operator** (OpenClaw's word for a human Controller, and it collides
+with lever's *beyond-boundary* vocabulary), **client** (taken by Archimedes' `CONTEXT.md` for the
+desktop app itself, and `client, node, agent, host, machine` are already banned for a **Device** in
+the entry above — so the ban reaches this word from both sides, and a **Controller** is never one of
+them). ADR 0012 (R3) is the record of why only a human Controller may answer.
+
+**Target**:
+The Archimedes install whose Session a Controller is driving. It is a **Device** in lever's sense
+once paired, and the word *Target* names only its **role in a control session**, never its
+credential: nothing about a device token, a pairing code or a revocation is implied by it, and a
+Device that has never been driven is still a Device. The two entries above are unchanged by this
+one, in the direction the **Device token** entry argues for — different lifetimes, different
+revocation stories, different audiences — and a **Target** is the Device-role reading of that, not
+a third kind of credential. Its liveness is the **Presence lease** below and nothing else.
+_Avoid_: **host**, **machine**, **node**, **agent** (all four are banned for a device by the
+**Device** entry above, which is the reason this word exists at all), **server** (ambiguous — lever
+is also a server).
+
+**Control session**:
+The live connection between a **Controller** and a **Target**, carrying commands one way and
+events the other. Its defining property is that it is **bounded in time by construction**: there
+is no queued-command table behind it, because the capability ladder is available *only while
+connected*. Authority **expires with the connection rather than being revoked from a store** — a
+beat refreshes the **Presence lease**, a 30 s re-check carries the **authority**, and conflating
+the two is how a revoked device would end up proving its own liveness forever (ADR 0012). It is
+**neither a credential class nor a device**, and that is the collision this entry exists to
+settle: `session` is banned for a **Device token** by the entry above and must not become a
+synonym for one here, while **Device** and **Target** name the two ends and neither names the
+connection between them. `docs/api-v1.md`'s Control section documents the seven `/v1/control`
+routes it is made of.
+_Avoid_: **tunnel**, **relay session**, **channel** (the last is what carries it — a server-sent
+event stream — not what it is), **remote session** (reads as a session running remotely, which is
+the opposite of the truth: the Session runs on the Target).
+
+**Presence lease**:
+lever's record that a **Target** is reachable, refreshed by heartbeat. **Reachable means "there is
+recent evidence", never "proof of absence"** — a Target whose process died is indistinguishable
+from one whose battery ran out until the lease expires, and that is not a defect to engineer away
+but the honest shape of the fact. What makes it usable is that the window is BOUNDED AND STATED
+rather than hoped for: 45 s by default (`LEVER_PRESENCE_TTL`, MQTT's 1.5× the 30 s beat), so one
+missed beat survives and the second still evicts inside the window. It is an **in-memory** record
+with no table behind it, and it carries a **Last Will** — three fixed words, `offline`, `busy`,
+`shutdown` — so a Target declares, while it is still reachable, what its disappearance means. The
+**WRITER RULE** is the reason the record cannot lie about anything else: a lease is written only
+by the authenticated request that carries the beat, and `POST /v1/control/beat` declares no
+device-id field at all, so the lease is keyed on the device holding the token rather than on an id
+a caller supplies. A lease is a claim about the **future** — "this evidence stops being evidence
+at this instant" — and never a record of the past.
+_Avoid_: **online status**, **connected flag**, **last seen** (that is the *other* field, and
+Tailscale splits the two for exactly this reason: `internal/presence` has no `connected` field and
+writes no `last_seen_at`, and the **Last used** entry above already bans the phrase as an expiry
+input), **heartbeat** (that is the mechanism that refreshes it, not the record).
+
+**Decision**:
+A **Controller**'s answer to a Permission prompt that was **raised on the Target**. The word is
+deliberately narrow: a Controller sends *decisions*, and never anything that changes what the
+Target would have asked about. On the wire it is a **closed enum of two members**, `allow` and
+`reject`, with no third member, no free-text reason and **no `option_id`** — a key that would turn
+the answer into a policy write with a decision's clothes on (`internal/server/control_wire.go`).
+That is R1, and R1's structural half: the control vocabulary contains **no** operation that writes
+a rule, edits Beyond-boundary policy, changes a Trusted Space flag or alters an allowlist. Not
+"restricted" — **absent**, and the absence is checked rather than promised
+(`TestControlVocabularyHasNoPolicyWriteField`). A **reject** and a **dropped connection are the
+same answer** under R2, and neither is an approval: a Controller whose connection blinks after
+answering has answered nothing and must answer again.
+_Avoid_: **approval** (ambiguous between the prompt and the answer), **grant**, **permission** (the
+Target's **Beyond-boundary policy** owns that word and a Controller must never reach it) — all three
+names taken by `docs/research/remote-control-design.md`'s settled terminology, and ADR 0012 (R1, R2)
+is the record of why the enum stops at two.
