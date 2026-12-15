@@ -1676,9 +1676,10 @@ control surface's. Read a bullet as covering only the surface it names.
   postures are `verify-ca` and `verify-full`; `disable`, `allow`, `prefer` and `require` are refused,
   and so is an *absent* `sslmode`, because absent is not plaintext — it is pgx's `prefer`, unverified
   TLS **with a plaintext fallback** (`pgconn/config.go:937-940`, `:1092-1094`). The decision, the
-  three ways out, the CA story and the three limits are ADR **0013**
-  (`docs/decisions/0013-database-leg-tls-and-the-prod-refusal.md`); the operator's page is
-  [`docs/deployment.md`](deployment.md). The examples in this tree state the shape rather than one
+  three limits and the CA story are ADR **0013**
+  (`docs/decisions/0013-database-leg-tls-and-the-prod-refusal.md`); the three ways out are
+  [`docs/deployment.md`](deployment.md) §3, which is the operator's page. The examples in this tree
+  state the shape rather than one
   number: **every example that *states* `sslmode` states `disable`**, and the operator-facing ones
   that state nothing (`.env.example`, `Makefile`, `README.md`) are dev/CI values labelled as such —
   absent means `prefer`, which is weaker than `disable`. ADR 0006 named this as a property of

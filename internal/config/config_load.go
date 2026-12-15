@@ -559,8 +559,9 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 	// guard, so the operator is told about the listener first: a boot that
 	// cannot start is one refusal at a time. Read from here rather than from
 	// l.field(keyDatabaseURL) because the rule needs cfg.Env, and the Env
-	// setter is registered 9 lines LATER (config_load.go:159) — a setter would
-	// read the default EnvDev and make every prod URL look like dev's.
+	// setter is registered at config_load.go:159 — nine lines after
+	// LEVER_DATABASE_URL's own, at :150 — so a setter would read the default
+	// EnvDev and make every prod URL look like dev's.
 	if l.err == nil {
 		if tlsErr := checkDatabaseTLS(cfg); tlsErr != nil {
 			l.err = tlsErr

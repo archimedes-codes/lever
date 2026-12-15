@@ -192,7 +192,9 @@ func TestRewrapNewKeySuppliedBranchDoesNotApplyTheDatabaseTLSRule(t *testing.T) 
 		}
 	}
 
-	// The leak property the table above pins (:313-315) holds on this path too:
+	// The leak property TestRewrapValidatesTheDatabaseEnvVarsOnTheNewKeySuppliedBranch
+	// pins — the error must never echo the database URL or its password, so that
+	// test forbids "s3cret" and its own scheme literal — holds on this path too:
 	// the URL carries its password in the userinfo, and the URL is the whole of
 	// it.
 	if strings.Contains(msg, "s3cret") || strings.Contains(msg, "postgres://") {

@@ -8,6 +8,7 @@
 package config
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -197,7 +198,9 @@ func TestCheckDatabaseTLS(t *testing.T) {
 func TestCheckDatabaseTLSRefusalDoesNotEchoTheURL(t *testing.T) {
 	// THE LEAK TEST. The refusal message must contain neither the password,
 	// nor the host, nor the scheme — mirroring cmd/lever's
-	// rewrap_keys_test.go:313-315, which forbids "s3cret" and "mysql://".
+	// TestRewrapValidatesTheDatabaseEnvVarsOnTheNewKeySuppliedBranch, which
+	// forbids "s3cret" and its own scheme literal. Cited by NAME, not by line:
+	// the assertion moved when a test was inserted above it.
 	//
 	// SCOPE: the assertion forbids the PASSWORD, the HOST and the SCHEME —
 	// never the mode names. The Detail MUST name "verify-full", "verify-ca",
@@ -288,4 +291,110 @@ func TestCheckDatabaseTLSRefusalNamesTheVariable(t *testing.T) {
 	if !strings.Contains(err.Error(), keyDatabaseURL) {
 		t.Errorf("the rendered refusal must name %q so the operator can find the variable, got %q", keyDatabaseURL, err.Error())
 	}
+}
+
+// TestLoadRefusesADatabaseTLSPostureProdCannotVerify is the WIRING test, and
+// the whole file above drives the RULE directly. It belongs HERE rather than
+// beside its sibling in config_test.go because the wiring of checkDatabaseTLS
+// is this rule's subject: the sibling (TestLoadRefusesEveryProdExposureShape,
+// config_test.go) proves the same three things about checkProdExposure, and
+// this is that test's shape applied to the second guard. Stdlib testing only.
+//
+// WHAT ONLY load() CAN PROVE. Every test above calls checkDatabaseTLS(cfg)
+// with a hand-built Config, so all of them would still pass if the call site
+// in config_load.go were missing, ran BEFORE cfg.Env was resolved, or were
+// overwritten by a later assignment. Three properties are therefore asserted
+// here and nowhere else:
+//
+//  1. the call site is REACHABLE — a prod + https base URL passes
+//     checkProdExposure and then still refuses the database leg;
+//  2. it runs AFTER cfg.Env is resolved — the refusal names
+//     LEVER_DATABASE_URL rather than reporting EnvDev's acceptance, so the
+//     rule is not reading the default EnvDev;
+//  3. it does not OVERWRITE a refusal already recorded — an earlier failure
+//     stays the reported one, so a boot is one refusal at a time. The second
+//     subtest pins that; the honest limit on how much it proves is measured
+//     and stated in that subtest's own comment rather than left implicit.
+func TestLoadRefusesADatabaseTLSPostureProdCannotVerify(t *testing.T) {
+	// LEVER_BASE_URL is https://db.example.com so that checkProdExposure's
+	// third acceptance (an https base URL) PASSES and the guard hands the boot
+	// to the database-leg rule instead of refusing first. The address stays on
+	// its default (":8080", every interface), which the https base URL excuses
+	// — the same composition TestLoadRefusesEveryProdExposureShape's row
+	// asserts is refused for a NON-https base URL.
+	const prodWithVerifiedPublicLeg = "https://db.example.com"
+
+	t.Run("a prod boot with a verified public leg still refuses an unverifiable database leg", func(t *testing.T) {
+		cfg, err := load(fakeEnv(map[string]string{
+			"LEVER_ENV":          "prod",
+			"LEVER_BASE_URL":     prodWithVerifiedPublicLeg,
+			"LEVER_DATABASE_URL": "postgres://lever:sup3rs3cret@db.internal:5432/lever?sslmode=disable",
+		}))
+		// The call site is reachable: nothing else in this environment is
+		// wrong, so a nil error means the rule never ran at all.
+		if err == nil {
+			t.Fatalf("load() returned no error for a prod boot whose LEVER_DATABASE_URL names sslmode=disable "+
+				"(cfg %#v), want a refusal naming %s — the guard is not wired into load()", cfg, keyDatabaseURL)
+		}
+		var cfgErr *Error
+		if !errors.As(err, &cfgErr) {
+			t.Fatalf("load() returned %v, want a typed *Error", err)
+		}
+		if cfgErr.Key != keyDatabaseURL {
+			t.Errorf("Error.Key = %q, want %q", cfgErr.Key, keyDatabaseURL)
+		}
+		// The refusal must name the posture rule, not merely the variable: a
+		// scheme rejection (ValidateDatabaseURL) also names keyDatabaseURL and
+		// would satisfy the assertion above while proving nothing about TLS.
+		if !strings.Contains(err.Error(), "cannot verify") {
+			t.Errorf("error %q does not state the TLS rule", err.Error())
+		}
+		if cfgErr.Value != "" {
+			t.Errorf("Error.Value = %q, want \"\": the URL carries a password and load() must not echo it "+
+				"(Error() renders Value as \"(got %%q)\")", cfgErr.Value)
+		}
+	})
+
+	t.Run("an earlier failure is reported instead, so the two guards keep their order", func(t *testing.T) {
+		// LEVER_ADDRESS is validated first (keyAddress's setter precedes every
+		// guard in load()), and it fails on a value that is not a host:port
+		// pair. The bad database leg is present and would be refused too, so
+		// the assertion below is the one config_load.go's comment promises:
+		// the reported refusal is the EARLIER one, and a boot is one refusal at
+		// a time, naming the listener rather than the database.
+		//
+		// MEASURED, AND THE MEASUREMENT IS PART OF THE TEST'S HONESTY: today
+		// the two guards' relative order is REDUNDANT, because a non-loopback
+		// listener with no declared proxy fails checkProdExposure's third
+		// acceptance too — so either order reports this same key. What this
+		// subtest actually pins is the `l.err == nil` form itself, i.e. "a
+		// guard never OVERWRITES a refusal already recorded". Dropping that
+		// `if` from either guard is a real reordering of the two refusals, and
+		// this is the subtest that notices: measured against a mutant that made
+		// checkDatabaseTLS's block unconditional and hoisted it above
+		// checkProdExposure, this subtest still passed (both guards then refuse
+		// the same composition and the last write wins with the same key), so
+		// the redundancy is stated rather than papered over. A future
+		// composition where the two guards disagree — a plaintext base URL
+		// behind a declared proxy, say — is the case this subtest will catch
+		// the moment such a guard is added.
+		_, err := load(fakeEnv(map[string]string{
+			"LEVER_ENV":          "prod",
+			"LEVER_BASE_URL":     prodWithVerifiedPublicLeg,
+			"LEVER_ADDRESS":      "not-a-host:port-pair",
+			"LEVER_DATABASE_URL": "postgres://lever:sup3rs3cret@db.internal:5432/lever?sslmode=disable",
+		}))
+		if err == nil {
+			t.Fatal("load() returned no error for a malformed LEVER_ADDRESS, want a refusal")
+		}
+		var cfgErr *Error
+		if !errors.As(err, &cfgErr) {
+			t.Fatalf("load() returned %v, want a typed *Error", err)
+		}
+		if cfgErr.Key != keyAddress {
+			t.Errorf("Error.Key = %q, want %q: the per-variable setters and the prod-exposure guard run "+
+				"BEFORE checkDatabaseTLS, and a guard must not overwrite a refusal already recorded",
+				cfgErr.Key, keyAddress)
+		}
+	})
 }

@@ -38,7 +38,7 @@ boot, the compose default and the integration suite keep working exactly as befo
 
 ## Considered options
 
-The four options are the report's (`db-leg-tls-sslmode-policy.md:326-373`); each is rejected or
+The four options are the report's (`db-leg-tls-sslmode-policy.md:321-373`); each is rejected or
 accepted here on a named mechanical reason rather than argued, which is the standard `0004:30-106`
 sets — nine bullets, every one verified against the package or standard it names.
 
@@ -51,8 +51,8 @@ sets — nine bullets, every one verified against the package or standard it nam
   left reading as the recommended value. *Risk:* a rule that only looks for `disable` misses the
   tree's own `.env.example:31`, which states no `sslmode` at all — and absent is `prefer`, weaker
   than `disable` because pgx gives it unverified TLS *with a plaintext fallback*
-  (`pgconn/config.go:987-988`). Deciding what "absent" means is therefore part of the design, and
-  this ADR decides it: absent is refused in prod. Closed.
+  (`pgconn/config.go:987-988`, `:1092-1094`). Deciding what "absent" means is therefore part of the
+  design, and this ADR decides it: absent is refused in prod. Closed.
 - **B — the same analysis, a warning instead of a refusal.** Rejected. `README.md:164-175`
   documents at length that a signal invisible in the summary line is worth little — `t.Skip` prints
   `ok` exactly as a pass does, and on 2026-12-14 that blind spot hid a real defect for four waves;
@@ -190,15 +190,32 @@ edited where it stands.
    ```
    grep -rn 'postgres://\|postgresql://' . --exclude-dir=.git --exclude-dir=docs --exclude-dir=bin \
      | grep -v sslmode | grep -v '_test.go:' \
-     | grep -v 'config_database.go\|store/store.go'
+     | grep -v 'config_database.go\|store/store.go' | wc -l
    ```
-   returns **4** lines: three operator-facing examples that state no `sslmode` at all
+   which returns **4**: three operator-facing examples that state no `sslmode` at all
    (`.env.example:31`, `Makefile:26`, `README.md:113`) plus `README.md:195`, which is the config
-   table naming the accepted schemes rather than an example. Separately, **11 of the 21**
-   connection-string literals in `*_test.go` state no `sslmode`. So the truth is neither "every
-   example states `disable`" nor "no example states anything": some state `disable`, some state
-   nothing, and **absent is `prefer`**, which is weaker than `disable` because pgx gives it
-   unverified TLS *with a plaintext fallback* (`pgconn/config.go:987-988`).
+   table naming the accepted schemes rather than an example. **That command no longer returns 4 on
+   this branch's tip, and every difference is this wave's own doing** — which is exactly why the
+   count is pinned to a command and a revision instead of asserted bare. Two comment URLs in
+   `internal/config/config_dbtls.go` arrived (illustrative socket shapes inside a production
+   comment, not operator-facing examples), and the README config-table row that used to stand at
+   `:195` — it is `:206` now — gained a sentence that mentions `sslmode`, so the `grep -v sslmode`
+   filter now drops it. The amended command — excluding the one new production file — is what a
+   future reader should run:
+   ```
+   grep -rn 'postgres://\|postgresql://' . --exclude-dir=.git --exclude-dir=docs --exclude-dir=bin \
+     | grep -v sslmode | grep -v '_test.go:' \
+     | grep -v 'config_database.go\|config_dbtls.go\|store/store.go'
+   ```
+   It returns **3** lines at the tip of this branch — the same three operator-facing examples and
+   nothing else — so the number stays stable across edits that add no new operator-facing example.
+   Separately, **11 of the 21** connection-string literals in `*_test.go` stated no `sslmode` at
+   `7054dc0`; on this branch's tip the same measurement is **15 of the 44**, the growth being this
+   wave's own tests. So the
+   truth is neither "every example states `disable`" nor "no example states anything": some state
+   `disable`, some state nothing, and **absent is `prefer`**, which is weaker than `disable` because
+   pgx gives it unverified TLS *with a plaintext fallback*
+   (`pgconn/config.go:987-988`, `:1092-1094`).
    `docs/research/settings-sync-schema-contract-and-secrets.md:382` is the only place in the tree
    that ever got this right — *"`sslmode=disable` **or omits it**"*. The claim itself appears in
    **6** places tree-wide (`grep -rn 'every example URL' . --exclude-dir=.git | wc -l` → 6), three
@@ -209,7 +226,9 @@ edited where it stands.
    loopback-plus-no-declared-proxy. This record inherits the split, not the summary, and no card
    should inherit the summary either.
 4. **Card #36's own body.** It names `validateDatabaseURL` in `internal/config/config_validate.go`;
-   the function lives at `internal/config/config_database.go:40`. It says the OIDC client secret
+   the function is exported `ValidateDatabaseURL` and lives at `internal/config/config_database.go:47`
+   (measured at `7054dc0` as `:40`; this branch's 7-line file header moved it, and the card's point —
+   the wrong FILE — does not depend on the line). It says the OIDC client secret
    crosses the DB leg; it does not — the secret lives in the environment and is never persisted
    (`internal/config/config_oidc.go:71-74`, which also refuses to echo it into a startup error).
    And `internal/presence` is in-memory, so presence leases do not cross the DB leg either.

@@ -52,8 +52,9 @@ degree of the same one:
    `?sslmode=verify-full&sslrootcert=/etc/lever/db-ca.pem`
 2. **`sslrootcert=system`** — the system trust store instead of a file. Note what pgx does with it:
    `sslrootcert=system` calls `x509.SystemCertPool()` and **promotes `sslmode` to `verify-full`**
-   (`pgconn/config.go:957-965`), so it satisfies the rule on its own — but it also means the
-   hostname must match a certificate a *public* CA issued. See §5 before reaching for it.
+   (`pgconn/config.go:954-982`; the promotion is the one statement at `:965`), so it satisfies the rule
+   on its own — but it also means the hostname must match a certificate a *public* CA issued. See §5
+   before reaching for it.
 3. **Leave `LEVER_DATABASE_URL` empty** — no leg configured, nothing to vouch for, and the refusal
    does not fire. This is not an escape hatch, it is the documented store-less deployment: lever
    answers `/healthz` and runs the store-less paths (`AGENTS.md`'s invariant).
@@ -105,11 +106,12 @@ carry **fails at first connect, loudly** — `openPool` connects and pings, so a
 error naming an x509 verification failure, not a service that appears healthy.
 
 What breaks **silently** is `prefer`, which is what an absent `sslmode` gives you. `prefer` sets
-`InsecureSkipVerify` (`pgconn/config.go:987-988`), so a private-CA server connects fine — with no
-verification at all — and nothing in lever's own output says so, because `Config.Safe()` masks the
-whole URL as `[set]` in the startup line (`internal/config/config.go:402`). A `[set]` tells you a URL
-is configured. It tells you nothing about its posture. That is why the refusal reads the URL rather
-than trusting the log line.
+`InsecureSkipVerify` **and returns a plaintext second config to fall back to**
+(`pgconn/config.go:987-988`, `:1092-1094` — the `prefer` case at `:1093-1094`), so a private-CA server
+connects fine — with no verification at all — and nothing in lever's own output says so, because
+`Config.Safe()` masks the whole URL as `[set]` in the startup line (`internal/config/config.go:402`). A
+`[set]` tells you a URL is configured. It tells you nothing about its posture. That is why the refusal
+reads the URL rather than trusting the log line.
 
 ## 6. Rotation: a rotated CA needs a RESTART
 
