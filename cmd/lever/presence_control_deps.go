@@ -58,19 +58,23 @@ import (
 //   - cfg.ControlRecheckInterval → ControlDeps.RecheckInterval, a field on the set.
 //     internal/server resolves a zero to 30 s for a hand-built Config; load()
 //     refuses a zero, so the fallback is never what an operator's environment gets.
+//   - cfg.PresenceTTL → ControlDeps.PresenceTTL, a field on the set and for the same
+//     reason: internal/presence takes the TTL as a Beat ARGUMENT so the package stays
+//     a leaf, so the value has to be CARRIED IN from here, and internal/server's beat
+//     handler reads it off the set. A zero resolves to 45 s there for a hand-built
+//     Config; load() refuses a zero, so the fallback is never what an operator's
+//     environment gets. Filling this field is what made LEVER_PRESENCE_TTL a live key.
 //   - cfg.PresenceSweepInterval → the sweeper's period, and it does NOT pass through
 //     this function: it reaches runBackgroundSweepers' presenceInterval field from
-//     run(), which is where every other sweep interval is read. internal/presence's
-//     own Memory.Run would have derived ttl/2 instead, and that is what left the key
-//     dead.
+//     run(), which is where every other sweep interval is read. internal/presence used
+//     to carry a Memory.Run that derived ttl/2 instead, and that is what left the key
+//     dead; the method is gone now and runPresenceSweepLoop drives the exported Sweep
+//     at the configured interval.
 //   - cfg.ControlCommandBurst → nothing today, and the reason is recorded rather
 //     than guessed at: ControlDeps.Rate needs a PERIOD as well as a burst, and no
 //     config key supplies one. presence.go's closing paragraph names the gap and
 //     what would close it. A nil Rate means no bound is applied, which agrees with
 //     the reading a zero burst already has.
-//   - cfg.PresenceTTL → nothing here either, by design: internal/presence takes the
-//     TTL as a Beat ARGUMENT so the package stays a leaf, and the beat that passes it
-//     is internal/server's.
 //
 // IT TAKES NO LOGGER, and that is a decision rather than an omission — the paragraph
 // this file used to carry about an unused parameter went with the parameter. Every
@@ -105,6 +109,15 @@ func buildControlDeps(st store.Store, registry *presence.Memory, streams server.
 		// stream re-reads its Target's row this often, and the number an operator set
 		// is the number that applies.
 		RecheckInterval: cfg.ControlRecheckInterval,
+		// THE LEASE TTL, and this line is the one that makes LEVER_PRESENCE_TTL live.
+		// internal/presence takes the TTL as a Beat argument rather than reading the
+		// environment — it is a leaf, and it stays one — so the value rides in on the
+		// collaborator set and internal/server's beat handler hands it to
+		// presence.Registry.Beat. The alternative, which is what shipped before this
+		// field existed, was a 45 s package constant: a lease an operator could not
+		// change, a startup line that printed their value anyway, and a key parsed,
+		// validated and read by nothing.
+		PresenceTTL: cfg.PresenceTTL,
 		// Rate is LEFT NIL AND THE ABSENCE IS NAMED rather than papered over: it needs a
 		// period as well as LEVER_CONTROL_COMMAND_BURST, and no config key supplies one.
 		// presence.go's closing paragraph is the record, including what would close it.

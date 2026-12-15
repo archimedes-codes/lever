@@ -1,8 +1,6 @@
 package presence
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -13,10 +11,13 @@ import (
 // a build failure rather than a runtime surprise in whichever package first held the
 // interface.
 //
-// It is deliberately NOT an assertion that Run is part of the interface. Run is a
-// method on *Memory and not on Registry -- the same choice internal/ratelimit's
-// Limiter makes, because internal/server's Deps slot needs only the read methods --
-// so this assertion holds whether or not anyone ever calls Run.
+// THE INTERFACE IS THE READ PRIMITIVE AND SWEEP, AND NOTHING THAT OWNS A GOROUTINE.
+// cmd/lever drives Sweep itself at the period LEVER_PRESENCE_SWEEP_INTERVAL sets
+// (runPresenceSweeper in cmd/lever/presence.go), so the package holds no lifecycle of
+// its own: a (*Memory).Run and a package-level Start that delegated to it were deleted
+// as dead code, and deleted_sweeper.go records why. A lifecycle method on the
+// INTERFACE would have been worse than dead code, because it would have made the
+// registry's owner the wrong party.
 var _ Registry = (*Memory)(nil)
 
 // TestLiveIsSortedByName pins the ordering the devices page depends on.
@@ -258,61 +259,6 @@ func TestLiveForReturnsACopyNotRegistryState(t *testing.T) {
 	if again[0].Name != "original" {
 		t.Errorf("Live() reports Name %q after a caller mutated its result, want %q",
 			again[0].Name, "original")
-	}
-}
-
-// TestRunRefusesANonPositiveTTL is the fail-open guard stated as a test.
-//
-// A registry that never sweeps does not fail closed, it fails STALE: every expired
-// lease stays in the map forever and the registry keeps reporting devices that
-// stopped beating. ratelimit.Memory.Run reads a zero interval as "budget disabled, so
-// there is nothing to sweep", and that reading is correct there and WRONG here -- a
-// zero sweep period alongside a live registry has no benign reading at all -- so Run
-// refuses it at the door rather than inheriting the shape.
-//
-// No goroutine is started on this path, so there is nothing to join and no sleep
-// involved: the error comes back synchronously.
-func TestRunRefusesANonPositiveTTL(t *testing.T) {
-	cases := []struct {
-		name string
-		ttl  time.Duration
-	}{
-		{"a zero TTL sweeps never, which is the fail-open", 0},
-		{"a negative TTL is worse than zero and is refused the same way", -time.Minute},
-		{"the negative duration floor", time.Duration(-9223372036854775808)},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			m := New()
-
-			err := m.Run(t.Context(), tc.ttl)
-			if err == nil {
-				t.Fatalf("Run() with a TTL of %v = nil, want an error: a registry that never sweeps "+
-					"keeps every expired lease forever", tc.ttl)
-			}
-			// The refusal is its own error, not ctx.Err(): Run reports
-			// context.Canceled on the path where a sweeper actually ran and was
-			// stopped, so an error that IS context.Canceled here would mean the
-			// guard did not fire and the goroutine started anyway.
-			if errors.Is(err, context.Canceled) {
-				t.Errorf("Run() with a TTL of %v = %v, which is what a joined sweeper returns: the "+
-					"non-positive TTL guard did not fire", tc.ttl, err)
-			}
-			if err.Error() == "" {
-				t.Errorf("Run() returned an error with no message")
-			}
-		})
-	}
-}
-
-// TestStartRefusesANilRegistry covers the package-level entry point's guard. Start is
-// a delegation to (*Memory).Run, so the only thing it adds is refusing a registry it
-// was handed nothing to sweep -- a nil *Memory would otherwise reach Run and panic on
-// the first map access in a goroutine nothing recovers.
-func TestStartRefusesANilRegistry(t *testing.T) {
-	if err := Start(t.Context(), nil, defaultTTL); err == nil {
-		t.Errorf("Start() with a nil registry = nil, want an error")
 	}
 }
 

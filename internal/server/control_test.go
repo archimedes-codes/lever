@@ -287,6 +287,33 @@ func TestControlDepsZeroMeansThirtySeconds(t *testing.T) {
 	}
 }
 
+// TestControlDepsZeroMeansFortyFiveSecondsPresences is the PRESENCE twin of the pin
+// above, and the reason it is a test is that the number is documented in three files:
+// README's LEVER_PRESENCE_TTL row, .env.example and docs/api-v1.md all state 45 s as the
+// default and all state the arithmetic behind it (MQTT's 1.5× the 30 s beat).
+//
+// A ZERO IS A DEPLOYMENT STATE AND NOT AN ERROR. internal/config's load() refuses a
+// zero or negative LEVER_PRESENCE_TTL, so the only way to reach this resolver with one is
+// a hand-built ControlDeps — and the two answers a zero could get are both wrong: a zero
+// TTL is a lease that has already expired, which reads as an empty presence list with a
+// Target connected, and a negative one is the same fact written more strangely.
+func TestControlDepsZeroMeansFortyFiveSecondsPresences(t *testing.T) {
+	if got := (ControlDeps{}).controlPresenceTTL(); got != 45*time.Second {
+		t.Errorf("a zero PresenceTTL resolved to %v, want 45s: it is the default three docs state "+
+			"and a zero would be a lease that has already expired", got)
+	}
+	if got := (ControlDeps{PresenceTTL: -time.Second}).controlPresenceTTL(); got != 45*time.Second {
+		t.Errorf("a negative PresenceTTL resolved to %v, want the 45s default", got)
+	}
+
+	// A CONFIGURED TTL IS USED AS GIVEN, which is the half that makes LEVER_PRESENCE_TTL
+	// a live key rather than a rendered decoration: nothing in the resolver may clamp,
+	// round or second-guess a value an operator set.
+	if got := (ControlDeps{PresenceTTL: 5 * time.Minute}).controlPresenceTTL(); got != 5*time.Minute {
+		t.Errorf("a configured PresenceTTL resolved to %v, want 5m", got)
+	}
+}
+
 // TestControlDepsReadyRequiresAllThree is the all-or-nothing rule ControlDeps' doc
 // states: a partially wired control surface is not a state this package
 // represents, so Deps.Control carries all three collaborators or none of them.

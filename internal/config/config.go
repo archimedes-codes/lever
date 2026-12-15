@@ -283,12 +283,18 @@ type Config struct {
 	// after 1.5x its keepalive -- 30s x 1.5 = 45s -- so one missed beat is survivable
 	// and the second one still evicts inside 45s.
 	//
-	// IT REACHES A METHOD ARGUMENT AND NOT A server.Deps FIELD, AND THE REASON IS
-	// internal/presence's: the package is a leaf and imports nothing of ours, so it
-	// cannot read this variable itself. presence.Registry.Beat takes ttl as a
-	// parameter and cmd/lever (Task 7) hands it the resolved value, which is why the
-	// plan counts three of the four remote-control variables reaching a Deps slot and
-	// one reaching an argument.
+	// IT IS LIVE, AND IT REACHES A METHOD ARGUMENT RATHER THAN A Deps FIELD, for
+	// internal/presence's reason: the package is a leaf and imports nothing of ours,
+	// so it cannot read this variable itself. presence.Registry.Beat takes ttl as a
+	// parameter, cmd/lever's buildControlDeps fills server.ControlDeps.PresenceTTL
+	// from here, and the beat handler hands the resolved value to Beat. That wiring
+	// is the reason this key is not a third dead key beside LEVER_CONTROL_COMMAND_
+	// BURST: before it, the value was parsed, validated and rendered below and read
+	// by NOTHING, so a deployment that set 5m got a 45 s lease and a startup line
+	// that said 5m. The two pins are TestControlBeatUsesTheConfiguredPresenceTTL,
+	// which proves a non-default value reaches the registry, and
+	// TestBuildControlDepsIsZeroWithoutADatabase, which proves the field is filled
+	// from this struct rather than left to a constant.
 	//
 	// THE 30s BEAT INTERVAL HAS NO VARIABLE HERE AND MUST NOT GAIN ONE. lever never
 	// needs it -- Beat computes ExpiresAt from the TTL it is given, so the server
@@ -303,12 +309,18 @@ type Config struct {
 	// stopped beating months ago. There is no table behind it, so nothing external
 	// bounds the growth.
 	//
-	// WHAT SHIPPED READS A TTL AND NOT THIS, and that is recorded rather than
-	// smoothed over: presence.Memory.Run(ctx, ttl) derives its own period as ttl/2,
-	// capped, and refuses a non-positive ttl outright -- internal/presence/sweep.go
-	// says so in sweepInterval's own comment, which even names this variable. So a
-	// value set here is not yet the period the registry ticks at, and reconciling the
-	// two is cmd/lever's (Task 7) to settle, not this package's to decide.
+	// IT IS THE PERIOD THE REGISTRY TICKS AT, AND THE WIRING IS WHAT MADE IT SO.
+	// cmd/lever's runPresenceSweeper owns the goroutine and drives the exported
+	// (*Memory).Sweep at this value, which is the reconciliation the remote-control
+	// branch made: internal/presence used to carry a Memory.Run that derived its own
+	// period as ttl/2, and that derivation is what left this key parsed, validated and
+	// rendered by Safe() while nothing read it -- with the 45s TTL default the registry
+	// ticked at 22.5s while the configuration said 15s. Run, Start, sweepInterval and
+	// their cap are deleted now, so the derivation cannot return through a call nobody
+	// makes, and the two knobs are INDEPENDENT rather than one derived from the other:
+	// a long lease with a frequent sweep is a real configuration, and config's own
+	// tests pin the independence. TestRunPresenceSweepLoopSweepsAtTheConfiguredInterval
+	// is the pin.
 	PresenceSweepInterval time.Duration
 	// ControlRecheckInterval bounds how long a REVOKED device token keeps a held
 	// control stream open. A re-check is a fresh server-side read of devices by
@@ -522,9 +534,16 @@ const (
 	// state (a presence lease and a re-check timer) and one bounds a request rate,
 	// so nothing here pairs with a table the way every key family above does.
 	//
-	// keyPresenceSweepInterval's own doc carries the correction a reader following
-	// the value to internal/presence needs, because the package as shipped derives
-	// its period from the TTL rather than reading this key. Config.PresenceTTL's doc
+	// THE FOUR ARE ALL LIVE EXCEPT THE BURST, and the sentence used to sit here said
+	// two of them were not, so the count is worth stating with its reason:
+	// LEVER_PRESENCE_TTL and LEVER_PRESENCE_SWEEP_INTERVAL both reach a read site now,
+	// and LEVER_CONTROL_RECHECK_INTERVAL always did; LEVER_CONTROL_COMMAND_BURST is the
+	// one that reaches nothing, because ControlDeps.Rate needs a PERIOD as well as a
+	// burst and no key supplies one.
+	//
+	// keyPresenceSweepInterval's own doc carries the fact a reader following the value
+	// to internal/presence needs: the registry ticks at THIS period, driven by
+	// cmd/lever's sweeper loop, and not at a TTL halved. Config.PresenceTTL's doc
 	// carries the other two facts a reader needs: the 45s-vs-30s-beat arithmetic, and
 	// that the beat interval itself has no variable here and must not gain one.
 	keyPresenceTTL            = "LEVER_PRESENCE_TTL"

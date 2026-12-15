@@ -3,7 +3,6 @@ package presence
 import (
 	"context"
 	"errors"
-	"math"
 	"testing"
 	"time"
 )
@@ -427,50 +426,5 @@ func TestBeatRefusesADeadContext(t *testing.T) {
 	}
 	if _, _, err := m.LiveFor(ctx, deviceID, now); !errors.Is(err, context.Canceled) {
 		t.Errorf("LiveFor() with a cancelled context = %v, want context.Canceled", err)
-	}
-}
-
-// TestSweepIntervalHalvesTheTTLAndIsCapped pins the derived sweep period, including
-// the fact that its cap never binds.
-//
-// The half-TTL is the reason a lease is evicted well before it goes stale. The cap is
-// checked here too, and what the check finds is that the largest expressible TTL
-// halves to one nanosecond BELOW it, so nothing is ever clamped -- see
-// maxSweepInterval, which says the same. A test that asserted a clamp would be
-// pinning behaviour the function does not have.
-//
-// The cases carry the values the package must survive rather than the ones a config
-// would produce: config.Load rejects a non-positive LEVER_PRESENCE_SWEEP_INTERVAL, so
-// these are the shapes a caller can still hand the function by hand.
-func TestSweepIntervalHalvesTheTTLAndIsCapped(t *testing.T) {
-	cases := []struct {
-		name string
-		ttl  time.Duration
-		want time.Duration
-	}{
-		{"a 30 s beat sweeps every 15 s", 30 * time.Second, 15 * time.Second},
-		{"a one nanosecond TTL sweeps as rarely as an interval can be", 1 * time.Nanosecond, 0},
-		// There is deliberately NO clamping row. The cap cannot bind for a plain
-		// halving: the largest TTL time.Duration can hold is maxInt64, whose half is
-		// 2^62 - 1, one nanosecond BELOW maxSweepInterval. The two rows below are
-		// the top of the range and the value just under it, and both come back
-		// UNCLAMPED -- which is the fact worth pinning, because a table that claimed
-		// a clamp here would be asserting behaviour the function does not have.
-		{"the top of the duration range halves without clamping", time.Duration(math.MaxInt64), maxSweepInterval - 1},
-		{"a nanosecond lower still halves to one below the cap",
-			time.Duration(math.MaxInt64) - 1, (time.Duration(math.MaxInt64) - 1) / 2},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := sweepInterval(tc.ttl)
-			if got != tc.want {
-				t.Errorf("sweepInterval(%v) = %v, want %v", tc.ttl, got, tc.want)
-			}
-			if got < 0 {
-				t.Errorf("sweepInterval(%v) = %v, want >= 0: Run derives a ticker period from this, "+
-					"and a negative interval is the fail-open this package refuses", tc.ttl, got)
-			}
-		})
 	}
 }

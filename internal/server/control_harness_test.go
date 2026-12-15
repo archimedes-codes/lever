@@ -35,6 +35,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/archimedes-codes/lever/internal/presence"
 )
@@ -77,6 +78,13 @@ type controlOverrides struct {
 	// noControl, when set, leaves Deps.Control unwired — the no-database deployment
 	// the 503 arm stands in for.
 	noControl bool
+	// presenceTTL, when non-zero, is installed as Deps.Control.PresenceTTL — the
+	// field LEVER_PRESENCE_TTL lands in. ZERO IS THE DEFAULT and it is the default
+	// on purpose: a harness that filled a TTL of its own would hide the resolver's
+	// zero case, which is a deployment state (nobody set the key) and not a fixture.
+	// The one case that needs a configured value asks for one through this field, so
+	// the assertion is that the value a caller set is the value the beat used.
+	presenceTTL time.Duration
 }
 
 // newControlHarness builds the server the control routes are served by, with controlUserA's
@@ -146,6 +154,11 @@ func newControlHarnessLogged(t *testing.T, overrides controlOverrides) (*control
 			Presence:        h.presence,
 			Streams:         h.streams,
 			RecheckInterval: controlTestRecheckInterval,
+			// THE LEASE TTL IS THE CONFIGURED ONE OR THE RESOLVER'S, and the field is
+			// filled from the override rather than from a fixture constant so the
+			// default case is the resolver's zero case: an operator who never set
+			// LEVER_PRESENCE_TTL lands here with a zero PresenceTTL and gets 45 s.
+			PresenceTTL: overrides.presenceTTL,
 		}
 		if h.limiter != nil {
 			deps.Control.Rate = h.limiter

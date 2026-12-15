@@ -459,9 +459,21 @@ func TestSweepPresenceLeasesLogsTheCountAndNothingElse(t *testing.T) {
 // TestBuildControlDepsIsZeroWithoutADatabase: the no-database answer is a ZERO set, so
 // controlReady reports false and every /v1/control route answers 503 rather than
 // half-serving — and over a real store, the set carries all three collaborators, the
-// SAME registry the website is handed, and the interval config supplied.
+// SAME registry the website is handed, and the two numbers config supplied.
+//
+// THE TWO DURATIONS ARE PINNED SEPARATELY and not as "a field exists": each assertion is
+// "the configured value is the value on the set", which is the property whose absence
+// made LEVER_CONTROL_RECHECK_INTERVAL and LEVER_PRESENCE_TTL dead keys — parsed,
+// validated, rendered by Safe(), read by nothing.
 func TestBuildControlDepsIsZeroWithoutADatabase(t *testing.T) {
-	cfg := &config.Config{ControlRecheckInterval: 30 * time.Second}
+	cfg := &config.Config{
+		// NOT THE DEFAULTS ON PURPOSE. A cfg that carried 30s and 45s would pass
+		// whether or not the fields were filled, because those are the numbers the
+		// fallbacks resolve to as well; a 5m and a 2m can only arrive on the set by
+		// being copied from config.
+		ControlRecheckInterval: 5 * time.Minute,
+		PresenceTTL:            2 * time.Minute,
+	}
 
 	zero := buildControlDeps(store.NewDisabled(), presence.New(), server.NewControlStreams(), cfg)
 	if zero.Auth != nil || zero.Store != nil || zero.Presence != nil {
@@ -501,6 +513,18 @@ func TestBuildControlDepsIsZeroWithoutADatabase(t *testing.T) {
 	if wired.RecheckInterval != cfg.ControlRecheckInterval {
 		t.Errorf("ControlDeps.RecheckInterval = %v, want the configured %v: the interval must come "+
 			"from config rather than from a package constant", wired.RecheckInterval, cfg.ControlRecheckInterval)
+	}
+	// THE LEASE TTL TRAVELS THE SAME ROAD AND FOR THE SAME REASON, and this is the
+	// assertion that keeps LEVER_PRESENCE_TTL from becoming a third dead key: the value
+	// config parsed is the value on the set, and internal/server's beat handler reads
+	// it off the set from there. A hand-built ControlDeps with no TTL is the resolver's
+	// zero case, which is asserted in internal/server rather than here — what matters
+	// in this package is that the field is FILLED rather than left to a constant.
+	if wired.PresenceTTL != cfg.PresenceTTL {
+		t.Errorf("ControlDeps.PresenceTTL = %v, want the configured %v: LEVER_PRESENCE_TTL must "+
+			"reach presence.Registry.Beat through this field rather than through a package "+
+			"constant, which is the dead key this wiring exists to close",
+			wired.PresenceTTL, cfg.PresenceTTL)
 	}
 	// A nil Rate is the STATED answer and not an oversight: ControlDeps.Rate needs a
 	// period as well as LEVER_CONTROL_COMMAND_BURST and no config key supplies one, so

@@ -18,6 +18,8 @@
 //
 //   - the beat writes a lease keyed on the SENDING device and answers with the instant it stops
 //     being evidence, and the lease's owner is the CONTEXT's owner;
+//   - the beat's lease window is the CONFIGURED one — a non-default PresenceTTL reaches
+//     presence.Registry.Beat, and an unset one resolves to the documented 45 s;
 //   - a beat carrying a `device_id` is refused by the DECODER, and no lease appears — the writer
 //     rule is structural rather than a check;
 //   - the will is stored VERBATIM and anything outside the three-word vocabulary is refused,
@@ -208,6 +210,117 @@ func TestControlBeatRefusesABodyWithNoWill(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("beat body %q = %d, want 400", body, rec.Code)
 		}
+	}
+}
+
+// TestControlBeatUsesTheConfiguredPresenceTTL is the pin that LEVER_PRESENCE_TTL is a
+// LIVE key: the lease the beat writes lasts as long as the value the process was
+// configured with, and not as long as a constant.
+//
+// WHY THIS IS THE TEST THAT MATTERS HERE. The key was parsed by internal/config,
+// validated there, and rendered in the startup log line — and read by NOTHING, because
+// the beat handed presence.Registry.Beat a package constant. An operator who set 5m got
+// a 45 s lease, a boot log that said 5m, and a presence list that evicted on a schedule
+// they could not change. Asserting that the FIELD exists would not have caught any of
+// that; what has to be pinned is the end-to-end property, which is that a NON-DEFAULT
+// value reaches the registry and is the value the lease carries.
+//
+// THE MEASUREMENT IS THE LEASE'S OWN EXPIRY, read back out of the real registry, and
+// the window is bounded from BOTH sides: the configured TTL is unmistakably longer than
+// the 45 s default and the answered expiry is unmistakably inside it. No sleep is
+// involved, because presence.Registry takes `now` as an argument and the case reads the
+// instant the write computed.
+//
+// THE COMPARATOR IS A CONSTANT IN THIS FILE AND NOT defaultControlPresenceTTL: a test
+// that read the default from the package would pass on a default that had drifted, and
+// the whole point is that 45 s is the number the three docs promise.
+func TestControlBeatUsesTheConfiguredPresenceTTL(t *testing.T) {
+	// FIVE MINUTES, which is the value the finding's own example uses, and which is
+	// both longer than the 45 s default and shorter than the default sweep would
+	// mistake for anything else. A handler still on a constant answers 45 s here.
+	const configuredTTL = 5 * time.Minute
+
+	h, _ := newControlHarnessLogged(t, controlOverrides{presenceTTL: configuredTTL})
+	before := time.Now()
+
+	rec := h.beat(t, controlBeatBody(controlWillOffline))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("a beat = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	var body controlBeatResponseForTest
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("the beat's body is not JSON: %v (%q)", err, rec.Body.String())
+	}
+	if body.ExpiresAt.IsZero() {
+		t.Fatal("the beat answered a zero expires_at")
+	}
+
+	// LOWER BOUND: the answered window is the configured one, not the default. The
+	// floor carries the slack of the round trip the handler's own time.Now() spent
+	// before the write, and 5 minutes is wide enough that the slack cannot reach it.
+	if window := body.ExpiresAt.Sub(before); window < configuredTTL-time.Minute {
+		t.Errorf("the beat's lease window is %v, want about %v (LEVER_PRESENCE_TTL): a lease of "+
+			"%v means the handler used a constant and not the configured value, which is the "+
+			"dead key this wiring closed", window, configuredTTL, window)
+	}
+
+	// UPPER BOUND: and it did not overshoot, so the assertion is "the configured value"
+	// and not "any long number".
+	if window := body.ExpiresAt.Sub(before); window > configuredTTL+time.Minute {
+		t.Errorf("the beat's lease window is %v, want about %v: the lease outlasted the value the "+
+			"process was configured with", window, configuredTTL)
+	}
+
+	// AND THE REGISTRY HOLDS THE SAME ANSWER, which is the half a response-only
+	// assertion would miss: the relist, the liveness check and the sweeper all read
+	// the lease rather than the beat's reply.
+	lease, live, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, time.Now())
+	if err != nil {
+		t.Fatalf("LiveFor returned an error: %v", err)
+	}
+	if !live {
+		t.Fatal("the beat wrote no live lease")
+	}
+	if !lease.ExpiresAt.Equal(body.ExpiresAt) {
+		t.Errorf("the lease expires at %s but the beat answered %s", lease.ExpiresAt, body.ExpiresAt)
+	}
+	if window := lease.ExpiresAt.Sub(before); window < configuredTTL-time.Minute {
+		t.Errorf("the registry's lease window is %v, want about %v", window, configuredTTL)
+	}
+}
+
+// TestControlBeatWithNoConfiguredPresenceTTLUsesFortyFiveSeconds is the other half of
+// the same property: a deployment that never set LEVER_PRESENCE_TTL gets the documented
+// 45 s, and the zero is a DEPLOYMENT STATE rather than a wiring bug — internal/config
+// refuses a zero value for the key, so the only way to arrive here is a hand-built
+// ControlDeps.
+//
+// THE WINDOW IS BRACKETED RATHER THAN EQUALLED. presence.Registry.Beat is handed the
+// handler's own time.Now(), so the expiry is an instant after the test's `before` by the
+// width of one decode; a minute either side is far tighter than the round trip and far
+// wider than any slack a slow -race run could produce, and it still fails loudly on the
+// 45 s constant being replaced by anything else.
+func TestControlBeatWithNoConfiguredPresenceTTLUsesFortyFiveSeconds(t *testing.T) {
+	// presenceTTL is left at its zero default on purpose: this is the harness a
+	// deployment with the variable unset uses.
+	h, _ := newControlHarnessLogged(t, controlOverrides{})
+	before := time.Now()
+
+	rec := h.beat(t, controlBeatBody(controlWillOffline))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("a beat = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	var body controlBeatResponseForTest
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("the beat's body is not JSON: %v (%q)", err, rec.Body.String())
+	}
+	window := body.ExpiresAt.Sub(before)
+	if window < 45*time.Second-time.Minute || window > 45*time.Second+time.Minute {
+		t.Errorf("the beat's lease window is %v, want 45s ±1m: README's LEVER_PRESENCE_TTL row, "+
+			".env.example and docs/api-v1.md all promise the default is 45 s, which is MQTT's "+
+			"1.5x the 30 s beat", window)
 	}
 }
 

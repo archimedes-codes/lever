@@ -79,6 +79,26 @@ type ControlStore interface {
 // interval after RevokeDevice commits.
 const defaultControlRecheckInterval = 30 * time.Second
 
+// defaultControlPresenceTTL is how long a Target's presence lease lives once it
+// stops beating, for the case ControlDeps.PresenceTTL is zero.
+//
+// IT IS THE SAME 45s AS LEVER_PRESENCE_TTL's DEFAULT, and the two are one number
+// reached from two directions rather than a coincidence to be reconciled:
+// internal/config's load() refuses a zero value for that key, so an operator's
+// environment always arrives here with a positive one, and this constant is the
+// answer for the hand-built ControlDeps a test or a caller can still hold. The
+// derivation is MQTT's -- 1.5x the 30 s beat, so one missed beat survives and the
+// second still evicts -- and README's LEVER_PRESENCE_TTL row is the user-facing
+// copy of that arithmetic.
+//
+// THE PAIR MOVES TOGETHER, and that is the fact this constant has to carry because
+// it is one of the two numbers a change has to touch. A TTL equal to the beat is a
+// lease the first lost beat evicts, which a Controller reads as a Target that keeps
+// dropping off and coming back rather than as one missed beat. There is deliberately
+// NO variable for the 30 s beat: lever only ever sees the TTL, and the beat is a
+// client-side contract (card #48).
+const defaultControlPresenceTTL = 45 * time.Second
+
 // ControlDeps is the remote-control collaborator set. It is a struct rather than
 // four Deps fields because the control routes are one subject and a partially
 // wired control surface is not a state worth representing: Deps.Control == nil is
@@ -97,6 +117,25 @@ type ControlDeps struct {
 	// can test a value and Task 7 can fill it from config without editing this
 	// file.
 	RecheckInterval time.Duration
+	// PresenceTTL is how long a Target's lease lives once it stops beating, which
+	// is the window presence.Registry.Beat is handed on every beat and the window
+	// `GET /v1/control/targets` keeps listing a quiet device for. Zero means 45 s.
+	//
+	// IT IS A FIELD AND NOT A PACKAGE CONSTANT IN THE HANDLER, and the shape is
+	// RecheckInterval's exactly: internal/presence takes the TTL as a Beat
+	// ARGUMENT rather than reading internal/config, because the package is a leaf
+	// and imports nothing of ours -- so the VALUE has to be carried in, and the
+	// place to carry it is the collaborator set cmd/lever fills from config. Filling
+	// it from cfg.PresenceTTL is what makes LEVER_PRESENCE_TTL a live key; before
+	// this field existed the key was parsed, validated, rendered in the startup line
+	// and read by nothing, so an operator who set 5m got a 45 s lease and a boot log
+	// that said 5m.
+	//
+	// IT IS NOT A LEASE THE CONTROLLER DICTATES. The value is read from the process's
+	// own configuration and never from a request body: controlBeatRequest declares no
+	// ttl, so a Target cannot lengthen its own lease by claiming to be more alive
+	// than it is.
+	PresenceTTL time.Duration
 	// Streams is the open-STREAM registry (control.go), and it carries BOTH duties
 	// the control surface has on streams: the count Task 7 logs when a drain
 	// expires, and the only route from a recorded command to a Target that is
@@ -180,6 +219,32 @@ func (c ControlDeps) controlRecheckInterval() time.Duration {
 	return c.RecheckInterval
 }
 
+// controlPresenceTTL returns the lease TTL this struct asks for, with the zero case
+// resolved.
+//
+// THE METHOD IS ON THE STRUCT AND FOR THE REASON controlRecheckInterval's gives: a
+// zero PresenceTTL is one fact ("nobody configured one") and every reader should get
+// the same answer without re-deriving the fallback.
+//
+// A NON-POSITIVE TTL IS RESOLVED TO THE SAME DEFAULT AS A ZERO ONE, and the reason is
+// the same as the re-check interval's rather than tidiness. config's load() refuses
+// both for LEVER_PRESENCE_TTL, so the only way to arrive here with one is a
+// hand-built ControlDeps; a zero would be a lease that has already expired -- an
+// empty presence list with a Target connected -- and a negative one the same fact
+// written more strangely. Resolving both to 45 s keeps a misconfigured value from
+// failing open, which is the direction this feature cannot afford.
+//
+// THE BEAT IS NOT RE-DERIVED FROM IT. presence.Registry.Beat computes ExpiresAt from
+// the TTL it is handed, so the value read here is the whole of the number: the beat
+// interval itself has no variable and no constant, on controlBeatRequest's stated
+// ground.
+func (c ControlDeps) controlPresenceTTL() time.Duration {
+	if c.PresenceTTL <= 0 {
+		return defaultControlPresenceTTL
+	}
+	return c.PresenceTTL
+}
+
 // controlReady reports whether this collaborator set is wired enough to serve a
 // control session: the three collaborators that must be present.
 //
@@ -208,6 +273,10 @@ func (c ControlDeps) controlRecheckInterval() time.Duration {
 // THE RECHECK INTERVAL IS NOT CHECKED, and the reason is that a zero there IS a
 // deployment state — nobody set LEVER_CONTROL_RECHECK_INTERVAL — rather than a
 // wiring bug, so controlRecheckInterval resolves it to 30 s instead of refusing it.
+//
+// THE PRESENCE TTL IS NOT CHECKED EITHER, for the same reason and by the same
+// mechanism: a zero is "nobody set LEVER_PRESENCE_TTL" and controlPresenceTTL
+// resolves it to 45 s.
 func (c *ControlDeps) controlReady() bool {
 	if c == nil {
 		return false

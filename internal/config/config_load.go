@@ -106,8 +106,11 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		// together.
 		//
 		// THIS VALUE IS HANDED TO presence.Registry.Beat AS AN ARGUMENT rather than
-		// read from a Deps field, because internal/presence is a leaf and imports
-		// nothing of ours; cmd/lever (Task 7) does the plumbing.
+		// read from a package constant, because internal/presence is a leaf and
+		// imports nothing of ours. The plumbing is cfg.PresenceTTL →
+		// server.ControlDeps.PresenceTTL (cmd/lever's buildControlDeps) → the beat
+		// handler's Beat call, so a deployment that sets 5m gets a 5m lease rather
+		// than the 45s this line holds.
 		// The eight keys above form one run between two comments, so gofmt aligns all
 		// of it to SessionSweepInterval's 20 characters, and each of the four
 		// remote-control keys below is preceded by its own comment -- gofmt breaks a
@@ -115,12 +118,12 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		// run of one, and the column stops here rather than twenty-odd existing lines
 		// moving to make room for the 22-character ControlRecheckInterval.
 		PresenceTTL: 45 * time.Second,
-		// HALF THE TTL, which is the figure internal/presence derives for itself today
-		// (sweepInterval, ttl/2 capped). Kept as its own key because the plan asks for
-		// one and because a sweep period an operator may turn is the same class of knob
-		// as the two sweep intervals above -- but see Config.PresenceSweepInterval:
-		// the shipped package does not read this value yet, and reconciling the two is
-		// cmd/lever's call rather than this package's.
+		// HALF THE TTL, which is the figure internal/presence USED to derive for
+		// itself (sweepInterval, ttl/2 capped) -- the derivation that made this key
+		// dead, and the reason the value is its own key at all. It is read now:
+		// cmd/lever's runPresenceSweeper drives the exported (*Memory).Sweep at this
+		// period, and the deriving method is deleted. Kept independent of the TTL
+		// above on purpose -- see Config.PresenceSweepInterval.
 		PresenceSweepInterval: 15 * time.Second,
 		// THE SAME 30s AS THE BEAT, WHICH ADR 0012 CALLS "A COINCIDENCE OF SHAPE
 		// RATHER THAN A RULE": one bounds how long a lease survives a silent Target,
@@ -478,12 +481,14 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		return nil
 	})
 	// LEVER_PRESENCE_SWEEP_INTERVAL. THE SAME SHAPE AND THE SAME ANSWER TO ZERO, with
-	// one fact a reader has to be told rather than left to discover: internal/presence
-	// as shipped takes a TTL and derives its own period from it -- sweepInterval, ttl/2
-	// capped, in Memory.Run, which refuses a non-positive TTL outright. This value is
-	// therefore parsed, bounded and rendered, but it is not yet the period the registry
-	// ticks at. Whether cmd/lever passes it, the TTL, or both is Task 7's
-	// reconciliation, and Config.PresenceSweepInterval says so in as many words.
+	// the fact a reader has to be told stated in the PRESENT TENSE rather than as a
+	// pending reconciliation: this value IS the period the registry ticks at, because
+	// cmd/lever's runPresenceSweeper drives the exported (*Memory).Sweep at it. The
+	// package used to derive its own period from the TTL as ttl/2 capped in
+	// Memory.Run, which is what made this key parsed-and-rendered-but-unread; that
+	// method and its helper are deleted, so there is no second derivation left to
+	// disagree with this one. The two keys stay independent -- config's own tests pin
+	// that setting one leaves the other alone.
 	l.field(keyPresenceSweepInterval, func(v string) error {
 		d, err := time.ParseDuration(v)
 		if err != nil {

@@ -18,8 +18,10 @@
 // controller spend another unit right now" and hands back a Decision; this counts
 // "how many of this controller's commands are still open" and refuses when that is
 // at the ceiling. The ceiling is a CONSTANT here rather than a LEVER_ variable
-// because nothing branches on its value and a knob would buy configurability for a
-// number no decision reads — the same ground controlPresenceTTL's doc states.
+// because nothing branches on its value; a knob is only worth shipping when a
+// decision reads it, which is the ground LEVER_PRESENCE_TTL does NOT have — that one
+// reaches presence.Registry.Beat on every beat, so it is a key, while a bound nobody
+// consults is a constant.
 //
 // IT IS NOT AN OUTBOX. Nothing here retries, queues or replays: the ledger is not a
 // queue (internal/store/store_control.go's header, twice), and an unacknowledged

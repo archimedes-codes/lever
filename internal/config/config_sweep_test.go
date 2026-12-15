@@ -186,13 +186,13 @@ func TestLoadDefaultsForPresence(t *testing.T) {
 		t.Errorf("PresenceTTL = %v, want the default 45s (1.5x the 30s beat)", cfg.PresenceTTL)
 	}
 
-	// 15s, which is the half the shipped package derives for itself from the default
-	// TTL (internal/presence's sweepInterval). It is pinned here as a DEFAULT rather
-	// than as a wiring claim: see Config.PresenceSweepInterval for the fact that
-	// presence.Memory.Run derives its own period from the TTL today.
+	// 15s, which happens to be the half of the default TTL -- the figure internal/presence
+	// used to derive for itself -- but it is a DEFAULT OF THIS KEY and not a derived one.
+	// cmd/lever's sweeper loop drives the exported (*Memory).Sweep at this value, so the
+	// two knobs are independent and setting either leaves the other alone; see
+	// Config.PresenceSweepInterval.
 	if cfg.PresenceSweepInterval != 15*time.Second {
-		t.Errorf("PresenceSweepInterval = %v, want the default 15s (half the TTL)",
-			cfg.PresenceSweepInterval)
+		t.Errorf("PresenceSweepInterval = %v, want the default 15s", cfg.PresenceSweepInterval)
 	}
 }
 
@@ -230,9 +230,12 @@ func TestLoadReadsThePresenceSweepInterval(t *testing.T) {
 		t.Errorf("PresenceSweepInterval = %v, want 1m", cfg.PresenceSweepInterval)
 	}
 
-	// Setting the sweep does not move the TTL, and that is the direction that matters
-	// most today: presence.Memory.Run derives its period from the TTL, so an operator
-	// who sets only this key must not find their lease lifetime changed with it.
+	// Setting the sweep does not move the TTL, and the independence is the point rather
+	// than an accident of two fields: cmd/lever reads this key as the registry's sweep
+	// period and the TTL as the lease lifetime, and an operator who sets only this key
+	// must not find their lease lifetime changed with it. (It used to matter more: the
+	// package derived its sweep period FROM the TTL, so the two were one number wearing
+	// two names.)
 	if cfg.PresenceTTL != 45*time.Second {
 		t.Errorf("PresenceTTL = %v after setting only the sweep key, want the default 45s",
 			cfg.PresenceTTL)

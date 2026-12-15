@@ -1216,8 +1216,10 @@ file's **Presence lease** entry states and `internal/presence`'s header argues f
 indistinguishable from one whose battery ran out until the lease expires, and that is not a defect to
 engineer away. The window is bounded and stated rather than hoped for — **45 s** by default
 (`LEVER_PRESENCE_TTL`, MQTT's 1.5× the 30 s beat, so one missed beat survives and the second still
-evicts inside it) — and the 30 s beat interval itself has **no configuration key and must not gain
-one**, because lever only ever sees the TTL and the beat is a client-side contract.
+evicts inside it) — and **that key is live**: the value is read off `ControlDeps.PresenceTTL`, which
+`cmd/lever` fills from configuration, so the `expires_at` this route answers is computed from the TTL
+an operator set. The 30 s beat interval itself has **no configuration key and must not gain one**,
+because lever only ever sees the TTL and the beat is a client-side contract.
 
 **The registry holds no `connected` field and writes no timestamp of the last beat**, so nothing on
 this surface can be read as one: a `connected` boolean breaks the first time a client disappears
@@ -1314,8 +1316,9 @@ scripts.
   section 8's manifest cap is; the extra lease is never emitted.
 
 **"Live" means "recent evidence", and a Target missing from this list is not one lever has proved
-gone.** It is one with no evidence in the last 45 s. A client that read absence as death would be
-guessing, which is what the lease exists to avoid — and note what this route therefore does NOT
+gone.** It is one with no evidence in the last lease window — 45 s by default, or whatever
+`LEVER_PRESENCE_TTL` sets. A client that read absence as death would be guessing, which is what the
+lease exists to avoid — and note what this route therefore does NOT
 report: no connected flag, no timestamp of the last beat, and no claim about the Target's state
 beyond the **will** it declared while it was still reachable.
 
@@ -1687,8 +1690,9 @@ control surface's. Read a bullet as covering only the surface it names.
   contradicting it, and the three mechanisms that would have made the bound zero are rejected there
   with their citations. Do not read `401` as a promise about held connections.
 - **Presence is evidence, and absence proves nothing.** A Target missing from
-  `GET /v1/control/targets` is one with no evidence in the last 45 s, not one lever has proved gone;
-  its process may have died, its network may have gone, or its battery may have run out, and the three
+  `GET /v1/control/targets` is one with no evidence in the last lease window — 45 s by default, or
+  whatever `LEVER_PRESENCE_TTL` sets — not one lever has proved gone; its process may have died, its
+  network may have gone, or its battery may have run out, and the three
   are indistinguishable by design. **Reachable means "there is recent evidence", never "proof of
   absence"** — `CONTEXT.md`'s **Presence lease** entry is the definition and `internal/presence`'s
   header is the argument. Nothing on this surface reports a connected flag or a timestamp of the last
@@ -1863,3 +1867,5 @@ bullet above).
 | **The route that ACCEPTS is `POST /control/decisions`, behind `RequireHumanSession`, and it is NOT under `/v1`** | `internal/web/routes.go` (`controlDecisionPath`), `internal/web/handlers_control_decisions.go`, `TestControlDecisionIsNotAPathUnderV1`, `TestControlDecisionUndeliveredIsAConflictAndNotAnApproval`, `TestControlDecisionRelayFailureIsABadGateway` |
 | **The two paths are one rename apart and the shadow is silent** | both handlers' headers, `TestControlDecisionIsNotAPathUnderV1`, and `internal/web/render_test.go`'s route-count pin — chi does not panic on a duplicate method+pattern (MEASURED) |
 | The four config keys and where each one lands, including the one that reaches no collaborator | `internal/config/config_load.go`, `cmd/lever/presence_control_deps.go` (`buildControlDeps`), `README.md`'s variable table |
+| **The lease TTL is the CONFIGURED one and not a constant** | `ControlDeps.controlPresenceTTL`, `TestControlBeatUsesTheConfiguredPresenceTTL` (a 5 m value reaches the registry), `TestControlBeatWithNoConfiguredPresenceTTLUsesFortyFiveSeconds` (an unset one is the documented 45 s), `TestBuildControlDepsIsZeroWithoutADatabase` (`cmd/lever`, the field is filled from config) |
+| **The registry ticks at `LEVER_PRESENCE_SWEEP_INTERVAL`, and the package derives no period of its own** | `cmd/lever`'s `runPresenceSweepLoop`, `TestRunPresenceSweepLoopSweepsAtTheConfiguredInterval`, `internal/presence/deleted_sweeper.go` (what was removed and why) |

@@ -107,30 +107,31 @@ func controlWillIsVocabulary(will string) bool {
 	}
 }
 
-// controlPresenceTTL is how long a beat keeps its Target live: 45 seconds, which is
-// MQTT's rule of 1.5× the 30 s keepalive and the number the research's heartbeat
-// paragraph lands on ("30 s application-level beat, ≤45 s to declare a Target
-// offline").
-//
-// IT IS A CONSTANT AND NOT A KNOB, on the same ground notifyUnavailableMessage's
-// neighbours take: nothing branches on the value, so a LEVER_ variable would buy
-// configurability for a number no decision reads. The detection window is derived
-// from the beat period the Target already honours, and a target's own period is
-// what the beat body would have to carry to make it a knob — a device dictating its
-// own expiry is a device lengthening its own lease by lying, which is the writer
-// rule again from the other end.
-//
-// It is passed to presence.Registry.Beat as an argument rather than read from
-// internal/config, which is what keeps internal/presence a leaf in both directions.
-const controlPresenceTTL = 45 * time.Second
-
 // controlRecentTargetsDefault is how many live leases GET /v1/control/targets
 // returns when the query names none, and controlRecentTargetsMax is the most one
 // request may ask for.
 //
 // The default is a household's worth of Targets rather than a page's worth, and the
 // ceiling exists so `?limit=1000000` cannot make lever build a response no client
-// reads. Both are constants for the reason controlPresenceTTL's is.
+// reads. Both are constants and not LEVER_ variables because no decision in this
+// process reads either one.
+//
+// THE LEASE TTL IS NOT LIKE THEM, and the contrast is the reason this file no longer
+// carries a TTL constant of its own. LEVER_PRESENCE_TTL IS live: the window that
+// reaches presence.Registry.Beat is ControlDeps.controlPresenceTTL(), which cmd/lever
+// fills from cfg.PresenceTTL and resolves to defaultControlPresenceTTL — 45 s, MQTT's
+// 1.5× the 30 s beat — only when a hand-built set carries a zero. It is an ARGUMENT
+// to Beat rather than something internal/presence reads, which is what keeps that
+// package a leaf in both directions, and a FIELD on the collaborator set rather than a
+// constant read here, which is the difference between a key an operator can turn and a
+// key that is parsed, validated and printed in the startup line while nothing reads
+// it. TestControlBeatUsesTheConfiguredPresenceTTL is the pin.
+//
+// WHAT IS STILL NOT A KNOB IS THE 30s BEAT, and the reason survives the TTL becoming
+// configurable: a target's own period is what the beat body would have to carry to make
+// THAT a knob, and a device dictating its own expiry is a device lengthening its own
+// lease by lying — the writer rule from the other end. The TTL comes from the
+// deployment's configuration, which is the operator's decision and not the Target's.
 const (
 	controlRecentTargetsDefault = 100
 	controlRecentTargetsMax     = 1000
@@ -178,8 +179,9 @@ const (
 //     owner never chose, and presence.Lease.Name's doc already accepts the opposite
 //     lag — a rename shows at the next beat — as the price of the page having no
 //     database.
-//   - `ttl` is absent because the detection window is controlPresenceTTL's, and a
-//     Target dictating its own expiry could lengthen its lease by claiming to be
+//   - `ttl` is absent because the detection window is the DEPLOYMENT's, not the
+//     Target's: it is LEVER_PRESENCE_TTL, carried in on ControlDeps.PresenceTTL, and
+//     a Target dictating its own expiry could lengthen its lease by claiming to be
 //     more alive than it is.
 //
 // DisallowUnknownFields is what makes the three a 400 rather than a hint.
@@ -284,8 +286,12 @@ func (s *Server) handleControlBeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// THE TTL IS READ OFF THE COLLABORATOR SET, and that one line is the difference
+	// between LEVER_PRESENCE_TTL being a live key and being a parsed-and-rendered
+	// decoration: s.deps.Control.PresenceTTL is cfg.PresenceTTL, and the resolver
+	// falls back to 45 s only for a hand-built set that carries a zero.
 	expiresAt, err := s.deps.Control.Presence.Beat(r.Context(), device.ID, device.UserID,
-		device.Name, req.Will, time.Now(), controlPresenceTTL)
+		device.Name, req.Will, time.Now(), s.deps.Control.controlPresenceTTL())
 	if err != nil {
 		// presence.Registry has exactly one error a real call can return — the
 		// request context's, checked before the map is touched — so every arm here
@@ -348,7 +354,8 @@ func (s *Server) handleControlRelease(w http.ResponseWriter, r *http.Request) {
 //
 // "LIVE" MEAS "RECENT EVIDENCE", and the doc on presence.Registry.LiveFor is the
 // half that matters here: a Target missing from this list is not one lever has
-// proved gone. It is one with no evidence in the last controlPresenceTTL. A client
+// proved gone. It is one with no evidence in the last presence lease TTL, which is
+// LEVER_PRESENCE_TTL (ControlDeps.PresenceTTL, 45 s by default). A client
 // that read absence as death would be guessing, which is what the lease exists to
 // avoid.
 func (s *Server) handleControlTargets(w http.ResponseWriter, r *http.Request) {
@@ -403,7 +410,7 @@ func (s *Server) handleControlTargets(w http.ResponseWriter, r *http.Request) {
 }
 
 // controlTargetsLimit reads the ?limit= query parameter, answering
-// controlRecentTargetsDefault when it is absent and an error when it is present but
+// controlDefaultLimit when it is absent and an error when it is present but
 // unusable.
 //
 // ABSENT IS THE DEFAULT AND NOT an error, on syncQueryParam's stated ground: an
@@ -423,7 +430,7 @@ func (s *Server) handleControlTargets(w http.ResponseWriter, r *http.Request) {
 func controlTargetsLimit(r *http.Request) (int, error) {
 	value := strings.TrimSpace(r.URL.Query().Get("limit"))
 	if value == "" {
-		return controlRecentTargetsDefault, nil
+		return controlDefaultLimit, nil
 	}
 	parsed, err := parseControlInt(value)
 	if err != nil {
@@ -439,6 +446,31 @@ func controlTargetsLimit(r *http.Request) (int, error) {
 		return controlRecentTargetsMax, nil
 	}
 	return parsed, nil
+}
+
+// controlLimitFromQuery is the shared shape of the two ?limit= parsers, and it is
+// WHERE THE THREE RULES LIVE rather than in the two callers.
+//
+// It answers (limit, ok): ok is FALSE for a value that is present and unusable, and
+// the caller answers controlBadLimitMessage without seeing the parse error, because
+// naming the offending value in a body would be naming the caller's own query back
+// at it for nothing.
+//
+// controlTargetsLimit and controlRecentCommandsLimit keep their own ceiling and their
+// own wrap text and are three lines each on top of this. What they must NOT do is
+// drift on the three rules — absent is the default, non-positive is refused, over
+// the ceiling is clamped DOWN — and one parser body is what makes that a fact rather
+// than an agreement between two readers.
+func controlLimitFromQuery(r *http.Request) (int, bool) {
+	value := strings.TrimSpace(r.URL.Query().Get("limit"))
+	if value == "" {
+		return controlDefaultLimit, true
+	}
+	parsed, err := parseControlInt(value)
+	if err != nil || parsed <= 0 {
+		return 0, false
+	}
+	return parsed, true
 }
 
 // respondControlDecodeError maps a body failure to its one status: 413 over the
@@ -460,10 +492,15 @@ func respondControlDecodeError(w http.ResponseWriter, err error) {
 
 // --- shared control-surface plumbing ------------------------------------------
 //
-// The four names below are used by BOTH control files, and they live here rather
+// The names below are used by MORE THAN ONE control file, and they live here rather
 // than in a third file because they are the control surface's decode-and-log
 // plumbing and this file is the one a reader meets first. Each says in its own doc
-// which routes reach it.
+// which routes reach it. The set has GROWN past the two files this section used to
+// name — the stream's log arm now reaches errLogControlFailed, and
+// handlers_control_commands.go holds the ceiling both ?limit= parsers share — and
+// the reason they stay here rather than moving is the one this paragraph gave:
+// what must not drift is the BEHAVIOUR, and a helper that moved would be one more
+// file for a leak sweep to miss.
 
 // maxControlBodyBytes bounds one request body on every control route.
 //
@@ -497,8 +534,24 @@ const (
 	// an integer, or not positive. Its own message rather than the malformed-body
 	// one, on syncTooManyRecordsMessage's ground: the query is not a body, and a
 	// client that has to fix its request needs to know which part was wrong.
+	//
+	// BOTH ?limit= ROUTES ANSWER WITH IT. controlTargetsLimit and
+	// controlRecentCommandsLimit have their own ceilings — 1000 and 500 — and one
+	// refusal for a bad query, because the client's mistake is the same mistake
+	// whatever route it made it on.
 	controlBadLimitMessage = `the "limit" query parameter must be a positive integer`
 )
+
+// controlDefaultLimit is the ?limit= both control ?limit= routes answer with when the
+// query names none.
+//
+// ONE VALUE AND NOT TWO, which is a deliberate collapse rather than a coincidence:
+// controlRecentTargetsDefault and controlRecentCommandsDefault were both 100, and a
+// default is not a policy anyone argues about the way a ceiling is. The two ceilings
+// stay SEPARATE (controlRecentTargetsMax 1000, controlRecentCommandsMax 500) because
+// they bound different things — leases in memory and rows on a ledger — and each
+// says so where it is declared.
+const controlDefaultLimit = 100
 
 // decodeControlBody reads one bounded body into target, refusing everything the
 // control surface's contract does not allow.
@@ -559,6 +612,12 @@ var errTrailingControlData = errors.New("the control body carries a second JSON 
 // device tokens and pairing codes never reach these routes — and the type-only form
 // is still the right one, because a command id is a client-issued key whose
 // existence is worth logging in the aggregate and not worth printing.
+//
+// IT IS NOT ONLY FOR THE COMMANDS FILE. handleControlStream's recheck arm reaches
+// it too, and that is the arm the ground was written for: RecheckTarget's error is
+// cmd/lever's `fmt.Errorf("lever: read device ownership: %w", err)` over a pgx
+// driver error, whose text can name a table, and the arm runs on a per-stream TIMER
+// rather than per request.
 func errLogControlFailed(err error) error {
 	return fmt.Errorf("control: %T", err)
 }

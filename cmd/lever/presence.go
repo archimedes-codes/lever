@@ -109,8 +109,9 @@ var _ web.PresenceReader = presenceRegistryAdapter{}
 // registry it sweeps. The registry is in memory and holds no pool slot, so the
 // cost of getting this wrong is not a use-after-close — it is a registry that
 // reports Targets as reachable for as long as the process lives, which is the
-// fail-stale answer internal/presence's own sweepInterval comment says is the one
-// shape a presence registry must never have.
+// fail-stale answer internal/presence's header names as the one shape a presence
+// registry must never have: a registry that stops sweeping does not fail closed, it
+// fails STALE, so "sweep never" is not a configuration anyone may choose.
 //
 // A NIL REGISTRY IS THE UNCONFIGURED ANSWER AND NOT A WIRING BUG, and it is
 // reachable: run() builds the registry from a Config a test may hand-build, and
@@ -151,17 +152,19 @@ func runPresenceSweeper(ctx context.Context, registry presence.Registry, interva
 // Config with a zero interval waits on ctx and still sweeps once on the way out
 // rather than constructing a ticker.
 //
-// THE PERIOD IS THE CONFIGURED ONE AND NOT A TTL HALVED. internal/presence offers
-// Memory.Run(ctx, ttl), which derives its own period as ttl/2 capped and refuses a
-// non-positive ttl — and that derivation is precisely what made
+// THE PERIOD IS THE CONFIGURED ONE AND NOT A TTL HALVED. internal/presence used to
+// offer Memory.Run(ctx, ttl), which derived its own period as ttl/2 capped and
+// refused a non-positive ttl — and that derivation is precisely what made
 // LEVER_PRESENCE_SWEEP_INTERVAL a dead config key: the value was parsed, validated
 // and rendered by Safe() and read by nothing, so with the 45s TTL default the
 // registry ticked at 22.5s while the configuration said 15s. This loop takes the
 // interval from LEVER_PRESENCE_SWEEP_INTERVAL and drives the EXPORTED
 // (*Memory).Sweep directly, which is what makes the key live and what the plan's
-// runPresenceSweeper was written to do. The TTL stays a Beat argument, as
-// internal/presence's header requires; the two knobs are independent, exactly as
-// config's own tests pin them.
+// runPresenceSweeper was written to do; Run and Start are gone from the package now,
+// so the derivation cannot come back through a call nobody reads. The TTL stays a
+// Beat argument, carried in on server.ControlDeps.PresenceTTL, as internal/presence's
+// header requires; the two knobs are independent, exactly as config's own tests pin
+// them.
 //
 // IT RETURNS ctx.Err(), which is how the caller tells a clean shutdown from a stop
 // it should report: context.Canceled is the expected value on the shutdown path and
@@ -325,11 +328,11 @@ func (a controlAuthorizerAdapter) deviceIsDrivable(ctx context.Context, userID, 
 // Compile-time pin: the adapter really is the seam internal/server declares.
 var _ server.ControlAuthorizer = controlAuthorizerAdapter{}
 
-// presenceControlGapNames the two collaborators this file could NOT wire, and the
-// paragraph exists because an unwired field in a composition root is invisible
-// until something answers 503 for it.
+// presenceControlGapNames the ONE collaborator this file could not wire, and the
+// paragraph exists because an unwired field in a composition root is invisible until
+// something answers 503 for it.
 //
-// (1) ControlDeps.Rate — the control command budget. It needs a period as well as
+// ControlDeps.Rate — the control command budget. It needs a period as well as
 // LEVER_CONTROL_COMMAND_BURST, and internal/config has NO variable for the period:
 // config.AttemptBudget.Interval is "the minimum gap between attempts once Burst is
 // spent" and internal/config's own doc on ControlCommandBurst records that "nothing
@@ -342,16 +345,16 @@ var _ server.ControlAuthorizer = controlAuthorizerAdapter{}
 // internal/server's unexported controlCommandRateLimiter with NO adapter, and
 // building one is a one-line change the day the period exists.
 //
-// (2) ControlDeps.Streams — the open-stream registry, and the count the shutdown log
-// line reads. The type is *server.controlStreamRegistry, UNEXPORTED, and
-// `grep -n "^func [A-Z]" internal/server/*.go` finds no exported constructor and no
-// accessor: the only construction sites in the tree are in internal/server's own
-// tests. cmd/lever cannot declare the field's type, so the field cannot be filled
-// from here, and the two readings of that are both worse than reporting it:
-// leaving it nil makes the STREAM route answer 503 (handleControlStream refuses a nil
-// registry) while the shutdown line reports zero streams held, and fabricating one
-// would need an exported constructor in a file this card does not own.
+// THE TWO THAT USED TO BE LISTED HERE ARE CLOSED, and they are named rather than
+// dropped so a reader of this paragraph's history can see what happened to them:
 //
-// The two edits that close both are one line each and both belong to internal/server:
-// an exported constructor (or an accessor) for the registry, and a period for the
-// burst.
+//   - ControlDeps.Streams now has an exported face — server.ControlStreams and
+//     server.NewControlStreams — so buildControlDeps fills it with the SAME registry
+//     internal/web's decision relay writes through, and the shutdown count and the
+//     stream route stopped disagreeing.
+//   - ControlDeps.PresenceTTL now exists, so cfg.PresenceTTL is filled rather than
+//     left to a package constant.
+//
+// What is left to close the one above is a period for the burst, and it belongs to
+// internal/config: a new LEVER_ variable, which is a board decision rather than a
+// wiring one.
