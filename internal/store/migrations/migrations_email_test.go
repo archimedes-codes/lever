@@ -121,8 +121,8 @@ func TestUsersEmailMigrationIsDiscovered(t *testing.T) {
 	// order — so it now points at the file that owns "last" today, whose
 	// constant is declared in migrations_queue_test.go and REUSED here rather
 	// than spelled a second time in this package.
-	if len(names) != 9 {
-		t.Errorf("Names() has %d migrations (%v), want 9 — the schema is 0001..0009", len(names), names)
+	if len(names) != 10 {
+		t.Errorf("Names() has %d migrations (%v), want 10 — the schema is 0001..0010", len(names), names)
 	}
 	if names[len(names)-1] != notificationQueueMigration {
 		t.Errorf("Names() ends with %q, want %q last: 0009_notification_queue.sql is the newest "+
