@@ -6,6 +6,7 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -475,4 +476,99 @@ func htmlRowContaining(body, needle string) (string, bool) {
 			return row, true
 		}
 	}
+}
+
+// TestTheReachableCellAsksTheTypeRatherThanReSpellingTheBoundary pins the one
+// comparison the column makes to Presence.Reachable rather than to an arithmetic
+// inversion of it.
+//
+// WHY A TEST AND NOT A COMMENT. reachableCell used to compute the remaining duration
+// and test `remaining <= 0`, which is Presence.Reachable's `.After(now)` INVERTED —
+// two spellings of one boundary, agreeing today and free to disagree tomorrow, which
+// is exactly what internal/presence's isLiveAt exists to prevent ("the only way to
+// guarantee that is to have exactly one of them"). A behavioural test alone would not
+// catch a regression here: the two spellings produce the same strings at every
+// instant a test is likely to drive, so the source is the only place the property is
+// visible.
+//
+// IT READS THIS FILE'S OWN SOURCE, which is the same trick a compile-time pin uses
+// pointed at a property no compiler can see: the function body must ask the type. If
+// the comparison ever moves back inline, this fails with the reason rather than
+// leaving the next reader to rediscover it.
+func TestTheReachableCellAsksTheTypeRatherThanReSpellingTheBoundary(t *testing.T) {
+	source, err := os.ReadFile("render.go")
+	if err != nil {
+		t.Fatalf("read render.go: %v", err)
+	}
+	body := string(source)
+	start := strings.Index(body, "func reachableCell(")
+	if start < 0 {
+		t.Fatal("reachableCell is gone from render.go, so this pin no longer pins anything")
+	}
+	end := strings.Index(body[start:], "\nfunc ")
+	if end < 0 {
+		t.Fatal("reachableCell does not end where render.go says it does")
+	}
+	cell := body[start : start+end]
+	// Only the CODE is inspected, and the comments come out first: this function's own
+	// doc records the inversion it replaced, so a raw substring scan would match the
+	// sentence describing the fix rather than a second comparison. Stripping `//`
+	// lines keeps the assertion about statements.
+	var code strings.Builder
+	for _, line := range strings.Split(cell, "\n") {
+		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		code.WriteString(line)
+		code.WriteByte('\n')
+	}
+	statements := code.String()
+
+	if !strings.Contains(statements, "p.Reachable(now)") {
+		t.Errorf("reachableCell does not ask Presence.Reachable, so the lease boundary has a second "+
+			"spelling and the two can drift:\n%s", statements)
+	}
+	if strings.Contains(statements, "remaining") {
+		t.Errorf("reachableCell computes a remaining duration and tests it itself:\n%s", statements)
+	}
+}
+
+// TestTheReachableColumnRendersTheSameCellThePredicateAnswers is the behavioural
+// half of the pin above: the cell and Presence.Reachable agree at the boundary, and
+// they are driven by ONE clock rather than by two.
+//
+// THE INSTANT IS EXACTLY THE EXPIRY, which is the edge the two spellings could have
+// disagreed on. A lease at its own expiry is not evidence — Presence.Reachable is
+// exclusive there and TestPresenceIsReachableOnlyWhileTheExpiryIsInTheFuture pins it
+// on the type — so the cell is blank.
+func TestTheReachableColumnRendersTheSameCellThePredicateAnswers(t *testing.T) {
+	now := deviceTime()
+	lister := newFakeDeviceLister("user-1", Device{ID: "d-edge", Name: "edge-laptop", CreatedAt: now})
+
+	t.Run("a lease at its own expiry is not evidence", func(t *testing.T) {
+		if got := reachableCell([]Presence{{DeviceID: "d-edge", ExpiresAt: now}}, "d-edge", now); got != "" {
+			t.Errorf("reachableCell at the expiry instant = %q, want the empty cell", got)
+		}
+	})
+
+	t.Run("a lease one nanosecond inside it is", func(t *testing.T) {
+		if got := reachableCell([]Presence{{DeviceID: "d-edge", ExpiresAt: now.Add(time.Nanosecond)}}, "d-edge", now); got == "" {
+			t.Error("reachableCell renders an empty cell for a lease one nanosecond from expiring")
+		}
+	})
+
+	// The page agrees with the function, over the same clock: the column renders
+	// blank for a lease seeded at exactly the page's own instant, because the handler
+	// stamps pageData.Now and the cell asks the type about it.
+	presence := newFakePresenceReader()
+	presence.set("user-1", Presence{DeviceID: "d-edge", Name: "edge-laptop", ExpiresAt: now})
+	router, cookie := devicesRouter(t, lister, presence, "user-1")
+	req := httptest.NewRequest(http.MethodGet, devicesPath, nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200", devicesPath, rec.Code)
+	}
+	assertCellIsBlank(t, rec.Body.String(), "edge-laptop")
 }

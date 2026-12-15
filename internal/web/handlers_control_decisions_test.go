@@ -21,19 +21,38 @@ import (
 )
 
 // decisionRouter builds a router with a signed-in session for userID, a CSRF
-// protection unless protect is false, and the two remote-control collaborators.
+// protection unless protect is false, and the three remote-control collaborators.
 //
 // protect=false exists for exactly one test: the one that proves which LAYER
 // produced a 503. Every other test uses the real protection, because a route whose
 // defence is off in its own tests is a route nobody has tested.
+//
+// THE OWNERSHIP SEAM IS SET TO "EVERY DEVICE IS YOURS" BY DEFAULT, and that is a
+// choice rather than a default a test inherits by accident: the ownership gate is
+// the route's authorization rule, so every test that is about some OTHER fact — the
+// enum, the 413, the 409, the audit line — has to get past it to reach that fact.
+// A test that is ABOUT the gate passes its own seam in, through the helper
+// below. The two routers this file builds literally carry the seam too, for the
+// same reason: a WebsiteConfig assembled by hand would otherwise have a nil one and
+// answer 503 from the gate rather than reaching the fact under test.
 func decisionRouter(t *testing.T, relay DecisionRelayer, userID string, protect bool) (http.Handler, *http.Cookie) {
+	t.Helper()
+	return decisionRouterWithOwnership(t, relay, newFakeControlOwnership(), userID, protect)
+}
+
+// decisionRouterWithOwnership builds the same router with a named ownership seam,
+// which is how the ownership tests reach the gate itself. A nil seam is reachable
+// here and is the 503 arm.
+func decisionRouterWithOwnership(t *testing.T, relay DecisionRelayer, ownership ControlOwnership,
+	userID string, protect bool) (http.Handler, *http.Cookie) {
 	t.Helper()
 	sessions := newFakeSessionStore()
 	sessionsSvc := NewSessionService(sessions, SessionConfig{TTL: time.Hour, Env: config.EnvDev})
 	cfg := WebsiteConfig{
-		Registry:      fixtureRegistry(t),
-		Sessions:      sessionsSvc,
-		DecisionRelay: relay,
+		Registry:         fixtureRegistry(t),
+		Sessions:         sessionsSvc,
+		DecisionRelay:    relay,
+		ControlOwnership: ownership,
 	}
 	if protect {
 		cfg.Protection = mustProtection(t)
@@ -73,9 +92,15 @@ const allowBody = `{"target_id":"d-target","request_id":"cmd-1","decision":"allo
 
 // TestControlDecisionForwardsTheHumanAnswerToTheRelay: the happy path, and every
 // argument the relay receives is asserted rather than inferred from a 200.
+//
+// THE OWNERSHIP GATE IS PART OF THIS ASSERTION NOW, and the reason is that the
+// happy path is the only one that proves the gate PASSED rather than that it fired:
+// a 200 with a relay call in it means the handler asked, was told yes, and then
+// relayed. The ordering half — that a MISS stops the relay — is the test below.
 func TestControlDecisionForwardsTheHumanAnswerToTheRelay(t *testing.T) {
 	relay := newFakeDecisionRelay()
-	router, cookie := decisionRouter(t, relay, "user-1", true)
+	ownership := newFakeControlOwnership()
+	router, cookie := decisionRouterWithOwnership(t, relay, ownership, "user-1", true)
 
 	rec := postDecision(t, router, cookie, allowBody)
 
@@ -94,6 +119,186 @@ func TestControlDecisionForwardsTheHumanAnswerToTheRelay(t *testing.T) {
 	}
 	if calls[0] != want {
 		t.Errorf("relay call = %+v, want %+v", calls[0], want)
+	}
+	// The question was asked, and it was asked about the pair the route was given:
+	// the SIGNED-IN human's id and the device the body named. An ownership check
+	// that passed somebody else's id would still answer 200 here, so the arguments
+	// are asserted rather than inferred.
+	asked := ownership.calls()
+	if len(asked) != 1 {
+		t.Fatalf("ownership questions = %d, want 1", len(asked))
+	}
+	if asked[0] != (ownershipCall{userID: "user-1", deviceID: "d-target"}) {
+		t.Errorf("ownership question = %+v, want user-1 / d-target", asked[0])
+	}
+}
+
+// TestControlDecisionForADeviceTheCallerDoesNotOwnIsA404AndNeverReachesTheRelay is
+// the ownership gate's own arm, and it has two halves that have to be asserted
+// together: the ANSWER, and the fact that nothing was relayed.
+//
+// WHY THE SECOND HALF IS THE ONE THAT MATTERS. A 404 on its own proves the handler
+// returned something; it does not prove the handler returned BEFORE relaying. The
+// whole defect this closes is "the route relays to a target_id it never checks the
+// caller owns", so the assertion that the relay's recorded calls are EMPTY is the
+// finding's test, and the status is how it is reported.
+//
+// THE GATE ALSO RUNS BEFORE THE ENUM IS APPLIED TO THE BODY'S DECISION, so this
+// test keeps a well-formed decision in the body: a 400 would prove nothing about
+// ownership.
+func TestControlDecisionForADeviceTheCallerDoesNotOwnIsA404AndNeverReachesTheRelay(t *testing.T) {
+	relay := newFakeDecisionRelay()
+	ownership := newFakeControlOwnership().notOwned()
+	router, cookie := decisionRouterWithOwnership(t, relay, ownership, "user-1", true)
+
+	rec := postDecision(t, router, cookie, allowBody)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST %s for someone else's device = %d, want 404 (body %q)",
+			controlDecisionPath, rec.Code, rec.Body.String())
+	}
+	if calls := relay.calls(); len(calls) != 0 {
+		t.Errorf("an answer for a device the caller does not own reached the relay: %+v", calls)
+	}
+	if !strings.Contains(rec.Body.String(), controlNotYoursMessage) {
+		t.Errorf("the body does not carry the fixed not-yours message:\n%s", rec.Body.String())
+	}
+	asked := ownership.calls()
+	if len(asked) != 1 || asked[0] != (ownershipCall{userID: "user-1", deviceID: "d-target"}) {
+		t.Errorf("ownership questions = %+v, want exactly one about user-1 / d-target", asked)
+	}
+}
+
+// TestControlDecisionForAnUnknownDeviceIsIndistinguishableFromOneThatIsNotYours is
+// the enumeration defence asserted rather than described, and the assertion is the
+// BODY as well as the status.
+//
+// WHY A STATUS-ONLY TEST WOULD PASS WHILE THE LEAK SHIPPED. The two arms of the
+// gate are different code paths in the seam — a miss returns (false, nil) and an
+// unknown id returns the same thing at the store — but a future edit could give the
+// "does not exist" case its own sentence, and every status assertion in this file
+// would still be green. Two requests, one router, one comparison of the whole
+// response body is what makes the two answers ONE answer rather than two that
+// happen to share a code.
+//
+// The two cases are driven through the SAME fake with the same answer, which is
+// what the seam actually does: a device that was never minted and a device that is
+// somebody else's are the same (false, nil) on this side, so the two requests are
+// byte-for-byte identical and the test says so.
+func TestControlDecisionForAnUnknownDeviceIsIndistinguishableFromOneThatIsNotYours(t *testing.T) {
+	const (
+		theirsBody  = `{"target_id":"d-theirs","request_id":"cmd-1","decision":"allow"}`
+		nonexistent = `{"target_id":"d-never-minted","request_id":"cmd-1","decision":"allow"}`
+	)
+
+	answers := map[string]*httptest.ResponseRecorder{}
+	for _, tc := range []struct{ name, body string }{
+		{"not-yours", theirsBody},
+		{"never-existed", nonexistent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relay := newFakeDecisionRelay()
+			router, cookie := decisionRouterWithOwnership(t, relay, newFakeControlOwnership().notOwned(), "user-1", true)
+
+			rec := postDecision(t, router, cookie, tc.body)
+			answers[tc.name] = rec
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("POST %s = %d, want 404 (body %q)", controlDecisionPath, rec.Code, rec.Body.String())
+			}
+			if calls := relay.calls(); len(calls) != 0 {
+				t.Errorf("an answer for a device the caller does not own reached the relay: %+v", calls)
+			}
+		})
+	}
+
+	notYours, neverExisted := answers["not-yours"], answers["never-existed"]
+	if neverExisted.Body.String() != notYours.Body.String() {
+		t.Fatalf("the two answers differ, so a caller can tell \"not yours\" from \"does not exist\":\nnot yours:\n%s\nnever existed:\n%s",
+			notYours.Body.String(), neverExisted.Body.String())
+	}
+	if neverExisted.Header().Get("Content-Type") != notYours.Header().Get("Content-Type") {
+		t.Errorf("the two answers differ in Content-Type (%q vs %q)",
+			neverExisted.Header().Get("Content-Type"), notYours.Header().Get("Content-Type"))
+	}
+	// The message is the not-yours one in both, and it is the FIXED literal rather
+	// than a wrapped error: the body goes to a browser.
+	if !strings.Contains(notYours.Body.String(), controlNotYoursMessage) {
+		t.Errorf("neither body carries the fixed not-yours message:\n%s", notYours.Body.String())
+	}
+}
+
+// TestControlDecisionOwnershipReadFailureIsA500AndNotAMiss is the third fact, and
+// the reason it gets its own arm is that folding it into the 404 would tell a human
+// their own device is not theirs.
+func TestControlDecisionOwnershipReadFailureIsA500AndNotAMiss(t *testing.T) {
+	relay := newFakeDecisionRelay()
+	ownership := newFakeControlOwnership()
+	ownership.mu.Lock()
+	ownership.err = errFakeStoreDown
+	ownership.mu.Unlock()
+	logs := newLogBuffer()
+
+	sessions := newFakeSessionStore()
+	sessionsSvc := NewSessionService(sessions, SessionConfig{TTL: time.Hour, Env: config.EnvDev})
+	router := NewRouter(WebsiteConfig{
+		Registry:         fixtureRegistry(t),
+		Sessions:         sessionsSvc,
+		DecisionRelay:    relay,
+		ControlOwnership: ownership,
+		Protection:       mustProtection(t),
+		Logger:           logs.Logger(),
+	})
+	sessionID := fakeSessionIDFor(t, sessions, "user-1")
+
+	rec := postDecision(t, router, sessionCookieHeader(t, sessionID), allowBody)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("POST %s with a failing ownership read = %d, want 500 (body %q)",
+			controlDecisionPath, rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), controlOwnershipFailedMessage) {
+		t.Errorf("the body does not carry the fixed read-failure message:\n%s", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), controlNotYoursMessage) {
+		t.Error("a read failure is reported as \"not yours\", which is a claim about the human's account")
+	}
+	if calls := relay.calls(); len(calls) != 0 {
+		t.Errorf("an answer was relayed on a failed ownership read: %+v", calls)
+	}
+	// THE ERROR'S TEXT IS NOT ON THE LINE, in errLogControlDecisionFailed's terms:
+	// the log carries the error's TYPE and nothing of its message.
+	if strings.Contains(logs.String(), errFakeStoreDown.Error()) {
+		t.Errorf("the log line carries the wrapped error's text:\n%s", logs.String())
+	}
+}
+
+// TestTheOwnershipGateRunsBeforeTheRelay is the ordering asserted rather than
+// argued from the source's line numbers.
+//
+// HOW THE ORDER IS OBSERVABLE WITHOUT GOROUTINE TIMING: the ownership fake records,
+// at the moment it is asked, whether the relay has been called yet. A handler that
+// relayed first and checked after would report that the relay had already run, so
+// the fake's callback is the ordering probe and the assertion is a boolean.
+func TestTheOwnershipGateRunsBeforeTheRelay(t *testing.T) {
+	relay := newFakeDecisionRelay()
+	ownership := newFakeControlOwnership()
+	relayWasCalled := false
+	ownership.mu.Lock()
+	ownership.afterRelay = func() {
+		if len(relay.calls()) != 0 {
+			relayWasCalled = true
+		}
+	}
+	ownership.mu.Unlock()
+	router, cookie := decisionRouterWithOwnership(t, relay, ownership, "user-1", true)
+
+	rec := postDecision(t, router, cookie, allowBody)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST %s = %d, want 200 (body %q)", controlDecisionPath, rec.Code, rec.Body.String())
+	}
+	if relayWasCalled {
+		t.Error("the relay ran BEFORE the ownership gate: an answer for an unproven target reaches the stream")
 	}
 }
 
@@ -266,7 +471,7 @@ func TestADeviceTokenDoesNotAuthenticateHere(t *testing.T) {
 // CrossOriginMiddleware also answers 503 when Protection is nil, so a status-only
 // check would pass for the wrong reason in both directions.
 func TestNilDecisionRelayIs503FromTheHandler(t *testing.T) {
-	router, cookie := decisionRouter(t, nil, "user-1", true)
+	router, cookie := decisionRouterWithOwnership(t, nil, newFakeControlOwnership(), "user-1", true)
 
 	rec := postDecision(t, router, cookie, allowBody)
 
@@ -313,24 +518,87 @@ func TestNilCSRFProtectionIs503FromTheMiddleware(t *testing.T) {
 	}
 }
 
-// TestTheTwo503sAreDistinguishableByMessageAndNotByStatus is the assertion that the
-// pair above is not tautological: it proves the two bodies DIFFER, so a future edit
-// that unified the two messages would fail here rather than quietly making the other
-// two tests pass for the wrong reason.
-func TestTheTwo503sAreDistinguishableByMessageAndNotByStatus(t *testing.T) {
-	withoutRelay, cookie := decisionRouter(t, nil, "user-1", true)
-	handlerRec := postDecision(t, withoutRelay, cookie, allowBody)
+// TestNilControlOwnershipIs503FromTheHandlerAndReachesNoRelay is the THIRD 503 on
+// this route, and it is the one that makes the ownership seam's absence visible
+// rather than permissive.
+//
+// THE DIRECTION MATTERS. A deployment with no way to ask "is this device yours"
+// answers 503 and relays NOTHING: an ownership question that cannot be asked is not
+// a question the route gets to assume the answer to. The relay is never reached, so
+// the assertion about the relay's recorded calls is the security half and the status
+// is how it is reported.
+func TestNilControlOwnershipIs503FromTheHandlerAndReachesNoRelay(t *testing.T) {
+	relay := newFakeDecisionRelay()
+	router, cookie := decisionRouterWithOwnership(t, relay, nil, "user-1", true)
 
-	withProtection, signedIn := decisionRouter(t, newFakeDecisionRelay(), "user-1", false)
-	middlewareRec := postDecision(t, withProtection, signedIn, allowBody)
+	rec := postDecision(t, router, cookie, allowBody)
 
-	if handlerRec.Code != middlewareRec.Code {
-		t.Fatalf("the two 503s do not even share a status (%d vs %d), so the test pair is not measuring what it says",
-			handlerRec.Code, middlewareRec.Code)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST %s with a nil ControlOwnership = %d, want 503 (body %q)",
+			controlDecisionPath, rec.Code, rec.Body.String())
 	}
-	if handlerRec.Body.String() == middlewareRec.Body.String() {
-		t.Fatalf("both layers answer byte-for-byte the same body, so neither test can tell them apart:\n%s",
-			handlerRec.Body.String())
+	if !strings.Contains(rec.Body.String(), controlOwnershipUnavailableMessage) {
+		t.Errorf("the 503 is not the ownership gate's own: it names %q, so a different layer produced it:\n%s",
+			controlOwnershipUnavailableMessage, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), sessionUnavailableMessage) {
+		t.Error("the 503 carries the session/CSRF middleware's message, so the middleware answered it rather than the handler")
+	}
+	if strings.Contains(rec.Body.String(), controlDecisionUnavailableMessage) {
+		t.Error("the 503 carries the nil relay's message, so the relay was checked first and this test proves nothing about the gate")
+	}
+	if calls := relay.calls(); len(calls) != 0 {
+		t.Errorf("an answer was relayed with no ownership seam to check it: %+v", calls)
+	}
+}
+
+// TestTheThree503sOnTheDecisionRouteAreDistinguishableByMessageAndNotByStatus is
+// the assertion that the three 503 arms above are not tautological: it proves the
+// three bodies DIFFER pairwise, so a future edit that unified any two of the messages
+// fails here rather than quietly making the other tests pass for the wrong reason.
+//
+// IT REPLACED A TWO-WAY VERSION, and the widening is the point: the ownership gate
+// added a third collaborator to one route, so the pair the old test proved was a
+// pair of three. A status-only assertion cannot tell ANY of them apart — all three
+// answer 503 — which is exactly why the test matches messages and why this one
+// exists to prove the messages are not the same string.
+func TestTheThree503sOnTheDecisionRouteAreDistinguishableByMessageAndNotByStatus(t *testing.T) {
+	// (1) The MIDDLEWARE's: nil Protection, so CrossOriginMiddleware answers before
+	// the handler runs at all.
+	noProtection, signedIn := decisionRouterWithOwnership(t, newFakeDecisionRelay(),
+		newFakeControlOwnership(), "user-1", false)
+	middlewareRec := postDecision(t, noProtection, signedIn, allowBody)
+
+	// (2) The nil RELAY's: the handler's own first statement.
+	noRelay, cookieForRelay := decisionRouterWithOwnership(t, nil, newFakeControlOwnership(), "user-1", true)
+	relayRec := postDecision(t, noRelay, cookieForRelay, allowBody)
+
+	// (3) The nil OWNERSHIP gate's: the handler's own later one, which only runs
+	// because the relay above it is wired.
+	noOwnership, cookieForOwnership := decisionRouterWithOwnership(t, newFakeDecisionRelay(), nil, "user-1", true)
+	ownershipRec := postDecision(t, noOwnership, cookieForOwnership, allowBody)
+
+	all := map[string]*httptest.ResponseRecorder{
+		"middleware": middlewareRec,
+		"relay":      relayRec,
+		"ownership":  ownershipRec,
+	}
+	for name, rec := range all {
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("the %s arm answered %d, want 503: the test is not measuring three 503s", name, rec.Code)
+		}
+	}
+	pairwise := [][2]string{
+		{"middleware", "relay"},
+		{"relay", "ownership"},
+		{"middleware", "ownership"},
+	}
+	for _, pair := range pairwise {
+		a, b := all[pair[0]], all[pair[1]]
+		if a.Body.String() == b.Body.String() {
+			t.Errorf("the %s and %s arms answer byte-for-byte the same body, so no test can tell them apart:\n%s",
+				pair[0], pair[1], a.Body.String())
+		}
 	}
 }
 
@@ -350,11 +618,12 @@ func TestControlDecisionAuditLineIsWrittenBeforeTheResponse(t *testing.T) {
 	sessions := newFakeSessionStore()
 	sessionsSvc := NewSessionService(sessions, SessionConfig{TTL: time.Hour, Env: config.EnvDev})
 	router := NewRouter(WebsiteConfig{
-		Registry:      fixtureRegistry(t),
-		Sessions:      sessionsSvc,
-		DecisionRelay: relay,
-		Protection:    mustProtection(t),
-		Logger:        logs.Logger(),
+		Registry:         fixtureRegistry(t),
+		Sessions:         sessionsSvc,
+		DecisionRelay:    relay,
+		ControlOwnership: newFakeControlOwnership(),
+		Protection:       mustProtection(t),
+		Logger:           logs.Logger(),
 	})
 	sessionID := fakeSessionIDFor(t, sessions, "user-1")
 
@@ -428,11 +697,12 @@ func TestControlDecisionRelayFailureIsABadGateway(t *testing.T) {
 	sessions := newFakeSessionStore()
 	sessionsSvc := NewSessionService(sessions, SessionConfig{TTL: time.Hour, Env: config.EnvDev})
 	router := NewRouter(WebsiteConfig{
-		Registry:      fixtureRegistry(t),
-		Sessions:      sessionsSvc,
-		DecisionRelay: relay,
-		Protection:    mustProtection(t),
-		Logger:        logs.Logger(),
+		Registry:         fixtureRegistry(t),
+		Sessions:         sessionsSvc,
+		DecisionRelay:    relay,
+		ControlOwnership: newFakeControlOwnership(),
+		Protection:       mustProtection(t),
+		Logger:           logs.Logger(),
 	})
 	sessionID := fakeSessionIDFor(t, sessions, "user-1")
 

@@ -157,6 +157,24 @@ type WebsiteConfig struct {
 	// handlers_control_decisions.go's header for the silent-shadow hazard between
 	// the two paths.
 	DecisionRelay DecisionRelayer
+	// ControlOwnership proves a device belongs to the human who is answering, so
+	// POST /control/decisions can refuse an answer for somebody else's Target.
+	//
+	// IT IS A SEPARATE COLLABORATOR FROM DecisionRelay ON PURPOSE, and the two nil
+	// checks are separate for that reason: the relay needs the stream registry and
+	// this needs a device row, so a deployment can have one and not the other, and
+	// folding them into one seam would mean the route discovering which half was
+	// missing after it had already decided to act.
+	//
+	// NIL MEANS THE DECISION ROUTE ANSWERS 503 AND RELAYS NOTHING. That is the safe
+	// direction rather than a convenience: an ownership question that cannot be
+	// asked is an ownership question that must not be answered by assumption, so a
+	// deployment with no way to check is a deployment that accepts no answers. The
+	// message names the collaborator rather than the route, for the reason every
+	// other per-handler 503 message in this package states, and the tests tell this
+	// 503 apart from the middleware's and from the nil relay's by message rather
+	// than by status.
+	ControlOwnership ControlOwnership
 	// Minter mints pairing codes for the signed-in human. Nil means the mint
 	// form answers 503.
 	Minter Minter

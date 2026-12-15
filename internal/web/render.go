@@ -124,7 +124,8 @@ type pageData struct {
 	// Devices is the devices page's list, newest first.
 	Devices []Device
 	// Presence is the devices page's Reachable column: the live presence leases for
-	// the same human, newest first, matched to a row by DeviceID.
+	// the same human, in the registry's own order (see PresenceReader.LiveForUser),
+	// matched to a row by DeviceID.
 	//
 	// IT IS A SLICE AND A NIL ONE IS THE NORMAL CASE, so every use of it in
 	// templates/devices.html sits inside an {{if}} guard — for the reason Sync's
@@ -196,12 +197,17 @@ type providerView struct {
 // deliberately carries no presence, and a method would have to live on the type that
 // owns the join. registerFuncs is what puts it in scope.
 //
-// THE ANSWER IS BINARY AND THE SECOND LINE IS THE POINT. A device with a lease that
-// has not expired is reachable and the cell shows when the evidence runs out; a
+// THE ANSWER IS BINARY AND THE QUESTION COMES FROM THE TYPE. A device with a lease
+// that has not expired is reachable and the cell shows when the evidence runs out; a
 // device with NO lease, a lease already past its expiry, or a page with no presence
-// list at all renders EMPTY. It never renders a stale timestamp, because a past
-// expiry is not a reading of the device — it is the absence of one — and a cell that
-// showed it would be the "proof of absence" the Reachable heading exists to refuse.
+// list at all renders EMPTY. The test is `p.Reachable(now)` and not a comparison
+// written here, because presence_reader.go's Reachable is the one home for the
+// boundary and two spellings of it are free to drift — internal/presence states the
+// rule for its own isLiveAt.
+//
+// A cell never renders a stale timestamp, because a past expiry is not a reading of
+// the device — it is the absence of one — and a cell that showed it would be the
+// "proof of absence" the Reachable heading exists to refuse.
 //
 // The relative form is "in 45s" / "in 3m" / "in 2h" / "in 3d", floored up to the next
 // whole unit so a value can never render as "in 0s" for a lease that is still live.
@@ -216,13 +222,17 @@ func reachableCell(presence []Presence, deviceID string, now time.Time) string {
 		if p.DeviceID != deviceID {
 			continue
 		}
-		remaining := p.ExpiresAt.Sub(now)
-		if remaining <= 0 {
-			// The lease is no longer evidence. Reachable() is the same test spelled
-			// out on the type; this is the branch that renders nothing.
+		if !p.Reachable(now) {
+			// The lease is no longer evidence, and the question is ASKED OF THE TYPE
+			// RATHER THAN RE-SPELLED HERE: Presence.Reachable is the one home for the
+			// boundary, on internal/presence's isLiveAt ground ("the only way to
+			// guarantee that is to have exactly one of them"). This branch used to
+			// compute the remaining duration itself and test `remaining <= 0`, which
+			// is the same predicate inverted — and the duration it needed is only
+			// computed once the answer says the lease is live.
 			return ""
 		}
-		return "in " + relativeDuration(remaining)
+		return "in " + relativeDuration(p.ExpiresAt.Sub(now))
 	}
 	return ""
 }

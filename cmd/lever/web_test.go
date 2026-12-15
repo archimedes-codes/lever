@@ -968,3 +968,87 @@ var (
 	_ web.SettingsReader = settingsAdapter{}
 	_ web.SyncReader     = syncReaderAdapter{}
 )
+
+// TestDeviceOwnershipAdapterReusesTheOwnerFirstStatementShape is the pin that stands
+// in for an internal/store test, on the ground presence.go's controlAuthorizerAdapter
+// names for its own copy: this package owns no SQL statement the store guards, so the
+// statement's SHAPE is what the source assertions have to hold.
+//
+// WHAT IS PINNED, and each item is the property rather than the spelling:
+//
+//   - the statement reads from devices and binds `user_id` as $1 and `id` as $2, so
+//     the OWNER predicate leads. That is the owner-scoping rule as a statement
+//     property: an adapter that filtered in Go would answer yes for any device id it
+//     was handed.
+//   - `revoked_at IS NULL` is present, so "not yours", "never existed" and "revoked"
+//     are ONE answer rather than a probe for ids that were minted and later revoked.
+//   - the pool guard is present, because Pool() hands back the pool and a nil one
+//     would panic in a request goroutine — the failure mode internal/web has no
+//     answer for.
+//   - a miss is (false, nil) and NOT an error, so the handler's 404 stays
+//     indistinguishable between "not yours" and "does not exist".
+//
+// IT IS A SOURCE ASSERTION and honest about being one: there is no database in this
+// suite, so the claim is about the source a reviewer reads. It is the same idiom
+// presence_test.go's TestControlAuthorizerReadsAreOwnerScopedBelow uses.
+func TestDeviceOwnershipAdapterReusesTheOwnerFirstStatementShape(t *testing.T) {
+	src := productionSource(t, "web_decisions.go")
+
+	if !strings.HasPrefix(controlDeviceOwnershipSQL, "SELECT true FROM devices") {
+		t.Errorf("the ownership statement does not read from devices: %q", controlDeviceOwnershipSQL)
+	}
+	ownerIdx := strings.Index(controlDeviceOwnershipSQL, "user_id = $1")
+	idIdx := strings.Index(controlDeviceOwnershipSQL, "id = $2")
+	switch {
+	case ownerIdx < 0 || idIdx < 0:
+		t.Errorf("the ownership statement does not bind user_id as $1 and id as $2: %q", controlDeviceOwnershipSQL)
+	case ownerIdx > idIdx:
+		t.Errorf("the id predicate precedes the owner predicate, so the binding order a reader sees "+
+			"is the reverse of the scoping rule: %q", controlDeviceOwnershipSQL)
+	}
+	if !strings.Contains(controlDeviceOwnershipSQL, "revoked_at IS NULL") {
+		t.Errorf("the ownership statement does not refuse a revoked device, so the website's 404 "+
+			"would confirm a revoked device id exists: %q", controlDeviceOwnershipSQL)
+	}
+
+	body, ok := funcBodyOf(src, "func (a deviceOwnershipAdapter) OwnsDevice(")
+	if !ok {
+		t.Fatal("web_decisions.go has no OwnsDevice method on deviceOwnershipAdapter")
+	}
+	if !strings.Contains(body, "a.pg.Pool() == nil") {
+		t.Errorf("OwnsDevice does not guard a nil pool, so a poolless *store.PG panics instead of "+
+			"answering \"no\":\n%s", body)
+	}
+	for _, want := range []string{"pgx.ErrNoRows", "store.ErrDisabled"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("OwnsDevice does not treat %s as a (false, nil) miss, so a miss reaches the "+
+				"handler as an error and the 404 becomes a 500:\n%s", want, body)
+		}
+	}
+	if !strings.Contains(body, "%w") {
+		t.Errorf("OwnsDevice does not wrap the driver failure, so the cause is lost:\n%s", body)
+	}
+}
+
+// TestDeviceOwnershipAdapterIsNotStructural is web_test.go's standing complaint about
+// the website's seams, pointed at the new one: nothing else in the tree proved
+// web.ControlOwnership was not satisfied by accident, and a rename on either side
+// would fail at a SEAM rather than at the composition root.
+//
+// BOTH HALVES. The first says *store.PG does NOT satisfy the seam today, so the
+// adapter is load-bearing rather than a reflex — and if that ever flips, the adapter
+// is redundant and should be deleted rather than kept. The second says the ADAPTER
+// does satisfy it, which is the half that fails on a rename.
+func TestDeviceOwnershipAdapterIsNotStructural(t *testing.T) {
+	var candidate any = store.PG{}
+	if _, ok := candidate.(web.ControlOwnership); ok {
+		t.Error("*store.PG satisfies web.ControlOwnership structurally: the adapter is now redundant " +
+			"and should be deleted rather than kept")
+	}
+	var adapter any = deviceOwnershipAdapter{}
+	if _, ok := adapter.(web.ControlOwnership); !ok {
+		t.Error("deviceOwnershipAdapter stopped satisfying web.ControlOwnership: either side's " +
+			"signature moved, and the compile-time pin beside decisionRelayAdapter's should have " +
+			"caught it first")
+	}
+}

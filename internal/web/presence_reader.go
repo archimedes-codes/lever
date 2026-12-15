@@ -49,12 +49,28 @@ import (
 // page render, and the page has no second clock to consult. The adapter in
 // cmd/lever supplies time.Now() and is the only place that fact is decided.
 type PresenceReader interface {
-	// LiveForUser returns the leases owned by userID, newest first.
+	// LiveForUser returns the leases owned by userID, in the registry's own order.
 	//
-	// Newest first by EXPIRY, which is the lease's own ordering rather than a
-	// tie-break the adapter invents: a human reading the column wants the device
-	// that is reachable longest from now at the top, and a lease is "a claim about
-	// the future, not a record of the past" (presence.Lease.ExpiresAt).
+	// THE ORDER IS THE REGISTRY'S `Name` SORT AND NOT AN EXPIRY ORDER, and the two
+	// were once confused in this doc. The doc promised leases "newest first by
+	// EXPIRY", which no implementation has ever returned: the adapter in cmd/lever
+	// forwards to the presence registry's Live, and Live sorts by Name — a page
+	// shows names, and a stable order is only visible to whoever reads it if the key
+	// it sorts by is the key it reads by.
+	//
+	// NOTHING ON THE PAGE DEPENDS ON EITHER ORDER, which is why the doc was corrected
+	// rather than the sort changed. templates/devices.html does not range over this
+	// slice at all: it ranges over .Devices and asks reachableCell for each row's
+	// cell, joining on DeviceID. The order of a slice that is linearly scanned for one
+	// id never reaches a browser, so re-sorting here would have been a behaviour
+	// change dressed as a doc fix — and if a page ever DOES render this list in order,
+	// the order it wants is a decision for that card rather than an assumption buried
+	// in a seam's doc.
+	//
+	// WHAT IS TRUE OF EVERY LEASE IN THE RESULT IS THE PART THAT MATTERS: each one has
+	// not expired as of the instant the adapter read the clock, because the registry
+	// filters on its own boundary before returning. Expiry order is not promised;
+	// liveness is.
 	LiveForUser(ctx context.Context, userID string) ([]Presence, error)
 }
 
@@ -87,14 +103,20 @@ type Presence struct {
 // Reachable reports whether this presence is evidence AT ALL rather than a
 // reading of it.
 //
-// It is UNEXPORTED and nothing else in the package branches on it, and the reason it
-// exists anyway is that its doc is where the rule is written: templates/devices.html
-// guards on the nil SLICE — which is what keeps render_test.go's TestEveryTemplateParses
-// green over a zero pageData, because an unguarded {{range}} or a function call over a
-// field no handler filled is exactly the panic that test catches — and a template
-// cannot ask whether an expiry has passed. This can, so a future edit that renders
-// ExpiresAt without asking the question gets the answer from one place rather than
-// inventing a second comparison.
+// IT IS THE ONE HOME FOR THE BOUNDARY, AND IT HAS EXACTLY ONE CALLER. render.go's
+// reachableCell asks this rather than re-spelling the comparison, and the reason is
+// internal/presence's isLiveAt argument verbatim: "the only way to guarantee that is
+// to have exactly one of them". The cell used to compute `remaining := p.ExpiresAt.Sub(now)`
+// and test `remaining <= 0`, which is this method's `.After(now)` INVERTED rather
+// than written — two spellings of one boundary, agreeing today by arithmetic and
+// free to disagree tomorrow.
+//
+// IT IS UNEXPORTED, and templates/devices.html still guards on the nil SLICE, which
+// is what keeps render_test.go's TestEveryTemplateParses green over a zero pageData:
+// an unguarded {{range}} or a function call over a field no handler filled is exactly
+// the panic that test catches, and a template cannot ask whether an expiry has passed.
+// reachableCell can, because it is a Go function rather than template syntax — so the
+// question is asked here and the template stays a guard over the slice.
 //
 // It takes the clock rather than reading time.Now() because internal/presence
 // states the reason for that shape and this file adopts it: a pure function of

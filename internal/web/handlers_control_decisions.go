@@ -41,6 +41,15 @@
 // is not logged, and no body byte is: a prompt's answer is a fact about a human's
 // judgement, and the line that records it exists to say who and which device, not
 // what was decided.
+//
+// THE TARGET IS PROVEN TO BE THE CALLER'S BEFORE IT IS RELAYED TO. Every other
+// control route is self-scoped by construction or gated in SQL; this one takes a
+// `target_id` from the body, and the relay writes to any stream whose target id
+// matches, so the ownership seam — web.ControlOwnership, declared in
+// handlers_control_ownership.go and adapted in cmd/lever's web_decisions.go — is
+// called between the body check and the handover. A miss is a 404 that is
+// indistinguishable from a device that does not exist, and a deployment with no
+// ownership collaborator relays nothing.
 package web
 
 import (
@@ -167,9 +176,11 @@ type controlDecisionRequest struct {
 // THE ORDER OF THE CHECKS IS THE ORDER OF THIS FILE'S HEADER, and the two 503 arms
 // in it come from DIFFERENT LAYERS: a nil Protection is answered by
 // CrossOriginMiddleware BEFORE this handler runs at all, and a nil DecisionRelay is
-// answered here. handlers_control_decisions_test.go asserts WHICH layer produced
-// each one by matching the message, because a status-only assertion passes for the
-// wrong reason.
+// answered here. A THIRD 503 lives one call further in — a nil ControlOwnership is
+// answered by controlOwnershipCheck, after the body is read and before anything is
+// relayed — so the three are told apart by their messages and not by their status.
+// handlers_control_decisions_test.go asserts WHICH layer produced each one, because
+// a status-only assertion passes for the wrong reason.
 func controlDecisionHandler(cfg WebsiteConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// First statement, before the body is read: a deployment with no relay
@@ -200,6 +211,34 @@ func controlDecisionHandler(cfg WebsiteConfig) http.HandlerFunc {
 			return
 		}
 
+		// THE OWNERSHIP GATE, AND IT RUNS BEFORE THE RELAY AND NOT AROUND IT.
+		//
+		// Every other control route is self-scoped by construction or gated in SQL;
+		// this one takes a `target_id` from the body, and the relay writes to any
+		// stream whose target id matches — the registry has no owner field, by
+		// design. So the only thing that could stand between signed-in human A and
+		// human B's prompt is that A does not know B's device id, and "A does not
+		// know an id" is not an authorisation rule. The check is here rather than in
+		// the relay because the relay's subject is delivery;
+		// handlers_control_ownership.go is where the seam and the three answers are
+		// declared.
+		//
+		// IT SITS AFTER THE BODY AND BEFORE THE ENUM, and the order is deliberate in
+		// both directions. After the body, because a target id that is empty or a
+		// decision that is not one of the two is a 400 with no database read behind
+		// it — the same rule internal/server's control route states when it refuses to
+		// parse a payload it is going to refuse. Before the enum would be the wrong
+		// way round for a different reason: a 400 on somebody else's device id would
+		// confirm the id exists, and the 404 below must be the first answer a stranger
+		// can get.
+		//
+		// A MISS IS A 404 AND NOT A 403, and the body is the "no such device" one, so
+		// "not yours" and "never existed" stay ONE answer.
+		if status, message := cfg.controlOwnershipCheck(r, human, req.TargetID); status != 0 {
+			respondHTML(w, status, message)
+			return
+		}
+
 		// THE CLOSED ENUM, APPLIED TO THE RAW STRING BEFORE IT CAN GO ANYWHERE
 		// ELSE. An answer outside the two members is refused with 400 rather than
 		// coerced into a reject: rejecting an unknown answer would be lever
@@ -212,7 +251,10 @@ func controlDecisionHandler(cfg WebsiteConfig) http.HandlerFunc {
 			return
 		}
 
-		// THE HANDOVER, AND THE THREE ANSWERS IT OWES ARE NOT INTERCHANGEABLE.
+		// THE HANDOVER, AND THE THREE ANSWERS IT OWES ARE NOT INTERCHANGEABLE. The
+		// target id has been proven to be the caller's device by the gate above, so
+		// this is the first point at which the answer and the stream it rides to
+		// belong to the same principal.
 		delivered, err := cfg.DecisionRelay.RelayDecision(r.Context(), req.TargetID, req.RequestID,
 			string(decision), human.ID)
 		if err != nil {

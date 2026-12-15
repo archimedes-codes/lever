@@ -226,6 +226,67 @@ func (f *fakeDecisionRelay) calls() []relayDecisionCall {
 	return append([]relayDecisionCall{}, f.relayed...)
 }
 
+// fakeControlOwnership is an in-memory ControlOwnership. It records every question
+// the handler asked, because the acceptance criterion on the decision route's
+// ownership gate is about ORDER: a miss must stop the answer before the relay is
+// reached, and a fake that only ever answered yes cannot show that.
+//
+// owned is the answer every (userID, deviceID) pair gets, which is deliberately
+// coarser than a per-device table: the seam's contract is one bool, and a fake that
+// modelled ownership per pair would be modelling the store's SQL rather than the
+// handler's gate. err is settable so the 500 arm — a read that FAILED, which is a
+// different fact from a miss — is reachable.
+type fakeControlOwnership struct {
+	mu    sync.Mutex
+	owned bool
+	err   error
+	asked []ownershipCall
+	// afterRelay, when true, records that the relay had ALREADY been called by the
+	// time this question arrived. It is how a test asserts the gate ran FIRST
+	// without depending on goroutine timing.
+	afterRelay func()
+}
+
+// ownershipCall is one OwnsDevice question as the fake recorded it.
+type ownershipCall struct {
+	userID   string
+	deviceID string
+}
+
+// newFakeControlOwnership builds an ownership seam that says every device is the
+// caller's, which is the happy-path configuration.
+func newFakeControlOwnership() *fakeControlOwnership {
+	return &fakeControlOwnership{owned: true}
+}
+
+// OwnsDevice records the question and answers the configured pair.
+func (f *fakeControlOwnership) OwnsDevice(_ context.Context, userID, deviceID string) (bool, error) {
+	f.mu.Lock()
+	observed := f.afterRelay
+	f.asked = append(f.asked, ownershipCall{userID: userID, deviceID: deviceID})
+	owned, err := f.owned, f.err
+	f.mu.Unlock()
+	if observed != nil {
+		observed()
+	}
+	return owned, err
+}
+
+// calls returns the questions asked so far.
+func (f *fakeControlOwnership) calls() []ownershipCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ownershipCall{}, f.asked...)
+}
+
+// notOwned makes every question answer false, which is the "not yours" configuration.
+func (f *fakeControlOwnership) notOwned() *fakeControlOwnership {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.owned = false
+	return f
+}
+
 // fakeMinter is an in-memory Minter. Every mint records the owner the handler
 // passed, because the acceptance criterion "the minted code's user_id is the
 // signed-in human's id" is about exactly that argument.
