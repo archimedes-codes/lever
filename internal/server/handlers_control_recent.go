@@ -23,8 +23,11 @@
 //     are; what moves is the envelope that only this route answers with.
 //
 // WHAT STAYS BEHIND: the verb set, the request and response types the two routes share,
-// the message block, the outstanding bound, the ownership helper and the ?limit= policy.
-// A reader looking for any of those does not need to know this file exists.
+// the message block, the outstanding bound and the ownership helper. A reader looking for any
+// of those does not need to know this file exists. The shared decode plumbing is in
+// handlers_control_request.go — the seam this file's sibling split drew — so the ?limit=
+// policy is split across the two: controlRecentCommandsLimit's ceiling is here and
+// controlLimitFromQuery's three rules are there.
 package server
 
 import (

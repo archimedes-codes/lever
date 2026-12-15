@@ -9,6 +9,14 @@
 // handlers_control_commands.go, because reading a lease and dispatching a verb are
 // different decisions about different collaborators.
 //
+// THE SHARED REQUEST PLUMBING IS NOT HERE EITHER, in handlers_control_request.go: the
+// bounded body decoder, the shared ?limit= parser, the body-failure status mapper and
+// the log scrubber. They are not the lease's subject and four route files reach them,
+// and the file that split them out argues the seam there. What stays below is what the
+// three routes own and no other route reads: the will's three words, their four wire
+// types, and controlTargetsLimit — the ?limit= caller whose ceiling and sign check are
+// this route's policy.
+//
 // THE BEAT IS A LAST WILL AND THAT IS THE FEATURE, not a field. A `connected`
 // boolean breaks the first time a client disappears without disconnecting — the
 // failure mode internal/presence's header names, and the reason the package has no
@@ -57,12 +65,8 @@
 package server
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -137,18 +141,20 @@ const (
 	controlRecentTargetsMax     = 1000
 )
 
-// The presence routes' client-visible messages.
+// The presence routes' client-visible messages. Four are here and the four the shared
+// decode plumbing answers with are in handlers_control_request.go, beside the failures
+// they describe.
 //
 // Every one is a fixed literal here and NEVER a wrapped error's text, per
 // respond.go's contract. There are four and each names a different fact, on the
 // ground handlers_sync.go's message block states for its own four: two facts sharing
 // one message is one message an operator cannot read.
 const (
-	// controlUnavailableMessage answers a nil control surface. ONE constant for
-	// every route in this file and in handlers_control_commands.go, and the reason
-	// it is shared rather than duplicated per route is that it is ONE deployment
-	// fact — there is no control surface here — and it is the same fact wherever it
-	// is reported.
+	// controlUnavailableMessage answers a nil control surface. ONE constant for every
+	// control route in the package — these three, the command route and the audit read —
+	// and the reason it is shared rather than duplicated per route is that it is ONE
+	// deployment fact — there is no control surface here — and it is the same fact
+	// wherever it is reported.
 	controlUnavailableMessage = "control is unavailable: no control surface is configured"
 	// controlUnauthenticatedMessage answers a request that reached a handler with
 	// no device in its context. DEFENSIVE and unreachable through the router,
@@ -444,199 +450,6 @@ func controlTargetsLimit(r *http.Request) (int, error) {
 		// answer and still gets a list. `truncated` is what tells it the list was
 		// cut, so nothing is hidden by the clamp.
 		return controlRecentTargetsMax, nil
-	}
-	return parsed, nil
-}
-
-// controlLimitFromQuery is the ?limit= parser both control routes share, and it is WHERE
-// THE THREE RULES LIVE rather than in the two callers: absent is the default, a
-// non-positive value is refused, and a value over a ceiling is clamped DOWN by the caller
-// that owns the ceiling.
-//
-// It answers (limit, ok), and ok is FALSE for a value that is present and unusable: the
-// caller answers controlBadLimitMessage without seeing a parse error, because naming the
-// offending value in a body would be naming the caller's own query back at it for nothing.
-//
-// controlTargetsLimit and controlRecentCommandsLimit keep their own ceiling and are two
-// lines each on top of this. What they must NOT do is drift on the rules above, and one
-// parser body is what makes that a fact rather than an agreement between two readers.
-func controlLimitFromQuery(r *http.Request) (int, bool) {
-	value := strings.TrimSpace(r.URL.Query().Get("limit"))
-	if value == "" {
-		return controlDefaultLimit, true
-	}
-	parsed, err := parseControlInt(value)
-	if err != nil || parsed <= 0 {
-		return 0, false
-	}
-	return parsed, true
-}
-
-// respondControlDecodeError maps a body failure to its one status: 413 over the
-// bound, 400 for every other way a body can be wrong.
-//
-// THE TWO ARE NOT COLLAPSIBLE and the tree has both precedents —
-// respondNotificationDecodeError takes the 413 arm and handlePairingClaim folds it
-// into a 400. This surface takes the 413 arm, on the notifications' stated ground
-// that a body over the bound is a distinct client fact and folding it into a 400
-// hides a version skew behind a syntax error.
-func respondControlDecodeError(w http.ResponseWriter, err error) {
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
-		respondError(w, http.StatusRequestEntityTooLarge, controlTooLargeMessage)
-		return
-	}
-	respondError(w, http.StatusBadRequest, controlMalformedBodyMessage)
-}
-
-// --- shared control-surface plumbing ------------------------------------------
-//
-// The names below are used by MORE THAN ONE control file, and they live here rather
-// than in a third file because they are the control surface's decode-and-log
-// plumbing and this file is the one a reader meets first. Each says in its own doc
-// which routes reach it. The set has GROWN past the two files this section used to
-// name — the stream's log arm now reaches errLogControlFailed, and the two ?limit=
-// parsers share controlLimitFromQuery and controlDefaultLimit down here — and the
-// reason they stay rather than moving is the one this paragraph gives: what must not
-// drift is the BEHAVIOUR, and a helper that moved would be one more file for a leak
-// sweep to miss.
-//
-// The DEFAULTS are the other half of that set and they do NOT live here, because each
-// one is named for its route: controlRecentTargetsDefault in the const block above and
-// controlRecentCommandsDefault in handlers_control_recent.go. They read the same value
-// today and a reader of either route finds its number where the route is.
-
-// maxControlBodyBytes bounds one request body on every control route.
-//
-// 512 is maxNotificationBodyBytes' number and it is the right class for a body
-// whose whole payload is an id pair and one vocabulary word: the largest body on
-// this surface is the command's, at roughly 150 bytes with generous indentation.
-// The bound exists so a device cannot make lever read an arbitrary amount of memory
-// per request, and it is deliberately small enough that a body carrying a PROMPT
-// would not fit — which is the never-store rule enforced at the wire rather than
-// only argued in a comment.
-const maxControlBodyBytes = 512
-
-// The remaining control-surface messages: the two routes' bodies share them, and
-// each names a fact no other message in either file states.
-const (
-	// controlInternalMessage is the catch-all on both files. The underlying error
-	// is logged through errLogControlFailed and never sent.
-	controlInternalMessage = "the control request could not be completed"
-	// controlMalformedBodyMessage answers every way a body can be wrong: absent,
-	// unparseable, not an object, carrying trailing data, carrying an unknown key,
-	// or carrying a field that is missing or empty. ONE message for all of them,
-	// on notifyMalformedMessage's stated rule — telling a client which keys the
-	// handler knows would document lever's schema in an error body.
-	controlMalformedBodyMessage = "the request body must be a JSON object of known fields"
-	// controlTooLargeMessage answers a body over maxControlBodyBytes. 413 and not
-	// 400, on the notifications' stated ground: a body over the bound is a distinct
-	// client fact and folding it into a 400 hides a version skew behind a syntax
-	// error.
-	controlTooLargeMessage = "the control request is too large"
-	// controlBadLimitMessage answers a ?limit= that is present and unusable — not
-	// an integer, or not positive. Its own message rather than the malformed-body
-	// one, on syncTooManyRecordsMessage's ground: the query is not a body, and a
-	// client that has to fix its request needs to know which part was wrong.
-	//
-	// BOTH ?limit= ROUTES ANSWER WITH IT. controlTargetsLimit and
-	// controlRecentCommandsLimit have their own ceilings — 1000 and 500 — and one
-	// refusal for a bad query, because the client's mistake is the same mistake
-	// whatever route it made it on.
-	controlBadLimitMessage = `the "limit" query parameter must be a positive integer`
-)
-
-// controlDefaultLimit is the ?limit= both control ?limit= routes answer with when the
-// query names none.
-//
-// ONE VALUE AND NOT TWO, which is a deliberate collapse rather than a coincidence:
-// controlRecentTargetsDefault and controlRecentCommandsDefault were both 100, and a
-// default is not a policy anyone argues about the way a ceiling is. The two ceilings
-// stay SEPARATE (controlRecentTargetsMax 1000, controlRecentCommandsMax 500) because
-// they bound different things — leases in memory and rows on a ledger — and each
-// says so where it is declared.
-const controlDefaultLimit = 100
-
-// decodeControlBody reads one bounded body into target, refusing everything the
-// control surface's contract does not allow.
-//
-// THE SAME THREE RULES THE NOTIFICATIONS ROUTE'S DECODER MAKES, and they are the
-// rules this surface needs rather than a second opinion:
-//
-//   - DisallowUnknownFields, so a key the handler does not declare is a 400. On a
-//     surface whose bodies are an id pair and a vocabulary word, an unknown key is
-//     either a version skew or a probe for a field this handler never reads — and a
-//     `prompt` or `args` key is BOTH, which is the reason the bound above is 512.
-//   - decoded.More() refuses a second JSON value rather than discarding it.
-//   - http.MaxBytesReader's first argument is deliberately NIL, on
-//     readSyncPushBody's stated ground: the writer argument ties the bound to the
-//     connection by asking it to CLOSE it on overflow, and this surface answers 413
-//     WITH A BODY — a closed connection would make that body undeliverable. The
-//     bound is unchanged and the read still fails with *http.MaxBytesError at the
-//     same byte.
-//
-// body is an io.ReadCloser and not an io.Reader because http.MaxBytesReader takes
-// one; net/http owns r.Body and it is never closed here, on handlePairingClaim's
-// rule.
-func decodeControlBody(body io.ReadCloser, target any) error {
-	decoded := json.NewDecoder(http.MaxBytesReader(nil, body, maxControlBodyBytes))
-	decoded.DisallowUnknownFields()
-	if err := decoded.Decode(target); err != nil {
-		// io.EOF is what a Decode on an ABSENT body returns. It is not a syntax
-		// error anyone can act on, but it is still the same 400: there is no
-		// request to carry out.
-		return fmt.Errorf("server: decode control body: %w", err)
-	}
-	if decoded.More() {
-		return fmt.Errorf("server: decode control body: %w", errTrailingControlData)
-	}
-	return nil
-}
-
-// errTrailingControlData means a second JSON value followed the first.
-//
-// It is UNEXPORTED and no caller branches on it: respondControlDecodeError answers
-// ONE 400 for every body failure and ONE 413 for the size one, so this exists so the
-// wrap a reader sees says which of the failures it was. Nothing needs a sentinel in
-// the AGENTS.md sense.
-var errTrailingControlData = errors.New("the control body carries a second JSON value")
-
-// errLogControlFailed is the one thing between a collaborator error and the log line
-// on every failure arm of both control files — errLogNotifyFailed's and
-// errLogSyncFailed's shape: a fixed subject plus the error's TYPE with %T, and none
-// of its text.
-//
-// IT IS A FOURTH COPY RATHER THAN AN IMPORT, for the reason handlers_sync.go's gives
-// about the first three: what must not drift is the BEHAVIOUR (log the TYPE, never
-// the text), not the helper.
-//
-// THE LEAK IT ANSWERS IS THIS SURFACE'S OWN AND IT IS NOT A SECRET. A driver error
-// from RecordCommand wraps the command id and a statement fragment; an error from
-// the registry wraps nothing but a cancelled context. Neither is a credential —
-// device tokens and pairing codes never reach these routes — and the type-only form
-// is still the right one, because a command id is a client-issued key whose
-// existence is worth logging in the aggregate and not worth printing.
-//
-// IT IS NOT ONLY FOR THE COMMANDS FILE. handleControlStream's recheck arm reaches
-// it too, and that is the arm the ground was written for: RecheckTarget's error is
-// cmd/lever's `fmt.Errorf("lever: read device ownership: %w", err)` over a pgx
-// driver error, whose text can name a table, and the arm runs on a per-stream TIMER
-// rather than per request.
-func errLogControlFailed(err error) error {
-	return fmt.Errorf("control: %T", err)
-}
-
-// parseControlInt reads a signed integer out of a query value.
-//
-// It exists so controlTargetsLimit reads as a policy — absent is the default,
-// non-positive is refused, over the ceiling is clamped — rather than as an
-// strconv call with three checks around it. The offending value is NOT named in the
-// wrap's text: the caller answers a fixed 400 anyway, and the value is the caller's
-// own query string.
-func parseControlInt(value string) (int, error) {
-	parsed, err := strconv.Atoi(value)
-	if err != nil {
-		return 0, fmt.Errorf("server: control integer %q is not a whole number", value)
 	}
 	return parsed, nil
 }

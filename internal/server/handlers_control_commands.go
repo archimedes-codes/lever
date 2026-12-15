@@ -7,6 +7,11 @@
 // everything the dispatch shares: the verb set, the two wire types, the message block, the
 // outstanding bound and the fail-closed ownership helper.
 //
+// THE DECODE AND THE LOG SCRUBBER ARE NOT HERE EITHER. decodeControlBody,
+// respondControlDecodeError, maxControlBodyBytes and errLogControlFailed live in
+// handlers_control_request.go, which is the file handlers_control_presence.go was split
+// to give them; that file argues why the plumbing is one subject of its own.
+//
 // SIX STEPS, IN AN ORDER THAT MATTERS, and the order is the card's substance rather
 // than its plumbing:
 //
