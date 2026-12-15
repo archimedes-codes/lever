@@ -163,6 +163,13 @@ type app struct {
 	// test rather than by a deployment. Saying so here is the difference between a
 	// guard that documents a state and one that invents one.
 	presence *presence.Memory
+	// controlStreams is the ONE open-stream registry the control surface counts and the
+	// website's decision relay writes through, and it rides on app for the reason presence
+	// does: buildWeb takes the value the website's seam is adapted over, and it has to be
+	// the value Deps.Control.Streams holds rather than a second one built beside it. It is
+	// never nil from buildApp — server.NewControlStreams is the sole constructor — so a nil
+	// here is a hand-built app in a test, and both consumers read nil as "no registry".
+	controlStreams server.ControlStreams
 }
 
 // buildApp opens the collaborators: the store, and the notifier the SMTP
@@ -218,10 +225,20 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	// sweeper's nil branch is where run() reports it.
 	presenceRegistry := presence.New()
 
-	// THE CONTROL COLLABORATOR SET, over the same *store.PG and the same registry the
-	// website was just handed. It is a struct rather than four fields because
-	// server.ControlDeps is one, and a zero set is the no-database answer.
-	control := buildControlDeps(st, presenceRegistry, cfg, logger)
+	// THE OPEN-STREAM REGISTRY, and it is built HERE and handed to both consumers for
+	// the reason the presence registry above is: one value per process, so the count the
+	// shutdown line reports and the stream a recorded command rides in on are the same
+	// registry. server.NewControlStreams is the sole constructor and ControlDeps.Streams
+	// is typed by the interface it returns, which is what makes the field fillable from
+	// this package at all — before it existed the set could not be wired and the stream
+	// route answered 503 while the shutdown count read zero.
+	controlStreams := server.NewControlStreams()
+
+	// THE CONTROL COLLABORATOR SET, over the same *store.PG, the same presence registry
+	// and the same stream registry the website was just handed. It is a struct rather
+	// than four fields because server.ControlDeps is one, and a zero set is the
+	// no-database answer.
+	control := buildControlDeps(st, presenceRegistry, controlStreams, cfg)
 
 	// The boot context is threaded into the registry builder and consumed
 	// there: buildOIDC hands it to oidc.New, which bounds the discovery fetch
@@ -244,7 +261,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	// exactly the two deployment states Deps.Settings is nil in — no database, or
 	// no master key — and the two can never disagree about whether there is a
 	// settings collaborator.
-	webHandler, err := buildWeb(st, sessions, registry, pairing, settings, presenceRegistry, loginLimiter, cfg, logger)
+	webHandler, err := buildWeb(st, sessions, registry, pairing, settings, presenceRegistry, controlStreams, loginLimiter, cfg, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -266,7 +283,11 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 		// nil branch is a configuration answer for a hand-built app rather than a state
 		// buildApp produces.
 		presence: presenceRegistry,
-		// buildServerDeps assembles the injection point. See server_deps.go.
+		// controlStreams is the SAME registry Deps.Control.Streams holds, and it rides on
+		// app so buildWeb is handed the value rather than a second one built beside it —
+		// the reason the field's doc gives.
+		controlStreams: controlStreams,
+		// buildServerDeps assembles the injection point. See server_deps.
 		deps: buildServerDeps(serverDepsArgs{
 			store:         st,
 			notifier:      notifier,
@@ -464,8 +485,64 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	}
 	defer a.store.Close()
 
+	// THE SIX BACKGROUND GOROUTINES' CANCELLATION AND THEIR JOIN, REGISTERED TOGETHER, and
+	// the pairing is the fix rather than the tidy-up. TWO MEASURED FACTS forced it.
+	//
+	//   - The join used to be deferred a hundred lines BELOW the point the goroutines were
+	//     started, behind six goroutines' worth of configuration, so a boot that failed
+	//     anywhere in between started them and registered no join at all. MEASURED:
+	//     TestRunReportsABusyAddress hung in joinSweeper for its whole test timeout, and
+	//     the reason was not a slow join but that nothing was waiting for the goroutines at
+	//     all. Registering both at the derivation is the shape that cannot drift, and it is
+	//     what makes AGENTS.md's "no goroutine outlives the process" true on every return
+	//     path rather than only on the ones that reach srv.Start.
+	//   - The two capability interfaces the literal needs come from a and cfg alone, so they
+	//     are derived HERE and the literal is complete where it is registered.
+	//
+	// THE CANCELLATION IS THIS FUNCTION'S AND NOT THE CALLER'S: sweepCtx is derived from
+	// ctx because the sweepers stop when run() stops, and a caller's context that outlives
+	// run() would leave six goroutines waiting on a signal meant for the process. It is NOT
+	// what the server serves on — srv.Start watches ctx, and the two are different facts.
+	//
+	// THE ORDER OF THE TWO DEFERS IS JOIN-THEN-CANCEL, the reverse of the usual reading
+	// because it is the one this file needs: the goroutines are stopped and waited for
+	// BEFORE the store is closed (`defer a.store.Close()` above runs last, and a sweeper
+	// still holding a pool reference while the pool closes is a use-after-close rather than
+	// a leak), and the cancellation that tells them to stop is registered AFTER the join.
+	var (
+		sessionService sessionSweeper
+		pairingSweep   pairingSweeper
+	)
+	if a.sessions != nil {
+		sessionService = a.sessions
+	}
+	pairingSweep = pairingSweeperFor(a.store)
+
+	sweepCtx, cancelSweepers := context.WithCancel(ctx)
+	defer runBackgroundSweepers(sweepCtx, backgroundSweepers{
+		sessions:        sessionService,
+		sessionInterval: cfg.SessionSweepInterval,
+		pairing:         pairingSweep,
+		pairingInterval: cfg.PairingSweepInterval,
+		claim:           a.deps.Limiter,
+		login:           a.loginLimiter,
+		queue:           a.notifyQueue,
+		queueInterval:   cfg.NotifyQueueInterval,
+		// The queue's final drain is bounded by its own budget, and LEVER_SHUTDOWN_TIMEOUT
+		// is that budget: it cannot outlive the shutdown it belongs to.
+		queueShutdownTimeout: cfg.ShutdownTimeout,
+		// THE SIXTH, and the configured value is the PERIOD and not a TTL halved:
+		// internal/presence's own Memory.Run derives ttl/2 and would have left
+		// LEVER_PRESENCE_SWEEP_INTERVAL parsed, validated and read by nothing.
+		presence:         a.presence,
+		presenceInterval: cfg.PresenceSweepInterval,
+		logger:           logger,
+	})
+	defer cancelSweepers()
+
 	srv, err := newServer(cfg, logger, a.deps)
 	if err != nil {
+		cancelSweepers()
 		return err
 	}
 
@@ -477,115 +554,42 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 
 	// THE DEAD-LETTER COUNT, read once at boot and printed beside the startup line's
 	// configuration. It is the operator's only signal that anything is parked — lever
-	// has no metrics (card #15 is open) — and it is read AFTER the server is built and
-	// BEFORE the sweepers start, so a boot that cannot see the table says so rather
-	// than reporting a zero it never measured.
+	// has no metrics (card #15 is open) — and it is read AFTER the server is built, so a
+	// boot that cannot see the table says so rather than reporting a zero it never
+	// measured. (The sentence this used to end with — "and BEFORE the sweepers start" —
+	// went stale when the sweepers' defers moved up beside sweepCtx: they are started
+	// BEFORE this line now, and the order that matters is the join's, which is still
+	// ahead of `defer a.store.Close()`.)
 	logDeadLetters(ctx, logger, notifyQueueFor(a.store))
 
-	// The background sweepers are started here and joined on the way out: cmd/lever
-	// owns the two budgets it built and the session service it built over the store,
-	// exactly as run owns the store above. srv.Start is the blocking call, so the
-	// defer is what makes the join happen on every return path rather than only the
-	// clean one — and it runs before `defer a.store.Close()`, in reverse order, which
-	// is the order that matters: a sweeper still holding a pool reference while the
-	// pool closes would be a use-after-close rather than a leak.
+	// WHAT THE SIX GOROUTINES ARE, and the paragraph that used to live here moved up to
+	// the defers beside sweepCtx, because the defers are where a reader looks for them:
 	//
-	// FIVE GOROUTINES, ONE function. The claim budget's, the login budget's, the
-	// session sweeper's, the pairing-code sweeper's and the notification queue's are all
-	// owned here, because internal/server must never start one: it holds a nil-able
+	//   - the claim budget's and the login budget's, both ratelimit.Limiters whose Run
+	//     evicts idle buckets;
+	//   - the session sweeper's and the pairing-code sweeper's, both table sweeps;
+	//   - the notification queue's, which CLAIMS ROWS OUT OF THE VERY STORE
+	//     `defer a.store.Close()` IS ABOUT TO CLOSE — the sharpest reason the join is
+	//     ordered before it; and
+	//   - the presence registry's, which sweeps memory rather than a table, holds no pool
+	//     reference, and joins LAST of the six.
+	//
+	// cmd/lever owns all six and internal/server never starts one: it holds a nil-able
 	// reference to each, and "whoever opened it owns it" is the rule that put the
-	// limiter's sweeper in this package.
-	//
-	// THE FIFTH OBEYS THE RULE FOR A SHARPER REASON THAN THE OTHER FOUR: it claims rows
-	// out of the very store `defer a.store.Close()` below is about to close, which is why
-	// runBackgroundSweepers joins it FIRST rather than last.
-	//
-	// AND THERE IS A SIXTH NOW, the presence registry's, which is the one the remote-
-	// control card added: it sweeps memory rather than a table, holds no pool reference,
-	// and joins LAST of the six. Its goroutine is started and joined inside
-	// runPresenceSweeper (presence.go), and runBackgroundSweepers holds that join —
-	// see sweepers.go's note on the hand-declared `chan error` group for why adding a
-	// sixth sweeper reddens nothing until a TEST is extended by hand, and for the two
-	// tests that now cover it.
-	//
-	// The session service is reached through the capability interface
-	// sessionSweeper rather than through *web.SessionService, so the dependency is
-	// on the METHOD — the same move the sweeper interface makes for Run. The
-	// pairing sweeper is reached the same way, through pairingSweeper rather than
-	// through *store.PG.
-	//
-	// The two capability interfaces below are filled through pairingSweeperFor and
-	// the a.sessions check rather than by assigning the concrete types into
-	// interface fields directly.
-	//
-	// THE TYPED-NIL GUARD IS DEFENSIVE, NOT LOAD-BEARING TODAY — and saying so is
-	// the point of this paragraph, because the previous version called it
-	// "LOAD-BEARING" and sent the next reader looking for a configuration that does
-	// not exist. The failure it defends against is real: a.store is a store.Store,
-	// so assigning its nil *store.PG to an interface field directly would make the
-	// field NON-nil while holding a nil pointer, and runBackgroundSweepers would
-	// start a goroutine that sweeps a nil pool — "the server boots with no
-	// Postgres" would fail on a goroutine rather than on a route.
-	//
-	// WHAT MAKES IT UNREACHABLE TODAY: store.Open is the ONLY constructor of a
-	// store.Store in the tree. It returns *Disabled when LEVER_DATABASE_URL is
-	// unset and otherwise a *PG whose pgxpool.NewWithConfig would already have
-	// failed on an unusable config, and *PG's pool field is unexported with no
-	// setter — so there is no *PG anywhere in the program with a nil pool. The
-	// assertion's failure arm therefore never fires in production, and its success
-	// arm is what every configured-database boot takes.
-	//
-	// It stays anyway, because it costs one type assertion and the day a second
-	// Store implementation appears the alternative is a nil-pointer sweep. What
-	// changed is the comment: a guard that claims to be load-bearing invites the
-	// next reader to go find the configuration that reaches it, and there isn't
-	// one. TestThePairingSweeperTypedNilGuardKeepsADisabledStoreOutOfTheInterface
-	// pins the CONVERSION, which is the part a future Store implementation would
-	// actually exercise.
-	var (
-		sessionService sessionSweeper
-		pairingSweep   pairingSweeper
-	)
-	if a.sessions != nil {
-		sessionService = a.sessions
-	}
-	pairingSweep = pairingSweeperFor(a.store)
-	defer runBackgroundSweepers(ctx, backgroundSweepers{
-		sessions:        sessionService,
-		sessionInterval: cfg.SessionSweepInterval,
-		pairing:         pairingSweep,
-		pairingInterval: cfg.PairingSweepInterval,
-		claim:           a.deps.Limiter,
-		login:           a.loginLimiter,
-		// THE FIFTH, and the two fields are the queue buildApp built and the tick
-		// LEVER_NOTIFY_QUEUE_INTERVAL set. Both are zero-value-safe: a nil queue is a
-		// logged no-op rather than a goroutine, and a zero interval waits on ctx instead
-		// of panicking in time.NewTicker.
-		queue:         a.notifyQueue,
-		queueInterval: cfg.NotifyQueueInterval,
-		// THE SAME BUDGET THE GRACEFUL-SHAPE PATH READS, so the worker's final
-		// drain cannot outlive the shutdown it belongs to. A non-positive value is
-		// impossible from config.Load and falls back inside runNotifyQueue.
-		queueShutdownTimeout: cfg.ShutdownTimeout,
-		// THE SIXTH, and it is the presence registry buildApp built and the tick
-		// LEVER_PRESENCE_SWEEP_INTERVAL set. THE CONFIGURED VALUE IS THE PERIOD and
-		// not a TTL halved, which is the reconciliation this card makes: internal/
-		// presence's own Memory.Run derives ttl/2 for itself and would have left the
-		// key parsed, validated and read by nothing.
-		//
-		// The registry is never nil from buildApp, so the sweeper's nil branch is
-		// reached by a hand-built app rather than by a deployment — and both are
-		// zero-value-safe in the same way the fifth's are: a nil registry is a logged
-		// no-op rather than a goroutine, and a zero interval waits on ctx instead of
-		// panicking in time.NewTicker.
-		presence:         a.presence,
-		presenceInterval: cfg.PresenceSweepInterval,
-		logger:           logger,
-	})
+	// limiter's sweeper in this package. The session service is reached through the
+	// sessionSweeper capability interface rather than through *web.SessionService, and the
+	// pairing sweeper through pairingSweeper rather than through *store.PG, so the
+	// dependency is on the METHOD — the same move the sweeper interface makes for Run.
+	// runBackgroundSweepers holds the joins, and sweepers.go's note on its hand-declared
+	// `chan error` group records why adding a SEVENTH reddens nothing until a TEST is
+	// extended by hand.
 
-	// Cancelling ctx — SIGINT, SIGTERM, or a test — triggers the graceful
-	// shutdown inside Serve, so there is one exit path and no second goroutine
-	// waiting on the signal here.
+	// Cancelling ctx — SIGINT, SIGTERM, or a test — triggers the graceful shutdown
+	// inside Serve, so there is one exit path and no second goroutine waiting on the
+	// signal here. srv.Start watches ctx and NOT sweepCtx, and the two are deliberately
+	// different signals: ctx is "the world has gone away", and sweepCtx is "this function
+	// is returning", which the deferred cancel above performs on every path — including
+	// the ones that never reach here, which is the case that used to hang.
 	if err := srv.Start(ctx); err != nil {
 		return err
 	}

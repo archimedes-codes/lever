@@ -152,6 +152,11 @@ func (s *Server) handleControlStream(w http.ResponseWriter, r *http.Request) {
 	}
 	// The registry is read straight off the field rather than through an accessor,
 	// because Deps.Control is a value and there is exactly one registry per process.
+	// IT IS ALSO THE ONLY REGISTRY, and that is the property this handler used to have
+	// to take on trust: it never constructs one of its own, so the streams it opens on
+	// are the streams cmd/lever's buildControlDeps counted and the streams the command
+	// route's SendCommand writes to. A second registry here would be a count nobody
+	// could reach and a delivery nobody counted.
 	// A NIL REGISTRY IS THE SECOND ABSENCE ANSWER, and it is not the same fact as
 	// the one above: a wiring that supplies the three collaborators but no registry
 	// has a control surface that cannot count what it is holding, and ADR 0012's

@@ -117,10 +117,18 @@ var _ web.PresenceReader = presenceRegistryAdapter{}
 // buildApp may hand back an app whose Control surface has no database behind it.
 // The line names the cause, because "not started" on its own is the fact an
 // operator has to go looking for.
-func runPresenceSweeper(ctx context.Context, registry presence.Registry, interval time.Duration, logger *slog.Logger) {
+//
+// IT RETURNS THE LOOP'S OWN ERROR, and the return value is what
+// runBackgroundSweepers' sixth goroutine sends on the channel its join reads. THE
+// FUNCTION USED TO RETURN NOTHING and its caller sent `sweepCtx.Err()` instead, which is
+// the same value by construction and a second place to get it wrong: the loop returns
+// ctx.Err() on every path, so sending the loop's own return says what actually happened
+// rather than re-reading the context after the fact. One report, one source.
+func runPresenceSweeper(ctx context.Context, registry presence.Registry, interval time.Duration,
+	logger *slog.Logger) error {
 	if registry == nil {
 		logger.Info("presence sweeper: not started (no presence registry is configured)")
-		return
+		return nil
 	}
 
 	// Buffered by one so no goroutine can ever block on its send, which would defeat
@@ -134,6 +142,7 @@ func runPresenceSweeper(ctx context.Context, registry presence.Registry, interva
 		// expired leases now accumulate until the next restart.
 		logger.Error("presence sweeper: stopped before shutdown", "error", err)
 	}
+	return err
 }
 
 // runPresenceSweepLoop is the ticker runPresenceSweeper's goroutine runs. It is
@@ -161,6 +170,10 @@ func runPresenceSweepLoop(ctx context.Context, logger *slog.Logger, registry pre
 	if interval <= 0 {
 		<-ctx.Done()
 		sweepPresenceLeases(logger, registry, time.Now())
+		// THE ERROR IS ctx.Err() OF THE ctx THIS FUNCTION WAS GIVEN, AND run() derives that
+		// ctx from the caller's rather than taking it bare: the sweepers stop when run()
+		// stops, on every return path, and a caller's context that outlives run() would
+		// leave six goroutines waiting on a signal meant for the process.
 		return ctx.Err()
 	}
 

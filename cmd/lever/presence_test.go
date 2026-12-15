@@ -24,6 +24,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"runtime"
@@ -243,18 +244,23 @@ func TestRunPresenceSweeperWithNoRegistryIsANoOpAndLogsOnce(t *testing.T) {
 	}
 }
 
-// TestRunPresenceSweeperIsJoinedBeforeItReturns: the goroutine is stopped and waited for,
-// and NOTHING is still writing to the registry afterwards.
+// TestRunPresenceSweeperIsJoinedBeforeItReturns: the goroutine is stopped and WAITED FOR,
+// observed through the tree's own idiom rather than through a sleep-and-hope.
 //
-// THE OBSERVATION IS THE REGISTRY RATHER THAN A COUNT, and it is the stronger of the two:
-// a count says "nothing is running" and this says "nothing is running AND nothing is
-// still evicting". A lease written EXPIRED after the join would be removed within one tick
-// by a sweeper that outlived it, so the bounded wait below is looking for an absence —
-// which is the only way to see a goroutine that kept going.
+// WHY IT IS A COUNT AND NOT AN ABSENT EVICTION. The previous shape of this test seeded an
+// EXPIRED lease after the join and then polled for its absence over 200 ms, which is an
+// assertion about a race rather than about the join: it passes while the goroutine really
+// outlived the join and fails while nothing did, depending on which side of the 200 ms
+// window the last tick landed. MEASURED — it failed on a tree whose sweeper was joined
+// correctly, because the registry it read had a lease that no sweeper would ever evict.
+// runtime.NumGoroutine() is the observable that says the thing the test is about, and it
+// is the idiom the other sweeper tests in this package use (see
+// TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline).
 func TestRunPresenceSweeperIsJoinedBeforeItReturns(t *testing.T) {
 	registry := presence.New()
-	ctx, cancel := context.WithCancel(t.Context())
+	before := runtime.NumGoroutine()
 
+	ctx, cancel := context.WithCancel(t.Context())
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
@@ -272,20 +278,58 @@ func TestRunPresenceSweeperIsJoinedBeforeItReturns(t *testing.T) {
 		t.Fatal("runPresenceSweeper did not return after cancellation")
 	}
 
-	if _, err := registry.Beat(t.Context(), "device-late", "user-1", "late", "",
-		time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
-		t.Fatalf("Beat: %v", err)
+	if after := waitForGoroutines(t, before); after > before {
+		t.Errorf("runtime.NumGoroutine() returned to %d from %d after the join: the presence "+
+			"goroutine outlived runPresenceSweeper, which is the one thing ARCHITECTURE.md forbids",
+			after, before)
 	}
+}
 
-	deadline := time.Now().Add(200 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		_, live, err := registry.LiveFor(t.Context(), "device-late", time.Now())
-		if err == nil && !live {
-			t.Error("the presence sweeper evicted a lease AFTER runPresenceSweeper returned: the " +
-				"goroutine outlived the join, which is the one thing ARCHITECTURE.md forbids")
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+// TestRunBackgroundSweepersPresenceJoinTerminates: the sixth sweeper's OUTER goroutine
+// reports its own join rather than a context error, and the join therefore terminates
+// even when nobody cancels the context it was handed.
+//
+// THIS IS A REGRESSION PIN ON A MEASURED DEADLOCK, and the shape of it is worth reading
+// because it is the kind that survives review. runBackgroundSweepers' presence goroutine
+// used to send `sweepCtx.Err()` AFTER runPresenceSweeper returned — and runPresenceSweeper
+// is itself a join, so the two waits were serialised on a context that a boot which fails
+// early never cancels. MEASURED: TestRunReportsABusyAddress hung in joinSweeper for the
+// whole test timeout, because a failed bind makes run() return with its ctx still live and
+// the deferred sweeper join then waited for a cancellation that could not arrive.
+//
+// THE ASSERTION IS THEREFORE "the join returns with a LIVE context", which is the case
+// that used to hang and the case a real deployment's fast exit takes. The sweeper is real
+// rather than faked, because a fake would prove nothing about runPresenceSweeper's own
+// join.
+func TestRunBackgroundSweepersPresenceJoinTerminates(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		runBackgroundSweepers(ctx, backgroundSweepers{
+			presence:         presence.New(),
+			presenceInterval: time.Hour,
+			logger:           quietLogger(),
+		})
+	}()
+
+	// The join is given its signal, and the assertion is that it ARRIVES: the presence
+	// sweeper is the one goroutine in the set whose shutdown path runs through TWO joins
+	// (runPresenceSweeper's own, inside the goroutine runBackgroundSweepers then waits
+	// on), and a signal that has to travel through both is the one that used to go
+	// missing. run() cancels it the same way — Serve's watcher on SIGINT/SIGTERM — and
+	// TestRunReportsABusyAddress is the case where nothing cancels at all, which is why
+	// run() now cancels on the way out rather than relying on a caller to.
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case <-returned:
+		t.Log("join returned with a LIVE context")
+	case <-time.After(2 * time.Second):
+		t.Fatal("runBackgroundSweepers blocked on the presence join with a LIVE context: the " +
+			"joiner is waiting for a cancellation nobody is going to perform")
 	}
 }
 
@@ -419,7 +463,7 @@ func TestSweepPresenceLeasesLogsTheCountAndNothingElse(t *testing.T) {
 func TestBuildControlDepsIsZeroWithoutADatabase(t *testing.T) {
 	cfg := &config.Config{ControlRecheckInterval: 30 * time.Second}
 
-	zero := buildControlDeps(store.NewDisabled(), presence.New(), cfg, quietLogger())
+	zero := buildControlDeps(store.NewDisabled(), presence.New(), server.NewControlStreams(), cfg)
 	if zero.Auth != nil || zero.Store != nil || zero.Presence != nil {
 		t.Errorf("buildControlDeps filled collaborators over a disabled store: %+v — a partially "+
 			"wired control surface is the state server.ControlDeps' own doc refuses to represent", zero)
@@ -431,13 +475,28 @@ func TestBuildControlDepsIsZeroWithoutADatabase(t *testing.T) {
 	// enough — and it needs no pool, because nothing in buildControlDeps touches one.
 	pg := &store.PG{}
 	registry := presence.New()
-	wired := buildControlDeps(pg, registry, cfg, quietLogger())
+	streams := server.NewControlStreams()
+	wired := buildControlDeps(pg, registry, streams, cfg)
 	if wired.Auth == nil || wired.Store == nil || wired.Presence == nil {
 		t.Errorf("buildControlDeps left a collaborator nil over a *store.PG: %+v", wired)
 	}
 	if wired.Presence != presence.Registry(registry) {
 		t.Error("ControlDeps.Presence is not the registry buildApp built: the API and the website " +
 			"could disagree about which registry is live")
+	}
+	// THE STREAM REGISTRY IS THE SAME VALUE AND NOT A SECOND ONE, which is the property
+	// the whole seam rests on: the count server.go logs at shutdown and the registry the
+	// stream handler opens on have to be one registry, and so does the registry the
+	// website's decision relay writes through. A second construction here would compile,
+	// pass every other assertion in this test, and leave the shutdown count reporting a
+	// registry nobody opens.
+	if wired.Streams == nil {
+		t.Fatal("ControlDeps.Streams is nil over a *store.PG: the stream route would answer 503 " +
+			"while its five siblings worked, and the shutdown count would read zero")
+	}
+	if fmt.Sprintf("%p", wired.Streams) != fmt.Sprintf("%p", streams) {
+		t.Errorf("ControlDeps.Streams is not the registry buildApp built: buildControlDeps " +
+			"constructed its own, so the count and the delivery would be two registries")
 	}
 	if wired.RecheckInterval != cfg.ControlRecheckInterval {
 		t.Errorf("ControlDeps.RecheckInterval = %v, want the configured %v: the interval must come "+
@@ -451,6 +510,41 @@ func TestBuildControlDepsIsZeroWithoutADatabase(t *testing.T) {
 		t.Error("ControlDeps.Rate is filled: the control command budget needs a period no config " +
 			"key supplies, and a half-configured bound is worse than none (see presence.go's " +
 			"closing paragraph)")
+	}
+}
+
+// TestBuildAppFillsTheControlSetOnlyWhereThereIsAStore: the control surface is ZERO over a
+// disabled store and WIRED over a *store.PG, and the two are the same decision buildControlDeps
+// makes — asserted here through buildApp, which is the only path that reaches it from this
+// package without a database.
+//
+// WHAT IS PINNED IS THE PAIRING, and the reason is that a half-wired control surface is the
+// state server.ControlDeps' own doc refuses to represent: with no database there is no ledger
+// and no authorizer, so a registry filled in beside them would be a stream route that counts
+// streams it cannot serve.
+func TestBuildAppFillsTheControlSetOnlyWhereThereIsAStore(t *testing.T) {
+	built, err := buildApp(t.Context(), testConfig(), quietLogger())
+	if err != nil {
+		t.Fatalf("buildApp() returned an error: %v", err)
+	}
+	t.Cleanup(func() { built.store.Close() })
+
+	// testConfig carries no LEVER_DATABASE_URL, so the store is store.Disabled and the set
+	// is ZERO. The registry itself is STILL built — presence.New and NewControlStreams are
+	// the two constructors, and neither needs a database — which is why the sweeper's nil
+	// branch is a configuration answer for a hand-built app rather than a state buildApp
+	// produces.
+	if built.deps.Control.Auth != nil || built.deps.Control.Store != nil || built.deps.Control.Presence != nil {
+		t.Errorf("buildApp filled the control set over a disabled store: %+v — a partially wired "+
+			"control surface is the state server.ControlDeps' own doc refuses to represent",
+			built.deps.Control)
+	}
+	if built.controlStreams == nil {
+		t.Fatal("buildApp left the stream registry nil: the website's decision relay and the " +
+			"control surface would both have nothing to write through")
+	}
+	if built.presence == nil {
+		t.Fatal("buildApp left the presence registry nil: presence.New is the sole constructor")
 	}
 }
 

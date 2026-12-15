@@ -23,9 +23,6 @@
 package main
 
 import (
-	"log/slog"
-	"time"
-
 	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/presence"
 	"github.com/archimedes-codes/lever/internal/server"
@@ -75,12 +72,14 @@ import (
 //     TTL as a Beat ARGUMENT so the package stays a leaf, and the beat that passes it
 //     is internal/server's.
 //
-// The logger is taken and not used, which is worth stating because an unused parameter
-// reads like an oversight: there is nothing to log here. Every failure mode of this
-// function is a nil field, and a nil field is a 503 a handler reports rather than a
-// line a boot should print. run() logs the sweeper's start, which is the only part of
-// this set an operator can see from outside.
-func buildControlDeps(st store.Store, registry *presence.Memory, cfg *config.Config, logger *slog.Logger) server.ControlDeps {
+// IT TAKES NO LOGGER, and that is a decision rather than an omission — the paragraph
+// this file used to carry about an unused parameter went with the parameter. Every
+// failure mode of this function is a nil field, a nil field is a 503 a handler reports
+// rather than a line a boot should print, and an argument with no reader is a question
+// the next reader has to go and ask. run() logs the sweeper's start, which is the only
+// part of this set an operator can see from outside.
+func buildControlDeps(st store.Store, registry *presence.Memory, streams server.ControlStreams,
+	cfg *config.Config) server.ControlDeps {
 	pg, ok := st.(*store.PG)
 	if !ok || registry == nil {
 		// No database means no ledger, no lease registry to authorise against and no
@@ -94,14 +93,20 @@ func buildControlDeps(st store.Store, registry *presence.Memory, cfg *config.Con
 		Auth:     controlAuthorizerAdapter{pg: pg},
 		Store:    pg,
 		Presence: registry,
+		// Streams is the SAME registry main.go built with server.NewControlStreams and
+		// handed to buildWeb for the website's decision relay, which is what makes the
+		// count the shutdown line reports and the stream a recorded command rides in on
+		// one registry rather than two. It was unfillable before internal/server grew an
+		// exported face for it, and the two consequences that gap had — the stream route
+		// answering 503 while its five siblings worked, and a shutdown count that read
+		// zero for a process holding sessions — are the reason the field is filled here.
+		Streams: streams,
 		// The re-check interval, from configuration and not from a constant: a held
 		// stream re-reads its Target's row this often, and the number an operator set
 		// is the number that applies.
 		RecheckInterval: cfg.ControlRecheckInterval,
-		// Streams and Rate are LEFT NIL AND THE TWO ABSENCES ARE NAMED rather than
-		// papered over: Streams' type is unexported in internal/server with no
-		// exported constructor, and Rate needs a period no config key supplies.
-		// presence.go's closing paragraph is the record of both, including the one-line
-		// edit that closes each.
+		// Rate is LEFT NIL AND THE ABSENCE IS NAMED rather than papered over: it needs a
+		// period as well as LEVER_CONTROL_COMMAND_BURST, and no config key supplies one.
+		// presence.go's closing paragraph is the record, including what would close it.
 	}
 }

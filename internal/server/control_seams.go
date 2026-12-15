@@ -121,15 +121,24 @@ type ControlDeps struct {
 	//     per-stream write channel, and the handler that opens the stream is the
 	//     handler that registers it.
 	//
-	// THE COST IS NAMED rather than hidden: *controlStreamRegistry is unexported,
-	// so Task 7 cannot name the type in cmd/lever — it reaches the registry through
-	// Deps.Control.Streams and reads Live(), which is all the shutdown log line
-	// needs.
+	// THE FIELD'S TYPE IS AN EXPORTED INTERFACE, ControlStreams (control.go), and the
+	// change from a concrete *controlStreamRegistry is the seam this card closed. The
+	// cost the concrete type carried was stated here: it is unexported, so cmd/lever
+	// could not NAME the type and the one line that fills the field was unreachable
+	// from the package that owns wiring — which left the stream route answering 503
+	// (the handler refuses a nil registry) while the shutdown log line reported
+	// open_control_streams=0 for a process that was holding sessions. NewControlStreams
+	// is the constructor that makes the field fillable, and the interface keeps the
+	// registry's internals private on the way out.
 	//
 	// IT IS A FIELD RATHER THAN SOMETHING THE HANDLER CONSTRUCTS, on Task 3's
 	// stated ground: there is exactly one registry per process, so the count is the
-	// count and the delivery target is the same registry the count came from.
-	Streams *controlStreamRegistry
+	// count and the delivery target is the same registry the count came from. A NIL
+	// FIELD MEANS NO REGISTRY IS WIRED, and the two consumers answer it differently on
+	// purpose — the stream handler refuses with 503 because a surface that cannot count
+	// what it holds cannot report that a drain expired, while the command route proceeds
+	// and 202s, because "no stream was open" is the honest answer there.
+	Streams ControlStreams
 	// Rate bounds how many commands ONE Controller may dispatch, and it is step (3)
 	// of the six-step order in handlers_control_commands.go.
 	//
@@ -182,11 +191,12 @@ func (c ControlDeps) controlRecheckInterval() time.Duration {
 // would be a session lever cannot vouch for.
 //
 // STREAMS IS NOT CHECKED HERE AND THAT IS THE ONE ASYMMETRY WORTH NAMING. The
-// registry is a *controlStreamRegistry rather than an interface, so the nil answer
-// is the concrete type's own and the stream handler checks it separately — it
+// registry is checked SEPARATELY, by the consumer that needs it: the stream handler
 // answers 503 for a nil registry, because a surface that cannot count what it is
 // holding cannot report that a drain expired, which ADR 0012's measurement makes
-// the only observable signal that one did. The command handler needs no such check:
+// the only observable signal that one did. The asymmetry is now a consequence of the
+// two consumers rather than of the field's type — the command route needs no such
+// check because SendCommand on a nil registry answers "no stream was open". The command handler needs no such check:
 // SendCommand on a nil registry answers "no stream was open", which is the 202 the
 // route already owes a Target that is not reading.
 //

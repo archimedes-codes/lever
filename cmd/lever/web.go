@@ -451,6 +451,7 @@ func buildWeb(
 	pairing *auth.PairingService,
 	settings *server.SettingsService,
 	presence *presence.Memory,
+	streams server.ControlStreams,
 	loginLimiter ratelimit.Limiter,
 	cfg *config.Config,
 	logger *slog.Logger,
@@ -490,6 +491,22 @@ func buildWeb(
 		presenceReader = presenceRegistryAdapter{registry: presence}
 	}
 
+	// THE DECISION RELAY, over the SAME open-stream registry buildApp handed
+	// server.Deps.Control.Streams, and it is a REAL nil rather than an interface holding a
+	// nil pointer when there is no registry — the hazard settingsViewFor's doc names and
+	// the one the presence branch above already solved for the website's read side. The
+	// website's nil check is `cfg.DecisionRelay == nil`, so a typed nil would pass it and
+	// panic on the first answer instead of answering 503.
+	//
+	// THE TWO CONSUMERS CANNOT DISAGREE ABOUT WHICH REGISTRY IS LIVE, which is the
+	// reason this argument exists rather than the adapter building its own: one value,
+	// assigned once by buildControlDeps, is what makes the count the shutdown line
+	// reports and the stream a human's answer rides in on the same registry.
+	var decisionRelay web.DecisionRelayer
+	if streams != nil {
+		decisionRelay = decisionRelayAdapter{streams: streams}
+	}
+
 	// The login budget's middleware, and nil when no budget is configured so the
 	// seam stays nil rather than carrying a no-op wrapper.
 	var loginBudget func(http.Handler) http.Handler
@@ -514,7 +531,12 @@ func buildWeb(
 		// which is the one cause: a Target list that cannot be read answers 503 from
 		// the page rather than claiming nothing is online.
 		Presence: presenceReader,
-		Logger:   logger,
+		// DecisionRelay is the website's WRITE into the SAME registry Deps.Control.Streams
+		// holds, through decisionRelayAdapter in web_decisions.go. Nil when there is no
+		// registry, which is the one cause: a human's answer then answers 503 rather than
+		// riding into a stream nobody registered.
+		DecisionRelay: decisionRelay,
+		Logger:        logger,
 		// Settings is nil EXACTLY WHEN the API's settings collaborator is nil,
 		// because it is the same value: buildApp builds one
 		// *server.SettingsService and hands it to both Deps.Settings and here,

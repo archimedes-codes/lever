@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/archimedes-codes/lever/internal/notify"
+	"github.com/archimedes-codes/lever/internal/presence"
 )
 
 // THE FIFTH BACKGROUND GOROUTINE'S LIFECYCLE PINS, one test per rule on runNotifyQueue's

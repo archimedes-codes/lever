@@ -499,7 +499,7 @@ func TestLoginBudgetIsMountedOnTheLeafThroughBuildWeb(t *testing.T) {
 // A future change to buildWeb's signature or to the seam follows this probe
 // automatically, because the probe calls buildWeb rather than restating it.
 func webCarriesLoginBudget(cfg *config.Config, limiter ratelimit.Limiter) bool {
-	handler, err := buildWeb(store.NewDisabled(), nil, nil, nil, nil, limiter, cfg, quietLogger())
+	handler, err := buildWeb(store.NewDisabled(), nil, nil, nil, nil, nil, nil, limiter, cfg, quietLogger())
 	if err != nil {
 		return false
 	}

@@ -229,8 +229,12 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	// the sweeper sweeps once more on the way out, and a lease that is gone here and was
 	// gone there proves nothing new — but a registry that still holds it would mean the
 	// shutdown sweep never ran, which is the property "nothing outlives the process" is
-	// about.
-	if _, live, err := presences.LiveFor(ctx, "device-1", time.Now()); err != nil {
+	// about. THE CONTEXT IS THE TEST'S OWN AND NOT THE SWEEPERS', and the difference is
+	// load-bearing: the ctx above is cancelled two lines earlier on purpose, and
+	// presence.Memory.LiveFor answers a cancelled context with an error BEFORE it reads
+	// anything — so reading through it here would report "read the presence registry
+	// after the join: context canceled" whatever the sweeper did.
+	if _, live, err := presences.LiveFor(t.Context(), "device-1", time.Now()); err != nil {
 		t.Errorf("read the presence registry after the join: %v", err)
 	} else if live {
 		t.Error("the presence sweeper's lease survived the shutdown sweep: the goroutine's " +

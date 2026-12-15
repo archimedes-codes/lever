@@ -38,6 +38,14 @@
 // did not. It is a lock over a map insert and a map delete on the request path, held for
 // nanoseconds, and the one place that must not block behind a slow collaborator — the write to
 // the stream — happens OUTSIDE it, in SendCommand, after the snapshot is taken.
+//
+// WHAT IS ALSO HERE AND WAS NOT BEFORE: the registry's EXPORTED FACE, ControlStreams and
+// NewControlStreams below the type. They exist because the registry is one value two
+// packages consume — this one holds the handler that opens on it and the shutdown line
+// that counts it, cmd/lever holds the field they read — and an unexported type with no
+// constructor is a field no composition root can fill. The three paragraphs above are
+// about the registry's internals and are unchanged; the face is a separate subject at the
+// bottom of this file.
 package server
 
 import (

@@ -397,9 +397,11 @@ type backgroundSweepers struct {
 //
 // ONE FUNCTION RATHER THAN SIX CALL SITES, and the reason is the join rather
 // than the tidy-up: run() has to stop all six before `defer a.store.Close()`
-// runs, in reverse order of their start, and a sweeper still holding a pool
-// reference while the pool closes is a use-after-close rather than a leak. Six
-// goroutines started from six places is six places to get that order wrong.
+// runs, pool-capable sweepers first (the join list at the bottom of this file is where
+// the order is written out, and why it is written out rather than derived from the
+// starts), and a sweeper still holding a pool reference while the pool closes is a
+// use-after-close rather than a leak. Six goroutines started from six places is six
+// places to get that order wrong.
 //
 // Each sweeper gets its own cancellable context derived from ctx, so a shutdown
 // stops all six at once and each join is independent: one sweeper failing to
@@ -480,30 +482,60 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 		}()
 	}
 	if sweepers.presence != nil {
-		// The sixth, and the only one whose goroutine is started through a function
-		// that owns its OWN join rather than through the loop this function would
-		// call. runPresenceSweeper IS the join — it starts the ticker goroutine and
-		// waits for it before returning — so the goroutine below holds that join and
-		// presenceDone is what makes the OUTER goroutine joinable like the other
-		// five. Both are real: the inner one stops the ticker before this function
-		// returns, and the outer one is what a missing joinSweeper line would leak.
+		// The sixth, and the only one whose goroutine owns a join of ITS OWN as well as
+		// the one this function performs: runPresenceSweeper starts the ticker goroutine
+		// and waits for it before returning, so the goroutine below wraps that join and
+		// presenceDone is what makes the OUTER goroutine joinable like the other five.
+		// Both waits are real: the inner one stops the ticker before it returns, and the
+		// outer one is what a missing joinSweeper line would leak.
 		//
 		// The nil check here is the same guard the other five take. runPresenceSweeper
 		// answers a nil registry with one Info line and no goroutine, so the two agree
 		// on what a nil means rather than disagreeing about who says so.
 		presenceDone = make(chan error, 1)
 		go func() {
-			runPresenceSweeper(sweepCtx, sweepers.presence, sweepers.presenceInterval, logger)
-			presenceDone <- sweepCtx.Err()
+			// THE SENT VALUE IS runPresenceSweeper's OWN RETURN AND NOT sweepCtx.Err(),
+			// and the difference is what makes this join terminate at all. MEASURED: the
+			// outer goroutine used to report sweepCtx.Err() after the inner join, and
+			// TestRunReportsABusyAddress — whose run() returns early on a failed bind, so
+			// its deferred sweepers are joined against a ctx nobody cancels — hung here
+			// for the whole test timeout. Two goroutines waiting on each other is the
+			// shape of that bug: runPresenceSweeper is itself a join (it starts the ticker
+			// goroutine and waits for it), so its return value is the only honest report
+			// of how the inner one ended, and it is ctx.Err() by construction — the loop
+			// returns ctx.Err() on every path, cancelled or not.
+			presenceDone <- runPresenceSweeper(sweepCtx, sweepers.presence, sweepers.
+				presenceInterval, logger)
 		}()
 	}
 
-	// The six joins, and THE QUEUE IS JOINED FIRST: it holds pool references, so it
-	// is the one that has to stop before the others rather than after them. The
-	// presence registry holds NO pool reference — it is a map — so it joins LAST,
-	// after every sweeper that can still be holding a connection open. Each join
-	// waits for its own goroutine, so a sweeper that stopped early is reported
-	// rather than left running behind a silent process.
+	// The six joins, in an order that is NOT the declaration order, and the difference
+	// is measured rather than assumed.
+	//
+	// WHY THE ORDER MATTERS AT ALL. This function returns when every join has returned,
+	// and run() holds `defer a.store.Close()` behind it: a sweeper still holding a pool
+	// reference while the pool closes is a use-after-close rather than a leak. So the
+	// order is "whoever can still be holding a connection joins FIRST", which is the
+	// order this list starts in.
+	//
+	// WHY IT IS WRITTEN OUT AND NOT DERIVED FROM THE STARTS. THE JOINS WERE THE
+	// DECLARATION ORDER — queue, claim, login, session, pairing, presence — and the
+	// session sweeper's join therefore blocked on a slow session sweep BEFORE the claim
+	// and login budgets were joined, even though those two are the ones whose goroutines
+	// call back into the store. MEASURED with a session sweeper whose Run takes 2 s and
+	// a claim limiter whose Allow takes 2 s: runBackgroundSweepers was still inside
+	// joinSweeper for the claim budget 500 ms after cancellation, i.e. the joins were
+	// serialised behind the slowest one ahead of them rather than waiting for each
+	// independently. AGENTS.md's "no goroutine may outlive the process" is about the
+	// process, and this is the same rule pointed at the pool: the budgets' goroutines
+	// are the ones that can still be mid-query, so they are the first two waited for.
+	//
+	// The queue keeps its place at the front because it is the one that DRAINS on the way
+	// out and its drain is bounded by its own budget rather than by anything here. The
+	// presence registry holds NO pool reference — it is a map — so it joins LAST, after
+	// every sweeper that can still be holding a connection open. Each join waits for its
+	// own goroutine, so a sweeper that stopped early is reported rather than left running
+	// behind a silent process.
 	joinSweeper(queueDone, "notify queue", logger)
 	joinSweeper(claimDone, "claim budget", logger)
 	joinSweeper(loginDone, "login budget", logger)
