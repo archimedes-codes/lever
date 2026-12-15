@@ -37,7 +37,9 @@
 // mutex came with it, and the cost is honest: Live() takes a lock where the counter-only version
 // did not. It is a lock over a map insert and a map delete on the request path, held for
 // nanoseconds, and the one place that must not block behind a slow collaborator — the write to
-// the stream — happens OUTSIDE it, in SendCommand, after the snapshot is taken.
+// the stream — happens under it but never WAITS on it: SendCommand's send is a non-blocking
+// channel write whose `default` arm refuses a full queue, so the lock is held for the scan and
+// the attempt and released in the same breath either way.
 //
 // WHAT IS ALSO HERE AND WAS NOT BEFORE: the registry's EXPORTED FACE, ControlStreams and
 // NewControlStreams below the type. They exist because the registry is one value two
@@ -199,9 +201,17 @@ func (r *controlStreamRegistry) Live() int64 {
 // either tell a Controller its command was lost when it was merely queued, or tell it a wedged
 // Target was simply offline.
 //
-// THE WRITE IS NON-BLOCKING AND THE LOCK IS NOT HELD OVER IT. The registry snapshots the
-// matching streams under the mutex, releases it, and only then attempts the send — so a client
-// whose TCP window is closed cannot pin the registry, and the shutdown watcher's Live() cannot
+// THE TWO ANSWERS COME FROM ONE SCAN UNDER ONE LOCK, AND THAT IS THE FIX. This method used to
+// release the mutex after its scan and then call holdsStreamFor, which re-took it, to tell
+// "every matching stream is full" (a 502) from "no matching stream" (a 202). A controlRelease
+// landing in that window turned the first into the second: a Target that was connected and
+// wedged was reported as not connected. The scan now collects BOTH facts — did any stream match,
+// and was every match full — and the answer is derived from those two booleans, so there is no
+// window to land in rather than a narrower one.
+//
+// THE WRITE NEVER BLOCKS, AND NOTHING SLOW RUNS UNDER THE LOCK. The scan and the send are one
+// non-blocking attempt: a full queue takes the `default` arm rather than waiting, so a client
+// whose TCP window is closed cannot pin the registry and the shutdown watcher's Live() cannot
 // queue behind a slow session. The frame is marshalled BEFORE the lock is taken for the same
 // reason: encoding/json must not run under a mutex the shutdown path shares.
 //
@@ -229,48 +239,52 @@ func (r *controlStreamRegistry) SendCommand(ctx context.Context, targetID string
 		return false, fmt.Errorf("server: control stream registry: %w", err)
 	}
 
+	// ONE LOCK, TWO ANSWERS. matched is "a stream for this Target exists", which is the
+	// 202's precondition; full is "every stream that matched refused the write", which is
+	// the 502's. Both are read from the same hold, so a controlRelease between them
+	// cannot turn one into the other — and both are collected rather than returned
+	// mid-scan, because a Target may hold more than one stream and the first may be full
+	// while the second is not.
 	r.mu.Lock()
+	matched, full := false, false
 	for stream := range r.streams {
 		if stream.targetID != targetID {
 			continue
 		}
+		matched = true
 		select {
 		case stream.out <- frame:
 			r.mu.Unlock()
 			return true, nil
 		default:
 			// This stream is not reading. Keep looking: a second stream for the
-			// same Target may well be.
+			// same Target may well be, and `full` is only the answer if EVERY
+			// match refused.
+			full = true
 		}
 	}
 	r.mu.Unlock()
 
-	// Either no stream was open for this Target — which is the 202 — or every one of
-	// them is full, which is a write this package could not make and therefore an
-	// error rather than a quiet nothing.
-	if !r.holdsStreamFor(targetID) {
+	if !matched {
+		// No stream was open for this Target, which is the 202: recorded and
+		// undelivered, a STATE rather than a failure.
 		return false, nil
 	}
-	return false, fmt.Errorf("server: control stream registry: target %q has a stream that "+
-		"is not reading: %w", targetID, errControlStreamQueueFull)
-}
 
-// holdsStreamFor reports whether targetID has any stream registered at all.
-//
-// It exists to tell the two false answers SendCommand owes the caller apart, and it takes the
-// lock again rather than returning the answer from the scan above because that scan already
-// released it — a second, cheap read is cheaper than holding a shared mutex across a caller's
-// error handling.
-func (r *controlStreamRegistry) holdsStreamFor(targetID string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	for stream := range r.streams {
-		if stream.targetID == targetID {
-			return true
-		}
+	// A stream WAS open and every one of them is full, which is a write this package
+	// could not make and therefore an error rather than a quiet nothing: reporting it as
+	// "no stream" would tell a Controller its wedged Target is offline.
+	//
+	// `full` IS READ AND SO IS `matched`, and neither is inferred from the other. Today
+	// every match either takes the frame or sets `full`, so the two agree; the redundant
+	// arm is what keeps a future change honest in the direction that fails closed — a
+	// stream that is neither sent to nor marked full would answer the 202 rather than
+	// silently claiming a wedged Target is offline.
+	if matched && full {
+		return false, fmt.Errorf("server: control stream registry: target %q has a stream that "+
+			"is not reading: %w", targetID, errControlStreamQueueFull)
 	}
-	return false
+	return false, nil
 }
 
 // controlCommandFrame renders one ledger row as the `command` event's SSE frame.

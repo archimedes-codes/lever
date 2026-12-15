@@ -20,10 +20,19 @@
 // two members and carries no option_id: the desktop grounding shows ONE
 // respond_permission call performs TWO policy writes keyed on a caller-supplied
 // option_id, so a vocabulary that accepted one would have handed the Controller
-// the very write R1 exists to exclude. control_wire_test.go walks every exported
-// struct field in this package by reflection and fails on a field named OptionID,
-// Policy, Rule or Allowlist — R1 made executable, and that test rather than this
-// comment is what stops a later card widening the vocabulary.
+// the very write R1 exists to exclude. The check is control_r1_walk_test.go's, and it is a walk
+// of this package's SOURCE rather than of a list a test declares: every non-test .go file in
+// internal/server is parsed with go/parser and every struct the package builds is walked —
+// exported or not, at every depth, recursing into named field types — and a field named
+// OptionID, Policy, Rule or Allowlist fails it. That walk rather than this comment is what stops
+// a later card widening the vocabulary.
+//
+// WHAT THE WALK DOES NOT SEE, and it is stated here because the sentence above would otherwise
+// overclaim. A walk by NAME catches a field called Policy and not one called DeleteRule, and it
+// resolves a named type only within this package, so a field whose type lives in another package
+// is named and not descended into. The two CLOSED SETS are a separate pin
+// (control_vocabulary_pins_test.go): the enum's two members and the verbs' five, each derived
+// from the validator the handlers call rather than restated beside itself.
 //
 // R2 — A DROPPED CONNECTION IS A DENY, and it is why nothing in this file may look
 // like a pending answer. ACP v2's normative MUST: "An error response is not

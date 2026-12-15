@@ -54,9 +54,11 @@ import (
 //     and a nil ControlStreams is still answered by the same nil-safe methods.
 //   - "The method set is only the handful of things an outside reader needs" was the
 //     third reason and it does NOT survive contact with the registry: the four methods
-//     below are the whole of it, minus holdsStreamFor, which is private already. The
-//     narrower door is real, it is just narrower about the HANDLE than about the method
-//     count, and saying so is better than claiming an economy this type does not have.
+//     below are the whole of it — the registry's fifth method, the one that told a full
+//     queue apart from no stream, is gone because SendCommand now derives both answers
+//     from one scan under one lock. The narrower door is real, it is just narrower about
+//     the HANDLE than about the method count, and saying so is better than claiming an
+//     economy this type does not have.
 //
 // THE METHOD SET IS CLOSED OVER THE TWO CONSUMERS, and a fifth member would be a duty
 // this registry does not have: it holds STREAMS ONLY (control.go's header), so there is
@@ -74,7 +76,10 @@ import (
 type ControlStreams interface {
 	// SendCommand hands one recorded command to the open stream for targetID, and
 	// reports whether a stream was open at all. Its implementation's own doc on
-	// *controlStreamRegistry is the contract: the bool is a STATE and not an error.
+	// *controlStreamRegistry is the contract: the bool is a STATE and not an error,
+	// and the two false answers — no stream (the 202) and every matching stream full
+	// (the 502) — come from ONE scan under ONE lock, so a release landing between
+	// them cannot relabel a wedged Target as an offline one.
 	SendCommand(ctx context.Context, targetID string, command store.CommandRow) (bool, error)
 	// Open records that one stream started for targetID and returns its handle and the
 	// count INCLUDING it.

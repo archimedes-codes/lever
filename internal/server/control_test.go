@@ -150,6 +150,15 @@ func TestControlStreamRegistrySendCommandReachesTheStreamsChannel(t *testing.T) 
 // Collapsing the first into the second would tell a Controller its command was lost when it
 // was merely queued; collapsing the second into the first would answer a success status for a
 // command that will not arrive.
+//
+// THE FOURTH CASE IS THE ONE A REVIEW FOUND, and it is the two-lock read: SendCommand used to
+// release the mutex after its scan and then re-take it in holdsStreamFor to tell "every matching
+// stream is full" from "no matching stream", so a controlRelease landing in that window turned a
+// 502 into a 202 and told a Controller its wedged Target was not connected. The two facts now
+// come from ONE scan under ONE lock, so case (4) asserts the state that window used to corrupt:
+// a Target holding a FULL stream and an EMPTY one, which is the reconnect shape, and whose answer
+// has to be delivered rather than refused — and, symmetrically, a full-only registry whose answer
+// has to stay an error.
 func TestControlStreamRegistrySendCommandAnswersThreeStates(t *testing.T) {
 	registry := &controlStreamRegistry{}
 
@@ -193,6 +202,60 @@ func TestControlStreamRegistrySendCommandAnswersThreeStates(t *testing.T) {
 			"who has gone away is not worth a slot in anyone's queue")
 	}
 	registry.controlRelease(stream2)
+
+	// (4) ONE TARGET, TWO STREAMS, ONE OF THEM FULL — the reconnect shape, and the state
+	// the two-lock read could not answer honestly. The scan is over a map, so which stream
+	// it reaches first is Go's choice, and the answer this pins is the one that is true
+	// either way: a Target that has a stream able to take the command is DELIVERED to, and
+	// is never reported as "no stream" or as "not reading".
+	//
+	// Case (2) is the same claim from the other side and together they are the two halves
+	// of the mislabelling: a registry holding ONLY a full stream must answer an error (the
+	// 502), and adding one stream with room must turn that into a delivery rather than
+	// into the 202 a lost `holdsStreamFor` read produced.
+	filled, _ := registry.Open("device-d")
+	for range controlStreamQueueDepth {
+		select {
+		case filled.out <- "unread":
+		default:
+		}
+	}
+	roomy, _ := registry.Open("device-d")
+
+	delivered, err = registry.SendCommand(t.Context(), "device-d",
+		store.CommandRow{CommandID: "cmd-reconnect", TargetID: "device-d"})
+	if err != nil {
+		t.Errorf("a Target holding one full stream and one with room answered %v, want a "+
+			"delivery: the scan reaches whichever stream can take the frame, and calling a "+
+			"wedged-but-connected Target offline is the mislabelling this case refuses", err)
+	}
+	if !delivered {
+		t.Error("a Target with a stream that can take the command was reported undelivered, " +
+			"which is the 202-for-a-wedged-Target answer the second lock read produced")
+	}
+	if frames := registry.take(t, roomy); len(frames) != 1 {
+		t.Errorf("the stream with room holds %d frame(s) after a delivery, want 1: a "+
+			"delivered command that arrived on the FULL stream instead would mean the scan "+
+			"never reached the one that could take it", len(frames))
+	}
+	registry.controlRelease(filled)
+	registry.controlRelease(roomy)
+}
+
+// take returns every frame queued on a stream, which is how a case reads WHICH stream a
+// delivery landed on rather than only that a delivery happened.
+func (r *controlStreamRegistry) take(t *testing.T, stream *controlStream) []string {
+	t.Helper()
+
+	var frames []string
+	for {
+		select {
+		case frame := <-stream.out:
+			frames = append(frames, frame)
+		default:
+			return frames
+		}
+	}
 }
 
 // TestControlStreamRegistryNilIsZeroAndNotAPanic is the nil-registry guard, and it
