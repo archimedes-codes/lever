@@ -24,6 +24,35 @@ GOFLAGS  := -trimpath
 
 # DATABASE_URL is what the integration tests and the migration targets connect
 # with. Override it: `make test-integration DATABASE_URL=postgres://...`.
+#
+# THE DEFAULT BELOW IS A DEV/CI VALUE AND NOT A RECOMMENDATION. It exists to
+# match `make db-up`'s throwaway `postgres:16-alpine` — the db-up target further
+# down, which takes its image from PG_IMAGE — which is started with no TLS option
+# at all, so `sslmode=disable` is the only value that speaks to it. `disable` is
+# one of the postures lever refuses under
+# LEVER_ENV=prod (checkDatabaseTLS, internal/config/config_dbtls.go), and
+# DO NOT export LEVER_ENV=prod for a local run against that container: the two
+# are contradictory, not merely unusual. The policy and the accepted values are
+# docs/deployment.md; the decision is ADR 0013.
+#
+# NOTHING HERE CAN BE REDDENED BY THAT PROD-ONLY RULE, and the reason is
+# structural rather than hopeful, so a reader need not go and check:
+#
+#   - Every target that consumes this variable runs with LEVER_ENV UNSET, so
+#     it resolves to EnvDev and the rule's first line returns nil. The four
+#     consumers are the four targets test-integration, migrate-up, migrate-down
+#     and verify-integration, cited BY NAME rather than by line: a line number
+#     here went stale in the diff that added it, and a target name cannot.
+#   - The integration targets are ALSO safe with or without the build tag,
+#     because NO file behind `//go:build integration` calls config.Load():
+#     they build `config.Config{DatabaseURL: …}` literals for store.Open, or
+#     hand the URL straight to pgxpool.ParseConfig. The rule lives in
+#     config.Load()'s tail, so it cannot reach them from either side of the
+#     tag.
+#
+# DO NOT CHANGE THE VALUE ITSELF. It is the container's own credential and
+# database name; editing it breaks `make test-integration`, `make migrate-up`
+# and `make verify-integration` against the local container.
 DATABASE_URL ?= postgres://lever:lever@localhost:5432/lever?sslmode=disable
 
 .DEFAULT_GOAL := help
@@ -125,10 +154,19 @@ lint: ## Run golangci-lint (install it first; this fails loudly if absent).
 		exit 127; \
 	}
 	golangci-lint run ./...
-	# The integration-tagged files are 22 of the module's 290 Go files. Linting only
-	# untagged files is a 268-of-290 gate that reports green while the integration
-	# tests go unlinted, which is the quiet-failure shape this file's header warns
-	# about. Both invocations run: the second adds the tag, it does not replace.
+	# The integration-tagged files are counted BY COMMAND, not by number: they are
+	# `grep -rl '//go:build integration' --include='*.go' . | wc -l` and the module's
+	# whole Go set is `find . -name '*.go' | wc -l`. (An earlier revision of this
+	# comment asserted "22 of 290 … a 268-of-290 gate", and only the numerator was
+	# ever wrong: at the revision that wrote it, 054e7cb, the tagged count was
+	# already 31 — not 22. The DENOMINATOR was right there, exactly 290, and its
+	# half of the gate with it — 290 - 31 = 259, not 268. The module has grown since,
+	# so a bare count is stale here too, whichever figure is quoted. A stale count is exactly the
+	# shape of drift this file's DATABASE_URL block warns about, so the command
+	# stands in place of its output.) Linting only untagged files is a partial gate
+	# that reports green while the integration tests go unlinted, which is the
+	# quiet-failure shape this file's header warns about. Both invocations run: the
+	# second adds the tag, it does not replace.
 	golangci-lint run --build-tags integration ./...
 
 .PHONY: ci

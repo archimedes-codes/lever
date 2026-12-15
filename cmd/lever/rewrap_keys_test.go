@@ -119,6 +119,92 @@ func TestRewrapRefusesIdenticalOldAndNewKeys(t *testing.T) {
 	}
 }
 
+// TestRewrapNewKeySuppliedBranchDoesNotApplyTheDatabaseTLSRule is the
+// REGRESSION TEST for ADR 0013's THIRD LIMIT
+// (docs/decisions/0013-database-leg-tls-and-the-prod-refusal.md, "What this
+// decision does NOT close" limit 3): the prod database-leg TLS refusal does
+// NOT apply on `lever rewrap`'s -new-key-SUPPLIED branch. D4 in this plan
+// recorded the same fact from the other side — lever's prod rules are gated on
+// cfg.Env, and this branch has no cfg.Env.
+//
+// WHY IT IS A TEST AND NOT ONLY PROSE. The limit is the kind a later agent
+// "fixes" by reflex: someone notices the branch reads LEVER_DATABASE_URL,
+// concludes the new rule is missing there, and wires checkDatabaseTLS in —
+// which would make a re-wrap fail for a reason that has nothing to do with keys
+// or rows, the exact failure rewrap.go:182-186 says this branch exists to avoid.
+// This test reddens if that happens, and the reddening is the point: the change
+// would be deliberate and must update D7 and ADR 0013's limit 3 with it.
+//
+// WHY THE ASSERTION IS ON THE MESSAGE AND NOT ON `err == nil`. The branch DOES
+// return an error for any URL that cannot resolve — runRewrapWalk reaches
+// openStore (rewrap.go:220) -> store.Open -> openPool -> pgxpool.ParseConfig,
+// which fails on an unreachable host — so `err != nil` is true whether or not
+// the TLS rule ran, and asserting on it proves nothing. The branch has no
+// LEVER_ENV to read: it builds &config.Config{DatabaseTimeout: 5 * time.Second}
+// at rewrap.go:204, so cfg.Env is "" and `if cfg.Env != EnvProd { return nil }`
+// (config_dbtls.go's first statement) can never let a prod refusal through.
+// What distinguishes "the TLS rule fired" from "the connection failed" is
+// therefore the MESSAGE, and the three strings below are the rule's signature
+// as checkDatabaseTLS actually words it ("names no verifying sslmode",
+// "LEVER_DATABASE_URL is invalid", "Add sslmode=verify-full"). Their ABSENCE is
+// the proof.
+//
+// LEVER_ENV IS PINNED EXPLICITLY AND THAT IS NOT DECORATION: rewrapSetEnv
+// pins only LEVER_SETTINGS_MASTER_KEY and the two key variables, and passes
+// every other named variable through t.Setenv, so a case that set only
+// LEVER_DATABASE_URL would inherit whatever LEVER_ENV the developer's shell
+// happens to carry — and the test would then prove nothing about prod.
+//
+// The existing table above is NOT extended with a row for this, and could not
+// be: its `err == nil -> t.Fatalf` guard is unconditional, so a table row
+// cannot express the opposite expectation without failing on a green tree.
+func TestRewrapNewKeySuppliedBranchDoesNotApplyTheDatabaseTLSRule(t *testing.T) {
+	rewrapSetEnv(t, map[string]string{
+		// prod, so that IF the rule were ever wired into this branch it would
+		// fire — the strongest form of the claim, not a null test.
+		"LEVER_ENV": "prod",
+		// A well-formed URL whose posture lever cannot vouch for (sslmode=disable)
+		// and whose host cannot resolve (.invalid is reserved, RFC 6761), so the
+		// ONLY error available is the connection failure.
+		"LEVER_DATABASE_URL": "postgres://lever:s3cret@db.invalid:5432/lever?sslmode=disable",
+	})
+
+	var stdout, stderr bytes.Buffer
+	err := runRewrapIO([]string{
+		"-old-key", testRewrapOldKey,
+		"-new-key", testRewrapNewKey,
+		"-limit", "10",
+	}, &stdout, &stderr)
+
+	// The connection genuinely fails: the store is opened and pinged before any
+	// row is read, and db.invalid does not resolve.
+	if err == nil {
+		t.Fatalf("an unreachable database host must fail the walk, got no error")
+	}
+	msg := err.Error()
+
+	// THE PROOF. None of the rule's signature strings may appear.
+	for _, sig := range []string{"names no verifying", "LEVER_DATABASE_URL is", "verify-full"} {
+		if strings.Contains(msg, sig) {
+			t.Errorf("the -new-key-supplied branch applied the database TLS rule, but its message contains %q — "+
+				"D7 and ADR 0013's third limit say it must NOT; if you wired the rule in on purpose, "+
+				"update both records in the same commit, got %q", sig, msg)
+		}
+	}
+
+	// The leak property TestRewrapValidatesTheDatabaseEnvVarsOnTheNewKeySuppliedBranch
+	// pins — the error must never echo the database URL or its password, so that
+	// test forbids "s3cret" and its own scheme literal — holds on this path too:
+	// the URL carries its password in the userinfo, and the URL is the whole of
+	// it.
+	if strings.Contains(msg, "s3cret") || strings.Contains(msg, "postgres://") {
+		t.Errorf("the error must never echo the database URL or its password, got %q", msg)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("a failure must print NOTHING on stdout, got %q", stdout.String())
+	}
+}
+
 // TestRewrapRefusesAMissingOldOrNewKey is the table over the absent-key
 // states: each error must name the flag AND the env variable, because the
 // operator's next step is always "which of the two do I set". The absent,

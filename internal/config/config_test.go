@@ -64,14 +64,17 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadReadsEveryVariable(t *testing.T) {
 	env := map[string]string{
 		"LEVER_ADDRESS":          "127.0.0.1:9999",
-		"LEVER_DATABASE_URL":     "postgres://user@localhost:5432/lever?sslmode=disable",
+		"LEVER_DATABASE_URL":     "postgres://user@localhost:5432/lever?sslmode=verify-full&sslrootcert=/etc/lever/db-ca.pem",
 		"LEVER_ENV":              "prod",
 		"LEVER_LOG_LEVEL":        "debug",
 		"LEVER_SHUTDOWN_TIMEOUT": "45s",
 		// MUST stay https. This is prod + a configured base URL, so the
 		// prod-exposure guard (config_prod.go) is live here; "cleaning up"
 		// the scheme to http would turn this test into a guard refusal, not
-		// a loader failure. See also TestSafeMasksSecrets.
+		// a loader failure. See also TestSafeMasksSecrets. The database
+		// URL's sslmode MUST stay verifying for the same reason: prod +
+		// a non-verifying leg is refused by the TLS guard in
+		// config_dbtls.go.
 		"LEVER_BASE_URL":         "https://lever.example.com",
 		"LEVER_SMTP_HOST":        "smtp.example.com",
 		"LEVER_SMTP_PORT":        "2525",
@@ -95,7 +98,7 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		want any
 	}{
 		{"Address", cfg.Address, "127.0.0.1:9999"},
-		{"DatabaseURL", cfg.DatabaseURL, "postgres://user@localhost:5432/lever?sslmode=disable"},
+		{"DatabaseURL", cfg.DatabaseURL, "postgres://user@localhost:5432/lever?sslmode=verify-full&sslrootcert=/etc/lever/db-ca.pem"},
 		{"Env", cfg.Env, EnvProd},
 		{"LogLevel", cfg.LogLevel, "debug"},
 		{"ShutdownTimeout", cfg.ShutdownTimeout, 45 * time.Second},
@@ -353,7 +356,7 @@ func TestErrorFormattingAndUnwrap(t *testing.T) {
 
 func TestSafeMasksSecrets(t *testing.T) {
 	cfg, err := load(fakeEnv(map[string]string{
-		"LEVER_DATABASE_URL":     "postgres://user:sup3rs3cret@db.internal:5432/lever",
+		"LEVER_DATABASE_URL":     "postgres://user:sup3rs3cret@db.internal:5432/lever?sslmode=verify-full&sslrootcert=/etc/lever/db-ca.pem",
 		"LEVER_SMTP_PASSWORD":    "smtp-password",
 		"LEVER_SMTP_USERNAME":    "apikey",
 		"LEVER_SMTP_HOST":        "smtp.example.com",
@@ -363,7 +366,10 @@ func TestSafeMasksSecrets(t *testing.T) {
 		// MUST stay https. This is prod + a configured base URL, so the
 		// prod-exposure guard (config_prod.go) is live here; "cleaning up"
 		// the scheme to http would turn this masking test into a guard
-		// refusal. See also TestLoadReadsEveryVariable.
+		// refusal. See also TestLoadReadsEveryVariable. The database URL's
+		// sslmode MUST stay verifying for the same reason (the TLS guard in
+		// config_dbtls.go refuses it under prod) — but sup3rs3cret MUST stay
+		// in the userinfo, or the test stops proving what it is for.
 		"LEVER_BASE_URL":       "https://lever.example.com",
 		"LEVER_ENV":            "prod",
 		"LEVER_ADDRESS":        ":8080",

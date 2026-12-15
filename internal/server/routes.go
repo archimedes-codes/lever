@@ -22,9 +22,11 @@ const (
 // block of routes per subject.
 //
 // Adding an endpoint means adding a line to the group it belongs to — see
-// ARCHITECTURE.md, "Adding an endpoint". The groups are declared here in the
-// order the features land, and a group whose handlers are still seams is
-// registered anyway so its routes answer 501 rather than 404.
+// docs/architecture/procedures.md, "Adding an endpoint". The groups are declared here in the
+// order the features land, and a group is registered anyway — every route in it is
+// served, never stubbed. There are no 501 seams left in this tree: every registered
+// route is implemented, and internal/server/handlers_seams.go records what the two
+// retired seams became and why a 501 may not come back.
 func (s *Server) buildRouter() http.Handler {
 	r := chi.NewRouter()
 

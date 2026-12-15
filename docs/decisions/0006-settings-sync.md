@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-14
-amended: 0012-control-session-push-channel-and-held-connection-revocation.md
+amended: 0013-database-leg-tls-and-the-prod-refusal.md
 superseded-by:
 ---
 
@@ -528,3 +528,63 @@ expiry decision or ADR 0005's scope decision. ADR 0012 separately amends ADR 000
 "immediate" for held connections — that is ADR 0002's to carry, not this file's — and records that
 ADR 0005's reopening trigger now has a route that fires it on both senses at once. Neither change is
 to anything in this record.
+
+## Addendum — 2026-12-16: the DB leg's TLS gap is CLOSED, and two sentences above are amended
+
+The gap this record named at `:362-372` is closed by
+`docs/decisions/0013-database-leg-tls-and-the-prod-refusal.md`, implemented at
+`internal/config/config_dbtls.go` (`checkDatabaseTLS`): lever implements no TLS on the DB leg, adds
+no setting for it, and refuses boot under `LEVER_ENV=prod` when `LEVER_DATABASE_URL` names a posture
+lever cannot verify — accepted modes in prod are `verify-ca` and `verify-full`. Per the rule this
+file's own Addendum of 2026-12-15 recites (`:432-437`), each superseded sentence is quoted here and
+the corrected position given, because this record's accepted body is never edited in place.
+
+**1. The gap note, quoted as it stands above** (`:362-372`; the sentences amended are `:367-372`,
+unedited):
+
+> The card-shaped next step: **decide whether lever enforces a minimum `sslmode` on its pool, or
+> whether that is the operator's topology decision beside `LEVER_DATABASE_URL`** — the same fork
+> ADR 0004 took for the public leg, where the answer was that lever never terminates TLS and the
+> topology is the operator's. Whichever way it goes, it belongs in an ADR of its own and not in this
+> one, because this one is about the shape of a document.
+
+**Corrected position:** the fork was decided, and the owner's answer is neither horn of that binary.
+lever enforces a refusal **and** adds no knob — ADR 0004's split taken to its enforced half: the
+dev/CI topology remains the operator's, and prod refuses a posture lever cannot verify. The closing
+clause of the quoted passage is also imprecise and ADR 0013 corrects it (ADR 0013's "Corrections to
+what the record had wrong", item 3): ADR 0004 was not only "the topology is the operator's" — it was
+a split with a boot refusal beside the delegation.
+
+**2. The Consequences bullet, quoted as it stands above** (`:423-428`):
+
+> - **Out of scope, named so it is not read as covered here:** the synced/machine-local boundary is a
+>   CLIENT contract that lever cannot enforce and must not imply it does (the Archimedes client card,
+>   unbuilt); **key rotation and the re-wrap tool** (possible here, unbuilt); **a web viewer of the
+>   document** (Decision 13); **device-token expiry** (ADR 0002, reaffirmed by ADR 0005); and **the
+>   DB leg's TLS posture**, which is an operator-topology question beside ADR 0004 rather than
+>   anything this record decides.
+
+**Corrected position:** the DB leg's TLS posture was **not** purely "an operator-topology question
+beside ADR 0004". ADR 0004 was a split, and ADR 0013 took the enforced half as well as the
+delegated one: the operator's topology stands, but under `LEVER_ENV=prod` lever now refuses a
+`LEVER_DATABASE_URL` whose posture it cannot verify. The bullet's scoping sentence — that the DB
+leg's TLS is a property of the whole database leg and not of this record — stands; what changes is
+that the question is no longer open.
+
+**What remains open after this closure** is ADR 0013's "What this decision does NOT close" — the
+`PGSSLMODE`/`PGSERVICE`/`root.crt` gap, the Unix-socket case, and the `lever rewrap`
+`-new-key`-supplied branch — and this Addendum points at that section rather than restating it.
+
+**The front-matter `amended:` key.** It read
+`0012-control-session-push-channel-and-held-connection-revocation.md`; it now reads
+`0013-database-leg-tls-and-the-prod-refusal.md`. Two records have now amended this file and the
+tree gives no rule for a list, so the key takes the **latest** amender — the same reading a
+`superseded-by:` pointer gets, one record per line — and this Addendum names both: ADR 0012 amended
+Decision 10, ADR 0013 amends the two sentences quoted above. Leaving the key pointing only at 0012
+would be the drift this card is fixing.
+
+**A pre-existing defect this Addendum did NOT touch.** The Consequences bullet quoted above also
+carries "key rotation and the re-wrap tool (possible here, unbuilt)" at `:425`, which was already
+stale when written: ADR 0010 landed `lever rewrap`. Correcting it is not this card's subject, and
+per the never-edit-in-place rule it is not corrected here either — it is named so the next reader
+knows it was seen.

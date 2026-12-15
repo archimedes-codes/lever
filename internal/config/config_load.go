@@ -555,6 +555,19 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		}
 	}
 
+	// The database-leg TLS guard, same shape again and AFTER the prod-exposure
+	// guard, so the operator is told about the listener first: a boot that
+	// cannot start is one refusal at a time. Read from here rather than from
+	// l.field(keyDatabaseURL) because the rule needs cfg.Env, and the Env
+	// setter is registered at config_load.go:159 — nine lines after
+	// LEVER_DATABASE_URL's own, at :150 — so a setter would read the default
+	// EnvDev and make every prod URL look like dev's.
+	if l.err == nil {
+		if tlsErr := checkDatabaseTLS(cfg); tlsErr != nil {
+			l.err = tlsErr
+		}
+	}
+
 	if l.err != nil {
 		return nil, l.err
 	}
