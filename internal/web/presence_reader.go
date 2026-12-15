@@ -104,7 +104,7 @@ func (p Presence) Reachable(now time.Time) bool {
 	return p.ExpiresAt.After(now)
 }
 
-// DecisionRelay carries one human's answer to a permission prompt to the Target
+// DecisionRelayer carries one human's answer to a permission prompt to the Target
 // that asked.
 //
 // THIS IS THE ONLY SEAM IN LEVER THAT ACCEPTS A REMOTE ANSWER, and the placement is
