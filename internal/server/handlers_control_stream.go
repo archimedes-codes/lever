@@ -268,8 +268,17 @@ func (s *Server) handleControlStream(w http.ResponseWriter, r *http.Request) {
 			live, err := deps.Auth.RecheckTarget(ctx, device.UserID, device.ID)
 			switch {
 			case err != nil:
+				// THE TYPE AND NOT THE TEXT, on errLogControlFailed's stated ground, and
+				// this is the arm the ground was written FOR. RecheckTarget's error is
+				// cmd/lever's `fmt.Errorf("lever: read device ownership: %w", err)` over
+				// a pgx driver error — the text of which can name a table — and this
+				// line runs on a per-stream TIMER, so one leak here is one leak per
+				// held session per re-check interval rather than once per request.
+				// Every other failure arm in the three control handler files goes
+				// through the same helper; this was the one that did not.
 				s.logger.Warn("control: recheck failed, closing stream",
-					"device_id", device.ID, "user_id", device.UserID, "error", err)
+					"device_id", device.ID, "user_id", device.UserID,
+					"error", errLogControlFailed(err))
 				s.closeRevoked(w, r)
 				return
 			case !live:

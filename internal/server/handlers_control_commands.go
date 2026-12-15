@@ -1,5 +1,11 @@
-// Package server — the two control-command routes: dispatch a verb to a live
-// Target, and read back the ledger's metadata.
+// Package server — POST /v1/control/commands: dispatch one verb to a live Target, and
+// record the key before it is dispatched.
+//
+// THE AUDIT READ IS NOT HERE. handleControlRecentCommands and its ?limit= policy live in
+// handlers_control_recent.go, which is the file this one was split into when it crossed
+// AGENTS.md's 600-line tripwire; the split is argued there. What stays is the dispatch and
+// everything the dispatch shares: the verb set, the two wire types, the message block, the
+// outstanding bound and the fail-closed ownership helper.
 //
 // SIX STEPS, IN AN ORDER THAT MATTERS, and the order is the card's substance rather
 // than its plumbing:
@@ -67,9 +73,7 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/archimedes-codes/lever/internal/auth"
@@ -187,6 +191,11 @@ type controlCommandRequest struct {
 // controlCommandResponse is what a dispatch answers, and it reports what is KNOWN
 // rather than what happened.
 //
+// IT IS ALSO THE AUDIT READ'S ROW, which is why it is declared here and not in
+// handlers_control_recent.go: one field list, one rendering (controlCommandResponseFor in
+// that file), and a row that gained a field on one route and not the other is a wire
+// divergence no test would notice, because each route's test asserts its own shape.
+//
 // THE TWO STAMPS ARE THE AUDIT TRAIL'S WHOLE CONTENT and they are different facts:
 // AcceptedAt is when lever took the key and DeliveredAt is when the Target's stream
 // took the command. A row with the first and without the second is a command lever
@@ -209,21 +218,11 @@ type controlCommandResponse struct {
 	ResultCode string `json:"result_code"`
 }
 
-// controlRecentCommandsResponse is the body of GET /v1/control/commands/recent.
-type controlRecentCommandsResponse struct {
-	// Commands is the caller's ledger, newest first, METADATA ONLY.
-	Commands []controlCommandResponse `json:"commands"`
-	// Limit is the bound this response was built under.
-	Limit int `json:"limit"`
-}
-
-// controlRecentCommandsDefault is how many ledger rows the audit route returns when
-// the query names none, and controlRecentCommandsMax the most one request may ask
-// for. Both are constants on controlRecentTargetsDefault's stated ground.
-const (
-	controlRecentCommandsDefault = 100
-	controlRecentCommandsMax     = 500
-)
+// controlRecentCommandsResponse and the audit route's two constants are in
+// handlers_control_recent.go, which is the split this file's length asked for: the
+// dispatch is the six steps below and the audit read is one collaborator call.
+// controlCommandResponse STAYS HERE, because it is this route's answer and the audit
+// read's row at once.
 
 // The command routes' client-visible messages. Each names a fact no presence-route
 // message states, on the ground handlers_sync.go's message block gives for its own.
@@ -471,6 +470,26 @@ func (s *Server) handleControlCommand(w http.ResponseWriter, r *http.Request) {
 		default:
 			// Everything else: a driver failure, a cancelled context, or a
 			// foreign-key violation. Nothing was recorded and nothing was sent.
+			//
+			// ONE ERROR THAT IS NOT QUITE THAT, and it lands HERE on purpose:
+			// internal/store's cascade arm re-reads a key the insert just
+			// DO-NOTHING'd and finds it GONE — a cascade removed it between the two
+			// statements — and returns pgx.ErrNoRows wrapped, deliberately and NOT as a
+			// conflict, because "not found" must not borrow "conflict"'s error. So the
+			// row WAS written and has since been removed, which is the one case where
+			// controlLedgerFailedMessage's "could not be recorded" is not literally
+			// true.
+			//
+			// 500 AND NOT 404 OR 410, and the reasoning is the review's rather than
+			// invented here: the row is gone, so nothing is owed back, and a 410 would
+			// be a NEW claim about the ledger's retention that this route has never
+			// made and no test asked for. A caller that gets 500 on a key it already
+			// holds retries and is told the same thing, which is the honest answer to
+			// "lever cannot tell you what happened to that row". Mapping it explicitly
+			// would also mean branching on pgx.ErrNoRows from a handler — and AGENTS.md
+			// says handlers never import pgx, so the branch would have to be a new
+			// sentinel in internal/store, which is a behaviour change wearing a
+			// refactor's clothes.
 			s.logger.Error(controlCommandLogMsg, "error", errLogControlFailed(err),
 				"target_id", req.TargetID, "verb", string(verb))
 			respondError(w, http.StatusInternalServerError, controlLedgerFailedMessage)
@@ -505,13 +524,7 @@ func (s *Server) handleControlCommand(w http.ResponseWriter, r *http.Request) {
 		// made visible: 202 rather than 204, because lever accepted the work and has
 		// not done it, which is the case RFC 9110 §15.3.3 reserves 202 for — and the
 		// same reading the notification queue's 202 took.
-		respondJSON(w, http.StatusAccepted, controlCommandResponse{
-			CommandID:   row.CommandID,
-			Verb:        row.Verb,
-			AcceptedAt:  row.AcceptedAt,
-			DeliveredAt: row.DeliveredAt,
-			ResultCode:  row.ResultCode,
-		})
+		respondJSON(w, http.StatusAccepted, controlCommandResponseFor(row))
 		return
 	}
 
@@ -530,92 +543,7 @@ func (s *Server) handleControlCommand(w http.ResponseWriter, r *http.Request) {
 	}
 
 	row.DeliveredAt = &deliveredAt
-	respondJSON(w, http.StatusOK, controlCommandResponse{
-		CommandID:   row.CommandID,
-		Verb:        row.Verb,
-		AcceptedAt:  row.AcceptedAt,
-		DeliveredAt: row.DeliveredAt,
-		ResultCode:  row.ResultCode,
-	})
-}
-
-// handleControlRecentCommands answers GET /v1/control/commands/recent with the
-// caller's ledger, newest first, and METADATA ONLY.
-//
-// METADATA ONLY IS THE NEVER-STORE RULE READ FROM THE READ SIDE rather than a
-// trimming: the ledger has no column that could hold a prompt, a tool argument or
-// command output, so there is nothing to redact and nothing to leak. A future card
-// that wants the outcome DETAIL adds it to the vocabulary of result_code, not to a
-// payload column.
-//
-// THE OWNER COMES FROM THE CONTEXT, so this route is self-scoped by construction and
-// the ledger's own user_id predicate is the second bound rather than the first.
-func (s *Server) handleControlRecentCommands(w http.ResponseWriter, r *http.Request) {
-	if !s.deps.Control.controlReady() {
-		respondError(w, http.StatusServiceUnavailable, controlUnavailableMessage)
-		return
-	}
-
-	device, ok := auth.DeviceFrom(r.Context())
-	if !ok {
-		respondError(w, http.StatusUnauthorized, controlUnauthenticatedMessage)
-		return
-	}
-	if device.UserID == "" {
-		respondError(w, http.StatusForbidden, controlUnownedMessage)
-		return
-	}
-
-	limit, err := controlRecentCommandsLimit(r)
-	if err != nil {
-		respondError(w, http.StatusBadRequest, controlBadLimitMessage)
-		return
-	}
-
-	rows, err := s.deps.Control.Store.RecentCommandsForUser(r.Context(), device.UserID, limit)
-	if err != nil {
-		if errors.Is(err, store.ErrDisabled) {
-			respondError(w, http.StatusServiceUnavailable, controlUnavailableMessage)
-			return
-		}
-		s.logger.Error(controlCommandLogMsg, "error", errLogControlFailed(err), "user_id", device.UserID)
-		respondError(w, http.StatusInternalServerError, controlLedgerFailedMessage)
-		return
-	}
-
-	commands := make([]controlCommandResponse, 0, len(rows))
-	for _, row := range rows {
-		commands = append(commands, controlCommandResponse{
-			CommandID:   row.CommandID,
-			Verb:        row.Verb,
-			AcceptedAt:  row.AcceptedAt,
-			DeliveredAt: row.DeliveredAt,
-			ResultCode:  row.ResultCode,
-		})
-	}
-
-	respondJSON(w, http.StatusOK, controlRecentCommandsResponse{Commands: commands, Limit: limit})
-}
-
-// controlRecentCommandsLimit reads the ?limit= query parameter, with the same three
-// rules controlTargetsLimit makes and its own ceiling.
-func controlRecentCommandsLimit(r *http.Request) (int, error) {
-	value := strings.TrimSpace(r.URL.Query().Get("limit"))
-	if value == "" {
-		return controlRecentCommandsDefault, nil
-	}
-	parsed, err := parseControlInt(value)
-	if err != nil {
-		return 0, err
-	}
-	if parsed <= 0 {
-		return 0, fmt.Errorf("server: control recent-commands limit %d is not positive", parsed)
-	}
-	if parsed > controlRecentCommandsMax {
-		// Clamped DOWN, not refused, on controlTargetsLimit's stated ground.
-		return controlRecentCommandsMax, nil
-	}
-	return parsed, nil
+	respondJSON(w, http.StatusOK, controlCommandResponseFor(row))
 }
 
 // controlOwnsTarget answers whether the authenticated device's owner holds

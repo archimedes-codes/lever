@@ -339,6 +339,40 @@ func controlResponseBodyField(t *testing.T, body, field string) string {
 	return value
 }
 
+// controlResponseBodyNumber returns one JSON NUMBER field of a response body, spelled the way
+// the body spells it, or "null" when the body parsed and carries no such number.
+//
+// IT IS A SECOND HELPER AND NOT AN EXTENSION OF controlResponseBodyField, and the reason is a
+// fact about encoding/json rather than about this field: a decoded JSON number is a float64, so
+// the string type assertion the sibling makes fails on it and the sibling answers "" for a
+// numeric field — silently, which is the shape of assertion that cannot fail. The audit route's
+// `limit` echo is exactly such a field, and the case that reads it is
+// TestControlRecentCommandsRefusesAndClampsItsLimit.
+//
+// Re-spelling the number through json.Marshal is the one form that survives both an echo of 500
+// and an echo of "500", and a caller compares it against strconv.Itoa of the cap so a cap that
+// moves moves the assertion with it. THE TWO FAILURE ANSWERS ARE DIFFERENT ON PURPOSE: "" is a
+// body that is not JSON at all, which is an assertion the caller cannot make sense of, while
+// "null" is a body that parsed and has no such number in it. A caller comparing against
+// strconv.Itoa of an integer matches neither, so neither spelling can pass by accident.
+func controlResponseBodyNumber(t *testing.T, body, field string) string {
+	t.Helper()
+
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(body), &decoded); err != nil {
+		return ""
+	}
+	value, ok := decoded[field]
+	if !ok {
+		return "null"
+	}
+	spelled, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(spelled)
+}
+
 // commandBody builds a command body. The id, target and verb are the three fields the route
 // declares, and there is no fourth for a caller to add by accident.
 func commandBody(commandID, targetID, verb string) string {

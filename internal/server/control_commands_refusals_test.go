@@ -18,7 +18,10 @@
 //   - the two shapes a response carries: what a caller is told a command was accepted as, and
 //     what the wire between lever and the Target actually contains;
 //   - the decode arm, which is where a body that is malformed rather than merely unexpected is
-//     refused — five ways, one 400, and no schema disclosed in the error body.
+//     refused — five ways, one 400, and no schema disclosed in the error body;
+//   - the audit read's ?limit= policy, which is the same three rules the targets route makes and
+//     its OWN ceiling — a refusal, a parse failure and a clamp-down, the last asserted on the
+//     limit field the response echoes.
 //
 // Both are driven through srv.Router() like every other case in the package.
 package server
@@ -26,6 +29,7 @@ package server
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -181,4 +185,82 @@ func TestControlCommandRefusesAMalformedBody(t *testing.T) {
 		t.Errorf("the ledger was asked to record %d row(s) for five malformed bodies",
 			len(h.ledger.recorded))
 	}
+}
+
+// TestControlRecentCommandsRefusesAndClampsItsLimit is the audit read's ?limit= policy, and it
+// is here rather than only on the targets route because the two ceilings are DIFFERENT numbers.
+//
+// controlRecentCommandsMax is 500 and controlRecentTargetsMax is 1000, so a case that read one
+// route's clamp would pass with the other's ceiling wired into the wrong parser. The sign check
+// and the clamp are each one line in controlRecentCommandsLimit, and before this case a future
+// edit could delete either and nothing in the package would fail: the audit route was driven
+// through the router in exactly one test, and that one called getRecent(t, "") — the empty-query
+// path. The harness's query parameter went unused.
+//
+// THE OVER-CAP ROW READS THE ECHOED FIELD and not the body text, which is what
+// controlResponseBodyField exists for: "500" appears in a body for reasons that have nothing to
+// do with the clamp (a command id, a timestamp, the ceiling inside an unrelated message), and a
+// substring sweep would pass on a response whose limit field said 99999. THE FIELD IS A NUMBER
+// AND NOT A STRING, so it goes through controlResponseBodyNumber's json round trip rather than
+// through the string-typed sibling — which answers "" for a numeric field and would have made
+// every row below pass on an absent field.
+func TestControlRecentCommandsRefusesAndClampsItsLimit(t *testing.T) {
+	h := newControlHarness(t)
+
+	t.Run("zero is refused", func(t *testing.T) {
+		rec := h.getRecent(t, "?limit=0")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("?limit=0 = %d, want 400 (body %q)", rec.Code, rec.Body.String())
+		}
+		if got := controlResponseBodyField(t, rec.Body.String(), "error"); got != controlBadLimitMessage {
+			t.Errorf("the refusal carries %q in its error field, want %q: a client that has to "+
+				"fix its request needs to know which part was wrong", got, controlBadLimitMessage)
+		}
+		if got := controlResponseBodyNumber(t, rec.Body.String(), "limit"); got != "null" {
+			t.Errorf("the refusal echoes a limit field of %s: a request lever refused has no "+
+				"bound to report", got)
+		}
+		if asks := h.ledger.recentAsks(); len(asks) != 0 {
+			t.Errorf("the ledger was asked for %v row(s) by a request the query refused: the "+
+				"limit is parsed BEFORE the read and a non-positive one must never reach the store",
+				asks)
+		}
+	})
+
+	t.Run("a non-integer is refused", func(t *testing.T) {
+		rec := h.getRecent(t, "?limit=abc")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("?limit=abc = %d, want 400 (body %q)", rec.Code, rec.Body.String())
+		}
+		if got := controlResponseBodyField(t, rec.Body.String(), "error"); got != controlBadLimitMessage {
+			t.Errorf("the refusal carries %q in its error field, want %q", got, controlBadLimitMessage)
+		}
+		if asks := h.ledger.recentAsks(); len(asks) != 0 {
+			t.Errorf("the ledger was asked for %v row(s) by a request whose limit is not a number", asks)
+		}
+	})
+
+	t.Run("over the ceiling is clamped down and the clamp is echoed", func(t *testing.T) {
+		rec := h.getRecent(t, "?limit=99999")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("?limit=99999 = %d, want 200: over the ceiling is clamped DOWN and not "+
+				"refused, because refusing would fail a client that works (body %q)",
+				rec.Code, rec.Body.String())
+		}
+		// THE CAP IS THE CONSTANT AND NOT A NUMBER. The point of the row is that lever answers
+		// with the ceiling it holds, so a ceiling that moved has to move the assertion with it.
+		want := strconv.Itoa(controlRecentCommandsMax)
+		if got := controlResponseBodyNumber(t, rec.Body.String(), "limit"); got != want {
+			t.Errorf("limit = %s, want the ceiling %s read off controlRecentCommandsMax: a "+
+				"request above the cap must not be answered with the number it asked for", got, want)
+		}
+		asks := h.ledger.recentAsks()
+		if len(asks) != 1 {
+			t.Fatalf("the ledger was asked %d time(s), want 1", len(asks))
+		}
+		if asks[0] != controlRecentCommandsMax {
+			t.Errorf("the store was asked for %d row(s), want the clamped ceiling %d: the clamp "+
+				"has to reach the query and not only the echoed field", asks[0], controlRecentCommandsMax)
+		}
+	})
 }

@@ -448,19 +448,18 @@ func controlTargetsLimit(r *http.Request) (int, error) {
 	return parsed, nil
 }
 
-// controlLimitFromQuery is the shared shape of the two ?limit= parsers, and it is
-// WHERE THE THREE RULES LIVE rather than in the two callers.
+// controlLimitFromQuery is the ?limit= parser both control routes share, and it is WHERE
+// THE THREE RULES LIVE rather than in the two callers: absent is the default, a
+// non-positive value is refused, and a value over a ceiling is clamped DOWN by the caller
+// that owns the ceiling.
 //
-// It answers (limit, ok): ok is FALSE for a value that is present and unusable, and
-// the caller answers controlBadLimitMessage without seeing the parse error, because
-// naming the offending value in a body would be naming the caller's own query back
-// at it for nothing.
+// It answers (limit, ok), and ok is FALSE for a value that is present and unusable: the
+// caller answers controlBadLimitMessage without seeing a parse error, because naming the
+// offending value in a body would be naming the caller's own query back at it for nothing.
 //
-// controlTargetsLimit and controlRecentCommandsLimit keep their own ceiling and their
-// own wrap text and are three lines each on top of this. What they must NOT do is
-// drift on the three rules — absent is the default, non-positive is refused, over
-// the ceiling is clamped DOWN — and one parser body is what makes that a fact rather
-// than an agreement between two readers.
+// controlTargetsLimit and controlRecentCommandsLimit keep their own ceiling and are two
+// lines each on top of this. What they must NOT do is drift on the rules above, and one
+// parser body is what makes that a fact rather than an agreement between two readers.
 func controlLimitFromQuery(r *http.Request) (int, bool) {
 	value := strings.TrimSpace(r.URL.Query().Get("limit"))
 	if value == "" {
@@ -496,11 +495,16 @@ func respondControlDecodeError(w http.ResponseWriter, err error) {
 // than in a third file because they are the control surface's decode-and-log
 // plumbing and this file is the one a reader meets first. Each says in its own doc
 // which routes reach it. The set has GROWN past the two files this section used to
-// name — the stream's log arm now reaches errLogControlFailed, and
-// handlers_control_commands.go holds the ceiling both ?limit= parsers share — and
-// the reason they stay here rather than moving is the one this paragraph gave:
-// what must not drift is the BEHAVIOUR, and a helper that moved would be one more
-// file for a leak sweep to miss.
+// name — the stream's log arm now reaches errLogControlFailed, and the two ?limit=
+// parsers share controlLimitFromQuery and controlDefaultLimit down here — and the
+// reason they stay rather than moving is the one this paragraph gives: what must not
+// drift is the BEHAVIOUR, and a helper that moved would be one more file for a leak
+// sweep to miss.
+//
+// The DEFAULTS are the other half of that set and they do NOT live here, because each
+// one is named for its route: controlRecentTargetsDefault in the const block above and
+// controlRecentCommandsDefault in handlers_control_recent.go. They read the same value
+// today and a reader of either route finds its number where the route is.
 
 // maxControlBodyBytes bounds one request body on every control route.
 //

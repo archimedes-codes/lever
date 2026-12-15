@@ -28,6 +28,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -200,11 +201,27 @@ type controlFakeStore struct {
 	// the row carries the CONTEXT's user and controller and the body's target and
 	// verb, and nothing a body could have forged.
 	recorded []store.CommandIn
+	// asks is every limit RecentCommandsForUser was called with, in order.
+	//
+	// IT RECORDS THE ARGUMENT AND NOT ONLY THE CALL, because the clamp is the claim: a
+	// handler that clamped the number it ECHOED and passed the raw one to the store would
+	// answer every other assertion in the package correctly. The read's own result cannot
+	// show it either — with one row in the ledger a limit of 99999 and of 500 return the
+	// same list — so the argument is the only place the clamp is observable.
+	asks []int
 }
 
 // newControlFakeStore builds an empty ledger.
 func newControlFakeStore() *controlFakeStore {
 	return &controlFakeStore{rows: map[string]store.CommandRow{}}
+}
+
+// recentAsks returns every limit RecentCommandsForUser was called with, in order.
+func (f *controlFakeStore) recentAsks() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return slices.Clone(f.asks)
 }
 
 // RecordCommand implements ControlStore.
@@ -267,6 +284,7 @@ func (f *controlFakeStore) RecentCommandsForUser(_ context.Context, userID strin
 	defer f.mu.Unlock()
 
 	f.order = append(f.order, "recent")
+	f.asks = append(f.asks, limit)
 	if f.recentErr != nil {
 		return nil, f.recentErr
 	}
