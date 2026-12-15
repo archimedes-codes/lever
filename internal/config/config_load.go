@@ -108,12 +108,13 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		// THIS VALUE IS HANDED TO presence.Registry.Beat AS AN ARGUMENT rather than
 		// read from a Deps field, because internal/presence is a leaf and imports
 		// nothing of ours; cmd/lever (Task 7) does the plumbing.
-		// The eight keys above are all shorter than SessionSweepInterval's name, so
-		// gofmt aligns the whole of one run between two comments on its own column.
-		// The four remote-control keys are longer, and the run above them keeps the
-		// column it was aligned to rather than dragging twenty-odd existing lines
-		// across the diff to make room for a 31-character name.
-		PresenceTTL:             45 * time.Second,
+		// The eight keys above form one run between two comments, so gofmt aligns all
+		// of it to SessionSweepInterval's 20 characters, and each of the four
+		// remote-control keys below is preceded by its own comment -- gofmt breaks a
+		// run at a comment -- so none of them belongs to that run at all: each is a
+		// run of one, and the column stops here rather than twenty-odd existing lines
+		// moving to make room for the 22-character ControlRecheckInterval.
+		PresenceTTL: 45 * time.Second,
 		// HALF THE TTL, which is the figure internal/presence derives for itself today
 		// (sweepInterval, ttl/2 capped). Kept as its own key because the plan asks for
 		// one and because a sweep period an operator may turn is the same class of knob

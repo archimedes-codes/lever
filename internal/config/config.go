@@ -527,8 +527,8 @@ const (
 	// its period from the TTL rather than reading this key. Config.PresenceTTL's doc
 	// carries the other two facts a reader needs: the 45s-vs-30s-beat arithmetic, and
 	// that the beat interval itself has no variable here and must not gain one.
-	keyPresenceTTL             = "LEVER_PRESENCE_TTL"
-	keyPresenceSweepInterval   = "LEVER_PRESENCE_SWEEP_INTERVAL"
-	keyControlRecheckInterval  = "LEVER_CONTROL_RECHECK_INTERVAL"
-	keyControlCommandBurst     = "LEVER_CONTROL_COMMAND_BURST"
+	keyPresenceTTL            = "LEVER_PRESENCE_TTL"
+	keyPresenceSweepInterval  = "LEVER_PRESENCE_SWEEP_INTERVAL"
+	keyControlRecheckInterval = "LEVER_CONTROL_RECHECK_INTERVAL"
+	keyControlCommandBurst    = "LEVER_CONTROL_COMMAND_BURST"
 )
