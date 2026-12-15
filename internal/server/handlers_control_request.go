@@ -18,8 +18,8 @@
 //     line". Presence's three routes and the command routes ask the same questions of their
 //     bodies, so they share the answer.
 //   - THE ?limit= RULES ARE WHERE THEY LIVE BECAUSE TWO ROUTES SHARE THEM. controlLimitFromQuery
-//     holds absent-is-the-default, non-positive-is-refused and over-the-ceiling-is-clamped; the
-//     caller owns its own ceiling and adds two lines on top. What must not drift is the rules,
+//     holds absent-is-the-default and non-positive-is-refused; the CALLER owns its own ceiling
+//     and clamps over the ceiling DOWN, in two lines on top. What must not drift is the rules,
 //     and one parser body is what makes that a fact rather than an agreement between two readers.
 //   - WHAT STAYS IN THE PRESENCE FILE is the presence subject and its own vocabulary: the will's
 //     three words, controlWillIsVocabulary, the four wire types, the beat, the goodbye, the
@@ -29,11 +29,15 @@
 //     types, that route's message block, the outstanding bound and the fail-closed ownership
 //     helper.
 //
-// THE DEFAULTS ARE NOT HERE, and the asymmetry with the rules above is the reason. controlDefaultLimit
-// travels with the parser because it is what the parser answers with when the query names none;
-// controlRecentTargetsDefault (handlers_control_presence.go) and controlRecentCommandsDefault
-// (handlers_control_recent.go) do not, because each is named for its route. They read the same
-// value today and a reader of either route finds its number where the route is.
+// THE DEFAULTS TRAVEL WITH THE PARSER, and each route keeps its own CEILING and nothing
+// else. controlDefaultLimit is declared right beside controlLimitFromQuery below because it
+// is what the parser answers with when the query names none. The audit route names its own
+// default once more as controlRecentCommandsDefault — an ALIAS of this constant, not a second
+// spelling of it — so a reader of either route finds the number where the route is; the
+// targets route reads controlDefaultLimit directly, and the default it used to spell for
+// itself was a second 100 that no route ever read. The ceilings are the per-route policy and
+// stay where they are declared: controlRecentTargetsMax is 1000, controlRecentCommandsMax is
+// 500, and each bounds a different thing.
 package server
 
 import (
@@ -74,11 +78,14 @@ func controlLimitFromQuery(r *http.Request) (int, bool) {
 // query names none.
 //
 // ONE VALUE AND NOT TWO, which is a deliberate collapse rather than a coincidence:
-// controlRecentTargetsDefault and controlRecentCommandsDefault were both 100, and a
-// default is not a policy anyone argues about the way a ceiling is. The two ceilings
-// stay SEPARATE (controlRecentTargetsMax 1000, controlRecentCommandsMax 500) because
-// they bound different things — leases in memory and rows on a ledger — and each
-// says so where it is declared.
+// both routes once carried their own 100, and a default is not a policy anyone argues
+// about the way a ceiling is. The collapse removed the duplicate spelling entirely —
+// controlRecentCommandsDefault is now an ALIAS of this constant rather than a second
+// 100, and controlRecentTargetsDefault is gone: the targets route reads this constant
+// directly (controlTargetsLimit), so its old literal was a second spelling of 100 that
+// no route read. The two ceilings stay SEPARATE (controlRecentTargetsMax 1000,
+// controlRecentCommandsMax 500) because they bound different things — leases in memory
+// and rows on a ledger — and each says so where it is declared.
 const controlDefaultLimit = 100
 
 // parseControlInt reads a signed integer out of a query value.

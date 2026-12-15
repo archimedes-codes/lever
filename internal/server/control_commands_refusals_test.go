@@ -202,8 +202,8 @@ func TestControlCommandRefusesAMalformedBody(t *testing.T) {
 // do with the clamp (a command id, a timestamp, the ceiling inside an unrelated message), and a
 // substring sweep would pass on a response whose limit field said 99999. THE FIELD IS A NUMBER
 // AND NOT A STRING, so it goes through controlResponseBodyNumber's json round trip rather than
-// through the string-typed sibling — which answers "" for a numeric field and would have made
-// every row below pass on an absent field.
+// through the string-typed sibling — which answers "null" for a numeric field, the same
+// sentinel as an absent field, so the clamp would be unassertable through it.
 func TestControlRecentCommandsRefusesAndClampsItsLimit(t *testing.T) {
 	h := newControlHarness(t)
 

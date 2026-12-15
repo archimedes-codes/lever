@@ -317,14 +317,22 @@ func wedgeStream(t *testing.T, h *controlHarness, targetID string) {
 	}
 }
 
-// controlResponseBodyField returns the string one JSON field of a response body carries, or ""
-// when the body is not JSON or does not have the field.
+// controlResponseBodyField returns the string one JSON field of a response body carries, or
+// "null" when the body parsed and carries no readable string there.
 //
 // IT EXISTS BECAUSE A SUBSTRING SWEEP OVER A BODY IS NOT AN ASSERTION ABOUT A FIELD. The
 // verb-refusal case wants to prove no legal verb was ACCEPTED, and the body that proves it is
 // the error body, whose message names all five verbs on purpose — a sweep for "stop" therefore
 // matches a message that is correct. Reading the echoed field is the assertion that means what
 // it says.
+//
+// THE TWO FAILURE ANSWERS ARE DIFFERENT ON PURPOSE, and the split is controlResponseBodyNumber's
+// own rule applied here: "" is a body that is not JSON at all — an assertion the caller cannot
+// make sense of — while "null" is a body that parsed and has no such string field in it. The
+// earlier shape returned "" for BOTH, which made a typo'd field name read identically to
+// unparseable JSON: a caller comparing against "" passed on a missing field for the wrong
+// reason. A caller comparing against a literal message matches neither spelling, so neither
+// can pass by accident.
 func controlResponseBodyField(t *testing.T, body, field string) string {
 	t.Helper()
 
@@ -334,7 +342,7 @@ func controlResponseBodyField(t *testing.T, body, field string) string {
 	}
 	value, ok := decoded[field].(string)
 	if !ok {
-		return ""
+		return "null"
 	}
 	return value
 }
@@ -344,9 +352,10 @@ func controlResponseBodyField(t *testing.T, body, field string) string {
 //
 // IT IS A SECOND HELPER AND NOT AN EXTENSION OF controlResponseBodyField, and the reason is a
 // fact about encoding/json rather than about this field: a decoded JSON number is a float64, so
-// the string type assertion the sibling makes fails on it and the sibling answers "" for a
-// numeric field — silently, which is the shape of assertion that cannot fail. The audit route's
-// `limit` echo is exactly such a field, and the case that reads it is
+// the string type assertion the sibling makes fails on it and the sibling answers "null" for a
+// numeric field — which reads as "no such field" rather than as the number's value, and is
+// silently the wrong reading for a caller that wanted the number. The audit route's `limit`
+// echo is exactly such a field, and the case that reads it is
 // TestControlRecentCommandsRefusesAndClampsItsLimit.
 //
 // Re-spelling the number through json.Marshal is the one form that survives both an echo of 500

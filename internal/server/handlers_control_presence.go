@@ -111,16 +111,17 @@ func controlWillIsVocabulary(will string) bool {
 	}
 }
 
-// controlRecentTargetsDefault is how many live leases GET /v1/control/targets
-// returns when the query names none, and controlRecentTargetsMax is the most one
-// request may ask for.
+// controlRecentTargetsMax is the most live leases one GET /v1/control/targets request may
+// ask for, and the default is NOT here: absent takes controlDefaultLimit, the shared default
+// that travels with the ?limit= parser in handlers_control_request.go, and this file's own
+// default was a second spelling of 100 that no route ever read.
 //
-// The default is a household's worth of Targets rather than a page's worth, and the
-// ceiling exists so `?limit=1000000` cannot make lever build a response no client
-// reads. Both are constants and not LEVER_ variables because no decision in this
-// process reads either one.
+// The ceiling exists so `?limit=1000000` cannot make lever build a response no client
+// reads, and it is 1000 against the audit route's 500 because the two bound different things —
+// leases in memory against rows on a ledger. It is a constant and not a LEVER_ variable
+// because no decision in this process reads it.
 //
-// THE LEASE TTL IS NOT LIKE THEM, and the contrast is the reason this file no longer
+// THE LEASE TTL IS NOT LIKE IT, and the contrast is the reason this file no longer
 // carries a TTL constant of its own. LEVER_PRESENCE_TTL IS live: the window that
 // reaches presence.Registry.Beat is ControlDeps.controlPresenceTTL(), which cmd/lever
 // fills from cfg.PresenceTTL and resolves to defaultControlPresenceTTL — 45 s, MQTT's
@@ -136,10 +137,7 @@ func controlWillIsVocabulary(will string) bool {
 // THAT a knob, and a device dictating its own expiry is a device lengthening its own
 // lease by lying — the writer rule from the other end. The TTL comes from the
 // deployment's configuration, which is the operator's decision and not the Target's.
-const (
-	controlRecentTargetsDefault = 100
-	controlRecentTargetsMax     = 1000
-)
+const controlRecentTargetsMax = 1000
 
 // The presence routes' client-visible messages. Four are here and the four the shared
 // decode plumbing answers with are in handlers_control_request.go, beside the failures
