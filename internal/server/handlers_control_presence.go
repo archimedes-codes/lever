@@ -14,8 +14,9 @@
 // the log scrubber. They are not the lease's subject and four route files reach them,
 // and the file that split them out argues the seam there. What stays below is what the
 // three routes own and no other route reads: the will's three words, their four wire
-// types, and controlTargetsLimit — the ?limit= caller whose ceiling and sign check are
-// this route's policy.
+// types, and controlTargetsLimit — one of the two ?limit= callers, kept here because its
+// ceiling and sign check are this route's policy. It CALLS the shared parser rather than
+// restating it, so the three rules are written once in the tree and not twice.
 //
 // THE BEAT IS A LAST WILL AND THAT IS THE FEATURE, not a field. A `connected`
 // boolean breaks the first time a client disappears without disconnecting — the
@@ -67,7 +68,6 @@ package server
 import (
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/archimedes-codes/lever/internal/auth"
@@ -413,35 +413,47 @@ func (s *Server) handleControlTargets(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// controlTargetsLimit reads the ?limit= query parameter, answering
-// controlDefaultLimit when it is absent and an error when it is present but
-// unusable.
+// controlTargetsLimit reads the ?limit= query parameter through the SAME parser the audit
+// route uses, and adds this route's ceiling and sign refusal on top.
 //
-// ABSENT IS THE DEFAULT AND NOT an error, on syncQueryParam's stated ground: an
-// absent parameter is "whatever you think the default is", and a relist whose
-// simplest form is a 400 would be a relist nobody scripts.
+// THE THREE RULES ARE controlLimitFromQuery'S AND NOT RE-STATED HERE, which is what makes
+// "the two routes share them" a fact rather than a claim: absent is the default,
+// non-positive is refused, and a value over a ceiling is clamped DOWN by the caller that
+// owns the ceiling. This function is the last two of those, in this route's own shape.
 //
-// A NEGATIVE value is refused rather than clamped, and the asymmetry with the over-
-// cap case is the decision: over the ceiling is clamped DOWN to
-// controlRecentTargetsMax, because asking for too much is harmless and refusing it
-// would fail a working client; below zero is refused, because there is no reading of
-// "give me -5 leases" that the caller would recognise as the one it meant.
+// THE REFUSAL CARRIES NO TEXT, and that is the reason the shared parser is worth the
+// call. controlLimitFromQuery answers (int, bool) with no error precisely so the offending
+// value is never carried anywhere — its caller answers controlBadLimitMessage without
+// seeing a parse error, because naming the caller's own query back at it is not
+// information. controlTargetsLimit still returns (int, error) because handleControlTargets
+// branches on the error, so the refusal is a fixed message built HERE, from the same
+// constant the route answers with. The old inline body built
+// `fmt.Errorf("... %d is not positive", parsed)` instead: a value no arm then read, since
+// handleControlTargets drops the error and answers controlBadLimitMessage either way.
+// ONE refusal for a bad query is what controlBadLimitMessage's own comment claims, and
+// both routes now reach it through the one parser rather than one by convention.
 //
-// syncQueryParam is NOT reused. It answers (int64, error) with no ceiling and this
-// route needs a default, a ceiling and a sign check; the copy is the same call the
-// settings and sync pairs make of their own helpers, and what must not drift is the
-// absent-is-the-default rule both follow.
+// ABSENT IS THE DEFAULT AND NOT an error, on syncQueryParam's stated ground: an absent
+// parameter is "whatever you think the default is", and a relist whose simplest form is a
+// 400 would be a relist nobody scripts.
+//
+// A NEGATIVE value is refused rather than clamped, and the asymmetry with the over-cap case
+// is the decision: over the ceiling is clamped DOWN to controlRecentTargetsMax, because
+// asking for too much is harmless and refusing it would fail a working client; below zero is
+// refused, because there is no reading of "give me -5 leases" that the caller would
+// recognise as the one it meant.
+//
+// syncQueryParam is NOT reused. It answers (int64, error) with no ceiling and this route
+// needs a default, a ceiling and a sign check; the copy is the same call the settings and
+// sync pairs make of their own helpers, and what must not drift is the absent-is-the-default
+// rule both follow.
 func controlTargetsLimit(r *http.Request) (int, error) {
-	value := strings.TrimSpace(r.URL.Query().Get("limit"))
-	if value == "" {
-		return controlDefaultLimit, nil
-	}
-	parsed, err := parseControlInt(value)
-	if err != nil {
-		return 0, err
-	}
-	if parsed <= 0 {
-		return 0, fmt.Errorf("server: control targets limit %d is not positive", parsed)
+	parsed, ok := controlLimitFromQuery(r)
+	if !ok {
+		// Fixed text, and NOT the offending value: handleControlTargets answers
+		// controlBadLimitMessage whatever this error says, so a value here would be
+		// built to be thrown away.
+		return 0, fmt.Errorf("server: control targets limit query: %s", controlBadLimitMessage)
 	}
 	if parsed > controlRecentTargetsMax {
 		// Clamped DOWN, not refused: the client asked for more than lever will

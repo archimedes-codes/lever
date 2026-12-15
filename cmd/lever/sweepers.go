@@ -31,8 +31,12 @@
 // THE PIN THAT SAYS THE SIX JOINS HAPPEN IS TestRunBackgroundSweepersJoinsEverySweeper-
 // InDocumentedOrder, in sweeper_background_test.go: it observes the six joinSweeper calls
 // through the `joined` seam on backgroundSweepers and asserts the sequence, so a join
-// DELETED or REORDERED reddens it. What is NOT pinned, and the measurement that forbids
-// pinning it, is recorded where the presence goroutine is started below.
+// DELETED or REORDERED reddens it. Each announcement and its join are ONE closure call at
+// the bottom of runBackgroundSweepers rather than an `if` guard beside each joinSweeper,
+// because the paired statements were only a proxy for the sequence — see what that refactor
+// closed, recorded in the "WHAT THAT PIN DOES NOT SAY" block there. What is NOT pinned, and
+// the measurement that forbids pinning it, is recorded where the presence goroutine is
+// started below.
 //
 // THE PAIRING-CODE SWEEPER IS NOT IN THIS FILE ANYMORE. pairingSweeper, pairingSweeperFor,
 // sweepPairingCodes and runPairingSweeperLoop are in sweeper_pairing.go, which is the
@@ -350,6 +354,25 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	// accident; the duration property is the one the measurement above shows no test can
 	// hold.
 	//
+	// WHAT A LATER CARD CLOSED HERE, and what it left. The six joins used to be an
+	// `if joined != nil { joined <- name }` guard followed by its joinSweeper, and that
+	// PAIR was only a proxy for the sequence: a joinSweeper moved above its announcement,
+	// the six announcements batched ahead of the joins, or the pairs factored into a helper
+	// taking the name once all left the pin GREEN while the documented join no longer
+	// happened at that point. MEASURED, the first of them: with the pairs restored to the
+	// old shape and the presence joinSweeper moved ABOVE its announcement, the pin reported
+	// `ok` at -count=5 under -race — the false green is real, not hypothetical. announce+join
+	// is one closure call now (`join(name, done)` sends and then joins), so the pairing is
+	// no longer something a reader has to check and each sweeper's name is spelled once
+	// instead of twice.
+	//
+	// WHAT THE REFACTOR STILL PINS, re-measured on the new shape: deleting one `join(...)`
+	// line reddens the pin at -count=5 under -race with "runBackgroundSweepers made 5 joins,
+	// want 6", and swapping the claim and login lines reddens it with "join 2 of 6 was
+	// \"login budget\", want \"claim budget\"". Both mutations were restored. WHAT REMAINS
+	// UNPINNED is the DURATION gap above; the pairing hole is closed rather than documented,
+	// and the absent-collaborator route at the end of this block is still open.
+	//
 	// The absent-collaborator route is still not covered by any of them: a
 	// field left out of a test literal starts nothing, joins nothing and reddens nothing,
 	// because run() is the only caller and it fills all six.
@@ -485,36 +508,36 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	//
 	// THE ORDER IS PINNED, and the pin is TestRunBackgroundSweepersJoinsEverySweeperIn-
 	// DocumentedOrder in sweeper_background_test.go. It cannot live in this file's tests
-	// alone: an observer has to be called from HERE, so the sends below are the observation
-	// point and the test records what it sees. Each one is guarded by a nil check rather
-	// than relied on to block, because a send to a nil channel blocks FOREVER and every
-	// production caller leaves the field nil — an unguarded send would hang run(), not
-	// merely go unobserved.
+	// alone: an observer has to be called from HERE, so the sends inside the join closure
+	// below are the observation point and the test records what it sees. The send is
+	// guarded by a nil check rather than relied on to block, because a send to a nil
+	// channel blocks FOREVER and every production caller leaves the field nil — an
+	// unguarded send would hang run(), not merely go unobserved.
+	//
+	// THE NAME IS ARGUMENTS OF ONE CALL AND NOT A LITERAL TWICE, and the shape is the fix
+	// for the hole in the paragraph above it. As that paragraph was written, each sweeper was
+	// an `if joined != nil { joined <- name }` guard followed by its joinSweeper, so the pair
+	// was a PROXY for the join sequence and the proxy held only while the two statements
+	// stayed adjacent: moving a joinSweeper above its announcement, batching the six
+	// announcements ahead of the joins, or factoring the pairs into a helper that took the
+	// name ONCE left the pin GREEN while the documented join no longer happened at that
+	// point. announce+join is one unit now, so the seam sees the name at the only place
+	// the join can happen. It also removes six duplicated literals — each name was
+	// spelled twice and only the first occurrence was pinned — and the mutation check for
+	// the refactor is recorded where the pin is documented.
 	joined := sweepers.joined
-	if joined != nil {
-		joined <- "notify queue"
+	join := func(name string, done chan error) {
+		if joined != nil {
+			joined <- name
+		}
+		joinSweeper(done, name, logger)
 	}
-	joinSweeper(queueDone, "notify queue", logger)
-	if joined != nil {
-		joined <- "claim budget"
-	}
-	joinSweeper(claimDone, "claim budget", logger)
-	if joined != nil {
-		joined <- "login budget"
-	}
-	joinSweeper(loginDone, "login budget", logger)
-	if joined != nil {
-		joined <- "session sweeper"
-	}
-	joinSweeper(sessionDone, "session sweeper", logger)
-	if joined != nil {
-		joined <- "pairing sweeper"
-	}
-	joinSweeper(pairingDone, "pairing sweeper", logger)
-	if joined != nil {
-		joined <- "presence sweeper"
-	}
-	joinSweeper(presenceDone, "presence sweeper", logger)
+	join("notify queue", queueDone)
+	join("claim budget", claimDone)
+	join("login budget", loginDone)
+	join("session sweeper", sessionDone)
+	join("pairing sweeper", pairingDone)
+	join("presence sweeper", presenceDone)
 }
 
 // joinSweeper waits for one sweeper's goroutine and reports anything other than a

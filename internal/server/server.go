@@ -443,6 +443,15 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	// Capturing the three values removes the after-the-fact read instead of narrowing
 	// it: a local cannot be moved by another goroutine, and the nil check on `streams`
 	// is the one the log line needs either way.
+	//
+	// THIS IS THE ONLY GOROUTINE IN THE PACKAGE THAT OUTLIVES ITS CALLER, and a second
+	// one MUST CAPTURE THE SAME WAY. MEASURED on this tree:
+	// `grep -rnE '^\s*go [a-zA-Z(]' internal/server/*.go | grep -v _test.go` returns
+	// exactly one hit — the `go func()` below. Serve is the package's only place that
+	// starts a goroutine at all, so nothing else here has had to answer the question
+	// this block answers, and a future card adding a second background goroutine has no
+	// pointer that the rule exists. Read s.deps or s.logger INSIDE it and the SIGSEGV
+	// above is available again, on a path no test can report.
 	logger := s.logger
 	drainBudget := s.shutdownTimeout()
 	streams := s.deps.Control.Streams

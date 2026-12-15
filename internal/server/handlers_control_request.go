@@ -17,14 +17,19 @@
 //     stream: it answers "was this request well-formed, and if not what status and what log
 //     line". Presence's three routes and the command routes ask the same questions of their
 //     bodies, so they share the answer.
-//   - THE ?limit= RULES ARE WHERE THEY LIVE BECAUSE TWO ROUTES SHARE THEM. controlLimitFromQuery
-//     holds absent-is-the-default and non-positive-is-refused; the CALLER owns its own ceiling
-//     and clamps over the ceiling DOWN, in two lines on top. What must not drift is the rules,
-//     and one parser body is what makes that a fact rather than an agreement between two readers.
+//   - THE ?limit= RULES LIVE IN ONE PARSER AND ONE ROUTE RE-STATES NOTHING. Both
+//     ?limit= routes go through controlLimitFromQuery, which holds absent-is-the-default
+//     and non-positive-is-refused; the CALLER owns its own ceiling and clamps over the
+//     ceiling DOWN, in two lines on top. What must not drift is the rules, and two
+//     callers of one parser body is what makes that a fact rather than an agreement
+//     between two readers.
 //   - WHAT STAYS IN THE PRESENCE FILE is the presence subject and its own vocabulary: the will's
 //     three words, controlWillIsVocabulary, the four wire types, the beat, the goodbye, the
-//     relist, and controlTargetsLimit — the one ?limit= caller whose ceiling and sign check are
-//     the lease route's own policy, so it reads beside the route that asks it.
+//     relist, and controlTargetsLimit — the other of the two ?limit= callers, kept here
+//     because its ceiling and sign check are the lease route's own policy, so it reads
+//     beside the route that asks it. It reads controlLimitFromQuery rather than restating
+//     it: the three rules used to be written twice, once here and once inline, and the
+//     inline copy is gone.
 //   - WHAT STAYS IN THE COMMANDS FILE is the dispatch subject: the verb set, the two command wire
 //     types, that route's message block, the outstanding bound and the fail-closed ownership
 //     helper.
@@ -50,10 +55,19 @@ import (
 	"strings"
 )
 
-// controlLimitFromQuery is the ?limit= parser both control routes share, and it is WHERE
+// controlLimitFromQuery is the ?limit= parser BOTH control routes call, and it is WHERE
 // THE THREE RULES LIVE rather than in the two callers: absent is the default, a
 // non-positive value is refused, and a value over a ceiling is clamped DOWN by the caller
 // that owns the ceiling.
+//
+// MEASURED, the sharing is two callers and not one: `grep -rn "controlLimitFromQuery("
+// internal/server/*.go | grep -v '^.*://'` finds this definition plus
+// handlers_control_recent.go's controlRecentCommandsLimit and
+// handlers_control_presence.go's controlTargetsLimit — three hits, one definition, two
+// callers. An earlier version of this doc said "both control routes share" while
+// controlTargetsLimit re-implemented the same three rules inline, which made the sentence
+// false and left the rules written twice; the inline copy is now gone, so the claim is the
+// code.
 //
 // It answers (limit, ok), and ok is FALSE for a value that is present and unusable: the
 // caller answers controlBadLimitMessage without seeing a parse error, because naming the
@@ -81,20 +95,23 @@ func controlLimitFromQuery(r *http.Request) (int, bool) {
 // both routes once carried their own 100, and a default is not a policy anyone argues
 // about the way a ceiling is. The collapse removed the duplicate spelling entirely —
 // controlRecentCommandsDefault is now an ALIAS of this constant rather than a second
-// 100, and controlRecentTargetsDefault is gone: the targets route reads this constant
-// directly (controlTargetsLimit), so its old literal was a second spelling of 100 that
-// no route read. The two ceilings stay SEPARATE (controlRecentTargetsMax 1000,
+// 100, and controlRecentTargetsDefault is gone. The targets route reaches the default
+// through controlLimitFromQuery rather than naming it, which is the whole reason it has
+// no constant of its own: its old literal was a second spelling of 100 that no route
+// read. The two ceilings stay SEPARATE (controlRecentTargetsMax 1000,
 // controlRecentCommandsMax 500) because they bound different things — leases in memory
 // and rows on a ledger — and each says so where it is declared.
 const controlDefaultLimit = 100
 
 // parseControlInt reads a signed integer out of a query value.
 //
-// It exists so controlTargetsLimit reads as a policy — absent is the default,
+// It exists so controlLimitFromQuery reads as a policy — absent is the default,
 // non-positive is refused, over the ceiling is clamped — rather than as a
 // strconv call with three checks around it. The offending value is NOT named in the
 // wrap's text: the caller answers a fixed 400 anyway, and the value is the caller's
-// own query string.
+// own query string. controlLimitFromQuery is its only caller, so that answer is never
+// surfaced as text at all — the wrap exists for the error's own shape, not for a log
+// line.
 func parseControlInt(value string) (int, error) {
 	parsed, err := strconv.Atoi(value)
 	if err != nil {
@@ -206,7 +223,10 @@ const (
 	// BOTH ?limit= ROUTES ANSWER WITH IT. controlTargetsLimit and
 	// controlRecentCommandsLimit have their own ceilings — 1000 and 500 — and one
 	// refusal for a bad query, because the client's mistake is the same mistake
-	// whatever route it made it on.
+	// whatever route it made it on. controlTargetsLimit's half of that sentence is
+	// now structural rather than aspirational: it calls controlLimitFromQuery and
+	// returns the valueless errControlBadLimitQuery, so neither route can invent a
+	// message or name a value here.
 	controlBadLimitMessage = `the "limit" query parameter must be a positive integer`
 )
 

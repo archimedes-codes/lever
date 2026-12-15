@@ -101,13 +101,15 @@ func (s *Server) handleControlRecentCommands(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-// controlRecentCommandsLimit reads the ?limit= query parameter, with the same three
-// rules controlTargetsLimit makes and its own ceiling.
+// controlRecentCommandsLimit reads the ?limit= query parameter, through the same
+// controlLimitFromQuery controlTargetsLimit calls, with its own ceiling.
 //
 // THE THREE RULES ARE controlLimitFromQuery'S and this function is the ceiling plus the
 // shape this route answers in. What is left here is the only part that is this route's:
 // the clamp DOWN to controlRecentCommandsMax, which is 500 and not the targets route's
-// 1000.
+// 1000. An earlier version of this doc said the three rules were "the same" as
+// controlTargetsLimit's, which read as two independent copies of them agreeing; there is
+// one copy, and both routes call it.
 func controlRecentCommandsLimit(r *http.Request) (int, bool) {
 	parsed, ok := controlLimitFromQuery(r)
 	if !ok {

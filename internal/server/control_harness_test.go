@@ -329,10 +329,13 @@ func wedgeStream(t *testing.T, h *controlHarness, targetID string) {
 // THE TWO FAILURE ANSWERS ARE DIFFERENT ON PURPOSE, and the split is controlResponseBodyNumber's
 // own rule applied here: "" is a body that is not JSON at all — an assertion the caller cannot
 // make sense of — while "null" is a body that parsed and has no such string field in it. The
-// earlier shape returned "" for BOTH, which made a typo'd field name read identically to
-// unparseable JSON: a caller comparing against "" passed on a missing field for the wrong
-// reason. A caller comparing against a literal message matches neither spelling, so neither
-// can pass by accident.
+// earlier shape returned "" for BOTH, so an unparseable body read identically to a body that
+// parsed and carried nothing: a caller comparing against "" passed on a missing field without
+// having proved the body was JSON at all. WHAT THE SPLIT DOES NOT DO, and the distinction is
+// worth stating because it is the one a reader would assume: a TYPO'D field name still answers
+// "null", indistinguishable from an absent field, because both are "parsed, no readable string
+// there". Measured on this tree, not reasoned. A caller comparing against a literal message
+// matches neither spelling, so neither can pass by accident.
 func controlResponseBodyField(t *testing.T, body, field string) string {
 	t.Helper()
 

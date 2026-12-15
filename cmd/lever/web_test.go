@@ -1058,6 +1058,13 @@ func TestDeviceOwnershipAdapterIsNotStructural(t *testing.T) {
 // pinSessionStore is the minimum web.SessionStore a buildWeb pin needs: the gate
 // behind POST /control/decisions is only reachable with a signed-in session, and
 // SessionByID answering a fixed user is all the session service asks of it.
+//
+// THE ZERO VALUE AUTHENTICATES NOBODY, and `SignIn` HAS TO RUN FIRST because
+// `userID` is RECORDED by InsertSession rather than set by the caller: SessionByID
+// answers ("", false, nil) until SignIn has stored a user, so a test that built
+// web.NewSessionService(&pinSessionStore{}, …) and sent a request without signing in
+// gets 401s from every gate and reads as a routing bug rather than an unset fixture.
+// TestBuildWebMountsTheControlOwnershipSeam below mints first for exactly that reason.
 type pinSessionStore struct{ userID string }
 
 func (f *pinSessionStore) InsertSession(_ context.Context, _, userID string, _ time.Time) error {
