@@ -108,7 +108,6 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		// THIS VALUE IS HANDED TO presence.Registry.Beat AS AN ARGUMENT rather than
 		// read from a Deps field, because internal/presence is a leaf and imports
 		// nothing of ours; cmd/lever (Task 7) does the plumbing.
-		ControlCommandBurst: 10,
 		// The eight keys above are all shorter than SessionSweepInterval's name, so
 		// gofmt aligns the whole of one run between two comments on its own column.
 		// The four remote-control keys are longer, and the run above them keeps the
