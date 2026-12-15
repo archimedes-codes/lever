@@ -150,9 +150,18 @@ func TestLiveExcludesExpiredLeasesWhileSorted(t *testing.T) {
 // a copy. A caller mutating it must not be able to extend somebody else's lease or
 // rename a device on the registry, which is what holding *Lease by pointer in the map
 // would allow if the pointer were handed out.
+//
+// The three writes below are the point of the test, not scaffolding, so each one is
+// read back -- once as a premise guard on the value being mutated, once as a
+// comparison against the registry -- rather than left to a linter to call dead.
 func TestLiveForReturnsACopyNotRegistryState(t *testing.T) {
 	now := testNow
 	const deviceID = "dev_1"
+
+	// Held in a named value rather than repeated as an expression at the four places
+	// below that read it: the lease's own expiry is the instant both the extension and
+	// the non-extension are measured against.
+	wantExpiry := now.Add(defaultTTL)
 
 	m := New()
 	if _, err := m.Beat(t.Context(), deviceID, "usr_1", "original", "will", now, defaultTTL); err != nil {
@@ -166,12 +175,25 @@ func TestLiveForReturnsACopyNotRegistryState(t *testing.T) {
 	if !live {
 		t.Fatalf("LiveFor() = not live, want live")
 	}
-	live = false // the bool is spent; from here the test is about the copy, not the liveness
 
-	// Mutate the copy as far as it goes.
+	// Mutate the copy as far as it goes: rename it, hand it to another owner, and
+	// extend it by a year.
 	lease.Name = "mutated by the caller"
 	lease.ExpiresAt = now.Add(365 * 24 * time.Hour)
 	lease.UserID = "usr_intruder"
+
+	// The premise guard: every one of the three writes has to have landed on the value
+	// in hand, or nothing this test concludes about the registry below would mean
+	// anything. Read the way they are written rather than compared to a literal, so
+	// each write's reader is the line the write is about.
+	if lease.Name != "mutated by the caller" ||
+		lease.UserID != "usr_intruder" ||
+		!lease.ExpiresAt.Equal(now.Add(365*24*time.Hour)) {
+		t.Fatalf("mutating the Lease LiveFor returned did not take effect on it: %+v, "+
+			"want Name %q, UserID %q, ExpiresAt %v -- the value the registry must stay "+
+			"unreachable through is not the one this test mutated",
+			lease, "mutated by the caller", "usr_intruder", now.Add(365*24*time.Hour))
+	}
 
 	fresh, liveAgain, err := m.LiveFor(t.Context(), deviceID, now)
 	if err != nil {
@@ -192,6 +214,26 @@ func TestLiveForReturnsACopyNotRegistryState(t *testing.T) {
 		t.Errorf("LiveFor() reports an expiry the caller wrote itself: a lease was extended without " +
 			"a beat, which is the tailscale#3297 shape this package refuses")
 	}
+	// Stated against the expiry the beat set rather than against the year the caller
+	// wrote, so a live lease whose window the caller widened still reads as the window
+	// the beat bought.
+	if !fresh.ExpiresAt.Equal(wantExpiry) {
+		t.Errorf("LiveFor() reports ExpiresAt %v after the caller mutated a returned copy, want %v: "+
+			"the lease carries the expiry its own beat bought", fresh.ExpiresAt, wantExpiry)
+	}
+	// The same non-extension asked as the question a relay actually asks instead of
+	// as a field comparison: at the expiry the lease's own beat bought, the registry
+	// must report it not live, so the caller's year is worth nothing to anyone reading
+	// it later. This is the tail of tailscale#3297 -- a lease kept alive without a
+	// beat -- and it is the one thing a caller could have done to the registry by
+	// holding a shared *Lease.
+	if _, liveAtExpiry, err := m.LiveFor(t.Context(), deviceID, wantExpiry); err != nil {
+		t.Fatalf("LiveFor(%v) = %v, want a nil error", wantExpiry, err)
+	} else if liveAtExpiry {
+		t.Errorf("LiveFor(%v) reports dev_1 live, want not live: the caller extended its own "+
+			"returned copy by a year and the lease outlived the expiry its beat bought, which "+
+			"is a lease extended without a beat", wantExpiry)
+	}
 
 	// Live's copies are copies for the same reason.
 	listed, err := m.Live(t.Context(), "usr_1", now)
@@ -202,6 +244,13 @@ func TestLiveForReturnsACopyNotRegistryState(t *testing.T) {
 		t.Fatalf("Live() returned %d leases, want 1", len(listed))
 	}
 	listed[0].Name = "also mutated"
+	// Read back, for the same reason the three writes above are: this test claims the
+	// registry is unreachable through what Live handed out, and the claim is only worth
+	// making if the value in hand really is a Lease the caller can write to.
+	if listed[0].Name != "also mutated" {
+		t.Fatalf("mutating a Lease Live returned did not take effect on it: %+v, want Name %q",
+			listed[0], "also mutated")
+	}
 	again, err := m.Live(t.Context(), "usr_1", now)
 	if err != nil {
 		t.Fatalf("Live() = %v, want a nil error", err)
