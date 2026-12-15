@@ -157,9 +157,11 @@ lint: ## Run golangci-lint (install it first; this fails loudly if absent).
 	# The integration-tagged files are counted BY COMMAND, not by number: they are
 	# `grep -rl '//go:build integration' --include='*.go' . | wc -l` and the module's
 	# whole Go set is `find . -name '*.go' | wc -l`. (An earlier revision of this
-	# comment asserted "22 of 290 … a 268-of-290 gate"; neither figure was ever
-	# right — at the revision that wrote it, 054e7cb, the tagged count was already
-	# 31 of 290, and the module has grown since. A stale count is exactly the
+	# comment asserted "22 of 290 … a 268-of-290 gate", and only the numerator was
+	# ever wrong: at the revision that wrote it, 054e7cb, the tagged count was
+	# already 31 — not 22. The DENOMINATOR was right there, exactly 290, and its
+	# half of the gate with it — 290 - 31 = 259, not 268. The module has grown since,
+	# so a bare count is stale here too, whichever figure is quoted. A stale count is exactly the
 	# shape of drift this file's DATABASE_URL block warns about, so the command
 	# stands in place of its output.) Linting only untagged files is a partial gate
 	# that reports green while the integration tests go unlinted, which is the

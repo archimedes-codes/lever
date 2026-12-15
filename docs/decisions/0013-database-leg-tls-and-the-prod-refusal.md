@@ -199,9 +199,13 @@ edited where it stands.
    bullet now reads CLOSED and the tally counts ONE seam.
 2. **The "every example URL in the tree uses `sslmode=disable`" claim**, standing in that same
    section's DB-leg bullet (cited as `ARCHITECTURE.md:564-565` at `7054dc0`; that bullet is now
-   CLOSED and its sentence rewritten, so the claim is gone from the file) and at
-   `docs/api-v1.md:1669-1671` (and in three frozen `docs/research/*`
-   files, which are not edited). The claim is wrong, and the correction carries the command that
+   CLOSED and its sentence rewritten, so the claim is gone from the file) and in the database-leg
+   bullet beside it in `docs/api-v1.md` (cited as `docs/api-v1.md:1669-1671` at `7054dc0`). **Both
+   quoted sentences are therefore `7054dc0`'s text, kept as the record of what was wrong rather than
+   as live quotations — this branch rewrote the api-v1 sentence away as well**, into "every example
+   that *states* `sslmode` states `disable`", which is the position this correction argues for
+   below. The claim also stands in three frozen `docs/research/*`
+   files, which are not edited. The claim is wrong, and the correction carries the command that
    proves it rather than a bare number — an undated, unsourced count is what let the original claim
    stand unchallenged across five documents. Measured at `7054dc0`:
    ```
