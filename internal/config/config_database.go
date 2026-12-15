@@ -16,6 +16,13 @@
 // The rules themselves did not move in the split: the timeout floor's full
 // rationale lives at its registration site in config_load.go, next to the
 // l.field call the boot path uses, and ParseDatabaseTimeout is where it lives.
+//
+// POINTER: the DATABASE family's TLS rule — the prod-only refusal of a
+// LEVER_DATABASE_URL whose TLS lever cannot verify — lives in
+// config_dbtls.go, and ADR 0013 is its record. All three of that file's
+// functions are UNEXPORTED and have no caller outside internal/config, so
+// this header's claim about the two EXPORTED validators here is unaffected:
+// the pointer is a navigation aid, not a correction.
 
 package config
 
