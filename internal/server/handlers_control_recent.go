@@ -158,7 +158,7 @@ func controlCommandResponseFor(row store.CommandRow) controlCommandResponse {
 
 // controlRecentCommandsDefault is how many ledger rows the audit route returns when the
 // query names none, and controlRecentCommandsMax the most one request may ask for. Both
-// are constants on controlRecentTargetsDefault's stated ground.
+// are constants on controlRecentTargetsMax's stated ground.
 //
 // THE DEFAULT IS controlDefaultLimit AND NOT A SECOND 100, which is the one thing the
 // two ?limit= routes agree on: a default is not a policy anyone argues about the way a

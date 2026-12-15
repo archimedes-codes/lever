@@ -438,8 +438,8 @@ func TestControlTargetsReturnsOnlyLiveLeasesOwnedByTheCaller(t *testing.T) {
 	if !got.ExpiresAt.After(time.Now()) {
 		t.Errorf("the relist returned an expiry of %s, which is in the past", got.ExpiresAt)
 	}
-	if body.Limit != controlRecentTargetsDefault {
-		t.Errorf("limit = %d, want the default %d echoed back", body.Limit, controlRecentTargetsDefault)
+	if body.Limit != controlDefaultLimit {
+		t.Errorf("limit = %d, want the default %d echoed back", body.Limit, controlDefaultLimit)
 	}
 	if body.Truncated {
 		t.Error("truncated = true for a one-target list: a client reading that would drop " +

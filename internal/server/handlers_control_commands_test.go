@@ -343,8 +343,11 @@ func TestControlCommandRefusesAVerbOutsideTheClosedSet(t *testing.T) {
 		// The field's ABSENCE is the proof, and it is absence rather than a mismatch
 		// against the verb sent because an error body has no reason to carry one at
 		// all — asserting `field != verb` would pass on a body that echoed the illegal
-		// verb back, which is the shape a leak would take.
-		if field := controlResponseBodyField(t, rec.Body.String(), "verb"); field != "" {
+		// verb back, which is the shape a leak would take. The helper's "null" IS the
+		// absence: a body that is not JSON at all answers "", which is a third value
+		// and never passes this check, so the failure mode a typo'd field name used to
+		// hide (a missing field reading as the expected "" answer) is gone.
+		if field := controlResponseBodyField(t, rec.Body.String(), "verb"); field != "null" {
 			t.Errorf("verb %q's response echoes a verb field %q back, and an error body "+
 				"must not carry one: a verb in the response means the request was "+
 				"accepted under a verb the handler never validated", verb, field)
