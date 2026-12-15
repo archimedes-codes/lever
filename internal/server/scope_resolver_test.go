@@ -388,7 +388,7 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 	if len(keys) == 0 {
 		t.Fatal("chi.Walk found no route behind the device-token middleware, so this " +
 			"test would pass without asserting anything: routes.go mounts " +
-			"requireDeviceToken on three groups and this router should show their leaves")
+			"requireDeviceToken on FIVE groups and this router should show their leaves")
 	}
 
 	for _, key := range keys {
@@ -411,10 +411,10 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 		}
 	}
 
-	// The TEN routes the four protected groups register today, asserted to have
-	// been FOUND. This is not a second hand-maintained list to keep in step with
-	// routes.go: each name is checked against what the walk actually reported, so
-	// it cannot drift into being one. If chi's shape changes, or the leaves move,
+	// The EIGHTEEN routes the five protected groups register today, asserted to
+	// have been FOUND. This is not a second hand-maintained list to keep in step
+	// with routes.go: each name is checked against what the walk actually reported,
+	// so it cannot drift into being one. If chi's shape changes, or the leaves move,
 	// these fail loudly instead of the test shrinking to nothing and passing.
 	//
 	// The two settings rows are asserted as the FLAT spelling: chi.Walk reports
@@ -430,6 +430,14 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 	// nothing else would catch the stale claim. Five handlers, ten method rows,
 	// because POST and GET /v1/sync/records and GET and PUT /v1/sync/vault are
 	// separate leaves on three patterns.
+	//
+	// THE SEVEN /v1/control ROWS WERE ADDED WITH routeControl, and they carry the
+	// same warning one feature later: eleven rows became eighteen, and the
+	// enumeration would have stayed green without this edit. SEVEN handlers, SEVEN
+	// method rows, because every control leaf is one verb on one pattern — there is
+	// no GET on /v1/control/commands, and adding one to "complete the pair" would
+	// be an eighth row that TestUndeclaredRouteScopeTableHasNoWebEntries does not
+	// allow either.
 	for _, want := range []string{
 		http.MethodGet + " /v1/devices/current",
 		http.MethodDelete + " /v1/devices/current",
@@ -442,6 +450,13 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 		http.MethodGet + " /v1/sync/manifest",
 		http.MethodGet + " /v1/sync/vault",
 		http.MethodPut + " /v1/sync/vault",
+		http.MethodGet + " /v1/control/stream",
+		http.MethodPost + " /v1/control/beat",
+		http.MethodPost + " /v1/control/release",
+		http.MethodGet + " /v1/control/targets",
+		http.MethodPost + " /v1/control/commands",
+		http.MethodGet + " /v1/control/commands/recent",
+		http.MethodPost + " /v1/control/decisions",
 	} {
 		if !protected[want] {
 			t.Errorf("the walk did not report %s as device-token protected, so the "+
@@ -499,9 +514,19 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 				"routeScopes", key)
 		}
 	}
-	if len(protected) != 11 {
+	// THE EIGHTEEN, which is the eleven this test used to demand plus the seven
+	// /v1/control rows routeControl added. The number is a hardcode on purpose and
+	// the plan names it as one of the pins that must move in the same commit: a
+	// website route that became readable as protected would show up HERE as a
+	// count change, which is a louder failure than the prefix loop above produces
+	// when a route is added to the /v1 side rather than to the website's.
+	//
+	// It is a count of METHOD+PATTERN pairs, not of patterns: GET and DELETE
+	// /v1/devices/current are two, GET and PUT /v1/settings are two, and every
+	// control leaf is one verb on one pattern.
+	if len(protected) != 18 {
 		t.Errorf("the mounted website changed the device-token protected set to %v, want "+
-			"the same eleven /v1 leaves the unmounted router reports: a website route "+
+			"the same eighteen /v1 leaves the unmounted router reports: a website route "+
 			"has become readable as protected", protected)
 	}
 }
@@ -512,19 +537,27 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 // internal/web is mounted at "/" and authenticates a BROWSER with a session
 // cookie through its own middleware; a device-token scope for a browser is not
 // a policy, it is dead config that reads like one. So the table's keys are
-// checked against the device, notification and settings routes and against
-// nothing else — the check is that no entry lives outside internal/server's own
-// /v1 device, notification and settings surface.
+// checked against the device, notification, settings, sync and control routes and
+// against nothing else — the check is that no entry lives outside internal/server's
+// own /v1 device, notification, settings, sync and control surface.
+//
+// THE CASE LIST BELOW IS AN ALLOWLIST AND A NEW KEY MUST BE ADDED TO IT OR THIS
+// TEST FAILS. That is the point of it rather than a nuisance: a key that appears
+// without anyone editing this list is a key nobody decided about, which is exactly
+// the state routeScopes' own header refuses to allow.
 func TestUndeclaredRouteScopeTableHasNoWebEntries(t *testing.T) {
 	for pattern := range routeScopes {
 		switch pattern {
 		case "/v1/devices/current", "/v1/notifications", "/v1/notifications/test",
-			"/v1/settings", "/v1/sync/records", "/v1/sync/manifest", "/v1/sync/vault":
+			"/v1/settings", "/v1/sync/records", "/v1/sync/manifest", "/v1/sync/vault",
+			"/v1/control/stream", "/v1/control/beat", "/v1/control/release",
+			"/v1/control/targets", "/v1/control/commands", "/v1/control/commands/recent",
+			"/v1/control/decisions":
 		default:
 			t.Errorf("routeScopes carries %q, which is not a device-token route: this table "+
 				"is consulted by auth.RequireDeviceToken alone, mounted on routeNotifications, "+
-				"routeDevices, routeSettings and routeSync and nowhere else. A website route "+
-				"behind RequireHumanSession belongs in no map here", pattern)
+				"routeDevices, routeSettings, routeSync and routeControl and nowhere else. A "+
+				"website route behind RequireHumanSession belongs in no map here", pattern)
 		}
 	}
 }

@@ -96,6 +96,46 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		// retry.go:123-135's ground for exporting RetryAttempts. See
 		// Config.NotifyQueueInterval.
 		NotifyQueueInterval: 5 * time.Second,
+		// PRESENCE, AND THE 45 IS NOT A ROUND NUMBER. The Target beats every 30s, and
+		// a lease that lives exactly one beat is evicted by the first one the network
+		// loses -- which a Controller reads as a Target that keeps dropping off and
+		// coming back rather than as one missed beat. The figure is MQTT's, which
+		// expires a session after 1.5x its keepalive: 30s x 1.5 = 45s, so one missed
+		// beat survives and the second still evicts inside 45s. If this ever changes,
+		// the reason is a measurement, and the pair of numbers (TTL, beat) has to move
+		// together.
+		//
+		// THIS VALUE IS HANDED TO presence.Registry.Beat AS AN ARGUMENT rather than
+		// read from a package constant, because internal/presence is a leaf and
+		// imports nothing of ours. The plumbing is cfg.PresenceTTL →
+		// server.ControlDeps.PresenceTTL (cmd/lever's buildControlDeps) → the beat
+		// handler's Beat call, so a deployment that sets 5m gets a 5m lease rather
+		// than the 45s this line holds.
+		// The eight keys above form one run between two comments, so gofmt aligns all
+		// of it to SessionSweepInterval's 20 characters, and each of the four
+		// remote-control keys below is preceded by its own comment -- gofmt breaks a
+		// run at a comment -- so none of them belongs to that run at all: each is a
+		// run of one, and the column stops here rather than twenty-odd existing lines
+		// moving to make room for the 22-character ControlRecheckInterval.
+		PresenceTTL: 45 * time.Second,
+		// HALF THE TTL, which is the figure internal/presence USED to derive for
+		// itself (sweepInterval, ttl/2 capped) -- the derivation that made this key
+		// dead, and the reason the value is its own key at all. It is read now:
+		// cmd/lever's runPresenceSweeper drives the exported (*Memory).Sweep at this
+		// period, and the deriving method is deleted. Kept independent of the TTL
+		// above on purpose -- see Config.PresenceSweepInterval.
+		PresenceSweepInterval: 15 * time.Second,
+		// THE SAME 30s AS THE BEAT, WHICH ADR 0012 CALLS "A COINCIDENCE OF SHAPE
+		// RATHER THAN A RULE": one bounds how long a lease survives a silent Target,
+		// this one how long a revoked credential keeps a held stream open. It is also
+		// the figure internal/server's ControlDeps.RecheckInterval falls back to for a
+		// zero duration -- which load() refuses, so the fallback is for a hand-built
+		// Config and never for an operator's environment.
+		ControlRecheckInterval: 30 * time.Second,
+		// TEN COMMANDS, and it is hardware-shaped rather than measured: a Controller
+		// drives one Target, not a fleet. Zero disables the control command limiter,
+		// matching a zero ClaimBurst or LoginBurst.
+		ControlCommandBurst: 10,
 	}
 
 	l := &loader{lookup: lookup}
@@ -406,6 +446,95 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 			}
 		}
 		cfg.SettingsMasterKey = v
+		return nil
+	})
+
+	// PRESENCE AND THE CONTROL KNOBS, the four ADR 0012 adds. THE FIRST THREE ARE
+	// THE keyPairingSweepInterval SHAPE, `d <= 0` rather than the claim-interval
+	// shape's `d < 0`, and for each the reason is the sweep key's: a lease TTL of zero
+	// makes every lease expire the instant it is written (an empty presence list while
+	// the Target is connected), a zero sweep means the registry is swept never while
+	// leases are being written to it -- which fails STALE rather than closed -- and a
+	// zero re-check interval means a revoked device keeps its held stream open forever,
+	// the fail-open reading ADR 0012 argues against three times. Only the fourth
+	// accepts a zero, and it accepts it for the reason ClaimBurst does: zero disables
+	// the limiter.
+	//
+	// THE VALIDATION SITS HERE AND NEVER AT THE READ SITE, which is the rule the
+	// existing durations already follow: the loader refuses a value lever cannot use,
+	// and the consumer's own fallback (server's ControlDeps.RecheckInterval reading a
+	// zero as 30s) is for a hand-built Config and not a second opinion about an
+	// operator's environment.
+	l.field(keyPresenceTTL, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 45s or 1m")
+		}
+		// Zero is NOT "off" here, and the reading it would get is the opposite of an
+		// off switch: presence.Registry.Beat computes ExpiresAt from the TTL it is
+		// handed, so a zero TTL is a lease that has already expired and a Controller
+		// sees an empty presence list with a Target connected.
+		if d <= 0 {
+			return fmt.Errorf("must be greater than zero")
+		}
+		cfg.PresenceTTL = d
+		return nil
+	})
+	// LEVER_PRESENCE_SWEEP_INTERVAL. THE SAME SHAPE AND THE SAME ANSWER TO ZERO, with
+	// the fact a reader has to be told stated in the PRESENT TENSE rather than as a
+	// pending reconciliation: this value IS the period the registry ticks at, because
+	// cmd/lever's runPresenceSweeper drives the exported (*Memory).Sweep at it. The
+	// package used to derive its own period from the TTL as ttl/2 capped in
+	// Memory.Run, which is what made this key parsed-and-rendered-but-unread; that
+	// method and its helper are deleted, so there is no second derivation left to
+	// disagree with this one. The two keys stay independent -- config's own tests pin
+	// that setting one leaves the other alone.
+	l.field(keyPresenceSweepInterval, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 15s or 1m")
+		}
+		if d <= 0 {
+			return fmt.Errorf("must be greater than zero")
+		}
+		cfg.PresenceSweepInterval = d
+		return nil
+	})
+	l.field(keyControlRecheckInterval, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 30s or 1m")
+		}
+		// Zero is refused HERE and means 30s DOWNSTREAM. internal/server's
+		// ControlDeps.RecheckInterval reads a zero duration as "use 30s", which is
+		// right for a hand-built Config and wrong for an operator's environment:
+		// someone who typed zero meant "never re-check", and that is the one value
+		// this feature must not accept silently.
+		if d <= 0 {
+			return fmt.Errorf("must be greater than zero")
+		}
+		cfg.ControlRecheckInterval = d
+		return nil
+	})
+	// LEVER_CONTROL_COMMAND_BURST, and it is the int knob: the claim and login bursts'
+	// shape exactly, zero accepted as "disabled" and a negative refused as a typo.
+	//
+	// ZERO IS SAFE TO ACCEPT BECAUSE OF WHERE THE DECISION IS MADE: ratelimit.New
+	// decides its own disabled case (Burst <= 0 || Interval <= 0 permits everything)
+	// rather than delegating to rate.Every(0), which is Inf, and rate.Limiter's
+	// reserveN returns ok = true for any n under an Inf limit. So a zero that reached
+	// the library as an interval would mean "as fast as possible" rather than "no
+	// limit" -- precisely the failure that package exists to prevent -- and this key
+	// offers zero only because the read site can say what it means.
+	l.field(keyControlCommandBurst, func(v string) error {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("must be a whole number of commands")
+		}
+		if n < 0 {
+			return fmt.Errorf("must not be negative, or 0 to disable the control command budget")
+		}
+		cfg.ControlCommandBurst = n
 		return nil
 	})
 

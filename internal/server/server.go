@@ -219,6 +219,33 @@ type Deps struct {
 	// evaded by sending one. See internal/server/clientip.go.
 	Limiter ratelimit.Limiter
 
+	// Control is the remote-control collaborator set: who may drive which Target,
+	// the keyed command ledger, the lease registry, and how often a held stream
+	// re-reads its Target's row. When nil — more precisely, when any of its three
+	// collaborators is nil — every /v1/control route answers 503: there is no
+	// database, so there is no ledger to record a command in, no lease to refresh,
+	// and no way to re-authorise a session that is already open.
+	//
+	// IT IS A STRUCT RATHER THAN THREE FIELDS, and the reason is that the control
+	// routes are one subject: a partially wired control surface is not a state
+	// worth representing, so Deps.Control carries all three or none of them. The
+	// type is declared in control_seams.go, beside the interfaces it holds, on
+	// NotifierAddress's and NotificationQueue's stated ground — a seam is declared
+	// where it is CONSUMED — and server.go holds the FIELD.
+	//
+	// THE NIL IS THE ABSENCE ANSWER AND NOT A PERMISSIVE STAND-IN, on Limiter's
+	// stated ground, and New deliberately does NOT default it (contrast the
+	// notifier's defaulting in New below). The one default that does live inside
+	// it is RecheckInterval's: a zero means 30 s, because nobody setting
+	// LEVER_CONTROL_RECHECK_INTERVAL is a deployment state rather than a missing
+	// collaborator.
+	//
+	// THE ONE EXCEPTION IS POST /v1/control/decisions, which answers 403 rather
+	// than 503: R3 is a fact about PRINCIPALS — only a human session may answer a
+	// permission prompt — and it holds whether or not there is a database. See
+	// handlers_control_decisions_denied.go.
+	Control ControlDeps
+
 	// Web is the website: the HTML views and the human routes a signed-in
 	// browser reaches, mounted at "/" by buildRouter. When nil the mount is
 	// skipped entirely and every path outside /v1 and /healthz answers the JSON
@@ -400,6 +427,35 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	stopped := make(chan struct{})
 	returned := make(chan struct{})
 
+	// THE WATCHER READS LOCALS AND NOT THE STRUCT, and every value it needs is
+	// captured HERE, before the goroutine starts, rather than read inside it.
+	//
+	// WHY. The watcher outlives the caller: it is what performs the drain when ctx is
+	// cancelled, and a caller whose Serve has already returned (a failed bind, a test
+	// that stopped here) can move on while it runs. Reading s.deps or s.logger from
+	// inside it would be a read of shared state after the fact — and `s.deps.Control.
+	// Streams.Live()` was a NIL-INTERFACE CALL on that path, which is a SIGSEGV inside
+	// argument evaluation: no test can report it, so the whole package dies with a
+	// panic rather than a failure. That is how `go test ./cmd/lever/ -count=8 -race`
+	// reddened on a no-database boot, where buildControlDeps hands back a zero
+	// ControlDeps and Deps.Control.Streams is a nil interface.
+	//
+	// Capturing the three values removes the after-the-fact read instead of narrowing
+	// it: a local cannot be moved by another goroutine, and the nil check on `streams`
+	// is the one the log line needs either way.
+	//
+	// THIS IS THE ONLY GOROUTINE IN THE PACKAGE THAT OUTLIVES ITS CALLER, and a second
+	// one MUST CAPTURE THE SAME WAY. MEASURED on this tree:
+	// `grep -rnE '^\s*go [a-zA-Z(]' internal/server/*.go | grep -v _test.go` returns
+	// exactly one hit — the `go func()` below. Serve is the package's only place that
+	// starts a goroutine at all, so nothing else here has had to answer the question
+	// this block answers, and a future card adding a second background goroutine has no
+	// pointer that the rule exists. Read s.deps or s.logger INSIDE it and the SIGSEGV
+	// above is available again, on a path no test can report.
+	logger := s.logger
+	drainBudget := s.shutdownTimeout()
+	streams := s.deps.Control.Streams
+
 	go func() {
 		defer close(stopped)
 		select {
@@ -408,11 +464,41 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			// this exact moment, so deriving from it would give the drain a
 			// deadline of zero and turn graceful shutdown into dropped
 			// connections.
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout())
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), drainBudget)
 			defer cancel()
 			// The error is reported by Serve's return value below; a failure
 			// here would be the same failure reported twice.
-			_ = s.Shutdown(shutdownCtx) //nolint:contextcheck // deliberately not derived from the cancelled ctx
+			//
+			// EXCEPT WHEN IT IS NOT, AND THIS IS THE ONE LINE THIS FILE CHANGES
+			// FOR THE REMOTE-CONTROL CARD. A drain that runs out of its budget
+			// leaves the sessions still holding it exactly where they were:
+			// ADR 0012 measured it with a real listener and a 1 s budget —
+			// Shutdown returned context deadline exceeded, the client's
+			// connection stayed open, and the handler's context was NEVER
+			// cancelled. So "a stream was cut at shutdown" is not an observable
+			// event and there is nothing to log about it; what IS observable is
+			// this return value, and the count beside it, which is how an
+			// operator learns the process left sessions hanging.
+			//
+			// THE COUNT IS BEHIND A NIL CHECK, and the nil is the NO-DATABASE
+			// BOOT rather than a defensive fiction: Deps.Control.Streams is an
+			// interface field, buildControlDeps answers a zero ControlDeps when
+			// there is no store, and Live() on a nil interface is the SIGSEGV
+			// this capture was written to make impossible. What the line reports
+			// when no registry is wired is the honest answer for that state —
+			// zero streams open — and not a second panic on the way out of a
+			// shutdown that has already failed.
+			if shutdownErr := s.Shutdown(shutdownCtx); shutdownErr != nil { //nolint:contextcheck // deliberately not derived from the cancelled ctx
+				openStreams := int64(0)
+				if streams != nil {
+					openStreams = streams.Live()
+				}
+				logger.Error("server: shutdown did not drain within its budget",
+					"error", shutdownErr,
+					"open_control_streams", openStreams,
+					"timeout", drainBudget,
+				)
+			}
 		case <-returned:
 			// Someone else stopped the server. It has already drained, so
 			// there is nothing to do but let Serve return.

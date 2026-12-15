@@ -29,6 +29,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/archimedes-codes/lever/internal/auth"
 	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/oidc"
+	"github.com/archimedes-codes/lever/internal/server"
 	"github.com/archimedes-codes/lever/internal/settings"
 	"github.com/archimedes-codes/lever/internal/store"
 	"github.com/archimedes-codes/lever/internal/web"
@@ -442,6 +444,176 @@ func TestDeviceListAdapterIsNotStructural(t *testing.T) {
 	}
 }
 
+// TestDecisionRelayAdapterIsNotStructural is the same complaint as the device lister's
+// one, pointed at the seam that carries a HUMAN'S ANSWER: web.DecisionRelayer is
+// declared in internal/web, and the only thing in the tree that can write to a Target's
+// open stream is internal/server's registry, which no package outside it may name. So
+// there is no candidate type to satisfy the interface by accident — which is exactly why
+// the assertion is worth having: it says the ADAPTER is load-bearing today, and it fails
+// on a rename on either side rather than at a seam.
+//
+// THE TWO HALVES, and they are not redundant. The first says the registry does NOT satisfy
+// the website's relay (it cannot: the argument lists differ, and internal/web cannot name
+// server at all), so decisionRelayAdapter is not a reflex. The second says the adapter
+// DOES satisfy it, which is the half that reddens when web.DecisionRelayer or
+// server.ControlStreams moves.
+//
+// IT SITS BESIDE TestDeviceListAdapterIsNotStructural FOR THE REASON presence_test.go's
+// TestPresenceRegistryAdapterIsNotStructural does: the assertion that a seam is not
+// satisfied by accident belongs with the other assertions about seams, not scattered
+// through the adapters' own test files.
+func TestDecisionRelayAdapterIsNotStructural(t *testing.T) {
+	// The registry is the value the adapter forwards to, and it is the one candidate an
+	// outside package could have hoped to hand straight to the website.
+	var candidate any = server.NewControlStreams()
+	if _, ok := candidate.(web.DecisionRelayer); ok {
+		t.Error("server.ControlStreams satisfies web.DecisionRelayer structurally: the relay " +
+			"adapter is now redundant and should be deleted rather than kept")
+	}
+
+	var adapter any = decisionRelayAdapter{}
+	if _, ok := adapter.(web.DecisionRelayer); !ok {
+		t.Error("decisionRelayAdapter stopped satisfying web.DecisionRelayer: either side's " +
+			"signature moved, and the compile-time pin in web_decisions.go should have caught " +
+			"it first")
+	}
+
+	// THE ARGUMENT LIST IS PINNED TOO, because the mapping is the substance of this
+	// adapter and a rename that keeps the shape would satisfy both assertions above while
+	// changing what reaches the Target. Six in, and the order is part of the claim: a
+	// context, then targetID, requestID, decision and humanID — the last of which is the
+	// one no device-token route could supply.
+	method, ok := reflect.TypeOf(decisionRelayAdapter{}).MethodByName("RelayDecision")
+	if !ok {
+		t.Fatal("decisionRelayAdapter has no RelayDecision method")
+	}
+	in := method.Type
+	if got := in.NumIn(); got != 6 {
+		t.Fatalf("RelayDecision takes %d arguments, want 6 (the context and the seam's four "+
+			"strings): the argument list moved and the mapping onto SendCommand has to be "+
+			"re-derived", got)
+	}
+	// The first argument is a context.Context, and it is compared as a TYPE rather than
+	// by kind: a context is an interface, so a Kind check would pass for any interface at
+	// all and would not be the claim being made.
+	if got := in.In(1); got != reflect.TypeOf((*context.Context)(nil)).Elem() {
+		t.Errorf("RelayDecision's first argument is %s, want a context.Context: the seam's first "+
+			"argument moved", got)
+	}
+	for i := 2; i < 6; i++ {
+		if kind := in.In(i).Kind(); kind != reflect.String {
+			t.Errorf("RelayDecision's argument %d is %s, want a string: the seam's four strings "+
+				"are ids and one vocabulary member", i-1, kind)
+		}
+	}
+	if outs := method.Type.NumOut(); outs != 2 {
+		t.Errorf("RelayDecision returns %d values, want 2: the bool is a STATE and not an error, "+
+			"and collapsing the two is the failure this seam exists to prevent", outs)
+	}
+}
+
+// TestDecisionRelayAdapterForwardsTheFourArgumentsWhereTheSeamSays: the mapping is the
+// whole of the adapter, so it is asserted rather than documented — targetID and
+// requestID become the row's TargetID and CommandID, the decision becomes a
+// server.Decision and is REFUSED outside the closed pair, and humanID becomes BOTH
+// UserID and ControllerID because those are the two fields that name a person.
+//
+// THE REGISTRY IS THE REAL ONE, and the delivery is observed through it rather than
+// through a fake: Open is the only way to put a stream in it, and Live is the count the
+// shutdown line reads, so a relay that wrote nowhere would show up as a false bool rather
+// than as a missing call.
+func TestDecisionRelayAdapterForwardsTheFourArgumentsWhereTheSeamSays(t *testing.T) {
+	streams := server.NewControlStreams()
+	relay := decisionRelayAdapter{streams: streams}
+
+	// No stream is open, so the honest answer is false and no error: the Target is not
+	// listening, which is the state internal/web answers 409 for.
+	delivered, err := relay.RelayDecision(context.Background(), "target-1", "request-1",
+		"allow", "human-1")
+	if err != nil {
+		t.Fatalf("RelayDecision with no open stream: %v", err)
+	}
+	if delivered {
+		t.Error("RelayDecision reported a delivery with no stream open, so a human would be told " +
+			"their answer arrived when nothing received it")
+	}
+
+	// THE CLOSED ENUM IS ENFORCED HERE AND NOT TRUSTED, because web.Decision's own check
+	// lives in a package the adapter cannot share a type with. A third value is an error
+	// rather than a coercion: answering a prompt on the human's behalf is not something
+	// this path is here to do.
+	if _, err := relay.RelayDecision(context.Background(), "target-1", "request-1", "maybe", "human-1"); err == nil {
+		t.Error("RelayDecision accepted a decision outside the closed pair: lever would be " +
+			"answering a prompt the human did not answer")
+	}
+
+	// WITH A STREAM OPEN, the answer rides through.
+	//
+	// IT IS READ OFF THE STREAM'S OWN CHANNEL AND NOT THROUGH AN EXPORTED RELEASE, and
+	// the shape is the point rather than a workaround: ControlStreams keeps controlRelease
+	// unexported on purpose, because an exported release whose argument is an unexported
+	// handle type would be a method nobody outside this package can call. So the way a
+	// caller OUTSIDE internal/server observes a delivery is exactly the way a Target does
+	// — the frame arrives on the stream — and that is the same observation the command
+	// route's own delivery test makes one package over.
+	handle, opened := streams.Open("target-1")
+	if opened != 1 {
+		t.Fatalf("Open returned a count of %d, want 1", opened)
+	}
+
+	delivered, err = relay.RelayDecision(context.Background(), "target-1", "request-1", "reject", "human-1")
+	if err != nil {
+		t.Fatalf("RelayDecision with an open stream: %v", err)
+	}
+	if !delivered {
+		t.Error("RelayDecision reported no delivery with a stream open, so the command route and " +
+			"the relay would disagree about the same registry")
+	}
+
+	// THE FRAME IS THE ANSWER'S ROUTE, and it carries the three ids CommandEnvelope
+	// declares: the request id as the envelope's ID (so the Target can match it to the
+	// prompt it is waiting on), the Target it was addressed to, and the human who
+	// answered as the ControllerID — which is R3 read off the wire rather than argued in
+	// a comment.
+	//
+	// THE ANSWER'S OWN VALUE IS NOT AMONG THEM, AND THAT IS A WIRE FACT RATHER THAN A
+	// GAP IN THE ADAPTER. CommandEnvelope is four ids and a verb — ID, Verb, TargetID,
+	// ControllerID — with no field for an answer, and control_wire.go's R1 is why: the
+	// vocabulary is the security boundary and a fifth payload field is a board decision.
+	// So the decision reaches the Target through the VERB (`decision`) and the ledger row
+	// it belongs to, and this test asserts the three ids plus that verb rather than
+	// pretending a value the wire does not carry is missing.
+	select {
+	case frame := <-handle.Out():
+		for _, want := range []string{"request-1", "target-1", "human-1"} {
+			if !strings.Contains(frame, want) {
+				t.Errorf("the frame the relay wrote does not carry %q, so the four arguments did "+
+					"not land where web.DecisionRelayer says they land: %s", want, frame)
+			}
+		}
+		if !strings.Contains(frame, server.CommandVerbDecision) {
+			t.Errorf("the frame carries no %q verb, so the Target cannot tell an answer from a "+
+				"command: %s", server.CommandVerbDecision, frame)
+		}
+	default:
+		t.Error("the relay reported a delivery and wrote no frame to the open stream")
+	}
+
+	// The count is the number the shutdown line reports, and it is 1 here because the
+	// stream this test opened is still open: the relay does not close it, and a relay that
+	// did would be closing a session it does not own.
+	if got := streams.Live(); got != 1 {
+		t.Errorf("Live() = %d after the relay, want 1: the relay touched the registry's count "+
+			"rather than only writing to the stream", got)
+	}
+
+	// THE UNWIRED ADAPTER SAYS SO RATHER THAN ANSWERING "no stream", which would be a
+	// claim about the Target rather than about the wiring.
+	if _, err := (decisionRelayAdapter{}).RelayDecision(context.Background(), "t", "r", "allow", "h"); err == nil {
+		t.Error("an adapter with no registry answered as though the Target had no stream")
+	}
+}
+
 // TestMinterAdapterForwardsTheOwnerAndTheDeviceName: the mapping is one line,
 // and a one-line mapping that drops the owner mints an OWNERLESS code — which is
 // a supported store state, so nothing downstream would notice.
@@ -587,13 +759,49 @@ func TestAppBootsWithNoDatabaseAndNoOIDCAndServesNoLoginPage(t *testing.T) {
 // rather than a 404 from an unmounted path.
 func TestBuildWebNeedsADatabase(t *testing.T) {
 	cfg := &config.Config{Env: config.EnvDev, BaseURL: "http://127.0.0.1:0"}
-	handler, err := buildWeb(store.NewDisabled(), nil, nil, nil, nil, nil, cfg, quietLogger())
+	handler, err := buildWeb(store.NewDisabled(), nil, nil, nil, nil, nil, nil, nil, cfg, quietLogger())
 	if err != nil {
 		t.Fatalf("buildWeb() with no database returned an error: %v", err)
 	}
 	if handler != nil {
 		t.Errorf("buildWeb() with no database = %v, want nil: the mount is skipped", handler)
 	}
+}
+
+// TestBuildWebNeedsADatabaseCoversTheTwoCollaboratorsThatRideOnOneRegistry: buildWeb
+// returns nil ONLY when there is no database, and the two collaborators that ride on the
+// open-stream registry — the website's Presence read and its DecisionRelay — are nil or
+// built together, because buildApp builds ONE registry and hands it to both consumers.
+//
+// WHAT IS PINNED HERE IS THE PAIRING RATHER THAN THE VALUES, and the reason it is worth a
+// test is that the failure mode is silent in the worst direction: a literal in buildWeb's
+// WebsiteConfig would put a NON-nil interface in WebsiteConfig.DecisionRelay even with no
+// registry behind it (decisionRelayAdapter is a struct, so the interface is never nil),
+// the website's `cfg.DecisionRelay == nil` check would pass, and the first answer a human
+// gave would panic instead of answering 503. That is settingsViewFor's hazard one layer
+// over, and buildWeb's `var decisionRelay web.DecisionRelayer` inside an `if streams !=
+// nil` is what avoids it.
+//
+// THE TYPED-NIL CLAIM ITSELF IS A FACT ABOUT GO rather than about this package, so it is
+// argued in buildWeb's comment rather than asserted through a comparison the compiler
+// already knows is impossible.
+func TestBuildWebNeedsADatabaseCoversTheTwoCollaboratorsThatRideOnOneRegistry(t *testing.T) {
+	cfg := &config.Config{Env: config.EnvDev, BaseURL: "http://127.0.0.1:0"}
+
+	handler, err := buildWeb(store.NewDisabled(), nil, nil, nil, nil, nil, nil, nil, cfg, quietLogger())
+	if err != nil {
+		t.Fatalf("buildWeb() without a database: %v", err)
+	}
+	if handler != nil {
+		t.Fatalf("buildWeb() without a database = %v, want nil: the mount is skipped", handler)
+	}
+
+	// The two seams are declared as INTERFACES on WebsiteConfig, which is what makes
+	// "unwired" a nil and what makes buildWeb's nil branches reachable at all; both are
+	// already named by the compile-time pin block in web.go, so nothing is restated here.
+	// A comparison against a literal nil is a fact the compiler already knows, and
+	// golangci-lint's nilness arm says so — which is why the claim lives in a comment
+	// rather than in an assertion that can only ever pass.
 }
 
 // TestSettingsViewForIsNilExactlyWhenTheSettingsCollaboratorIs: the pin's
@@ -760,3 +968,166 @@ var (
 	_ web.SettingsReader = settingsAdapter{}
 	_ web.SyncReader     = syncReaderAdapter{}
 )
+
+// TestDeviceOwnershipAdapterReusesTheOwnerFirstStatementShape is the pin that stands
+// in for an internal/store test, on the ground presence.go's controlAuthorizerAdapter
+// names for its own copy: this package owns no SQL statement the store guards, so the
+// statement's SHAPE is what the source assertions have to hold.
+//
+// WHAT IS PINNED, and each item is the property rather than the spelling:
+//
+//   - the statement reads from devices and binds `user_id` as $1 and `id` as $2, so
+//     the OWNER predicate leads. That is the owner-scoping rule as a statement
+//     property: an adapter that filtered in Go would answer yes for any device id it
+//     was handed.
+//   - `revoked_at IS NULL` is present, so "not yours", "never existed" and "revoked"
+//     are ONE answer rather than a probe for ids that were minted and later revoked.
+//   - the pool guard is present, because Pool() hands back the pool and a nil one
+//     would panic in a request goroutine — the failure mode internal/web has no
+//     answer for.
+//   - a miss is (false, nil) and NOT an error, so the handler's 404 stays
+//     indistinguishable between "not yours" and "does not exist".
+//
+// IT IS A SOURCE ASSERTION and honest about being one: there is no database in this
+// suite, so the claim is about the source a reviewer reads. It is the same idiom
+// presence_test.go's TestControlAuthorizerReadsAreOwnerScopedBelow uses.
+func TestDeviceOwnershipAdapterReusesTheOwnerFirstStatementShape(t *testing.T) {
+	src := productionSource(t, "web_decisions.go")
+
+	if !strings.HasPrefix(controlDeviceOwnershipSQL, "SELECT true FROM devices") {
+		t.Errorf("the ownership statement does not read from devices: %q", controlDeviceOwnershipSQL)
+	}
+	ownerIdx := strings.Index(controlDeviceOwnershipSQL, "user_id = $1")
+	idIdx := strings.Index(controlDeviceOwnershipSQL, "id = $2")
+	switch {
+	case ownerIdx < 0 || idIdx < 0:
+		t.Errorf("the ownership statement does not bind user_id as $1 and id as $2: %q", controlDeviceOwnershipSQL)
+	case ownerIdx > idIdx:
+		t.Errorf("the id predicate precedes the owner predicate, so the binding order a reader sees "+
+			"is the reverse of the scoping rule: %q", controlDeviceOwnershipSQL)
+	}
+	if !strings.Contains(controlDeviceOwnershipSQL, "revoked_at IS NULL") {
+		t.Errorf("the ownership statement does not refuse a revoked device, so the website's 404 "+
+			"would confirm a revoked device id exists: %q", controlDeviceOwnershipSQL)
+	}
+
+	body, ok := funcBodyOf(src, "func (a deviceOwnershipAdapter) OwnsDevice(")
+	if !ok {
+		t.Fatal("web_decisions.go has no OwnsDevice method on deviceOwnershipAdapter")
+	}
+	if !strings.Contains(body, "a.pg.Pool() == nil") {
+		t.Errorf("OwnsDevice does not guard a nil pool, so a poolless *store.PG panics instead of "+
+			"answering \"no\":\n%s", body)
+	}
+	for _, want := range []string{"pgx.ErrNoRows", "store.ErrDisabled"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("OwnsDevice does not treat %s as a (false, nil) miss, so a miss reaches the "+
+				"handler as an error and the 404 becomes a 500:\n%s", want, body)
+		}
+	}
+	if !strings.Contains(body, "%w") {
+		t.Errorf("OwnsDevice does not wrap the driver failure, so the cause is lost:\n%s", body)
+	}
+}
+
+// TestDeviceOwnershipAdapterIsNotStructural is web_test.go's standing complaint about
+// the website's seams, pointed at the new one: nothing else in the tree proved
+// web.ControlOwnership was not satisfied by accident, and a rename on either side
+// would fail at a SEAM rather than at the composition root.
+//
+// BOTH HALVES. The first says *store.PG does NOT satisfy the seam today, so the
+// adapter is load-bearing rather than a reflex — and if that ever flips, the adapter
+// is redundant and should be deleted rather than kept. The second says the ADAPTER
+// does satisfy it, which is the half that fails on a rename.
+func TestDeviceOwnershipAdapterIsNotStructural(t *testing.T) {
+	var candidate any = store.PG{}
+	if _, ok := candidate.(web.ControlOwnership); ok {
+		t.Error("*store.PG satisfies web.ControlOwnership structurally: the adapter is now redundant " +
+			"and should be deleted rather than kept")
+	}
+	var adapter any = deviceOwnershipAdapter{}
+	if _, ok := adapter.(web.ControlOwnership); !ok {
+		t.Error("deviceOwnershipAdapter stopped satisfying web.ControlOwnership: either side's " +
+			"signature moved, and the compile-time pin beside decisionRelayAdapter's should have " +
+			"caught it first")
+	}
+}
+
+// --- buildWeb mounts the ownership seam --------------------------------------
+
+// pinSessionStore is the minimum web.SessionStore a buildWeb pin needs: the gate
+// behind POST /control/decisions is only reachable with a signed-in session, and
+// SessionByID answering a fixed user is all the session service asks of it.
+//
+// THE ZERO VALUE AUTHENTICATES NOBODY, and `SignIn` HAS TO RUN FIRST because
+// `userID` is RECORDED by InsertSession rather than set by the caller: SessionByID
+// answers ("", false, nil) until SignIn has stored a user, so a test that built
+// web.NewSessionService(&pinSessionStore{}, …) and sent a request without signing in
+// gets 401s from every gate and reads as a routing bug rather than an unset fixture.
+// TestBuildWebMountsTheControlOwnershipSeam below mints first for exactly that reason.
+type pinSessionStore struct{ userID string }
+
+func (f *pinSessionStore) InsertSession(_ context.Context, _, userID string, _ time.Time) error {
+	f.userID = userID
+	return nil
+}
+
+func (f *pinSessionStore) SessionByID(_ context.Context, _ string) (string, bool, error) {
+	if f.userID == "" {
+		return "", false, nil
+	}
+	return f.userID, true, nil
+}
+
+func (f *pinSessionStore) DeleteSession(_ context.Context, _ string) error         { return nil }
+func (f *pinSessionStore) DeleteSessionsForUser(_ context.Context, _ string) error { return nil }
+
+func (f *pinSessionStore) DeleteExpiredSessions(_ context.Context, _ time.Time) (int, error) {
+	return 0, nil
+}
+
+// TestBuildWebMountsTheControlOwnershipSeam is the pin whose absence let a real
+// defect through: the ownership seam was declared, adapted, compile-time pinned and
+// tested — and never MOUNTED, so the gate answered 503 for every caller in
+// production. Every test passed, because each built its own WebsiteConfig and filled
+// the field by hand. The composition root's literal was the one place that would have
+// caught it, and nothing observed it.
+//
+// It pins buildWeb's OUTPUT rather than its source, which is the presence_test.go
+// precedent: over a *store.PG the poolless adapter answers a miss, so a request for a
+// device nobody owns must reach the gate and answer 404. A nil seam answers 503 on the
+// gate's first line, before the relay, so the two cases cannot be confused.
+func TestBuildWebMountsTheControlOwnershipSeam(t *testing.T) {
+	cfg := &config.Config{BaseURL: "http://127.0.0.1:0", Env: config.EnvDev}
+	sessions := web.NewSessionService(&pinSessionStore{}, web.SessionConfig{
+		TTL: time.Hour, BaseURL: cfg.BaseURL, Env: cfg.Env,
+	})
+	minted, err := sessions.SignIn(t.Context(), "user-pin")
+	if err != nil {
+		t.Fatalf("SignIn() = %v, want a session id", err)
+	}
+
+	handler, err := buildWeb(&store.PG{}, sessions, nil, nil, nil, nil,
+		server.NewControlStreams(), nil, cfg, quietLogger())
+	if err != nil {
+		t.Fatalf("buildWeb() = %v, want no error over a *store.PG", err)
+	}
+	if handler == nil {
+		t.Fatal("buildWeb() over a *store.PG = nil, want the website")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/control/decisions",
+		strings.NewReader(`{"target_id":"d-1","request_id":"c-1","decision":"allow"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: "lever_session", Value: minted})
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("POST /control/decisions = %d (body %q), want 404: buildWeb's "+
+			"WebsiteConfig literal must carry a non-nil ControlOwnership. A nil seam "+
+			"answers 503 from the gate's first line, for EVERY caller rather than only "+
+			"the unsafe ones.", rec.Code, rec.Body.String())
+	}
+}

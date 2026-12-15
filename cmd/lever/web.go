@@ -27,7 +27,10 @@
 // Both were split out of this file when it crossed AGENTS.md's breakpoint, and the
 // seam is the subjects: this file is the website's wiring, one is a rate limit, one
 // is goroutine ownership. They meet at exactly one place — buildApp builds the
-// collaborators and run joins the sweepers.
+// collaborators and run joins the sweepers. presence.go is the THIRD such sibling
+// and the newest: the presence registry, the sweeper that expires its leases and the
+// authorizer a control session re-asks, all three over the one registry buildApp
+// builds here and hands to server.Deps.Control at the same time.
 //
 // WHY THE ADAPTERS ARE HERE AND NOT IN internal/web. internal/web may import
 // only internal/config and internal/oidc, so it cannot name auth.PairingService,
@@ -58,6 +61,7 @@ import (
 	"github.com/archimedes-codes/lever/internal/auth"
 	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/oidc"
+	"github.com/archimedes-codes/lever/internal/presence"
 	"github.com/archimedes-codes/lever/internal/ratelimit"
 	"github.com/archimedes-codes/lever/internal/server"
 	"github.com/archimedes-codes/lever/internal/store"
@@ -100,54 +104,12 @@ func (a minterAdapter) MintForUser(ctx context.Context, userID, deviceName strin
 	return a.pairing.MintPairingCode(ctx, userID, deviceName)
 }
 
-// deviceListAdapter is *store.PG seen as web.DeviceLister, with the row mapping
-// that makes the seam hold.
-//
-// THE METHOD NAMES MATCH AND THAT IS EXACTLY WHY THIS ADAPTER EXISTS.
-// store.DevicesForUser returns []store.DeviceRow while web.DeviceLister wants
-// []web.Device: same four fields, DIFFERENT TYPES, so Go will not accept *store.PG
-// structurally — internal/web's own doc comment records the check, and
-// web_test.go asserts it. The mapping is four field copies and nothing else, and
-// it belongs here because internal/web may not import internal/store to make the
-// types line up.
-type deviceListAdapter struct {
-	// pg is the store the two methods are forwarded to. A concrete *store.PG for
-	// the reason minterAdapter's is.
-	pg *store.PG
-}
-
-// DevicesForUser returns the devices owned by userID, newest first, mapped from
-// the store's rows onto the website's view type.
-//
-// Revoked devices are INCLUDED, which is the store's contract rather than this
-// adapter's: an owner's list is where a retired machine is meant to appear, and
-// quietly dropping the one row an owner most wants to see retired would be a
-// worse answer than showing it.
-func (a deviceListAdapter) DevicesForUser(ctx context.Context, userID string) ([]web.Device, error) {
-	rows, err := a.pg.DevicesForUser(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("lever: list devices for user: %w", err)
-	}
-	devices := make([]web.Device, 0, len(rows))
-	for _, row := range rows {
-		devices = append(devices, web.Device{
-			ID:         row.ID,
-			Name:       row.Name,
-			CreatedAt:  row.CreatedAt,
-			LastUsedAt: row.LastUsedAt,
-		})
-	}
-	return devices, nil
-}
-
-// RevokeOwnedDevice forwards the revocation untouched.
-//
-// No mapping is needed and none is wanted: the ownership predicate is in the
-// store's SQL, and "not yours" and "already revoked" are ONE answer there. A
-// second policy here would be a second thing to keep in step for no benefit.
-func (a deviceListAdapter) RevokeOwnedDevice(ctx context.Context, userID, deviceID string) error {
-	return a.pg.RevokeOwnedDevice(ctx, userID, deviceID)
-}
+// deviceListAdapter MOVED TO web_devices.go, and the move is a file-size split
+// rather than a re-organisation: the type, its two methods and every word of their
+// docs went with it, along the same "--- the five adapters" seam that took
+// settingsAdapter out to web_settings.go. web.go keeps the other adapters and every
+// builder, and the compile-time pin below still names all five — a pin is one line
+// per adapter and it belongs with the block that reads as a list.
 
 // provisionerAdapter is auth.UserService seen as web.Provisioner.
 //
@@ -197,12 +159,24 @@ func (a provisionerAdapter) Provision(ctx context.Context, issuerLabel, subject 
 // declares. A rename or a signature change on either side fails HERE, at the
 // composition root, rather than silently at a seam — session_seam.go's pattern
 // pointed at the website's own five.
+//
+// THE BLOCK IS SIX LINES AND ONE OF THEM IS A DIFFERENT SUBJECT, which is worth
+// saying before a reader concludes a line was forgotten. The first five are the
+// website's five ADAPTERS and they are what this block was for; the sixth is the
+// presence registry, which is a SEAM rather than an adapter of this file's — the
+// type it adapts lives in presence.go, over a registry buildApp built rather than
+// over a store — and it sits here because the point of the block is that EVERY seam
+// cmd/lever fills for the website is pinned in one place. A future reader adding a
+// seventh website seam adds it here too, and TestPresenceRegistryAdapterIsNot-
+// Structural in presence_test.go is the assertion that this one is not satisfied by
+// accident the way deviceListAdapter's is.
 var (
 	_ web.Minter         = minterAdapter{}
 	_ web.DeviceLister   = deviceListAdapter{}
 	_ web.Provisioner    = provisionerAdapter{}
 	_ web.SettingsReader = settingsAdapter{}
 	_ web.SyncReader     = syncReaderAdapter{}
+	_ web.PresenceReader = presenceRegistryAdapter{}
 )
 
 // --- the builders ------------------------------------------------------------
@@ -476,6 +450,8 @@ func buildWeb(
 	registry *oidc.Registry,
 	pairing *auth.PairingService,
 	settings *server.SettingsService,
+	presence *presence.Memory,
+	streams server.ControlStreams,
 	loginLimiter ratelimit.Limiter,
 	cfg *config.Config,
 	logger *slog.Logger,
@@ -498,6 +474,39 @@ func buildWeb(
 
 	users := buildUsers(st, logger)
 
+	// THE PRESENCE READER, over the SAME *presence.Memory buildApp handed
+	// server.Deps.Control.Presence. It is a REAL nil rather than an interface holding
+	// a nil pointer when there is no registry, which is the hazard settingsViewFor
+	// exists to prevent one layer over: the website's nil check is `cfg.Presence ==
+	// nil`, and a typed nil would pass it and panic on the first call instead of
+	// answering 503.
+	//
+	// THE TWO CANNOT DISAGREE ABOUT WHICH REGISTRY IS LIVE, and that is the reason
+	// this argument exists at all rather than the website building its own: buildApp
+	// builds ONE value and hands it to both consumers, the pattern settings and
+	// notifyQueue already set. A second registry would mean a Target that beat and
+	// appeared online on the API and offline on the page.
+	var presenceReader web.PresenceReader
+	if presence != nil {
+		presenceReader = presenceRegistryAdapter{registry: presence}
+	}
+
+	// THE DECISION RELAY, over the SAME open-stream registry buildApp handed
+	// server.Deps.Control.Streams, and it is a REAL nil rather than an interface holding a
+	// nil pointer when there is no registry — the hazard settingsViewFor's doc names and
+	// the one the presence branch above already solved for the website's read side. The
+	// website's nil check is `cfg.DecisionRelay == nil`, so a typed nil would pass it and
+	// panic on the first answer instead of answering 503.
+	//
+	// THE TWO CONSUMERS CANNOT DISAGREE ABOUT WHICH REGISTRY IS LIVE, which is the
+	// reason this argument exists rather than the adapter building its own: one value,
+	// assigned once by buildControlDeps, is what makes the count the shutdown line
+	// reports and the stream a human's answer rides in on the same registry.
+	var decisionRelay web.DecisionRelayer
+	if streams != nil {
+		decisionRelay = decisionRelayAdapter{streams: streams}
+	}
+
 	// The login budget's middleware, and nil when no budget is configured so the
 	// seam stays nil rather than carrying a no-op wrapper.
 	var loginBudget func(http.Handler) http.Handler
@@ -509,12 +518,32 @@ func buildWeb(
 		Sessions: sessions,
 		Registry: registry,
 		// Flows is deliberately nil: NewRouter builds the adapter over Registry.
+		// Devices and Minter are the two adapters that moved out to web_devices.go
+		// and web.go's own header; the literals are unchanged and so is the run of
+		// aligned keys they sit in.
 		Devices:     deviceListAdapter{pg: pg},
 		Minter:      minterAdapter{pairing: pairing},
 		Users:       provisionerAdapter{users: users},
 		Protection:  protection,
 		LoginBudget: loginBudget,
-		Logger:      logger,
+		// Presence is the website's read of the SAME registry Deps.Control.Presence
+		// holds, through the adapter in presence.go. Nil when there is no registry,
+		// which is the one cause: a Target list that cannot be read answers 503 from
+		// the page rather than claiming nothing is online.
+		Presence: presenceReader,
+		// ControlOwnership is the website's READ of the SAME *store.PG the authorizer
+		// adapter and the device adapter read, through deviceOwnershipAdapter in
+		// web_decisions.go. It is never nil in this literal: buildWeb has already
+		// type-asserted the store down to *store.PG above, and a nil seam would make
+		// POST /control/decisions answer 503 for EVERY caller rather than only the
+		// unsafe ones.
+		ControlOwnership: deviceOwnershipAdapter{pg: pg},
+		// DecisionRelay is the website's WRITE into the SAME registry Deps.Control.Streams
+		// holds, through decisionRelayAdapter in web_decisions.go. Nil when there is no
+		// registry, which is the one cause: a human's answer then answers 503 rather than
+		// riding into a stream nobody registered.
+		DecisionRelay: decisionRelay,
+		Logger:        logger,
 		// Settings is nil EXACTLY WHEN the API's settings collaborator is nil,
 		// because it is the same value: buildApp builds one
 		// *server.SettingsService and hands it to both Deps.Settings and here,

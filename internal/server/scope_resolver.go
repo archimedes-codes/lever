@@ -24,11 +24,11 @@ import (
 //
 // This map is the ONLY place a protected route's requirement is declared. The
 // file that registers the routes is internal/server/routes.go, and it says
-// nothing about scopes: routeNotifications, routeDevices and routeSettings each
-// mount s.requireDeviceToken() on their group, and a leaf added under any of the
-// three is protected the moment it is registered. If that leaf has no entry here
-// it answers 503 "route scope is not declared" to EVERY caller, including one
-// holding a perfectly valid token.
+// nothing about scopes: routeNotifications, routeDevices, routeSettings, routeSync
+// and routeControl each mount s.requireDeviceToken() on their group, and a leaf
+// added under any of the FIVE is protected the moment it is registered. If that
+// leaf has no entry here it answers 503 "route scope is not declared" to EVERY
+// caller, including one holding a perfectly valid token.
 //
 // The 503 is deliberate. It is the fail-closed branch of ADR 0005's 401/403/503
 // split, and it exists so that forgetting this table degrades into a loud refusal
@@ -62,8 +62,13 @@ import (
 // # This is device-token scope and nothing else
 //
 // The table is consulted by auth.RequireDeviceToken ALONE, which is mounted on
-// four groups in this package — routeNotifications, routeDevices,
-// routeSettings and routeSync — and nowhere else. internal/web is mounted at
+// FIVE groups in this package — routeNotifications, routeDevices, routeSettings,
+// routeSync and routeControl — and nowhere else. (The count read "four" with
+// routeSync as the last one and "three" further down this file; both were one
+// feature stale, which is the reason the count is now dated by naming the groups
+// rather than by a number alone. The fifth s.requireDeviceToken() call site is in
+// routes.go and this sentence is what a reader checks it against.)
+// internal/web is mounted at
 // "/" and registers its own five routes
 // (GET /, GET /devices, POST /devices/revoke, GET /mint, POST /mint) behind
 // RequireHumanSession: a browser session cookie, a separate middleware in a
@@ -138,6 +143,49 @@ var routeScopes = map[string]auth.ScopeSet{
 	// table.
 	"/v1/settings": {auth.ScopeDevice},
 
+	// THE SEVEN /v1/control* KEYS, one per flat pattern, and the group that
+	// registers them is routes.go's routeControl — the fifth group behind
+	// RequireDeviceToken.
+	//
+	// NO CONTROL SCOPE EXISTS, and this is the same fork the two entries above
+	// arrive at rather than a new one. A distinct control scope could not be
+	// ISSUED: PairingService.MintPairingCode takes (ctx, userID, deviceName) and no
+	// scope parameter, store_pairing.go hard-codes defaultDeviceScope into the
+	// INSERT, and 0005 pins the column DEFAULT — so declaring a lever:control entry
+	// here would 403 every device in existence. That is a LIVE LOCKOUT INVISIBLE TO
+	// CI, not an oversight to be tidied: the middleware's own tests hand back
+	// whatever scope they like, so no test in the tree would notice. ADR 0012
+	// Decision 3 records the fork being taken for the third time (ADR 0005's
+	// reopening trigger fired on this route, and ADR 0006 had already read it), and
+	// the widening is board card #39 — a scope parameter on the mint path. Until
+	// that lands, the table has exactly one value to offer, and what carries the
+	// isolation instead is the SQL owner check on ControlAuthorizer.OwnsTarget:
+	// "not yours" and "not found" are ONE answer, so a Target that is not the
+	// caller's is indistinguishable from one that does not exist.
+	//
+	// THE KEYS ARE THE FLAT PATTERNS, for routeSettings' stated reason: a nested
+	// r.Route("/v1/control") would make chi.Walk report trailing-slash patterns
+	// that are not these keys, and every leaf would answer 503 to every caller.
+	//
+	// /v1/control/commands (POST) AND /v1/control/commands/recent (GET) ARE TWO
+	// KEYS BECAUSE THEY ARE TWO PATTERNS, and there is no GET on
+	// /v1/control/commands to add: the pattern is declared either way, so a
+	// "completion" edit would leave TestEveryProtectedRouteHasADeclaredScope green
+	// while TestUndeclaredRouteScopeTableHasNoWebEntries' allowlist silently stopped
+	// matching what the router registers.
+	"/v1/control/stream":          {auth.ScopeDevice},
+	"/v1/control/beat":            {auth.ScopeDevice},
+	"/v1/control/release":         {auth.ScopeDevice},
+	"/v1/control/targets":         {auth.ScopeDevice},
+	"/v1/control/commands":        {auth.ScopeDevice},
+	"/v1/control/commands/recent": {auth.ScopeDevice},
+	// THE 403 ARM IS A KEY LIKE THE REST, and it is not there because the router
+	// needs it — routeScopes is keyed per PATTERN, so one missing key cannot affect
+	// a sibling. It is there because the route EXISTS and is protected, so walking
+	// the router reports it, and a protected leaf with no key answers 503 rather
+	// than the 403 that says what is actually true: a human must answer this.
+	"/v1/control/decisions": {auth.ScopeDevice},
+
 	// THE THREE /v1/sync* KEYS, one per flat pattern, and FIVE HANDERS NEED
 	// THREE KEYS AND THAT IS NOT AN OVERSIGHT TO "FIX". routeScopes is keyed on
 	// the PATTERN, not the pattern plus a method — the rule this file's
@@ -169,7 +217,7 @@ var routeScopes = map[string]auth.ScopeSet{
 //
 // The resolution runs on a SCRATCH route context, which is the only shape that
 // does not corrupt the request. Three findings, measured on a router shaped like
-// this one — a GROUP-level r.Use, which is how all three protected groups mount
+// this one — a GROUP-level r.Use, which is how all five protected groups mount
 // the middleware — and re-verified against chi v5.5.0 (the current pin) by the scope
 // card's first task on 2026-12-13. Symbols are cited by name, not by line: chi
 // is a third-party module and its pin has already moved once.

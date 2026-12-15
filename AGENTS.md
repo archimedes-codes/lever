@@ -215,7 +215,16 @@ not legal there is ignored, not guessed.
 ```
 approval: auto-approve
 after-tasks: review-loop
+tracker-mirror: skip
 ```
+
+`tracker-mirror: skip` was recorded 2026-12-16, during the remote-control research run, and it
+means: **a research report or design doc is not mirrored to a GitHub issue.** The Task board is the
+tracker and the repo holds the document; the card's `research` artifact and `spec_path` point at the
+same tracked path, and that pointer is the handoff. This does **not** skip the ask's substance —
+`gh repo view` still resolves the tracker to `archimedes-codes/lever`, so the fork is answered rather
+than absent, and a session that needs an issue for some other reason is not blocked by this line.
+What it removes is the recurring question, not the destination.
 
 `after-tasks: review-loop` was recorded 2026-12-12, after the OIDC front door run, and its
 **meaning is unchanged**: once every task is complete, run the review loop rather than stopping.

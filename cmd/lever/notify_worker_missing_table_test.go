@@ -42,9 +42,14 @@ import (
 // line, and it is not an ERROR line.
 func TestRunBackgroundSweepersTreatsAMissingTableAsDisabled(t *testing.T) {
 	st := &missingTableStore{}
-	queue := notify.NewQueue(st, st, notify.Prose{}, notify.NewLog(quietLogger()), quietLogger())
-
+	// THE CAPTURING LOGGER IS BUILT FIRST AND HANDS IT TO THE QUEUE, and the order it used
+	// to be in is why this test could pass for the wrong reason. notify.NewQueue's FOURTH
+	// argument is the channel fan-out and its FIFTH is the queue's own logger, and the
+	// worker's missing-table line is written by the FIFTH — the one this test reads. The
+	// fourth was a quietLogger() and stays one: it is the fan-out, and nothing in this arm
+	// delivers a row, so it has nothing to say.
 	logger, buf := capturingLogger()
+	queue := notify.NewQueue(st, st, notify.Prose{}, notify.NewLog(quietLogger()), logger)
 	// A SHORT INTERVAL, because the arm under test is reached on a TICK: with an
 	// hourly one the worker would still be waiting for its first tick when the test
 	// gave up. What the test proves is that the arm STOPS the worker rather than
@@ -53,22 +58,46 @@ func TestRunBackgroundSweepersTreatsAMissingTableAsDisabled(t *testing.T) {
 	defer cancel()
 
 	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		runBackgroundSweepers(ctx, backgroundSweepers{
-			queue:                queue,
-			queueInterval:        5 * time.Millisecond,
-			queueShutdownTimeout: time.Minute,
-			logger:               logger,
-		})
-	}()
+	// THE CLAIM IS OBSERVED BEFORE THE CANCEL, and the reason is a race the test's own
+	// ordering cannot win by luck. The missing-table arm is reached on a TICK: the worker
+	// claims, sees the sentinel, writes its ONE line and RETURNS. runNotifyQueue's loop is
+	// `select { case <-ctx.Done(): … case <-ticker.C: … }`, so a cancel that lands before
+	// the first 5 ms tick takes the ctx.Done() arm and the worker drains instead of
+	// reporting — MEASURED, the journal carried the shutdown drain's lines and zero
+	// "not draining" ones, at 0.00 s per run.
+	//
+	// So the test waits for the CLAIM, which is the worker proving it ticked, and only then
+	// cancels — through the ctx it was given, NOT through the group: the group's Join is
+	// what waits, and a cancel performed before the join has cancelled six goroutines that
+	// were then waited for. `stopped` is the group's report that the six are up.
+	started := make(chan struct{})
+	st.onClaim = func() {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+	}
+	startAndJoinSweepers(ctx, backgroundSweepers{
+		queue:                queue,
+		queueInterval:        5 * time.Millisecond,
+		queueShutdownTimeout: time.Minute,
+		logger:               logger,
+	}, returned)
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("the notify worker never claimed: the missing-table arm is reached on a tick, " +
+			"so a worker that never ticks cannot report it")
+	}
+	cancel()
 
 	select {
 	case <-returned:
 	case <-time.After(2 * time.Second):
-		t.Fatal("runBackgroundSweepers did not return: the missing-table arm did not stop the worker")
+		t.Fatal("the notify queue's join did not return: the missing-table arm did not stop the worker")
 	}
-	cancel()
 
 	// ONE LINE, AND IT IS NOT AN ERROR. This is the assertion the layer illusion hid:
 	// the worker writes the INFO line, and joinSweeper — which this test now runs —
@@ -142,12 +171,25 @@ func TestRunNotifyQueueTreatsAMissingTableAsDisabled(t *testing.T) {
 type missingTableStore struct {
 	mu   sync.Mutex
 	seen int
+	// onClaim, when set, is called the first time a claim is served. It is a SEAM AND
+	// NOT A CONVENIENCE: the worker's missing-table arm is reached on a TICK, and a test
+	// that cancels before the first tick observes the shutdown drain instead, so the test
+	// waits on this to know the worker has ticked before it cancels. Production leaves it
+	// nil and the call is nil-guarded.
+	onClaim   func()
+	announced bool
 }
 
 func (m *missingTableStore) ClaimNotifications(context.Context, int, time.Duration) ([]any, error) {
 	m.mu.Lock()
 	m.seen++
+	first := !m.announced
+	m.announced = true
+	onClaim := m.onClaim
 	m.mu.Unlock()
+	if first && onClaim != nil {
+		onClaim()
+	}
 	return nil, errors.New("pq: relation \"notification_queue\" does not exist (SQLSTATE 42P01)")
 }
 

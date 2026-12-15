@@ -271,6 +271,92 @@ type Config struct {
 	// no SMTP configured" covers this key for the same reason, and that is also
 	// why config_prod.go gains no rule for it.
 	SettingsMasterKey string
+
+	// PresenceTTL bounds how long a control session's presence lease survives once
+	// the Target stops beating. It must be greater than zero: a zero TTL would make
+	// every lease expire the instant it was written, so `GET /v1/control/targets`
+	// reports an empty set while the Target is connected. The default 45s is NOT
+	// the 30s beat interval, and that pair is the whole reason the number is written
+	// down: the Target beats every 30s, and a lease that lives exactly one beat dies
+	// on the first one the network loses, which reads as a flapping presence list
+	// rather than as a missed beat. The figure is MQTT's, which expires a session
+	// after 1.5x its keepalive -- 30s x 1.5 = 45s -- so one missed beat is survivable
+	// and the second one still evicts inside 45s.
+	//
+	// IT IS LIVE, AND IT REACHES A METHOD ARGUMENT RATHER THAN A Deps FIELD, for
+	// internal/presence's reason: the package is a leaf and imports nothing of ours,
+	// so it cannot read this variable itself. presence.Registry.Beat takes ttl as a
+	// parameter, cmd/lever's buildControlDeps fills server.ControlDeps.PresenceTTL
+	// from here, and the beat handler hands the resolved value to Beat. That wiring
+	// is the reason this key is not a third dead key beside LEVER_CONTROL_COMMAND_
+	// BURST: before it, the value was parsed, validated and rendered below and read
+	// by NOTHING, so a deployment that set 5m got a 45 s lease and a startup line
+	// that said 5m. The two pins are TestControlBeatUsesTheConfiguredPresenceTTL,
+	// which proves a non-default value reaches the registry, and
+	// TestBuildControlDepsIsZeroWithoutADatabase, which proves the field is filled
+	// from this struct rather than left to a constant.
+	//
+	// THE 30s BEAT INTERVAL HAS NO VARIABLE HERE AND MUST NOT GAIN ONE. lever never
+	// needs it -- Beat computes ExpiresAt from the TTL it is given, so the server
+	// only ever sees the TTL -- and the beat is a CLIENT-SIDE contract owned by card
+	// #48 and recorded in ADR 0012. A reader looking for a beat constant in this
+	// package will not find one, and its absence is the correct state.
+	PresenceTTL time.Duration
+	// PresenceSweepInterval is how often expired presence leases are deleted from
+	// the in-memory registry. It must be greater than zero, and the reason is the
+	// pairing sweeper's rather than the session sweeper's: a registry that never
+	// sweeps does not fail closed, it fails STALE, reporting as online Targets that
+	// stopped beating months ago. There is no table behind it, so nothing external
+	// bounds the growth.
+	//
+	// IT IS THE PERIOD THE REGISTRY TICKS AT, AND THE WIRING IS WHAT MADE IT SO.
+	// cmd/lever's runPresenceSweeper owns the goroutine and drives the exported
+	// (*Memory).Sweep at this value, which is the reconciliation the remote-control
+	// branch made: internal/presence used to carry a Memory.Run that derived its own
+	// period as ttl/2, and that derivation is what left this key parsed, validated and
+	// rendered by Safe() while nothing read it -- with the 45s TTL default the registry
+	// ticked at 22.5s while the configuration said 15s. Run, Start, sweepInterval and
+	// their cap are deleted now, so the derivation cannot return through a call nobody
+	// makes, and the two knobs are INDEPENDENT rather than one derived from the other:
+	// a long lease with a frequent sweep is a real configuration, and config's own
+	// tests pin the independence. TestRunPresenceSweepLoopSweepsAtTheConfiguredInterval
+	// is the pin.
+	PresenceSweepInterval time.Duration
+	// ControlRecheckInterval bounds how long a REVOKED device token keeps a held
+	// control stream open. A re-check is a fresh server-side read of devices by
+	// device id every this long, on a timer, for the life of each stream: it is a
+	// read and not a subscription, which is ADR 0012's argument for involving no new
+	// infrastructure. It must be greater than zero.
+	//
+	// ZERO IS REJECTED HERE AND MEANS 30s DOWNSTREAM, and the split is deliberate.
+	// internal/server's ControlDeps.RecheckInterval treats a zero duration as "use
+	// 30s"; this package refuses a zero instead, because an operator who typed zero
+	// meant "off" and a revocation window that never re-checks is the fail-open
+	// reading ADR 0012 argues against three times. A hand-built Config may still
+	// carry the zero -- the fallback lives in the consumer, not here. The default is
+	// the same 30s as the presence beat, which ADR 0012 calls "a coincidence of
+	// shape rather than a rule": one bounds how long a lease survives a silent
+	// Target, this one how long a revoked credential keeps a stream open.
+	ControlRecheckInterval time.Duration
+	// ControlCommandBurst bounds how many commands one Controller may queue against
+	// one Target at once before ControlCommandInterval governs, and zero DISABLES
+	// that limiter -- the same reading a zero ClaimBurst or LoginBurst already has,
+	// and the reason this is an int knob and not a duration one.
+	//
+	// THE DURATION HALF IS A CONSTANT, NOT A VARIABLE: it is ratelimit's
+	// AttemptBudget.Interval, and nothing in this package sets it for the control
+	// limiter. So a burst is a rate only in the sense "at most N in one bucket", and
+	// the pair that makes it a rate is Task 7's to compose. The default 10 is
+	// hardware-shaped -- a handful of commands per Target session -- not measured.
+	//
+	// THE DEFAULT-ZERO RULE IS THE ONE THAT MATTERS, AND IT IS DECIDED AT THE READ
+	// SITE RATHER THAN HERE: internal/ratelimit's New decides its disabled case
+	// itself (Burst <= 0 || Interval <= 0 permits everything) rather than delegating
+	// to rate.Every(0), which is Inf, and rate.Limiter.reserveN returns ok = true
+	// for any n under an Inf limit. A zero must mean "no limit constructed", never
+	// "as fast as possible"; a negative burst is rejected at load so the only value
+	// that can reach that decision is the one it was written for.
+	ControlCommandBurst int
 }
 
 // IsProd reports whether this instance runs in the production environment.
@@ -357,6 +443,17 @@ func (c Config) Safe() map[string]string {
 		// because a length or a prefix would tell an attacker which key to try
 		// and logStartup prints this map at Info on every boot.
 		"LEVER_SETTINGS_MASTER_KEY": secret(c.SettingsConfigured()),
+
+		// The four remote-control knobs (ADR 0012). None is a secret, so every one
+		// renders at its real value: a duration as time.Duration's String() output
+		// and a count as a decimal, which is how the two budgets above render. These
+		// are the numbers an incident thread asks for -- "how long before a revoked
+		// Target loses its stream", "why is a Target showing offline" -- so masking
+		// them would cost more than it protects.
+		"LEVER_PRESENCE_TTL":             c.PresenceTTL.String(),
+		"LEVER_PRESENCE_SWEEP_INTERVAL":  c.PresenceSweepInterval.String(),
+		"LEVER_CONTROL_RECHECK_INTERVAL": c.ControlRecheckInterval.String(),
+		"LEVER_CONTROL_COMMAND_BURST":    strconv.Itoa(c.ControlCommandBurst),
 	}
 }
 
@@ -431,4 +528,26 @@ const (
 	// user_settings table, and it is the only LEVER_ variable in this tree whose
 	// loss is unrecoverable rather than merely annoying.
 	keySettingsMasterKey = "LEVER_SETTINGS_MASTER_KEY"
+
+	// The four remote-control knobs (ADR 0012). They sit LAST because they are the
+	// newest family and the only one with no table behind it: two bound in-memory
+	// state (a presence lease and a re-check timer) and one bounds a request rate,
+	// so nothing here pairs with a table the way every key family above does.
+	//
+	// THE FOUR ARE ALL LIVE EXCEPT THE BURST, and the sentence used to sit here said
+	// two of them were not, so the count is worth stating with its reason:
+	// LEVER_PRESENCE_TTL and LEVER_PRESENCE_SWEEP_INTERVAL both reach a read site now,
+	// and LEVER_CONTROL_RECHECK_INTERVAL always did; LEVER_CONTROL_COMMAND_BURST is the
+	// one that reaches nothing, because ControlDeps.Rate needs a PERIOD as well as a
+	// burst and no key supplies one.
+	//
+	// keyPresenceSweepInterval's own doc carries the fact a reader following the value
+	// to internal/presence needs: the registry ticks at THIS period, driven by
+	// cmd/lever's sweeper loop, and not at a TTL halved. Config.PresenceTTL's doc
+	// carries the other two facts a reader needs: the 45s-vs-30s-beat arithmetic, and
+	// that the beat interval itself has no variable here and must not gain one.
+	keyPresenceTTL            = "LEVER_PRESENCE_TTL"
+	keyPresenceSweepInterval  = "LEVER_PRESENCE_SWEEP_INTERVAL"
+	keyControlRecheckInterval = "LEVER_CONTROL_RECHECK_INTERVAL"
+	keyControlCommandBurst    = "LEVER_CONTROL_COMMAND_BURST"
 )

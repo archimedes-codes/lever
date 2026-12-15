@@ -2,23 +2,48 @@ package main
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/archimedes-codes/lever/internal/config"
+	"github.com/archimedes-codes/lever/internal/notify"
+	"github.com/archimedes-codes/lever/internal/presence"
+	"github.com/archimedes-codes/lever/internal/ratelimit"
 )
 
 // --- the background sweepers -------------------------------------------------
 //
-// The session sweeper, the pairing-code sweeper, the login budget's sweeper and the
-// claim budget's join the NOTIFICATION QUEUE's below. All five live in cmd/lever and
-// all five are joined by ONE function, runBackgroundSweepers, so the join order is one
-// place rather than five: internal/server must never start any of them, because it
-// holds nil-able references and "whoever opened it owns it" is the rule that put the
-// limiter's sweeper here in the first place.
+// The SIX goroutines runBackgroundSweepers starts and JOINS: the session sweeper, the
+// pairing-code sweeper, the two budgets' limiters, the notification queue's worker and
+// the presence registry. All six live in cmd/lever and all six are joined by ONE
+// function, so the join order is one place rather than six: internal/server must never
+// start any of them, because it holds nil-able references and "whoever opened it owns
+// it" is the rule that put the limiter's sweeper here in the first place.
 //
-// THE FIFTH'S OWN TESTS ARE IN notify_worker_test.go, and the split is deliberate: this
-// file's subject is the SET and the joins, and the queue's is the goroutine's own five
-// rules plus the goroutine-count pin that makes this file's header claim true.
+// THE FIFTH'S OWN TESTS ARE IN notify_worker_lifecycle_test.go, and the split is
+// deliberate: this file's subject is the SET and the joins, and the queue's is the
+// goroutine's own five rules plus the goroutine-count pin that makes this file's header
+// claim true. (The citation here used to name notify_worker_test.go, which does not
+// exist; the pointer went stale in the commit that split the queue's tests out of an
+// 853-line file. Same correction as the one inside TestRunBackgroundSweepersJoinsEvery-
+// Goroutine's doc, and it is a comment fix with no assertion behind it.)
+//
+// THE COUNTS IN COMMENTS HAVE BEEN WRONG BEFORE, so the one above is checked against the
+// tree rather than against the sentence it replaces. It takes TWO greps and not one, for
+// the reason sweeper_claim.go's header records at length: the join count alone cannot
+// confirm the equivalence it is printed beside it, because the struct carries fourteen
+// fields and only six of them are collaborators.
+//
+//	grep -c '^	joinSweeper(' cmd/lever/sweepers.go                   # 6  join lines
+//	grep -cE '^	(sessions|pairing|claim|login|queue|presence) [a-zA-Z*]' \
+//	    cmd/lever/sweepers.go                                         # 6  collaborator fields
+//
+// Both print 6, and the six names on the join lines — notify queue, claim budget, login
+// budget, session sweeper, pairing sweeper, presence sweeper — are the six the second grep
+// counts, one join per collaborator.
+//
 // fakePairingSweeper is the same double for the pairing sweep: the same single
 // guarded counter, and the same reasoning about why the JOIN is observed through
 // the loop's return rather than through a channel on the double.
@@ -31,12 +56,25 @@ import (
 type fakePairingSweeper struct {
 	mu    sync.Mutex
 	swept int
+	// entered, when non-nil, is closed the first time a sweep is served. It is a
+	// SEAM AND NOT A CONVENIENCE: TestRunBackgroundSweepersJoinsInTheOrderThe-
+	// CommentBelowStates fills it so the test can prove the pairing collaborator was
+	// STARTED, which is what makes "the join for it never arrived" mean a deleted join
+	// rather than a nil field. Production leaves it nil and every close is nil-checked,
+	// and the counter below stays the observation the other tests in this package read.
+	entered    chan struct{}
+	enteredOne sync.Once
 }
 
 func (f *fakePairingSweeper) DeleteExpiredPairingCodes(context.Context, time.Time) (int, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.enteredOne.Do(func() {
+		if f.entered != nil {
+			close(f.entered)
+		}
+	})
 	f.swept++
+	f.mu.Unlock()
 	return 0, nil
 }
 
@@ -66,8 +104,8 @@ func waitForSweep(t *testing.T, served func() bool) bool {
 	return false
 }
 
-// TestRunBackgroundSweepersJoinsEveryGoroutineIsTheOneThatrunCalls: four
-// sweepers in, one function out, and EVERY goroutine joined before it returns.
+// TestRunBackgroundSweepersJoinsEveryGoroutineIsTheOneThatrunCalls: SIX
+// sweepers in, one function out, and EVERY goroutine ENTERED before it returns.
 //
 // THE CLAIM THIS TEST USED TO MAKE WAS STRONGER THAN THE CODE, AND THIS IS THE CARD
 // THAT PROVES IT. It read "This is the pin that would fail if a future card added a
@@ -78,10 +116,43 @@ func waitForSweep(t *testing.T, served func() bool) bool {
 //
 // SO THE PIN IS PER-SWEEPER HERE, and the count is asserted somewhere else: the
 // goroutine-count form is TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline in
-// notify_worker_test.go, which snapshots runtime.NumGoroutine() before and after with a
-// bounded retry and is the only version that survives a SIXTH sweeper. What remains here
-// is the stronger-per-sweeper half: that each of the four is ENTERED and JOINED, which no
-// count can say about an individual one.
+// notify_worker_lifecycle_test.go, which snapshots runtime.NumGoroutine() before and after
+// with a bounded retry and is the only version that survives a SIXTH sweeper. What remains
+// here is the stronger-per-sweeper half: that each of the six is ENTERED and JOINED, which
+// no count can say about an individual one.
+//
+// THE CITATION IN THIS PARAGRAPH USED TO NAME notify_worker_test.go, A FILE THAT DOES NOT
+// EXIST — the count pin has lived in notify_worker_lifecycle_test.go since the queue's
+// tests were split out of an 853-line file, and the pointer went stale in the same commit
+// that split them. Corrected here rather than left for the next reader to re-derive, and
+// it is a comment fix only: no assertion moved.
+//
+// THE SIXTH IS THE PRESENCE REGISTRY, AND ITS JOIN IS ASSERTED SOMEWHERE ELSE NOW:
+// TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder below, which observes the
+// six joins through the `joined` seam and asserts their sequence. The paragraph that used
+// to sit here named TestRunBackgroundSweepersJoinsThePresenceSweeperAfterOfferingIt as the
+// replacement and claimed it was mutation-checked; BOTH CLAIMS WERE WRONG. The pin it
+// named could not fail — its observable closed a nanosecond after the event it followed,
+// behind a buffered send — and the paragraph before it claimed "A missing joinSweeper line
+// for it reddens here AND in the count pin", which was wrong too: MEASURED, with the join
+// deleted the eviction this test waits for is the sweeper TICKING, not the join WAITING,
+// and the count pin stayed green because a goroutine that has merely FINISHED is reaped by
+// the scheduler within the pin's bounded retry.
+//
+// THE HONEST SCOPE OF THIS TEST, which is the finding that made it say so: what is
+// asserted below is satisfied whenever the six collaborator fields are FILLED. A
+// field left OUT of the literal starts no goroutine, declares no `chan error` and
+// joins nothing, so every assertion in this function stays green while the sweeper
+// is simply ABSENT from the test. The order pin that follows covers the route this one
+// cannot reach: an OFFERED collaborator whose joinSweeper line is deleted reddens
+// there and not here, because the seam sees six joins or it sees five.
+//
+// THE ABSENT-COLLABORATOR ROUTE IS NOT COVERED BY EITHER PIN, and that is a hole in
+// the pins rather than in the production code — run() is the only caller and it
+// fills all six fields. Nothing in the tree can re-open it by deleting a line, but a
+// collaborator dropped from a literal by an EDIT would sail through both, and the
+// only defence against that is the literal above being read against the struct it
+// fills rather than against the sentence beside it.
 func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -102,19 +173,31 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	sessions := &fakeSessionSweeper{}
 	pairing := &fakePairingSweeper{}
 
+	// THE SIXTH, entered the same way the two loops are: a real registry, a short
+	// period, and the sweep it performs as the only evidence the goroutine started.
+	// A lease is written FIRST so there is something for the sweep to evict — an empty
+	// registry sweeps to zero every tick, and "that lease is gone" is the only
+	// observation that distinguishes a sweeper that ran from one that never did.
+	presences := presence.New()
+	const leaseTTL = 20 * time.Millisecond
+	if _, err := presences.Beat(ctx, "device-1", "user-1", "laptop", "", time.Now(), leaseTTL); err != nil {
+		t.Fatalf("seed the presence registry: %v", err)
+	}
+
 	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		runBackgroundSweepers(ctx, backgroundSweepers{
-			sessions:        sessions,
-			sessionInterval: 5 * time.Millisecond,
-			pairing:         pairing,
-			pairingInterval: 5 * time.Millisecond,
-			claim:           claim,
-			login:           login,
-			logger:          quietLogger(),
-		})
-	}()
+	startAndJoinSweepers(ctx, backgroundSweepers{
+		sessions:        sessions,
+		sessionInterval: 5 * time.Millisecond,
+		pairing:         pairing,
+		pairingInterval: 5 * time.Millisecond,
+		claim:           claim,
+		login:           login,
+		presence:        presences,
+		// The lease's TTL is 20 ms, so the sweeper's period has to be shorter than
+		// it for the eviction to be observable before the test cancels.
+		presenceInterval: 2 * time.Millisecond,
+		logger:           quietLogger(),
+	}, returned)
 
 	// Every LIMITER goroutine was entered before the cancellation, so none of them
 	// is started-and-forgotten.
@@ -138,6 +221,23 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	if !waitForSweep(t, func() bool { return pairing.sweptCount() > 0 }) {
 		cancel()
 		t.Fatal("runBackgroundSweepers never ran the pairing sweeper")
+	}
+
+	// THE SIXTH, and its entry is observed the same way the two loops' are: by the work
+	// it performs. presence.Memory.Sweep returns a count but records nothing, so the
+	// observation is the REGISTRY ITSELF — the lease seeded above has a 20 ms TTL, so
+	// the first sweep after that window finds it gone. LiveFor answering false is the
+	// same fact read from the other side, and it is the read a Controller makes, so it
+	// is the one asserted.
+	leaseGone := func() bool {
+		_, live, err := presences.LiveFor(ctx, "device-1", time.Now())
+		return err == nil && !live
+	}
+	if !waitForSweep(t, leaseGone) {
+		cancel()
+		t.Fatal("runBackgroundSweepers never ran the presence sweeper: the seeded lease was " +
+			"never evicted, so either the goroutine never started or the configured interval " +
+			"is not the period it sweeps at")
 	}
 
 	cancel()
@@ -166,36 +266,221 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	if pairing.sweptCount() == 0 {
 		t.Error("the pairing sweeper never swept: runBackgroundSweepers did not run it")
 	}
+	// THE SIXTH'S SHUTDOWN SWEEP, and what it is NOT is worth more than what it is. It
+	// proves the registry was swept once more after cancellation; it does NOT prove the
+	// join waited for that goroutine, because a sweeper still running here would sweep
+	// the lease a moment later and this read cannot tell the two apart — MEASURED, with
+	// the joinSweeper line deleted, this assertion stayed green. The join's ORDER is
+	// asserted in TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder below, and
+	// the join's DURATION is a known gap sweepers.go's hand-declared-group block records
+	// with the measurement that forbids pinning it: the goroutine outlives the join by
+	// 160 ns to 1.35 µs, which is too small a window for any observable to land in.
+	//
+	// The read is the registry rather than the wait above because after cancellation the
+	// sweeper sweeps once more on the way out, and a lease that is gone here and was gone
+	// there proves nothing new — but a registry that STILL holds it would mean the
+	// shutdown sweep never ran. THE CONTEXT IS THE TEST'S OWN AND NOT THE SWEEPERS', and
+	// the difference is load-bearing: the ctx above is cancelled earlier on purpose, and
+	// presence.Memory.LiveFor answers a cancelled context with an error BEFORE it reads
+	// anything — so reading through it here would report "read the presence registry
+	// after the join: context canceled" whatever the sweeper did.
+	if _, live, err := presences.LiveFor(t.Context(), "device-1", time.Now()); err != nil {
+		t.Errorf("read the presence registry after the join: %v", err)
+	} else if live {
+		t.Error("the presence sweeper's lease survived the shutdown sweep: the goroutine's " +
+			"final sweep did not run, so the join returned before the sweeper finished")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// THE PIN THAT REDDENS WHEN A JOIN IS DELETED OR REORDERED
+// ---------------------------------------------------------------------------
+
+// THE ABSENCE OF A SECOND PIN, AND THE MEASUREMENT THAT FORBADE IT. Round 1 shipped
+// TestRunBackgroundSweepersJoinsThePresenceSweeperAfterOfferingIt as "the pin that
+// reddens when the join is deleted", reported it mutation-verified, and it could not fail:
+// its observable was a channel its double closed a nanosecond after the sweeper's last
+// Sweep, and the send to presenceDone is BUFFERED by one, so by the time the last join
+// returned that channel was closed whatever the join did. This card re-measured it and
+// then measured the thing it was reaching for, and the number is the reason no replacement
+// ships:
+//
+// MEASURED, on this tree with the join present, the interval between
+// runBackgroundSweepers returning and the presence goroutine's last Sweep completing is
+// 160 ns to 1.35 µs across five runs. The goroutine outlives the join by well under two
+// microseconds, so ANY observable placed after it — a channel close, a counter, a
+// runtime.NumGoroutine() sample — lands in a window too small to assert on without the
+// assertion itself being a race. A timing-based pin for this property is not merely
+// unproven, it is unbuildable, and shipping one would be the same false green under a new
+// name.
+//
+// WHAT IS PINNED INSTEAD, and it is the route that does not depend on the clock at all:
+// TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder below. It observes the six
+// joins through a seam the production function calls, so a join DELETED or REORDERED
+// reddens it deterministically — including the presence one, which is the mutation this
+// section is about. The property it cannot express is "the join waits for a slow
+// collaborator", and that gap is recorded in sweepers.go rather than papered over here.
+
+// waitUntilClosed waits for ch to close, reporting whether it did within the bound. It
+// exists so every wait in this file is a bounded wait on a named event rather than a
+// sleep whose length was guessed: a goroutine-count or channel pin that sleeps is a pin
+// that fails on a loaded machine.
+func waitUntilClosed(t *testing.T, ch <-chan struct{}, bound time.Duration) bool {
+	t.Helper()
+
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// THE JOIN ORDER, PINNED
+// ---------------------------------------------------------------------------
+
+// TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder asserts the property
+// runBackgroundSweepers' own comment argues for at length — the joins happen queue, claim,
+// login, session, pairing, presence, and every one of them happens — by recording the
+// order the function actually makes them in.
+//
+// WHY AN ORDER AND NOT A COUNT. The order is the property the code claims and the one a
+// later card can break by accident: the comment says the budgets are joined first because
+// their goroutines are the ones that can still be mid-query, and a join moved down the
+// list silently turns that sentence into a lie while every existing pin stays green. A
+// count cannot say it; a sequence can.
+//
+// HOW IT IS OBSERVED, and the seam is the reason this is possible at all. The order lives
+// in six calls in sweepers.go, so an observer has to be CALLED from between them:
+// backgroundSweepers.joined receives each sweeper's name at the moment its join BEGINS.
+// The field is nil on every production path — run() is the only caller and it does not
+// fill it — so the seam costs the shipping process nothing, and a join deleted or moved
+// reddens this test because the name either never arrives or arrives out of sequence.
+//
+// THE SENDS ARE UNBUFFERED AND THE READS ARE IN A GOROUTINE, and both halves are forced by
+// the same fact: a send to an unread channel blocks, so a test that read the names in its
+// own goroutine would deadlock on the second name whenever the join ahead of it was still
+// waiting. A reader goroutine buys the names as they are offered, which is exactly the
+// sequence under test — name N is offered only once join N-1 has RETURNED.
+//
+// EVERY COLLABORATOR IS OFFERED, and the reason is a measurement this test made the hard
+// way: a collaborator left OUT of the literal has its `chan error` left nil, so its join
+// returns instantly and its name arrives before the goroutines behind it have even been
+// observed — which makes a MISSING join and a never-OFFERED collaborator the same
+// observation. The two budgets are real ratelimit.Memory values rather than doubles for
+// the same reason: Memory.Run blocks on ctx.Done() before its final sweep, and a double
+// that returns at once does not.
+func TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder(t *testing.T) {
+	want := []string{"notify queue", "claim budget", "login budget", "session sweeper",
+		"pairing sweeper", "presence sweeper"}
+
+	// Unbuffered, deliberately: a buffered channel would let all six names be recorded
+	// before the first join returned, and the property under test is the sequence of
+	// joins, not the set of names.
+	//
+	// THE READ IS IN A GOROUTINE AND NOT IN THE PARENT, and the reason is a deadlock this
+	// test found rather than a style choice: an unbuffered send blocks until the reader
+	// takes it, so a parent that read the names itself would be waiting on a join that is
+	// waiting on a goroutine the parent has not yet signalled. The reader runs until the
+	// channel is closed, and the close happens after runBackgroundSweepers is back, so
+	// every name is in `got` before the assertion reads it.
+	joined := make(chan string)
+	var mu sync.Mutex
+	got := make([]string, 0, len(want))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for name := range joined {
+			mu.Lock()
+			got = append(got, name)
+			mu.Unlock()
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	returned := make(chan struct{})
+	startAndJoinSweepers(ctx, backgroundSweepers{
+		claim:                ratelimit.New(config.AttemptBudget{Burst: 1, Interval: time.Hour}),
+		login:                ratelimit.New(config.AttemptBudget{Burst: 1, Interval: time.Hour}),
+		sessions:             &fakeSessionSweeper{},
+		sessionInterval:      time.Hour,
+		pairing:              &fakePairingSweeper{entered: make(chan struct{})},
+		pairingInterval:      time.Hour,
+		queue:                notify.NewQueue(&blockingStore{entered: make(chan struct{})}, &blockingStore{entered: make(chan struct{})}, notify.Prose{}, notify.NewLog(quietLogger()), quietLogger()),
+		queueInterval:        time.Hour,
+		queueShutdownTimeout: time.Second,
+		presence:             presence.New(),
+		presenceInterval:     time.Hour,
+		joined:               joined,
+		logger:               quietLogger(),
+	}, returned)
+
+	// THE CANCELLATION COMES FIRST AND THE NAMES ARE READ AFTER, and the order is forced
+	// by the unbuffered sends: the queue's join does not complete until its goroutine has
+	// seen the cancellation and drained, so the sequence is only complete once the
+	// function is back. The bound is a second rather than a sleep, and the failure text
+	// names the first mistake rather than the last, because a reordered pair is more useful
+	// to see whole than to see as its first error.
+	cancel()
+	if !waitUntilClosed(t, returned, time.Second) {
+		close(joined)
+		<-done
+		t.Fatal("runBackgroundSweepers did not return within a second of cancellation")
+	}
+	close(joined)
+	<-done
+
+	mu.Lock()
+	observed := strings.Join(got, ", ")
+	mu.Unlock()
+	if len(got) != len(want) {
+		t.Fatalf("runBackgroundSweepers made %d joins, want %d: observed [%s], want [%s] — a "+
+			"joinSweeper line is missing, and a missing join is a goroutine the function does "+
+			"not wait for", len(got), len(want), observed, strings.Join(want, ", "))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("join %d of %d was %q, want %q: the order sweepers.go's comment states is "+
+				"not the order the joins are made in (observed [%s])", i+1, len(want), got[i],
+				want[i], observed)
+		}
+	}
 }
 
 // TestRunBackgroundSweepersToleratesTheNoDatabaseCaseIsTheBootProperty'sSweeper
 // Half: with no database there is no session service, no pairing-code rows and no
-// notification queue, and with no login budget configured there is no second limiter.
-// None of the four may stop the process from booting, and none may start a goroutine
-// that blocks.
+// notification queue, no login budget is configured, and no presence registry is
+// swept. None of the six may stop the process from booting, and none may start a
+// goroutine that blocks.
 func TestRunBackgroundSweepersToleratesTheNoDatabaseCase(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		runBackgroundSweepers(ctx, backgroundSweepers{
-			sessions:        nil,
-			sessionInterval: 0,
-			pairing:         nil,
-			pairingInterval: 0,
-			claim:           nil,
-			login:           nil,
-			// THE FIFTH, nil, and it is the one that matters most here: the
-			// no-database boot is the state this test exists for, and a queue field that
-			// blocked on a nil *notify.Queue would hang run() before /healthz ever
-			// answered.
-			queue:         nil,
-			queueInterval: 0,
-			logger:        quietLogger(),
-		})
-	}()
+	startAndJoinSweepers(ctx, backgroundSweepers{
+		sessions:        nil,
+		sessionInterval: 0,
+		pairing:         nil,
+		pairingInterval: 0,
+		claim:           nil,
+		login:           nil,
+		// THE FIFTH, nil, and it is the one that matters most here: the
+		// no-database boot is the state this test exists for, and a queue field that
+		// blocked on a nil *notify.Queue would hang run() before /healthz ever
+		// answered.
+		queue:         nil,
+		queueInterval: 0,
+		// THE SIXTH, nil too — and a nil registry here is the HAND-BUILT-app case
+		// rather than a deployment one, since buildApp always builds a registry. It
+		// is named because the boot property this test pins is about a field set
+		// that is EMPTY, and a sweeper left out of the literal would pass this test
+		// while the field it stands for blocked.
+		presence:         nil,
+		presenceInterval: 0,
+		logger:           quietLogger(),
+	}, returned)
 
 	select {
 	case <-returned:

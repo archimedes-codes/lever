@@ -16,7 +16,10 @@ the key-set assertions are the ones to trust when this file and the code disagre
 field for**. Its settings siblings are `TestSettingsGetCarriesExactlyThreeKeys` and
 `TestSettingsPutCarriesExactlyTwoKeys`.
 
-**Scope.** Twelve method+path pairs across seven paths, all under `/v1`:
+**Scope.** **Nineteen** method+path pairs across **fourteen** paths, all under `/v1` — the pair
+count is the table's row count and is exact; the path count is this file's long-standing way of
+counting paths, and the paragraph after the table gives the distinct-path figure (**fifteen**)
+beside it rather than leaving the two readings to disagree silently:
 
 | # | Method and path | Auth | Answers |
 | --- | --- | --- | --- |
@@ -32,11 +35,25 @@ field for**. Its settings siblings are `TestSettingsGetCarriesExactlyThreeKeys` 
 | 10 | `PUT /v1/sync/vault` | device token | 200, 204, 400, 401, 403, 413, 500, 503 |
 | 11 | `POST /v1/notifications` | device token | 202, 204, 400, 401, 403, 413, 500, 502, 503 |
 | 12 | `POST /v1/notifications/test` | device token | 204, 400, 401, 413, 502, 503 |
+| 13 | `GET /v1/control/stream` | device token | 200, 401, 403, 503; a stream that outlives a method check also answers 405 |
+| 14 | `POST /v1/control/beat` | device token | 200, 400, 401, 413, 500, 503 |
+| 15 | `POST /v1/control/release` | device token | 204, 401, 500, 503 |
+| 16 | `GET /v1/control/targets` | device token | 200, 400, 401, 500, 503 |
+| 17 | `POST /v1/control/commands` | device token | 200, 202, 400, 401, 403, 404, 409, 413, 429, 500, 502, 503 |
+| 18 | `GET /v1/control/commands/recent` | device token | 200, 400, 401, 403, 500, 503 |
+| 19 | `POST /v1/control/decisions` | device token | 403, 401, 503 |
 
 Rows 6 to 10 are **total sync** (ADR 0007): the records move SEALED CIPHERTEXT lever never opens, so
 these five routes are the only ones in this file that hold no key, hold no cipher and answer no 404.
 A nil `Deps.Sync` is the only 503 cause among them — no database, and no master key, because there is
 nothing to have a master key for.
+
+**Rows 13 to 19 are the CONTROL surface** (ADR 0012, `docs/decisions/0012-control-session-push-channel-and-held-connection-revocation.md`):
+the seven routes a **Control session** is made of, and sections 13 to 19 document all seven. They join
+the table rather than sitting beside it, which is the opposite of the `POST /v1/pairing/code` case
+below — that route answers the router's 404 and has no handler here, and these seven have handlers,
+keys and status taxonomies. One of them, row 19, exists **in order to refuse**, and the route that
+accepts is not under `/v1`; section 19 names it rather than dropping it.
 
 Pairing's mint is NOT in this list, and the omission is deliberate: `POST /v1/pairing/code` was a 501
 seam until the website card retired it. Its real handler is `POST /mint` in `internal/web`, behind
@@ -56,6 +73,41 @@ from `POST /v1/notifications` and not a footnote on it: the two take different r
 the probe's answers are missing two statuses the real route can produce (403 and 500, both of which
 exist only because the real route resolves an owner).
 
+**THE FIGURES IN THE SCOPE SENTENCE HAVE BEEN STALE ONCE IN THIS FILE'S OWN HISTORY, so the
+arithmetic below is stated in full rather than asserted, and it is stated so that a reader can
+reproduce every number from the table rather than take it on trust.** `ARCHITECTURE.md` records the
+same habit about a DIFFERENT figure — the number of protected groups, "wrong twice since" — so a stale
+count is a property of hand-kept counts here and not bad luck in this file. What the table holds
+today:
+
+- **Rows 1 to 12: twelve method+path pairs across EIGHT distinct paths.** `/v1/devices/current`,
+  `/v1/settings`, `/v1/sync/records` and `/v1/sync/vault` each carry two verbs, so 12 − 4 = 8.
+- **Rows 13 to 19: seven pairs across seven distinct paths.** `/v1/control/commands` and
+  `/v1/control/commands/recent` are two patterns carrying one verb each, so the control surface
+  contributes exactly one row per path and shares no key.
+- **Therefore nineteen pairs, across the paths listed in the Scope sentence.**
+
+**AND THE PATH FIGURE NEEDS ONE SENTENCE OF CARE, because it is the figure that has gone wrong in
+this repo before.** The Scope sentence has always counted **method+path PAIRS** (twelve before this
+change, nineteen now), while its PATH figure has counted **paths that carry a ROW** rather than
+**distinct paths** — and the two disagree here, because `/v1/pairing/claim` is a row whose path
+carries no second verb. Counted as distinct paths, the figures are **eight before and fifteen
+after**; counted the way this file has always counted them, they are **seven before and fourteen
+after**. Both are stated so neither reading is a surprise, and both are reproducible from the table's
+second column alone:
+
+```bash
+grep -cE '^\| [0-9]+ \| `' docs/api-v1.md                                  # pairs: 19
+grep -oE '^\| [0-9]+ \| `(GET|POST|PUT|DELETE) /v1[^`]*`' docs/api-v1.md \
+  | sed -E 's/^\| [0-9]+ \| `(GET|POST|PUT|DELETE) //; s/`$//' | sort -u | wc -l   # distinct: 15
+```
+
+A third check reproduces the pair count from the code rather than from the prose:
+`TestEveryProtectedRouteHasADeclaredScope`'s pinned list enumerates the **eighteen**
+method+path rows the five device-token groups register — eighteen and not nineteen, because
+`POST /v1/pairing/claim` is unauthenticated and is not in that list — and fails loudly if the router
+and the list ever disagree.
+
 ## Rules that hold across the whole API
 
 **One content type, one error shape.** Every response that carries a representation is
@@ -72,13 +124,23 @@ distinguish by code are instead distinguished by status alone (412 rather than 4
 because 409 is already spent on credential replay). **A client must branch on the status, never on the
 message text** — the messages are prose for a human reading a log.
 
-**`502 Bad Gateway` is the API's only answer for "the configured notifier returned an error", and it
-appears on exactly one pair of routes.** It is a NEW member of this API's status set: before the
-notifications card `grep -rn StatusBadGateway` returned zero hits across Go and Markdown, and it does
-not contradict the rule above, because 502 *is* distinguished by status alone. What it means is narrow
-and worth stating, because a 502 is easy to over-read: the notification channel was configured, `Send`
-returned an error, **nothing was sent**, and a retry is therefore safe. It never means "our database
-is down" (that is 500) and never means "your credential is fine but lever is broken" (that is 503).
+**`502 Bad Gateway` is the API's answer for "a collaborator this route reached out to returned an
+error", and the remote-control card widened it from one pair of routes to three.** It is a NEW member
+of this API's status set: before the notifications card `grep -rn StatusBadGateway` returned zero hits
+across Go and Markdown, and it does not contradict the rule above, because 502 *is* distinguished by
+status alone. What it means is narrow and worth stating, because a 502 is easy to over-read: the
+collaborator was configured and reached, it returned an error, **nothing went out**, and a retry is
+therefore safe. It never means "our database is down" (that is 500) and never means "your credential
+is fine but lever is broken" (that is 503). The three routes and what each one's 502 means:
+
+- **`POST /v1/notifications`** — two fixed bodies on one status, and the bodies keep them apart: the
+  configured notifier's `Send` failed, or the queue's `EnqueueNotification` failed (section 11).
+- **`POST /v1/notifications/test`** — the same two messages as the route above (section 12).
+- **`POST /v1/control/commands`** — the command IS recorded in the ledger and the write to a Target
+  stream that EXISTED could not be made (today: its queue is full), so the body says so and a retry of
+  that KEY is a replay rather than a second execution (section 17). **It is NOT a 202**: 202 on this route means "recorded, and no
+  stream was open to write to", which is a different fact from "a stream was there and the write
+  failed" — `TestControlCommandToAnUnreadableStreamIsA502AndNotA202` is the pin.
 
 **The two bodyless statuses are not alike.** A `204` carries the content type and no body. A `304`
 carries **no** `Content-Type` and no body, because RFC 9110 §8.6 forbids a field describing a
@@ -123,17 +185,18 @@ found"}`; a known path with an unsupported method is `405 {"error":"method not a
 route"}`. The two are distinct on purpose — collapsing them would hide a client bug behind a missing
 route.
 
-**One scope covers every protected route, including all five `/v1/sync` leaves.** The requirement
-table in `internal/server/scope_resolver.go` carries an entry for every one of the three
+**One scope covers every protected route, including all five `/v1/sync` leaves and all seven
+`/v1/control` leaves.** The requirement table in `internal/server/scope_resolver.go` carries an entry
+for every one of the three
 `/v1/sync*` patterns — `/v1/sync/records`, `/v1/sync/manifest`, `/v1/sync/vault` — and every entry,
 including those three, is exactly **`{auth.ScopeDevice}`**. That is the same scope every other `/v1`
 route carries, and it is the honest state rather than a shortcut: **a narrower scope cannot be
 issued**, because the mint path has no way to express one — `PairingService.MintPairingCode` takes
 `(ctx, userID, deviceName)` and no scope parameter, and `store_pairing.go` hard-codes
 `defaultDeviceScope` (`"lever:device"`) into the INSERT, with 0005 pinning the column
-`DEFAULT 'lever:device'`. So declaring a `lever:sync` (or `devices:read`, or `notifications:write`)
-requirement on any route would **403 every device in existence** — a live lockout that the
-middleware's own tests cannot see, because those hand back a scope. Do not "finish the job" by
+`DEFAULT 'lever:device'`. So declaring a `lever:sync` (or `devices:read`, or `notifications:write`,
+or `control:command`) requirement on any route would **403 every device in existence** — a live
+lockout that the middleware's own tests cannot see, because those hand back a scope. Do not "finish the job" by
 splitting the table into narrower values: widening the CLAIM (a scope parameter on `MintPairingCode`
 and a column on the pairing-codes table) is what puts anything but `lever:device` into a
 `Device.Scope` for the table to name, and that is a filed follow-up card. Until it lands the table has
@@ -141,8 +204,23 @@ exactly one value to offer. There is **no `lever:sync` scope anywhere in this tr
 enum, not in the table, not in a migration — and a document or client that names one is describing
 something that does not exist.
 
-**The five sync routes are the fourth protected group.** `routeSync` in `internal/server/routes.go`
-mounts `ThrottleBacklog` and `requireDeviceToken` on its own `r.Group`, so it has its own 256-in-flight
+**THE SEVEN CONTROL LEAVES JOIN THAT SINGLE-VALUE SET BY DECISION, AND NOT BY OMISSION** — which is
+the difference this paragraph exists to record, because a reader who found the table's fourteen keys
+all reading `{auth.ScopeDevice}` could otherwise conclude the control surface was never given a scope
+of its own. It was considered: ADR 0012 decides that a control scope is an **additive entry** in
+`routeScopes` and a value in the enum, that **nothing in that record has to be unwound** when it
+lands, and that the reason it is not there today is the same one this paragraph gives for the sync
+leaves — the value cannot be issued, so declaring it would 403 every device in existence. A control
+session's authority is therefore bounded by **its connection and by the device row's own
+revocation state**, not by a scope string: a held stream is re-checked against `devices` every 30 s
+and closed on a miss, and the beat refreshes the **Presence lease** rather than the credential
+(section 13). So the single value in this table is doing less work on the control surface than
+anywhere else, and the security boundary there is R1's absent vocabulary plus the re-check — not a
+scope.
+
+**The five sync routes are the fourth protected group and the seven control leaves are the fifth.**
+`routeSync` in `internal/server/routes.go` mounts `ThrottleBacklog` and
+`requireDeviceToken` on its own `r.Group`, so it has its own 256-in-flight
 / 128-deep / 5 s concurrency throttle and **no** per-address attempt budget (the budget exists for
 `POST /v1/pairing/claim`, the one route an unauthenticated client can reach). Its five leaves are
 registered FLAT, for the reason **the flat-path rule** above gives: a nested `r.Route("/v1/sync")`
@@ -150,6 +228,20 @@ would make `chi.Walk` report `"/v1/sync/records/"`, which is not a `routeScopes`
 would answer 503 to every caller. Five handlers need three keys and that is the pattern-keyed table's
 documented semantics, not an oversight — `POST` and `GET /v1/sync/records` share one key, and `GET`
 and `PUT /v1/sync/vault` share one, exactly as the two `/v1/settings` verbs do.
+
+**`routeControl` is the fifth group and it needs SEVEN keys for seven handlers, because every control
+leaf is one verb on one pattern.** There is **no `GET /v1/control/commands`**, and adding one to
+"complete the pair" would register a pattern whose key already exists, so
+`TestEveryProtectedRouteHasADeclaredScope` would stay green while
+`TestUndeclaredRouteScopeTableHasNoWebEntries` silently stopped matching what the router registers.
+The group mounts the same `ThrottleBacklog` the other four carry and **one thing that makes it
+different**: `GET /v1/control/stream` occupies a throttled request for as long as it is open, so a
+deployment holding many streams spends the same budget as one serving many claims. That is accepted
+rather than engineered around, and the reason it is affordable is that the stream holds **no
+database connection** for its life — the re-check is a point query that starts and ends inside one
+tick (`MaxConns` is 10). `cmd/lever` logs the open-stream count at shutdown, and the count is the
+only observable signal that a drain expired, because a held connection is NOT cut by `Shutdown`
+(section 13).
 
 ## 1. `POST /v1/pairing/claim`
 
@@ -865,7 +957,7 @@ the enumeration defence `RevokeOwnedDevice` makes for a different reason.
 | **403 Forbidden** | `{"error":"the device has no user, so it cannot notify anyone"}` | The device is authenticated and correctly scoped but has NO OWNER, so there is no human to notify. 403 and not a 204-with-no-send, because "nothing to do" and "you cannot do this" are different facts for a device whose whole purpose is to notify; the empty owner id is never handed to the lookup. |
 | **413 Payload Too Large** | `{"error":"the notification is too large"}` | The body crosses 512 bytes, recognised by `*http.MaxBytesError`. **The 413 carries a JSON body**, which is why `http.MaxBytesReader` is handed a NIL response writer: the writer argument ties the bound to the connection by asking it to CLOSE on overflow, and a closed connection would make this body undeliverable. The tree's two precedents disagree — `handlePairingClaim` passes its writer and answers 400 — and this route takes the SYNC precedent, because a body over the bound is a distinct client fact and folding it into a 400 hides a version skew behind a syntax error. |
 | **500 Internal Server Error** | `{"error":"the notification could not be sent"}` | The ADDRESS LOOKUP failed — a driver failure or a cancelled context. **Never a 401** (which would blame the device for our outage) and **never a 502** (which asserts the notifier was reached and errored, and here nothing was ever composed). The log line carries the error's TYPE and not its text, because a driver error wraps the user id and a transport error can carry a relay host. |
-| **502 Bad Gateway** | one of TWO fixed messages, and which one is the fact | **The same status now carries TWO different failures, and the bodies keep them apart.** **(a) THE SEND FAILED** — the notifier was configured, `Send` returned an error, nothing was sent and a retry is safe: `{"error":"the notification could not be delivered: the configured notification channel returned an error"}`. **(b) THE ENQUEUE FAILED** — `Deps.NotificationQueue` was wired, `EnqueueNotification` returned an error, **nothing was queued and nothing was sent**: `{"error":"the notification could not be queued: the queue returned an error"}`. Two constants rather than one reuse, because a body telling an operator their CHANNEL failed when the DATABASE did is the misleading answer, and the journal says so too — `notifications: send failed` and `notifications: enqueue failed` are two messages for the same reason. In both cases a retry is safe and the body carries no internal error text and no address; the log line carries the error's TYPE and none of its text, through the same `errLogNotifyFailed`. `TestNotificationWithAFailingQueueIs502` pins (b) and the two-constant split. 502 was a NEW status in this API before the queue — `grep -rn StatusBadGateway` returned zero hits tree-wide then — and it is used on exactly this one pair of routes. |
+| **502 Bad Gateway** | one of TWO fixed messages, and which one is the fact | **The same status now carries TWO different failures, and the bodies keep them apart.** **(a) THE SEND FAILED** — the notifier was configured, `Send` returned an error, nothing was sent and a retry is safe: `{"error":"the notification could not be delivered: the configured notification channel returned an error"}`. **(b) THE ENQUEUE FAILED** — `Deps.NotificationQueue` was wired, `EnqueueNotification` returned an error, **nothing was queued and nothing was sent**: `{"error":"the notification could not be queued: the queue returned an error"}`. Two constants rather than one reuse, because a body telling an operator their CHANNEL failed when the DATABASE did is the misleading answer, and the journal says so too — `notifications: send failed` and `notifications: enqueue failed` are two messages for the same reason. In both cases a retry is safe and the body carries no internal error text and no address; the log line carries the error's TYPE and none of its text, through the same `errLogNotifyFailed`. `TestNotificationWithAFailingQueueIs502` pins (b) and the two-constant split. 502 was a NEW status in this API before the queue — `grep -rn StatusBadGateway` returned zero hits tree-wide then — and **it was used on exactly this one pair of routes when that sentence was written. It is no longer the only one: `POST /v1/control/commands` answers it too, for a different fact, and **the API-wide rule that holds it is the paragraph near the top of this file** rather than this row.** |
 | **503 Service Unavailable** | `{"error":"notifications are unavailable: no database is configured"}` | No database, so no owner's address can be resolved — by two paths: `Deps.NotifierAddress` is nil, answered as the handler's FIRST statement; or the lookup itself answers `store.ErrDisabled`, branched on in the handler's error mapping following `handlers_devices.go`'s `auth.ErrStoreUnavailable` precedent. The same deployment fact by two paths, reported by the same constant. **There is NO "no notifier" 503**: `server.New` defaults `Deps.Notifier` to `notify.Log` and `Server.Notifier()` is documented never-nil, so a deployment with no SMTP logs the notification rather than failing it — which is `README.md`'s boot property and the reason this route answers 204 rather than 503 when `LEVER_SMTP_HOST` is unset. The middleware's own 503s (no verifier, or an undeclared route scope) are separate and never reach the handler. |
 
 **No per-user quota and no `(device, kind)` cooldown — and the queue makes the missing budget WORSE
@@ -945,6 +1037,506 @@ That is why row 12 of the table at the top of this file lists SIX statuses and r
 ninth being the 202 the real route gained when the queue landed, and the one this route will never
 have.
 
+## The Control surface: seven routes, one bounded connection
+
+The seven routes below are what a **Control session** is made of — `CONTEXT.md`'s five new entries
+(**Controller**, **Target**, **Control session**, **Presence lease**, **Decision**) are the
+vocabulary they are written in, and
+`docs/decisions/0012-control-session-push-channel-and-held-connection-revocation.md` (**ADR 0012**)
+is the record of every decision this section reports rather than derives. Three properties hold on
+all seven and are stated once here rather than seven times:
+
+- **Every one is behind a device token and requires `{auth.ScopeDevice}`**, like every other protected
+  leaf. The control surface got no scope of its own **by decision rather than by omission**: the
+  value cannot be issued today, and ADR 0012 records that a control scope is an ADDITIVE entry when
+  one can be.
+- **Every one is registered FLAT.** `routeControl` in `internal/server/routes.go` mounts no
+  `r.Route("/v1/control")` wrapper, for **the flat-path rule** above: `routeScopes`' key is what
+  `chi.Walk` reports, and a nested form would report a trailing-slash pattern that is not a key, so
+  every leaf would answer 503 while holding a perfectly valid token.
+- **A **Control session** is bounded in time by construction.** There is no queued-command table
+  behind these routes and none may be added as a convenience: the capability ladder is available
+  *only while connected*, so authority **expires with the connection** rather than being revoked from
+  a store. What that costs is stated in section 19 rather than smoothed over.
+
+**Four authority rules bind the whole surface**, and they are constraints on the WIRE VOCABULARY
+rather than on any one handler — a vocabulary that shipped without them could not acquire them later
+without a breaking change. They are quoted here because the sections below lean on all four:
+
+| Rule | What it says | Where it is enforced |
+| --- | --- | --- |
+| **R1** | A Controller sends **decisions, never policy**. The vocabulary contains **no** operation that writes a rule, edits Beyond-boundary policy, changes a Trusted Space flag or alters an allowlist. Not "restricted" — **absent**. | `control_wire.go`: the answer is a closed two-member enum with no `option_id`, and `TestControlVocabularyHasNoPolicyWriteField` walks every exported field in the package by reflection and fails on one named `OptionID`, `Policy`, `Rule` or `Allowlist`. |
+| **R2** | **A dropped connection is a deny.** ACP v2's normative rule: an error response is not approval, and neither is a connection that ends before the Client answers. | Nothing in the tree may look like a pending answer; the ledger is a record and not a spool, and a stream that ends writes a fixed `revoked` frame rather than promising a retry. |
+| **R3** | **Only a human session may answer a Permission prompt.** A device token proves a machine, not a person: `auth.Device` is exactly `{ID, Name, Scope, UserID}` and carries nothing about who holds it. | Section 19: `POST /v1/control/decisions` answers **403** on this side, and the route that accepts is `POST /control/decisions` on the website, behind `RequireHumanSession` — **not under `/v1`, and therefore not in this file's scope**. |
+| **R4** | **At-most-once, keyed, never auto-retried.** Every command carries a client-issued id the stream echoes. Ordering across the two connections is lever's to guarantee, and **a Controller must not infer ordering from arrival** — a command POST and the event stream are separate TCP connections. | `internal/store/store_control.go` and `0010_control_commands.sql`: the key is recorded BEFORE the dispatch, so a crash between the two leaves a row with an `accepted_at` and no `delivered_at` — the **unknown** state, visible rather than re-runnable. |
+
+**The delivery guarantee is the OPPOSITE of the notification queue's, and the two status codes are
+where a reader meets the difference.** Sections 11 and 12 answer `202` for "queued, at-least-once to
+the channel, with a duplicate window on a worker crash" (ADR 0009). These routes answer `202` for
+"recorded, and nothing will deliver it" (R4), and the reason the two cannot share a semantics is
+ADR 0009's own: the producer→queue leg *can* be idempotent while the worker→channel leg *cannot*,
+because none of the three notification channels offers an idempotency key — **and a control channel
+cannot tolerate a duplicate at all, because a duplicated command is not a duplicate notification.**
+An unacknowledged command is therefore **UNKNOWN, not failed**, and no status in this section ever
+means "it ran".
+
+---
+
+## 13. `GET /v1/control/stream`
+
+The **Target's** outbound half of a control session: one server-sent event stream, and the only
+streaming code in this tree. **This route is opened by the device that will be DRIVEN**, which is the
+one place in the table where the authenticated device is a **Target** rather than a **Controller** —
+and the owner still comes from `auth.DeviceFrom(r.Context())` and never from a path, a query parameter or a
+body field, so the stream is scoped by construction exactly as sections 2 to 12 are.
+
+**Request.** No body and no parameters. `Authorization: Bearer <token>` is the whole request. The
+response is `text/event-stream` with `Cache-Control: no-cache`, `Connection: keep-alive` and
+`X-Accel-Buffering: no` (nginx buffers by default and would flatten the stream into one write at the
+end), and **every frame is followed by a `Flush`**. The four headers and the flush ARE the stream
+rather than decoration, and `TestControlStreamSetsTheSSEHeadersAndFlushes` pins them.
+
+**The event vocabulary is CLOSED AT FIVE NAMES** and a sixth is a protocol change rather than an
+addition, because a Controller that does not know a name has to guess whether it is an instruction:
+
+| `event:` | Payload | Written when |
+| --- | --- | --- |
+| *(a comment, `: control stream open`)* | — | Once, at open. An SSE COMMENT and not an event, so the opening line does not add a sixth name to the vocabulary. |
+| `command` | `CommandEnvelope` — `{"id","verb","target_id","controller_id"}` | A recorded command reached this Target's stream (section 17's step (5)). |
+| `revoked` | `RevokedBody` — `{"message":"the control session was closed: the target was revoked or could not be re-checked"}` | Exactly once, immediately BEFORE the stream closes. **The order is the rule**: R2 makes a connection that ends before the Client answer a deny, and a Controller that cannot tell "revoked" from "the network blinked" has to guess. The body names WHICH check did not pass in NEITHER case, because revoked and uncheckable are one answer and naming the cause would tell a Controller when lever's database was down. |
+| `lease` | — | **Declared in the vocabulary and NOT written by any code in this tree today.** The presence notice carries no body — `GET /v1/control/targets` is the relist primitive and is where leases are read — but no handler writes the frame. A Controller must not wait for it. |
+| `event` | — | Declared, likewise unwritten: the generic lever-side state change. Its body would be a fixed id rather than a payload, for the never-store rule's reason. |
+| `decision-request` | `DecisionEnvelope` — `{"command_id","target_id"}` | Declared, likewise unwritten. **The REQUEST would ride the stream and the ANSWER would never come back on it** — R3 puts the answer on the website (section 19). |
+
+**Only `command` and `revoked` are written today**, and that is worth stating in a contract file
+rather than leaving a reader to discover it from a `grep`: `handlers_control_stream.go`'s two
+`writeSSE` call sites are the whole of it, and `TestControlEventNamesAreTheClosedSet` pins the five
+NAMES while saying nothing about which ones are written.
+
+**The frames carry ids and vocabulary members, and nothing else.** `CommandEnvelope`'s four fields
+are a key, a verb and two ids; `DecisionEnvelope`'s two are ids. **There is no prompt text, no tool argument,
+no tool result and no raw error text on this stream, and that is not a truncation**: ADR 0012's
+never-store rule forbids the ledger from holding them, and a stream that carried one would be the one
+channel in the tree that could refute lever's "the server holds ciphertext" posture. A human reads
+the prompt where the session is running; lever carries the fact that one is waiting.
+
+**Two bounds end the stream, and NEITHER IS A LISTENER CLOSING.**
+
+- **A re-check every 30 s carries the AUTHORITY.** `ControlDeps.Auth.RecheckTarget` re-reads the
+  device row by id (`SELECT id, name FROM devices WHERE id = $1 AND revoked_at IS NULL AND user_id =
+  $2`) on a timer, and **all three arms of a miss close the stream** — revoked, unowned, or a re-check
+  that could not be performed at all. Fail-closed is the only direction: a database stall must not
+  extend every session's authority for as long as the stall lasted. The interval is
+  `LEVER_CONTROL_RECHECK_INTERVAL` (**30 s** by default; the loader refuses zero, because whoever
+  typed zero meant *never re-check*, and that is the one value this feature must not accept
+  silently). **Revocation of a held stream is therefore BOUNDED, NOT IMMEDIATE** — within one
+  re-check interval, worst case 30 s plus the cost of one point query — and ADR 0012 is the record of
+  that window and of the three mechanisms it rejected (`LISTEN`/`NOTIFY`, a beat sent by the party
+  whose authority was withdrawn, and a global epoch column). Do not re-derive it: cite it.
+- **A per-write deadline the handler extends before every write.** `http.Server`'s `WriteTimeout` is
+  an absolute deadline armed once, when the request headers are read, and there is no per-handler
+  form of it — so the intuitive hazard is backwards: **a quiet stream is never cut and never learns
+  it is dead**, which is worse than being cut. `http.NewResponseController(w).SetWriteDeadline` is
+  called before every single write, 30 s ahead (measured: 30 beats over 9 s under a 1 s server
+  `WriteTimeout` complete with no write error). The server's 90 s stays as the backstop for a handler
+  that forgets to extend.
+
+**What does NOT end it, measured rather than assumed:** `http.Server.Shutdown` does not. With a real
+listener and a 1 s drain budget, `Shutdown` returned `context deadline exceeded`, the client's
+connection stayed open and the handler's context was never cancelled — `Shutdown` closes listeners and
+idle connections, and a connection with an in-flight response is left to its own timeout. So a
+control session cannot rely on shutdown to end it, and `cmd/lever`'s shutdown log line reports the
+open-stream count precisely because that count is the only observable signal that a drain expired.
+
+**A stream holds no database connection for its life** — the re-check starts and ends inside one tick
+— which is what makes it affordable against `MaxConns = 10` while still occupying one
+`ThrottleBacklog` slot for as long as it is open. `TestControlStreamIsNotGzippedForAClientThatAsksForIt`
+pins the other measured fact a reader will otherwise worry about: the tree registers
+`chimw.Compress(5, "application/json")` for every request, and a `text/event-stream` response is never
+gzipped, so events written 200 ms apart land 200 ms apart.
+
+| Status | Body | When |
+| --- | --- | --- |
+| **200 OK** | `text/event-stream`, flushed frames | The stream opened. `TestControlStreamSetsTheSSEHeadersAndFlushes` pins the headers, the flush and the opening comment. |
+| **401 Unauthorized** | the middleware's | Missing, malformed, unknown or revoked credential — answered before the handler runs, as on every protected route. The handler's own defensive 401 (`{"error":"a device token is required"}`) is unreachable through the router and is kept because a zero `Device{}` would open a stream scoped to the empty user id. |
+| **403 Forbidden** | `{"error":"this device has no owner, so it can hold no control session"}` | An authenticated device with NO OWNER. 403 and not 404, on section 4's stated ground. **All THREE degrade arms — the 503, the 401 and this 403 — answer before a single byte is written**, because a stream that has started cannot be answered with a status any more: after `WriteHeader` the only remaining verb is close. |
+| **405 Method Not Allowed** | the router's `{"error":"method not allowed for this route"}` | A `POST` to this path, which `routeControl` does not register. **It is the router's answer and not this handler's** — no test in this tree pins it, because the handler never sees the other method — and it is listed here so the table does not read as though the router's own answers were outside this file. |
+| **503 Service Unavailable** | `{"error":"control sessions are unavailable: no database is configured"}` | TWO causes and ONE message: `Deps.Control` is not ready (`Auth`, `Store` or `Presence` nil — `cmd/lever` returns a ZERO set when there is no database), **or** `Deps.Control.Streams` is nil. The second is checked by this handler ALONE and is a different fact from the first: a wiring that supplies the three collaborators but no registry has a surface that cannot count what it is holding, and ADR 0012's shutdown measurement makes that count the only observable signal that a drain expired. `TestControlStreamAnswers503WithoutADatabase` pins it. |
+
+**There is no 400, no 403 from the handler's own collaborators, no 409, no 429 and no 500 on this
+route beyond the arms above.** It takes no input to be wrong about, it records nothing, and the
+re-check's failure arm is a `revoked` frame rather than a status — the status was spent on the `200`
+before the first event was written.
+
+---
+
+## 14. `POST /v1/control/beat`
+
+A Target says "I am here, and here is what my disappearance means". This is the **write** behind the
+**Presence lease**, and the lease is the whole of what this route touches: no table, no row, one map
+entry in `internal/presence`. **The lease is keyed on the AUTHENTICATED device and the body carries no
+device id at all** — `controlBeatRequest` declares no such field and `DisallowUnknownFields` makes one
+a **400**, so the writer rule is held by the body's shape rather than by a branch a future edit could
+delete. A beat that could name another device would make the writer anyone, which is the
+`tailscale#3297` failure `internal/presence`'s header exists to refuse.
+
+**Request.** `Authorization: Bearer <token>` and a JSON object with exactly one key:
+
+```json
+{"will":"offline"}
+```
+
+- `will` is one of THREE fixed words — `offline` ("this Target is merely away"), `busy` ("it is here
+  and it is not free"), `shutdown` ("it is going away and will not be back"). **The closure is the
+  point**: a free-text will pushes the interpretation onto whoever reads the lease, which is exactly
+  the guessing the will exists to avoid. `busy` is the one a Controller most needs before it offers a
+  prompt, because "here and occupied" is a different fact from "not here".
+- The body is bounded at **`maxControlBodyBytes` = 512**, one bound for every control route rather
+  than one per route, and 512 is `maxNotificationBodyBytes`' number: the largest body on this surface
+  is a command's at roughly 150 bytes with generous indentation. **It is deliberately small enough
+  that a body carrying a PROMPT would not fit**, which is the never-store rule enforced at the wire
+  rather than only argued in a comment.
+- There is **no `device_id`**, **no `name`** (the lease takes `auth.Device.Name`, which the
+  middleware resolved from the device's own row) and **no `ttl`** (a Target dictating its own expiry
+  could lengthen its lease by claiming to be more alive than it is). Each absence is a decision.
+
+**Response — two keys**, and the first is the point of the route:
+
+```json
+{"expires_at":"2026-12-14T09:30:45Z","will":"offline"}
+```
+
+`expires_at` is when the lease stops being evidence, so the Target schedules its next beat inside the
+window instead of guessing one; `will` is echoed so a Target can check the lease says what it meant to
+say rather than assuming the write landed.
+
+**THE LEASE IS A CLAIM ABOUT THE FUTURE AND NOT A RECORD OF THE PAST**, and that is the property this
+file's **Presence lease** entry states and `internal/presence`'s header argues for. **Reachable means
+"there is recent evidence", NEVER "proof of absence"**: a Target whose process died is
+indistinguishable from one whose battery ran out until the lease expires, and that is not a defect to
+engineer away. The window is bounded and stated rather than hoped for — **45 s** by default
+(`LEVER_PRESENCE_TTL`, MQTT's 1.5× the 30 s beat, so one missed beat survives and the second still
+evicts inside it) — and **that key is live**: the value is read off `ControlDeps.PresenceTTL`, which
+`cmd/lever` fills from configuration, so the `expires_at` this route answers is computed from the TTL
+an operator set. The 30 s beat interval itself has **no configuration key and must not gain one**,
+because lever only ever sees the TTL and the beat is a client-side contract.
+
+**The registry holds no `connected` field and writes no timestamp of the last beat**, so nothing on
+this surface can be read as one: a `connected` boolean breaks the first time a client disappears
+without disconnecting, and a database stamp does the same for the same reason. There is no table here
+either — expired leases are dropped by `presence.Registry.Sweep`, whose goroutine `cmd/lever` owns and
+joins at the period `LEVER_PRESENCE_SWEEP_INTERVAL` sets (15 s by default), because a sweeper started
+in `internal/server` would outlive the registry it swept.
+
+| Status | Body | When |
+| --- | --- | --- |
+| **200 OK** | `{"expires_at":…,"will":…}` | The lease was written or refreshed. The degrade order is the tree's and it is STATEMENT ORDERED: nil control surface (503), the defensive 401, the self check, then the will, then the body — so a caller cannot make lever parse a payload it is going to refuse. `TestControlBeatCreatesALeaseAndReturnsAnExpiry` pins the write and the expiry. |
+| **400 Bad Request** | `{"error":"the beat must carry a \"will\" of \"offline\", \"busy\" or \"shutdown\""}` | `will` is absent, empty, or outside the three members. The vocabulary is named IN the message on purpose: a client sending a fourth word needs to know it is outside a closed set, and "the will is required" alone would read as though any string were welcome. |
+| | `{"error":"the request body must be a JSON object of known fields"}` | The body is absent, unparseable, not an object, carries trailing data, or carries an UNKNOWN KEY — including a `device_id`. ONE message for all of them, on section 11's stated rule. |
+| **401 Unauthorized** | the middleware's, or `{"error":"a device token is required"}` from the handler's defensive arm | As elsewhere; the handler's arm is unreachable through the router and is kept because a zero `Device{}` would write a lease for the empty device id. |
+| **413 Payload Too Large** | `{"error":"the control request is too large"}` | The body crosses 512 bytes. **413 and not 400**, on the notifications' stated ground that a body over the bound is a distinct client fact — and the 413 carries a body, which is why `http.MaxBytesReader` is handed a NIL response writer: the writer argument would ask the connection to CLOSE on overflow, and a closed connection would make that body undeliverable. |
+| **500 Internal Server Error** | `{"error":"the control request could not be completed"}` | `presence.Registry.Beat` failed. Its only real error is the REQUEST CONTEXT's, checked before the map is touched, so every arm is a cancelled client — but it is still not swallowed, because **a beat that failed to land has NO lease behind it** and answering 200 would be a claim the registry cannot support. The log line carries the error's TYPE and none of its text. |
+| **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | `Deps.Control` is not ready, answered as the handler's FIRST statement so a deployment with no database spends no work on parsing. ONE constant shared with every other control route in sections 14 to 18, because it is ONE deployment fact reported wherever it arises. |
+
+There is no 403 here: the beat writes the CALLER'S OWN lease and there is no owner to check.
+`TestControlBeatForAnotherUsersDeviceDoesNotCreateALease` is the pin that a body cannot redirect it.
+
+---
+
+## 15. `POST /v1/control/release`
+
+The goodbye: this device says its lease should go away now rather than at the expiry. **It takes no
+body at all**, and that is the rule rather than a simplification — the only party who may end a lease
+on instruction is the party holding it, so there is nothing here to forge.
+
+**Request.** `Authorization: Bearer <token>` and nothing else. No body, no parameters.
+
+**Response.** **204 No Content** with an empty body and lever's content type, in the sense section 2
+documents.
+
+| Status | Body | When |
+| --- | --- | --- |
+| **204 No Content** | *(empty, with lever's content type)* | The lease is gone. **An unknown or already-expired device is ALSO a 204**, and `presence.Registry.Release` documents that a goodbye for a lease that already expired "succeeded in every way that matters". **There is deliberately no 404 arm to write**: one would let a caller learn whether a device had recently beaten, which is the enumeration defence `RevokeOwnedDevice` makes for a different reason. `TestControlReleaseForAnUnknownDeviceIsStillA204` pins it. |
+| **401 Unauthorized** | the middleware's, or the handler's defensive `{"error":"a device token is required"}` | As elsewhere. |
+| **500 Internal Server Error** | `{"error":"the control request could not be completed"}` | The registry refused the release — in practice a cancelled context. Never a 401. |
+| **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | `Deps.Control` is not ready, as the handler's first statement. |
+
+**A release does NOT close the caller's stream**, and the two are different bounds: this route drops a
+**Presence lease**, while a held stream is closed by the re-check (section 13) or by the client going
+away. A device that wants its stream gone closes it.
+
+---
+
+## 16. `GET /v1/control/targets`
+
+**The RELIST primitive**, and the reason it exists outlives the amendment that made it necessary.
+ADR 0006's Decision 10 argued against a push channel from a fact every surveyed system confirms: one
+that HAS a push channel also has a poll or relist fallback, because the channel's history is bounded
+(etcd compaction; Kubernetes' `410 Gone` forcing a relist). **ADR 0012 amended the first sentence —
+lever now has `/v1/control/stream` — and carried the other three forward**, so **the stream is
+ADDITIVE over this route and NEVER a replacement for it**. A client that reconnects, that missed
+events, or that simply wants the whole list reads this. ADR 0006 Decision 10's own argument survives
+the amendment; cite `docs/decisions/0012-control-session-push-channel-and-held-connection-revocation.md`
+rather than re-deriving it.
+
+**The owner comes from the context and from nothing else.** There is no `user_id` query parameter, no
+path parameter and no ownership check to write, because `presence.Registry.Live` filters by owner in
+the registry itself — the same self-scoping construction the device self-management routes take, and
+the reason this route cannot enumerate another household's devices even by asking.
+
+**Request.** No body. `Authorization: Bearer <token>`, plus one optional query parameter:
+
+| Parameter | Absent means | Accepted | Out of range |
+| --- | --- | --- | --- |
+| `limit` | **100** | any positive integer | ABOVE 1,000 is CLAMPED DOWN; **zero and negative are REFUSED**, not clamped |
+
+The asymmetry is the decision and not an oversight: asking for too much is harmless and refusing it
+would fail a working client, while there is no reading of "give me −5 leases" the caller would
+recognise as the one it meant. An absent parameter is the default rather than an error, on
+`syncQueryParam`'s stated ground — a relist whose simplest form is a 400 would be a relist nobody
+scripts.
+
+**Response — three keys**, and **an envelope rather than a bare array**:
+
+```json
+{"targets":[{"id":"…","name":"my other laptop","expires_at":"2026-12-14T09:31:00Z","will":"busy"}],
+ "limit":100,"truncated":false}
+```
+
+- `targets` is sorted by name, because `presence.Registry.Live` sorts and the order is therefore
+  stable between reads rather than shuffled by Go's randomised map iteration.
+- `expires_at` is when this lease stops being evidence, and `name` is the device name **as `internal/presence` COPIED IT AT THE LAST BEAT** — the registry stores a copy rather than looking the
+  row up, because the website's devices page has no store of its own, so a rename shows at the next
+  beat and that lag is the stated price of the page having no database.
+- **`truncated` is why this is an envelope and not a list.** A bare array would answer a truncated
+  list as though it were complete, which is the one failure a relist exists to avoid: a client that
+  read `[]` or a short list as "nothing is live" would drop a Target that is merely past the page.
+  `limit` echoes the bound it was cut at. **The read is a +1 read** — one more than the caller may
+  see — so `truncated` is a fact the query answered rather than a guess from a full page, exactly as
+  section 8's manifest cap is; the extra lease is never emitted.
+
+**"Live" means "recent evidence", and a Target missing from this list is not one lever has proved
+gone.** It is one with no evidence in the last lease window — 45 s by default, or whatever
+`LEVER_PRESENCE_TTL` sets. A client that read absence as death would be guessing, which is what the
+lease exists to avoid — and note what this route therefore does NOT
+report: no connected flag, no timestamp of the last beat, and no claim about the Target's state
+beyond the **will** it declared while it was still reachable.
+
+| Status | Body | When |
+| --- | --- | --- |
+| **200 OK** | the three keys above | The caller's own live leases. `{"targets":[],"limit":100,"truncated":false}` for an owner with none, and that is a successful answer rather than a 404. `TestControlTargetsReturnsOnlyLiveLeasesOwnedByTheCaller` and `TestControlTargetsIsTheRelistAndTheStreamIsAdditiveOverIt` pin both. |
+| **400 Bad Request** | `{"error":"the \"limit\" query parameter must be a positive integer"}` | `limit` is present and is not an integer, is zero, or is negative. Its own message rather than the malformed-body one, because the query is not a body and a client that has to fix its request needs to know which part was wrong. The offending value is never echoed. |
+| **401 Unauthorized** | the middleware's | As elsewhere. |
+| **500 Internal Server Error** | `{"error":"the control request could not be completed"}` | The registry read failed — in practice a cancelled context, `Live`'s only real error. Never a 401. |
+| **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | `Deps.Control` is not ready, as the handler's first statement. |
+
+There is no 403 and no 404 on this route: it lists the CALLER'S OWN leases, so there is nothing to be
+forbidden about and nothing to be missing.
+
+---
+
+## 17. `POST /v1/control/commands`
+
+One keyed command to one live Target, **recorded before it is dispatched**. This is the Controller's
+only write into a control session, and its six steps are the substance of the route rather than its
+plumbing:
+
+| Step | What it does | Why the order matters |
+| --- | --- | --- |
+| degrade | nil control surface (503), the defensive 401, an unowned device (403), then the body | A body is not read before the device is known, so a caller cannot make lever parse a payload it is going to refuse. |
+| **(0)** | the per-CONTROLLER outstanding bound | **Before the record.** A bound that gated after step (4) would refuse the dispatch and LEAVE THE ROW BEHIND, which is the backlog this bound exists to stop, one step later. |
+| **(1)** | `ControlAuthorizer.OwnsTarget` | Before anything is recorded, and it answers NO for every failure — an error, a nil authorizer, all of them. **Fail closed is the only direction**: an authorizer that could not be asked is an authorizer that did not say yes. |
+| **(2)** | the Target holds a live **Presence lease** | **Before the rate limiter, and a miss is a 409 rather than a queue entry.** lever has no queue, so accepting a command for a Target that is not reading its stream would create a row promising something nothing will do. |
+| **(3)** | `ControlDeps.Rate.Allow` — **Allow and NEVER Wait** | `Wait` would block a request goroutine against the very resource being protected. A nil `Rate` skips the step entirely: a budget nobody configured must not invent one. |
+| **(4)** | `ControlStore.RecordCommand` — **THE KEY GOES IN FIRST** | **This is the at-most-once guarantee (R4).** A crash between (4) and (5) leaves a row with an `accepted_at` and no `delivered_at` — the UNKNOWN state, visible rather than silently re-runnable. Reversing the two would mean a crash after the write leaves a command that RAN and was never recorded. `TestControlCommandRecordsTheKeyBeforeTheStreamWrite` pins it. |
+| **(5)** | write the frame to the Target's stream | `false` with no error and `false` with an error are DIFFERENT answers, and `controlStreamRegistry.SendCommand` tells them apart: no stream registered for that Target is the **202**, while a stream that exists and is not reading (`default:` on its buffered channel) is an **error**, which the handler renders as **502**. A second stream for the same Target is tried before either. |
+| **(6)** | stamp `delivered_at` with the CALLER'S clock | A stamp failure is a ledger failure about a fact that already happened, so it is a 500 whose body says **do not retry**. |
+
+**Request.** `Authorization: Bearer <token>` and a JSON object with exactly three keys, under the same
+512-byte bound and the same `DisallowUnknownFields`:
+
+```json
+{"command_id":"cmd-7f3a","target_id":"9c1b…","verb":"prompt"}
+```
+
+- `command_id` is the **Controller's own idempotency key**, generated BEFORE the POST and **stable
+  across a retry of the same command**. That stability is the feature rather than a convention: it is
+  what makes a retry safe rather than a second execution.
+- `target_id` is the device being driven. It is checked against the authenticated owner in step (1)
+  and **never** used to reach a store directly.
+- `verb` is one of FIVE closed members — `prompt`, `decision`, `start`, `stop`, `status` — and an
+  open-ended verb string is refused with **400 and its own message**, because a client sending `run`
+  or `exec` needs to be told it is outside a closed set rather than sent to re-read its JSON. **The
+  vocabulary IS the security boundary (R1)**: a relay that would forward any string it is given
+  forwards whatever the caller's shell does with it, and a closed set is the only form of "lever
+  relays control messages, not bytes" a handler can enforce. A sixth member is a board decision, not
+  a line added to a switch.
+- **There is no payload field and none may be added.** The three above are two ids and a vocabulary
+  member. **The `prompt` VERB is not a contradiction**: it says "ask the human something", and the
+  question itself is composed ON THE TARGET under the TARGET's own authority — which is the whole of
+  ADR 0012's "evaluation stays on the Target". A body field for it would put plaintext prompts in a
+  request log beside a ledger designed not to be able to hold one.
+- There is **no `user_id` and no `controller_id`**: both come from the authenticated device's context,
+  so the route is self-scoped by construction and there is no ownership field to forge.
+
+**Response — five keys, and it reports what is KNOWN rather than what happened:**
+
+```json
+{"command_id":"cmd-7f3a","verb":"prompt","accepted_at":"2026-12-14T09:30:00Z",
+ "delivered_at":"2026-12-14T09:30:00Z","result_code":""}
+```
+
+**The two stamps are the audit trail's whole content and they are different facts.** `accepted_at` is
+when lever took the key; `delivered_at` is when the Target's stream took the command, or `null` when it
+did not — which INCLUDES the case where no stream was open, and the two are indistinguishable on
+purpose. `result_code` is a normalised outcome code from a fixed vocabulary and is never free text, and
+it is empty until something is known. `0010_control_commands.sql` has **no `status` column and no
+CHECK**, deliberately: there is no worker to crash, so there is no state to recover, and an
+unacknowledged command is not a state — it is the absence of one.
+
+| Status | Body | When |
+| --- | --- | --- |
+| **200 OK** | the five keys above | Recorded AND written to the Target's stream, with `delivered_at` stamped. **A 200 is NOT evidence the command RAN** — it is evidence lever handed it over, and `result_code` is where an outcome would appear. |
+| **202 Accepted** | the five keys above, with `delivered_at` `null` | **No stream was open for that Target** — or every stream it had was full, in which case the answer is the 502 below rather than this one. The command is RECORDED and this is the unknown state made visible: 202 rather than 204 because lever accepted the work and has not done it, which is the case RFC 9110 §15.3.3 reserves 202 for — and the same reading the notification queue's 202 took, for a different reason (R4 above). `TestControlCommandWithNoStreamIsA202AndTheKeyStaysRecorded` pins it. |
+| **400 Bad Request** | `{"error":"the command must be a JSON object with \"command_id\", \"target_id\" and \"verb\""}` | The body is absent, unparseable, not an object, carries trailing data or an unknown key, or carries an empty `command_id` or `target_id`. ONE message, on section 11's stated rule. |
+| | `{"error":"the \"verb\" must be one of \"prompt\", \"decision\", \"start\", \"stop\" or \"status\""}` | The verb is outside the five. Its own message because the body is WELL-FORMED and within the bound, so the malformed one would be FALSE. `TestControlCommandRefusesAVerbOutsideTheClosedSet` pins it. |
+| **401 Unauthorized** | the middleware's, or the handler's defensive `{"error":"a device token is required"}` | As elsewhere; the handler's arm is unreachable through the router. |
+| **403 Forbidden** | `{"error":"the device has no user, so it cannot command anything"}` | An authenticated device with NO OWNER. It is NOT a defensive-only arm: a device row with a null `user_id` authenticates fine, and a command from it would otherwise be recorded with an empty owner — a row no ledger read can return, and one whose foreign key would have to be nullable to be written at all. |
+| **404 Not Found** | `{"error":"no such target for this device"}` | **ONE answer for "not yours" and "not found"**, and the collapse is the enumeration defence: telling them apart would let a Controller probe which device ids are paired, which is a leak about other households. 404 and not 403, because the honest claim is "there is nothing here for you" and a 403 would assert the resource exists. `TestControlCommandToAnotherUsersTargetIsTheSameAnswerAsAMissingOne` pins it. |
+| **409 Conflict** | `{"error":"the target is not live: no recent beat, so nothing would deliver the command"}` | Step (2)'s miss. **A 409 and NOT a queue entry** — see the step table — and not the 404 above, because the Target IS the caller's, so this is a STATE rather than a lookup, and a Controller retrying after a beat is the normal recovery. `TestControlCommandToANonLiveTargetIsA409AndNotAQueueEntry` pins it. |
+| | `{"error":"that command id is already recorded with different content"}` | The same key with DIFFERENT content. **This is the card's central rule**: collapsing a conflict into "accepted" would let a Controller replay someone else's verb under a key it already holds, and the retry that was supposed to be safe becomes a second execution nobody approved. A repeat of the same key with IDENTICAL content returns the ORIGINAL row and is not a conflict — `TestControlCommandRepeatsTheSameKeyOnceAndRecordsItOnce` and `TestControlCommandRepeatsTheSameKeyWithADifferentVerbIsRefused` pin both halves. |
+| **413 Payload Too Large** | `{"error":"the control request is too large"}` | Over 512 bytes, with a deliverable body, by the nil-w rule sections 14 and 19 give. |
+| **429 Too Many Requests** | `{"error":"too many commands: the controller's rate budget is spent"}` plus a whole-second `Retry-After`, rounded up, and **omitted entirely** when the wait would exceed 600 s or is zero | Step (3)'s refusal. **The header is set BEFORE `respondError` and the order is not negotiable**: `respondJSON` writes `Content-Type` and then calls `WriteHeader`, so a header set after that is DROPPED — a 429 with no `Retry-After` is the easy mistake to ship, and a test reading only the status code does not notice. `TestControlCommandOverRateIsA429CarryingRetryAfter` reads the header off the response and asserts the ledger holds no row, because step (3) refuses BEFORE step (4) records. |
+| **429 Too Many Requests** | `{"error":"too many commands are recorded but not delivered: the target's stream is not keeping up"}` with **NO `Retry-After`** | Step (0)'s refusal: **32** commands recorded-but-not-delivered for ONE controller. Its own message and no wait header, because the two refusals ask for different things — this one says "finish what you have started" and the one above says "come back". **A token bucket bounds RATE and not OUTSTANDING COMMANDS**, so this is a second bound rather than a restatement of the first, and the count is per CONTROLLER rather than per Target: a Target that stops reading must not be able to stop its owner's other Controllers, and one Controller must not be able to fill another's backlog. **It is not an outbox** — nothing here retries, queues or replays. |
+| **500 Internal Server Error** | `{"error":"the command could not be recorded"}` | Step (4) or (6) failed for a reason that is neither a conflict nor a disabled store: a driver failure, a cancelled context, a foreign-key violation. **Nothing was recorded and nothing was sent** in the (4) case. |
+| | `{"error":"the command was delivered but its delivery could not be recorded; do not retry it"}` | Step (6)'s arm, and **it is the one message on this surface that tells the caller something may have RUN**. A stamp that did not land is not a delivery that did not happen, so the body must not invite a retry of an irreversible command — and it is a 500 and never a 409, which would invite a second execution. |
+| **502 Bad Gateway** | `{"error":"the command was recorded but could not be delivered to the target"}` | Step (5)'s failure arm: **the command IS recorded** and the write to a stream that EXISTED could not be made — which today means the Target's stream queue is full and it is not reading. The body says so, because a caller that read this as "nothing happened" would retry a key the ledger already holds. **502 and not 202**, and not 500, because the collaborator that failed is the one this package reached out to. `TestControlCommandToAnUnreadableStreamIsA502AndNotA202` pins it. |
+| **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | TWO paths and ONE constant: `Deps.Control` is not ready (the handler's first statement), or `RecordCommand` answered `store.ErrDisabled` — a collaborator that is wired but poolless. The same deployment fact reached twice, reported by the same message. |
+
+**What this route does NOT do, and each absence is settled rather than omitted:** no retry, no queue
+and no auto-replay of an undelivered command (R4); no decision round trip — `decision` is a VERB a
+Controller may send, and the route that carries a human's answer is section 19's; no per-route
+deadline, for section 14's reason; and no stream registry of its own, because step (5) reaches the one
+registry `Deps.Control.Streams` already is and that registry holds STREAMS ONLY — its count is
+`cmd/lever`'s shutdown number and it exposes no command counter, because the outstanding bound above
+is this handler's own.
+
+---
+
+## 18. `GET /v1/control/commands/recent`
+
+The audit read: the caller's ledger, newest first, **metadata only**. It is the read half of section
+17's write and it returns exactly the five keys section 17 documents, per row, under an envelope:
+
+```json
+{"commands":[{"command_id":"cmd-7f3a","verb":"prompt","accepted_at":"2026-12-14T09:30:00Z",
+              "delivered_at":null,"result_code":""}],
+ "limit":100}
+```
+
+**Metadata only is the never-store rule read from the READ side** rather than a trimming: the ledger
+has no column that could hold a prompt, a tool argument or command output, so there is nothing to
+redact and nothing to leak. A future card that wants the outcome DETAIL adds it to the `result_code`
+vocabulary, not to a payload column. **The cost of the rule is stated rather than hidden**, and a
+reader is entitled to it: a trail that cannot say what was approved cannot answer "did the attacker
+get to run `rm -rf`?". ADR 0012 accepts that trade, because the alternative is a log as sensitive as
+the transcript and lever's whole E2EE posture does not survive a plaintext command log.
+
+**The owner comes from the context**, so this route is self-scoped by construction and the ledger's own
+`user_id` predicate is the second bound rather than the first. `test_id` is never a parameter and
+there is no filter, no cursor and no query parameter beyond `limit`, whose three rules are section
+16's with its own ceiling: absent means **100**, over **500** is CLAMPED DOWN, and zero or negative is
+REFUSED.
+
+| Status | Body | When |
+| --- | --- | --- |
+| **200 OK** | the two keys above | The caller's rows. `{"commands":[],"limit":100}` for an owner with none is a successful answer and not a 404. `TestControlRecentCommandsReturnsMetadataAndOnlyTheCallersOwn` pins the shape and the scoping. |
+| **400 Bad Request** | `{"error":"the \"limit\" query parameter must be a positive integer"}` | As section 16, with this route's own ceiling. |
+| **401 Unauthorized** | the middleware's | As elsewhere. |
+| **403 Forbidden** | `{"error":"the device has no user, so it cannot command anything"}` | An unowned device, as on section 17 — the same constant, because it is the same fact. |
+| **500 Internal Server Error** | `{"error":"the command could not be recorded"}` | The ledger read failed. The message is section 17's rather than a new one, because it is one constant per failure fact on this surface; the log subject differs (`control: command ledger failed`). |
+| **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | Two paths, as section 17: the surface is not ready, or the ledger answered `store.ErrDisabled`. |
+
+**There is no retention policy, no sweeper and no purge on this table.** The only removal the schema
+does on its own is the cascade when the human, the Target or the Controller row is deleted — all
+three `REFERENCES … ON DELETE CASCADE`, because a command is a fact about that triple and any one of
+the three going away makes the row unresolvable. A retention card owns whatever bounds the table's
+growth, and it is a filed follow-up rather than an oversight of this route.
+
+---
+
+## 19. `POST /v1/control/decisions` — the refusal, and the route that is NOT here
+
+**This route answers 403 on the device-token side, always, with or without a database.** It is a
+handler and not an absence, and the reason is R3: **only a human session may answer a Permission
+prompt.** A device token proves a machine, not a person — `auth.Device` is exactly
+`{ID, Name, Scope, UserID}` and carries nothing about who is holding it, and the desktop has no
+notion of who answered either — so lever's only signal is **which middleware authenticated the
+request**.
+
+**Request.** `Authorization: Bearer <token>`. **The body is not read at all**, which is why this is
+the one control leaf whose behaviour is identical in a no-database deployment: R3 is a fact about
+principals rather than about collaborators, so the nil-collaborator 503 arm does not apply to it and
+must not be copied into it. The handler's receiver is unused for the same reason — a handler that
+reached for `s.deps` here would be claiming a fact about collaborators this route does not have.
+
+| Status | Body | When |
+| --- | --- | --- |
+| **403 Forbidden** | `{"error":"a control decision must be answered by a human session on the website"}` | ALWAYS. The message names the alternative in WORDS rather than in a path, because naming the path would be a leak of another router's shape — and the two routes are one rename apart (below). |
+| **401 Unauthorized** | the middleware's | A request with no credential never reaches this handler: `requireDeviceToken` answers first, like every leaf in the group. |
+| **503 Service Unavailable** | the middleware's, not the handler's | No verifier, or an undeclared route scope. **The handler has no 503 of its own**, by the reasoning above. |
+
+**It is a 403 and NOT a 405, a 404 or a 501.** 405 would be a lie — the method IS supported, by a
+different principal. 404 would say the route does not exist, which is the confusion this handler
+exists to remove. And 501 cannot come back: `handlers_seams.go` records that the tree's last 501 is
+gone and none may be reintroduced without a reason that file can name, and "a human must answer" is
+not that reason. The 403 carries **no `WWW-Authenticate` header**, unlike the middleware's own
+`insufficient_scope` 403, and that is not an oversight to "fix": there is no scope that would help
+here, because no value of `lever:device` makes a machine into a person, so advertising one would be
+advertising a retry that cannot work.
+
+### The route that accepts is `POST /control/decisions`, and it is deliberately outside this file
+
+**This file's scope sentence reads "all under `/v1`" — quoted from the line above rather than from
+anywhere else — so the route that ACCEPTS a Decision cannot join
+the table above without making that sentence false.** It is named here rather than dropped, which is
+the precedent this file already sets for `POST /v1/pairing/code` and `POST /mint` above: a route
+lever serves that is not part of this contract, named so no one reads the omission as an oversight.
+
+- **What it is:** `POST /control/decisions` in `internal/web`, behind `RequireHumanSession` AND
+  `CrossOriginMiddleware`, mounted at `/` by the composition root. It accepts
+  `{"target_id":…,"request_id":…,"decision":…}` where `decision` is exactly `allow` or `reject` —
+  the same closed two-member enum as `control_wire.go`, spelled byte for byte, because an adapter in
+  `cmd/lever` turns the value into a `server.Decision` and a typo there would be a decision that
+  never arrives.
+- **Why it is not in this table:** it is not under `/v1`, it is not authenticated by a device token,
+  it is not covered by `routeScopes`, and it answers with `internal/web`'s HTML error page rather
+  than lever's one JSON error shape. Four properties this file's scope sentence excludes, and the
+  first of them alone is enough — the sentence says "all under `/v1`" and this route is not.
+- **Its own contract, stated only far enough to be findable:** `200` when the answer was relayed;
+  `409` when the Target had no open stream — **"your answer was not delivered: the device is not
+  listening, so answer again"**, because under R2 a dropped connection is a DENY and a human must not
+  be left watching a page that implies the question is still open (a `202` here would be a lie: it is
+  the status this API gives a device Controller that asked to be told "accepted, unknown", and a
+  browser must not be handed an unknown about its own judgement); `502` when lever's own relay failed;
+  `400` for a body outside the shape or the enum; `413` over 512 bytes; and `401` for a request with
+  no human session. **A non-browser Controller cannot satisfy the Origin / `Sec-Fetch-Site` check and
+  MUST NOT be able to** — the defence's whole subject is "this came from a page a human is looking
+  at", and no bypass is registered for this route.
+- **The two paths are one rename apart, and the failure is SILENT.** chi does NOT panic when two
+  groups register the same method on the same pattern — MEASURED, the second silently wins. So if a
+  future card "tidies" the website route to `/v1/control/decisions`, **this 403 arm disappears with
+  no error and no test failure**, and a device Controller would reach the human-only route. Both
+  packages carry the warning from their own side, and two guards make the edit loud: the website's
+  path is written out as a literal rather than derived, and `TestControlDecisionIsNotAPathUnderV1`
+  asserts the registered website route is present and does not begin with `/v1`. **Do not "fix" the
+  two paths into one.**
+- **What the answer does NOT change.** A Controller sends *decisions*, never policy (R1): there is no
+  operation anywhere in this surface that writes a rule, edits Beyond-boundary policy, changes a
+  Trusted Space flag or alters an allowlist. `request_id` is a KEY and not a lookup — nothing in the
+  website's package verifies that the prompt exists — and no field of the request can carry what the
+  Target would have asked about.
+
 ## The version as the whole concurrency story
 
 There is no merge, no field-level write, no idempotency key and no last-writer-wins:
@@ -956,6 +1548,12 @@ There is no merge, no field-level write, no idempotency key and no last-writer-w
   has no validator, no CAS and no 412, because N records are stored under an allocated version block
   and a re-push simply replaces the row it names. Sections 6 to 10 are a different concurrency model
   on a different table, and reading this section as covering them is the mistake to avoid.
+- **The seven control routes do NOT share it either, and they answer the question with a KEY rather
+  than a validator.** A command carries a client-issued `command_id` and a retry of the same key with
+  the same content returns the recorded row (section 17), so the idempotency question on that surface
+  is answered by the caller's own key and not by a version. **The last bullet below is about
+  `/v1/settings` alone and must not be read as covering the control surface**: "no idempotency key"
+  is true of the settings document and false of `POST /v1/control/commands`, which has one by design.
 - **A stale push is refused and nothing is written.** Zero rows affected is the LOSS SIGNAL, not an
   error: PostgreSQL re-evaluates the WHERE clause against the newest committed tuple version
   (EvalPlanQual), so two concurrent writes of one version cannot both succeed. No SERIALIZABLE, no
@@ -970,6 +1568,11 @@ There is no merge, no field-level write, no idempotency key and no last-writer-w
   client `GET` rather than by a Stripe-style `Idempotency-Key` resting on an Internet-Draft.
 
 ## What is not a guarantee
+
+**Everything in the four bullets below is about `/v1/settings` and the total-sync routes**: the
+section's own bullets are the settings document's limits, `### Not a guarantee: total sync (sections
+6 to 10)` is the corpus's, and `### Not a guarantee: the Control surface (sections 13 to 19)` is the
+control surface's. Read a bullet as covering only the surface it names.
 
 - **lever does not understand the document.** It does not parse it, does not know its keys, and cannot
   tell a machine-local value from any other. A client that pushes a path, a socket or a display name
@@ -1068,6 +1671,62 @@ There is no merge, no field-level write, no idempotency key and no last-writer-w
   tree uses `sslmode=disable`. That is card **#36**, and ADR 0006 named it as a property of the whole
   database leg rather than of settings sync; total sync does not close it, it makes it worse to leave
   open. See ADR 0007's "Two corrections to the design".
+
+### Not a guarantee: the Control surface (sections 13 to 19)
+
+- **Nothing in this file is evidence that a Target RAN anything.** Every status on sections 13 to 18
+  is a statement about lever's own half: a `200` means the frame reached the Target's stream, a `202`
+  means it was recorded and no stream was open to take it, and a `409` means the Target held no live
+  lease at all — which is a weaker fact than "not reading", because a Target can hold a live lease and
+  still have a full stream queue.
+  **An unacknowledged command is UNKNOWN, not failed** (R4), and `result_code` is empty until
+  something reports an outcome — which nothing in this tree does today. A Controller that reads a `200`
+  as "it worked" is reading the wire for a fact the wire does not carry.
+- **Revocation of a HELD stream is BOUNDED, not immediate.** A device revoked while a control session
+  is open keeps that session until the next re-check tick — **up to one re-check interval, 30 s by
+  default, worst case plus the cost of one point query** — while a revocation takes effect
+  **immediately on every ordinary request**, because verification is a fresh read with no positive
+  cache anywhere in the tree. ADR 0012 is the record, it amends ADR 0002's wording rather than
+  contradicting it, and the three mechanisms that would have made the bound zero are rejected there
+  with their citations. Do not read `401` as a promise about held connections.
+- **Presence is evidence, and absence proves nothing.** A Target missing from
+  `GET /v1/control/targets` is one with no evidence in the last lease window — 45 s by default, or
+  whatever `LEVER_PRESENCE_TTL` sets — not one lever has proved gone; its process may have died, its
+  network may have gone, or its battery may have run out, and the three
+  are indistinguishable by design. **Reachable means "there is recent evidence", never "proof of
+  absence"** — `CONTEXT.md`'s **Presence lease** entry is the definition and `internal/presence`'s
+  header is the argument. Nothing on this surface reports a connected flag or a timestamp of the last
+  beat, and neither may be added without re-deriving that decision.
+- **The stream's five event names are a vocabulary and three of them are unwritten today.** Only
+  `command` and `revoked` are written by any code in this tree (section 13), so a Controller that
+  waits for `lease`, `event` or `decision-request` is waiting for a frame nothing sends. They are
+  declared because **a vocabulary cannot be widened later for free**, and the count of five is the
+  count ADR 0012 records rather than a claim about traffic.
+- **The control command limiter is NOT WIRED, and the absence is a filed gap rather than an
+  oversight.** `ControlDeps.Rate` is left nil by `cmd/lever`'s `buildControlDeps`, because the
+  limiter needs a PERIOD as well as `LEVER_CONTROL_COMMAND_BURST` and no config key supplies one —
+  so **step (3) is skipped and the 429-with-`Retry-After` row in section 17's table cannot arise on a
+  default deployment.** What DOES apply is step (0)'s bound of 32 recorded-but-undelivered commands per
+  controller, which is a package constant rather than a knob. `LEVER_CONTROL_COMMAND_BURST` is parsed,
+  bounded and rendered in `README.md`'s table today and reaches no collaborator; a reader who sets it
+  and sees no effect is not misreading the docs.
+- **A dropped connection is a deny, and the cost of that rule is on the Controller.** lever departs
+  from the durable-first precedent on purpose and says so: **a Controller whose connection blinks
+  after answering has answered NOTHING and must answer again**, because R4 makes a command
+  at-most-once and lever will not silently replay an answer on the Controller's behalf. The `revoked`
+  frame exists so the Controller can tell that happened; it is not a promise of retry.
+- **The audit trail cannot say what was approved, and that trade is stated rather than hidden.** The
+  ledger holds ids, ordering, provenance, a verb from a closed vocabulary and a normalised outcome
+  code, and it holds no prompt text, no tool argument and no command output — so it cannot answer
+  "did the attacker get to run `rm -rf`?". ADR 0012 accepts the cost, because the alternative is a log
+  as sensitive as the transcript and lever's E2EE posture does not survive a plaintext command log.
+  There is **no retention policy and no sweeper** on `control_commands` either, so the table grows
+  until its cascade fires.
+- **The capability ladder is available only while connected, and that is the design rather than a
+  limitation to work around.** There is no queued-command table behind these routes, no scheduling,
+  and no way to leave work for a Target that is not reading — a command to a Target with no recent
+  beat is a **409**, and the recovery is a beat and a retry rather than a spool. Authority expires
+  with the connection rather than being revoked from a store.
 
 ## Where each fact is proved
 
@@ -1168,3 +1827,45 @@ probe's contract), `notifications_log_test.go` and
 `notifications_fake_test.go`, because a status taxonomy does not need a database to be tested and a
 fake notifier records what a log notifier cannot. The three gated tests are the WIRING proofs, not the
 contract proofs.
+
+**And the control surface's proofs are the plain run's, with one exception worth naming.** Every
+status, header and message in sections 13 to 18 is proved in `internal/server`'s own tests —
+`handlers_control_stream_test.go`, `handlers_control_presence_test.go`,
+`handlers_control_commands_test.go`, `control_commands_bound_test.go` and `control_wire_test.go` —
+over the doubles in `control_fake_test.go` and `control_harness_test.go`, and none of them needs a
+database. The two exceptions are the ledger's own SQL, which is integration-gated
+(`internal/store/migrations/0010_control_commands_integration_test.go`), and the website's answer
+route, which is proved in `internal/web/handlers_control_decisions_test.go` and is **not** part of
+this file's contract (section 19). `TestControlCommandOverRateIsA429CarryingRetryAfter` reads
+`Retry-After` off `rec.Result().Header` rather than off the recorder's code, which is the mistake
+`respondRetryAfter`'s doc exists to prevent — but note that the test wires a limiter the composition
+root does not, so it proves the handler's arm and not the deployment's (see the "not a guarantee"
+bullet above).
+
+| The seven control routes' registrations, their flat patterns and the seven scope keys | `internal/server/routes.go` (`routeControl`), `internal/server/scope_resolver.go` (`routeScopes`), `internal/server/scope_resolver_test.go` (`TestEveryProtectedRouteHasADeclaredScope`'s pinned list — **eighteen** method+path rows, the claim route being unauthenticated — and `TestUndeclaredRouteScopeTableHasNoWebEntries`) |
+| **The closed event vocabulary (five names) and that only `command` and `revoked` are written** | `internal/server/control_wire.go`, `TestControlEventNamesAreTheClosedSet`, and the two `writeSSE` call sites in `internal/server/handlers_control_stream.go` |
+| **The command verbs (five) and the decision enum (two, with no `option_id`)** | `internal/server/control_wire.go` (`validCommandVerbs`, `Decision`, `DecisionAllow`, `DecisionReject`), `TestDecisionEnumHasExactlyTwoMembers`, `TestCommandVerbVocabularyIsTheFiveTheLedgerNames`, and `TestControlVocabularyHasNoPolicyWriteField` — R1 as an executable rule |
+| The stream's four headers, its flush, and that it is never gzipped | `TestControlStreamSetsTheSSEHeadersAndFlushes`, `TestControlStreamIsNotGzippedForAClientThatAsksForIt`, `writeStreamHeaders` |
+| **Revocation of a held stream is bounded within one re-check interval, and an un-performable re-check closes it too** | `docs/decisions/0012-control-session-push-channel-and-held-connection-revocation.md` (Decision 2 and the fail-closed rule), `ControlDeps.Auth.RecheckTarget`, `TestControlStreamClosesWhenTheTargetIsRevoked`, `TestControlStreamClosesWhenTheRecheckCannotBePerformed` |
+| **`Shutdown` does NOT end a held stream, measured rather than assumed** | `docs/decisions/0012-…md`'s shutdown measurement, recorded in `handlers_control_stream.go`'s header ("It does not rely on shutdown") |
+| **The per-write deadline extension, and why `WriteTimeout` is an absolute deadline armed once** | `controlWriteDeadline`, `extendWriteDeadline`, and the measurement in `handlers_control_stream.go`'s header (30 beats over 9 s under a 1 s server `WriteTimeout`) |
+| **The key is recorded BEFORE the stream write, which is R4's whole mechanism** | `TestControlCommandRecordsTheKeyBeforeTheStreamWrite`, `internal/store/store_control.go` (`RecordCommand`), `internal/store/migrations/0010_control_commands.sql` §2 |
+| **A command to a non-live Target is a 409 and not a queue entry** | `TestControlCommandToANonLiveTargetIsA409AndNotAQueueEntry`, step (2) of `handleControlCommand` |
+| "Not yours" and "not found" are ONE answer | `TestControlCommandToAnotherUsersTargetIsTheSameAnswerAsAMissingOne`, `controlNotYoursMessage` |
+| Same key with identical content is a replay; same key with different content is a **409** | `TestControlCommandRepeatsTheSameKeyOnceAndRecordsItOnce`, `TestControlCommandRepeatsTheSameKeyWithADifferentVerbIsRefused`, `store.ErrCommandConflict` |
+| The 429 carries `Retry-After` read off the RESPONSE, and the ledger holds no row | `TestControlCommandOverRateIsA429CarryingRetryAfter` (`rec.Result().Header`), `respondRetryAfter`'s own doc — and note `cmd/lever` wires no limiter today, so this proves the handler's arm |
+| No stream open is a **202** with the key still recorded; a failed write is a **502** and not a 202 | `TestControlCommandWithNoStreamIsA202AndTheKeyStaysRecorded`, `TestControlCommandToAnUnreadableStreamIsA502AndNotA202` |
+| The outstanding-command bound is 32 per CONTROLLER and is not an outbox | `internal/server/control_commands_bound.go`, `TestControlCommandBoundRefusesAnUnacknowledgedBacklog`, `TestControlCommandIsSafeUnderConcurrentDispatch` |
+| A body that could carry a payload is refused | `TestControlCommandRefusesABodyThatCouldCarryAPayload`, `maxControlBodyBytes` = 512, `decodeControlBody`'s `DisallowUnknownFields` |
+| The lease's writer rule: no device id in the body, and the beat cannot be re-pointed | `controlBeatRequest`, `TestControlBeatForAnotherUsersDeviceDoesNotCreateALease`, `TestControlBeatStoresTheWillVerbatimAndRefusesAnythingElse` |
+| The Last Will's closed three-member vocabulary, and that a fourth word is refused | `controlWillIsVocabulary`, `TestControlBeatStoresTheWillVerbatimAndRefusesAnythingElse`, `TestControlBeatRefusesABodyWithNoWill` |
+| The relist is the primitive and the stream is ADDITIVE over it, never a replacement | `TestControlTargetsIsTheRelistAndTheStreamIsAdditiveOverIt`, ADR 0006 Decision 10 as amended by ADR 0012 Decision 1 |
+| The relist's `truncated` comes from a +1 read, and its `limit` clamps down but refuses a non-positive value | `controlTargetsLimit`, `TestControlTargetsRefusesANonPositiveLimit`, `TestControlTargetsReturnsOnlyLiveLeasesOwnedByTheCaller` |
+| The audit read is metadata only and scoped to the caller's own owner | `TestControlRecentCommandsReturnsMetadataAndOnlyTheCallersOwn`, `handleControlRecentCommands` |
+| The lease registry is a stdlib-only leaf with no `connected` field and no `last_seen_at` write | `internal/presence/presence.go`'s header, `internal/presence/memory.go`, `TestPresenceIsReachableOnlyWhileTheExpiryIsInTheFuture` (`internal/web`) |
+| **`POST /v1/control/decisions` answers 403 on the device-token side, with and without a database** | `internal/server/handlers_control_decisions_denied.go`, `TestControlDecisionsIsForbiddenForADeviceToken` |
+| **The route that ACCEPTS is `POST /control/decisions`, behind `RequireHumanSession`, and it is NOT under `/v1`** | `internal/web/routes.go` (`controlDecisionPath`), `internal/web/handlers_control_decisions.go`, `TestControlDecisionIsNotAPathUnderV1`, `TestControlDecisionUndeliveredIsAConflictAndNotAnApproval`, `TestControlDecisionRelayFailureIsABadGateway` |
+| **The two paths are one rename apart and the shadow is silent** | both handlers' headers, `TestControlDecisionIsNotAPathUnderV1`, and `internal/web/render_test.go`'s route-count pin — chi does not panic on a duplicate method+pattern (MEASURED) |
+| The four config keys and where each one lands, including the one that reaches no collaborator | `internal/config/config_load.go`, `cmd/lever/presence_control_deps.go` (`buildControlDeps`), `README.md`'s variable table |
+| **The lease TTL is the CONFIGURED one and not a constant** | `ControlDeps.controlPresenceTTL`, `TestControlBeatUsesTheConfiguredPresenceTTL` (a 5 m value reaches the registry), `TestControlBeatWithNoConfiguredPresenceTTLUsesFortyFiveSeconds` (an unset one is the documented 45 s), `TestBuildControlDepsIsZeroWithoutADatabase` (`cmd/lever`, the field is filled from config) |
+| **The registry ticks at `LEVER_PRESENCE_SWEEP_INTERVAL`, and the package derives no period of its own** | `cmd/lever`'s `runPresenceSweepLoop`, `TestRunPresenceSweepLoopSweepsAtTheConfiguredInterval`, `internal/presence/deleted_sweeper.go` (what was removed and why) |

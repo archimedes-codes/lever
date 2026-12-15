@@ -60,6 +60,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 // templatesFS is the embedded template tree. Every page is a file under
@@ -122,6 +123,36 @@ type pageData struct {
 	Providers []providerView
 	// Devices is the devices page's list, newest first.
 	Devices []Device
+	// Presence is the devices page's Reachable column: the live presence leases for
+	// the same human, in the registry's own order (see PresenceReader.LiveForUser),
+	// matched to a row by DeviceID.
+	//
+	// IT IS A SLICE AND A NIL ONE IS THE NORMAL CASE, so every use of it in
+	// templates/devices.html sits inside an {{if}} guard — for the reason Sync's
+	// doc gives about its own pointer: TestEveryTemplateParses renders a ZERO
+	// pageData over every page in its list, and an unguarded {{range}} over a field
+	// a handler did not fill is exactly the panic that test exists to catch.
+	//
+	// THE COLUMN IS HEADED "REACHABLE" AND IT CARRIES NO STATE-CLAIMING WORD. A lease
+	// says "there is recent evidence", never "proof of absence", and a column that
+	// claimed a state would go blank on that laptop's dead battery — the exact lie the
+	// lease exists to avoid. devicesReachableHeading in handlers_devices.go is where
+	// the rule is written down, and the banned-word list lives in the test rather
+	// than in a comment so nothing in the tree has to spell a banned word out.
+	Presence []Presence
+	// ReachableHeading is the Reachable column's header text, and it is a FIELD
+	// rather than a literal in the template so the vocabulary rule lives in ONE
+	// place: handlers_devices.go's devicesReachableHeading constant, which is also
+	// what the tests assert against. A zero pageData renders it empty, and the
+	// template's guard drops the whole column, so this field cannot produce a header
+	// with no body under it.
+	ReachableHeading string
+	// Now is the clock the Reachable column measures its evidence against, so every
+	// relative time on one page is relative to one instant rather than to however
+	// long the render took. The handler fills it; a zero value renders every lease
+	// as expired, which is the safe direction for a column that refuses to claim
+	// reachability it cannot see.
+	Now time.Time
 	// Settings is the settings view's metadata: the last push and the version.
 	// It carries NO document — settings_view.go's header is why — so a template
 	// rendering it cannot leak user JSON into HTML.
@@ -159,6 +190,68 @@ type providerView struct {
 	Name string
 }
 
+// reachableCell renders ONE device's Reachable cell from the page's presence list.
+//
+// IT IS A TEMPLATE FUNCTION AND NOT A METHOD, and that is forced rather than chosen:
+// the value html/template has in a {{range .Devices}} row is a web.Device, which
+// deliberately carries no presence, and a method would have to live on the type that
+// owns the join. registerFuncs is what puts it in scope.
+//
+// THE ANSWER IS BINARY AND THE QUESTION COMES FROM THE TYPE. A device with a lease
+// that has not expired is reachable and the cell shows when the evidence runs out; a
+// device with NO lease, a lease already past its expiry, or a page with no presence
+// list at all renders EMPTY. The test is `p.Reachable(now)` and not a comparison
+// written here, because presence_reader.go's Reachable is the one home for the
+// boundary and two spellings of it are free to drift — internal/presence states the
+// rule for its own isLiveAt.
+//
+// A cell never renders a stale timestamp, because a past expiry is not a reading of
+// the device — it is the absence of one — and a cell that showed it would be the
+// "proof of absence" the Reachable heading exists to refuse.
+//
+// The relative form is "in 45s" / "in 3m" / "in 2h" / "in 3d", floored up to the next
+// whole unit so a value can never render as "in 0s" for a lease that is still live.
+// Coarser units than that would make two devices with different remaining evidence
+// look identical, which is the one thing this column is for.
+//
+// now is the third argument rather than time.Now() so a test drives it, on
+// presence.Registry's stated ground: the difference between a test that proves the
+// boundary and one that sleeps.
+func reachableCell(presence []Presence, deviceID string, now time.Time) string {
+	for _, p := range presence {
+		if p.DeviceID != deviceID {
+			continue
+		}
+		if !p.Reachable(now) {
+			// The lease is no longer evidence, and the question is ASKED OF THE TYPE
+			// RATHER THAN RE-SPELLED HERE: Presence.Reachable is the one home for the
+			// boundary, on internal/presence's isLiveAt ground ("the only way to
+			// guarantee that is to have exactly one of them"). This branch used to
+			// compute the remaining duration itself and test `remaining <= 0`, which
+			// is the same predicate inverted — and the duration it needed is only
+			// computed once the answer says the lease is live.
+			return ""
+		}
+		return "in " + relativeDuration(p.ExpiresAt.Sub(now))
+	}
+	return ""
+}
+
+// relativeDuration renders a positive duration at the coarest unit that is still at
+// least one of it, so the string is never "in 0s" and never sub-second precision.
+func relativeDuration(d time.Duration) string {
+	switch {
+	case d >= 24*time.Hour:
+		return fmt.Sprintf("%dd", (d+time.Hour-1)/time.Hour/24)
+	case d >= time.Hour:
+		return fmt.Sprintf("%dh", (d+time.Minute-1)/time.Minute/60)
+	case d >= time.Minute:
+		return fmt.Sprintf("%dm", (d+time.Second-1)/time.Second/60)
+	default:
+		return fmt.Sprintf("%ds", (d+time.Millisecond-1)/time.Millisecond/1000)
+	}
+}
+
 // renderPage renders one embedded page over its own base tree.
 //
 // The tree is base.html FIRST and the page SECOND, parsed per page and cached:
@@ -180,18 +273,38 @@ func renderPage(page string, data pageData) (string, error) {
 
 // pageTemplate returns the parsed tree for one page, building and caching it on
 // first use.
+//
+// THE FUNCTION MAP IS BUILT HERE AND NOT AT PARSE TIME, and the reason is that a
+// *template.Template is a value with a method rather than a shared setting: a func
+// registered on one tree is invisible to the next. One tree per page means one
+// registration per page, and registering it in the one place every tree is built is
+// what stops a future page from parsing cleanly and then failing at execute.
 func pageTemplate(page string) (*template.Template, error) {
 	if cached, ok := htmlTemplateCache.Load(page); ok {
 		return cached.(*template.Template), nil
 	}
 	// Layout first, page second: the page's {{define "content"}} REPLACES the
 	// base's placeholder, which is the whole layout mechanism html/template has.
-	tmpl, err := template.New("base.html").ParseFS(templatesFS, "templates/base.html", "templates/"+page)
+	tmpl, err := template.New("base.html").Funcs(pageTemplateFuncs()).
+		ParseFS(templatesFS, "templates/base.html", "templates/"+page)
 	if err != nil {
 		return nil, fmt.Errorf("web: parse %s: %w", page, err)
 	}
 	actual, _ := htmlTemplateCache.LoadOrStore(page, tmpl)
 	return actual.(*template.Template), nil
+}
+
+// pageTemplateFuncs returns the helpers every page's tree is parsed with.
+//
+// IT IS A MAP BUILT FRESH PER CALL rather than one shared value, because
+// template.FuncMap is a mutable map and handing the same one to two Parse calls would
+// be two trees aliasing one map that a later edit could mutate under either.
+func pageTemplateFuncs() template.FuncMap {
+	return template.FuncMap{
+		// reachableCell renders one device's Reachable cell; its doc is where the
+		// blank-instead-of-stale rule is written down.
+		"reachableCell": reachableCell,
+	}
 }
 
 // renderPageResponse renders one page and writes it with the Content-Type every

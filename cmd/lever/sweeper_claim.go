@@ -29,13 +29,15 @@
 //   - sweepers.go owns the BACKGROUND SWEEPER SET — the session sweeper, the
 //     pairing-code sweeper and runBackgroundSweepers, which starts and JOINS every
 //     goroutine cmd/lever starts before the store is closed. Its subject is the set
-//     and the joins, which is how AGENTS.md's own file map reads it.
+//     and the joins, which is how AGENTS.md's own file map reads it. The pairing-code
+//     sweeper's four declarations moved out to sweeper_pairing.go when this file's
+//     neighbour grew past the breakpoint; the SET and the joins stayed.
 //   - this file owns ONE limiter's eviction: the `sweeper` capability interface and
 //     runSweeper, which is the precedent the other file's header cites rather than
 //     part of the set. It is the claim budget's subject the way login_budget.go is
-//     the login budget's — and unlike the other three sweepers it is NOT a field on
-//     backgroundSweepers that runSweeper feeds; runBackgroundSweepers starts the
-//     claim and login limiters ITSELF, from the two ratelimit.Limiter fields, so
+//     the login budget's — and unlike the other FIVE sweepers of the set it is NOT a
+//     field on backgroundSweepers that runSweeper feeds; runBackgroundSweepers starts
+//     the claim and login limiters ITSELF, from the two ratelimit.Limiter fields, so
 //     this file's goroutine and joins are a shape runBackgroundSweepers never calls.
 //
 // So the merge was refused on the evidence rather than on the letter count: a merged
@@ -50,13 +52,39 @@
 // and never routes through this function — which is the fact above stated where a
 // reader checking it will look. Its tests moved WITH the rename, the way the
 // production file did: sweeper_claim_join_test.go is the join's own test, and the
-// other three sweeper test files (sweeper_background_test.go, sweeper_pairing_test.go,
-// sweeper_session_test.go) test sweepers.go's set and joins and keep their names.
+// THREE other sweeper test files (sweeper_background_test.go, sweeper_pairing_test.go,
+// sweeper_session_test.go) test the SET's loops, conversions and sweeps and keep
+// their names. FOUR sweeper test files exist in the package in total, and the count
+// is checkable: `ls cmd/lever/sweeper_*_test.go | wc -l` prints 4, this file's own
+// test among them.
 //
-// WHAT IS NOT HERE. The other three sweepers (session, pairing-code, login
-// budget), the typed-nil guard, and runBackgroundSweepers, which owns and joins
-// all four: those are sweepers.go's. This file is the ONE that came first, and its
-// two declarations are unchanged apart from the move and the name.
+// WHAT IS NOT HERE. The other FIVE members of the set — the session sweeper, the
+// pairing-code sweeper, the notification queue's worker, the login budget and the
+// presence registry — and runBackgroundSweepers, which owns and JOINS all SIX: those
+// are sweepers.go's, with the pairing-code sweeper's four declarations in
+// sweeper_pairing.go (the split that file's header argues for). The typed-nil guard,
+// pairingSweeperFor, went with the pairing sweeper rather than staying behind. This
+// file is the ONE that came first, and its two declarations are unchanged apart from
+// the move and the name.
+//
+// THE TWO COUNTS IN THIS HEADER ARE CHECKED AGAINST THE TREE rather than against the
+// sentence they replace, because a count that has stopped being true is the failure this
+// repo's ADR culture exists to prevent. They are TWO greps and not one, because the one
+// this header used to publish — the join count alone — could not check the equivalence it
+// was printed beside it:
+//
+//	grep -c '^	joinSweeper(' cmd/lever/sweepers.go                        # 6
+//	grep -cE '^	(sessions|pairing|claim|login|queue|presence) [a-zA-Z*]' \
+//	    cmd/lever/sweepers.go                                              # 6
+//
+// The first counts the six JOIN LINES and the second counts the six COLLABORATOR FIELDS
+// on backgroundSweepers — the ones whose names the joins wait for. Both print 6 on this
+// tree, and the equivalence they support is that each join waits for one collaborator:
+// queueDone←queue, claimDone←claim, loginDone←login, sessionDone←sessions,
+// pairingDone←pairing, presenceDone←presence. The struct has FOURTEEN fields in all —
+// those six collaborators plus four interval/timeout fields, a logger and the two test
+// seams (joined, sessionsEntered) — which is why the join count on its own could not have
+// confirmed the sentence it was printed next to.
 package main
 
 import (

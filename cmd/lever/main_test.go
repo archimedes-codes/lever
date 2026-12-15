@@ -635,18 +635,29 @@ func TestLogStartupRecordsMaskedSettingsAsAnObject(t *testing.T) {
 }
 
 func TestRunReportsABusyAddress(t *testing.T) {
-	// Binding a taken port is the commonest way a boot fails by hand, and the
-	// operator must get a wrapped error naming the address, not a panic.
+	// Binding a taken port is the commonest way a boot fails by hand, and the operator
+	// must get a wrapped error naming the address, not a panic.
+	//
+	// THE ADDRESS HAS TO BE TAKEN BY SOMETHING THAT OUTLIVES THE CALL, and it was not:
+	// the listener below was closed by its own defer BEFORE run() bound, so the kernel
+	// handed the same address straight back and run() bound successfully. MEASURED — the
+	// test asserted on a nil error and then hung in the sweeper join, which is what made
+	// a boot-ordering problem look like a hang. t.Cleanup runs AFTER the test body, so
+	// the port is still taken when run() binds and free when the test ends.
 	ln, err := listenLoopback(t, "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("reserve a port: %v", err)
 	}
-	defer func() { _ = ln.Close() }()
+	t.Cleanup(func() { _ = ln.Close() })
 
 	cfg := testConfig()
 	cfg.Address = ln.Addr().String()
 
-	err = run(t.Context(), cfg, quietLogger())
+	// run() cancels the sweepers' context on its own way out, so the caller does not have
+	// to: the deferred join runs against a context that is cancelled by the time the join
+	// starts. What this test asserts is the ERROR, and the absence of a hang is the
+	// other half of the same claim.
+	err = run(t.Context(), cfg, slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	if err == nil {
 		t.Fatal("run() on a busy address returned no error, want one")
 	}

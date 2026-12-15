@@ -15,11 +15,21 @@
 // internal/web does NOT re-implement the name bounds: auth.sanitizeDeviceName
 // is unexported, so it is reached only through Minter, and MintForUser
 // sanitises before storing.
+//
+// THE PAGE GAINS A REACHABLE COLUMN AND THE WORD IT USES IS A DECISION, not a
+// label. A presence lease says THERE IS RECENT EVIDENCE and nothing about the
+// absence of any, so the column is headed Reachable and never names a state a
+// device could be in; a dead laptop's battery makes the column blank, which is the
+// honest answer, and a column claiming a state would be wrong precisely when the
+// human most needs it to be right. handlers_devices.go's
+// devicesReachableHeading is where the rule is written down, and
+// presence_reader.go is where the view type that carries the expiry lives.
 package web
 
 import (
 	"log/slog"
 	"net/http"
+	"time"
 )
 
 // The devices page's client-visible messages. Every one is a fixed literal and
@@ -34,6 +44,25 @@ const (
 	// devicesInternalMessage is the catch-all. The underlying error is logged,
 	// never sent: a driver error can name a host, a constraint or a statement.
 	devicesInternalMessage = "the device list could not be read"
+	// devicesReachableHeading is the Reachable column's header, and it is a
+	// CONSTANT RATHER THAN A LITERAL IN THE TEMPLATE for two reasons.
+	//
+	// THE FIRST IS THAT THE WORD MATTERS. "Reachable" says THERE IS RECENT EVIDENCE
+	// and says nothing about the absence of any. The one word it must never become is
+	// the state-claiming one CONTEXT.md's vocabulary does not have: a column headed
+	// with it would go blank on a dead laptop's battery, which is the exact lie the
+	// lease exists to avoid, because a lease is a claim about the FUTURE and never a
+	// record of the past. CONTEXT.md separately bans three neighbouring phrases
+	// outright — a past timestamp read as an expiry input, and two that name a period
+	// of no activity — and each of them names the past where this column must name an
+	// expiry. TestTheDevicesPageCarriesNoneOfTheBannedVocabulary is the enforcement,
+	// and it greps the RENDERED page rather than this comment: the heading is the one
+	// place a reader checks the rule is held, so it is one place to change.
+	//
+	// The second is that a test asserts the rendered page carries it and that the
+	// page carries none of the four banned words; a literal in the template would
+	// be a second copy to keep in step.
+	devicesReachableHeading = "Reachable"
 )
 
 // devicesHandler answers GET /devices (and the home landing page) with the
@@ -69,7 +98,34 @@ func devicesHandler(cfg WebsiteConfig) http.HandlerFunc {
 			return
 		}
 
-		data := pageData{Human: human, Devices: devices, BaseURL: baseURLOf(r)}
+		data := pageData{
+			Human:            human,
+			Devices:          devices,
+			BaseURL:          baseURLOf(r),
+			ReachableHeading: devicesReachableHeading,
+			Now:              time.Now(),
+		}
+		// The Reachable column, and a nil PresenceReader is an ABSENT COLUMN rather
+		// than a failure: the device list above is real and complete, and inventing a
+		// 503 for it would throw away a page that renders perfectly well. This is the
+		// one collaborator in WebsiteConfig whose absence degrades a page instead of
+		// closing a route, and the template's {{if .Presence}} guard is what keeps the
+		// zero case out of the table rather than an empty cell in it.
+		//
+		// A READ FAILURE IS THE SAME ANSWER, on the same ground: the column is
+		// evidence and the page is the device list. The error is logged with the
+		// human's id and nothing from it is rendered, so a registry failure cannot
+		// name a host in a browser.
+		if cfg.Presence != nil {
+			presence, err := cfg.Presence.LiveForUser(r.Context(), human.ID)
+			if err != nil {
+				cfg.LoggerOr(defaultLogger).Error("web: read presence failed",
+					"error", err, "user_id", human.ID)
+			} else {
+				data.Presence = presence
+			}
+		}
+
 		if err := renderPageResponse(w, "devices.html", data); err != nil {
 			cfg.LoggerOr(defaultLogger).Error("web: render devices page", "error", err)
 			respondHTML(w, http.StatusInternalServerError, devicesInternalMessage)
