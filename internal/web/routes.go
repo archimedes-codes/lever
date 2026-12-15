@@ -15,6 +15,15 @@
 // so POST /v1/pairing/code now answers 404 there rather than 501. The route is
 // mounted at "/" by the composition root (Task 8); NewRouter returns the
 // handler to mount, nothing more.
+//
+// POST /control/decisions IS THE EXCEPTION WORTH NAMING IN THE HEADER, because it
+// is the one route in lever that ACCEPTS a remote answer to a permission prompt and
+// it lives here rather than beside its /v1 sibling for the reason R3 gives: a device
+// token proves a machine, not a person. Its path is deliberately NOT under /v1 and
+// handlers_control_decisions.go's header carries the silent-shadow hazard between
+// the two. render_test.go's TestWebsiteRouteCountIsPinned enumerates every route in
+// this table, so the next addition is a deliberate edit rather than a diff line
+// nobody counts.
 package web
 
 import (
@@ -64,6 +73,22 @@ const (
 	// request's path against this constant and answers 404 for anything else, so
 	// there is no directory to traverse and no path parameter to resolve.
 	staticPath = "/static/sync.js"
+	// controlDecisionPath is the ONE route in lever that accepts a remote answer to
+	// a permission prompt: POST /control/decisions, behind RequireHumanSession and
+	// the CSRF protection, in handlers_control_decisions.go.
+	//
+	// IT IS NOT "/v1/control/decisions", AND THE DISTANCE BETWEEN THE TWO IS A
+	// SECURITY BOUNDARY rather than a prefix preference. internal/server registers
+	// /v1/control/decisions on ITS router and its handler is a deliberate 403
+	// (handlers_control_decisions_denied.go): a device token proves a machine, not a
+	// person, so R3 forbids it answering a prompt. CHI DOES NOT PANIC WHEN TWO
+	// GROUPS REGISTER THE SAME METHOD ON THE SAME PATTERN — the second silently
+	// wins — so "tidying" this path would delete that refusal with no error and no
+	// test failure, and a device Controller would reach the human-only route.
+	// render_test.go's TestWebsiteRouteCountIsPinned asserts this path is
+	// registered and that it does not begin with /v1; neither guard can see
+	// internal/server, so the literal stays a literal.
+	controlDecisionPath = "/control/decisions"
 	// loginPath is the login page and the prefix of the per-provider start and
 	// the callback.
 	loginPath = "/auth/login"
@@ -105,6 +130,33 @@ type WebsiteConfig struct {
 	// Devices lists and revokes the signed-in human's devices. Nil means the
 	// devices page answers 503.
 	Devices DeviceLister
+	// Presence reads the live presence leases behind the devices page's Reachable
+	// column.
+	//
+	// NIL MEANS THE DEVICES PAGE SHOWS NO PRESENCE COLUMN AND /control/decisions
+	// ANSWERS 503. It is a different fact from a nil Devices and the two must not
+	// be conflated: no database means the page cannot list anything and answers 503
+	// whole, while no presence registry means the page renders its device list and
+	// simply has no reachability evidence to show. The second is the honest
+	// deployment for a lever that has never run a Target, and rendering a blank
+	// Reachable column is what "there is recent evidence, never proof of absence"
+	// looks like on a page.
+	Presence PresenceReader
+	// DecisionRelay carries a signed-in human's answer to a permission prompt to
+	// the Target that asked.
+	//
+	// NIL MEANS THE DEVICES PAGE SHOWS NO PRESENCE COLUMN AND /control/decisions
+	// ANSWERS 503. It is the only collaborator in this struct whose absence closes
+	// a route that ACCEPTS something rather than one that reads, which is why the
+	// nil check is the first statement in controlDecisionHandler and why the
+	// message it answers with names the relay rather than the device list.
+	//
+	// THERE IS NO DEVICE-TOKEN ARM ON THIS SEAM AND NONE MAY BE ADDED. R3: a device
+	// token proves a machine, not a person, so internal/server answers
+	// POST /v1/control/decisions 403 and the accepting route is this one. See
+	// handlers_control_decisions.go's header for the silent-shadow hazard between
+	// the two paths.
+	DecisionRelay DecisionRelayer
 	// Minter mints pairing codes for the signed-in human. Nil means the mint
 	// form answers 503.
 	Minter Minter
@@ -346,6 +398,21 @@ func NewRouter(cfg WebsiteConfig) http.Handler {
 	r.With(session).Get(syncPath, syncHandler(cfg))
 	r.With(session).Get(syncExportPath, syncExportHandler(cfg))
 	r.With(session).Get(staticPath, syncStaticHandler())
+
+	// The remote-control human surface: the ONE route where a remote answer to a
+	// gate is accepted. Session THEN CSRF, in that order, matching the three
+	// state-changing routes above — an unsigned browser must not reach a handler
+	// whose whole argument is that a human answered.
+	//
+	// THE CSRF MOUNT IS NOT OPTIONAL HERE AND IT IS NOT A BYPASS EITHER. A
+	// non-browser Controller cannot satisfy the Origin / Sec-Fetch-Site check and
+	// MUST NOT be able to, because the defence's subject is "this came from a page a
+	// human is looking at"; a same-origin fetch from the human's own browser
+	// satisfies it with nothing bypassed. A nil Protection therefore answers 503 from
+	// CrossOriginMiddleware BEFORE this handler's own nil-DecisionRelay check can
+	// run, and the two 503s are told apart by message in the tests rather than by
+	// status.
+	r.With(session, csrf).Post(controlDecisionPath, controlDecisionHandler(cfg))
 
 	r.NotFound(notFoundPage)
 

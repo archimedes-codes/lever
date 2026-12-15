@@ -128,6 +128,104 @@ func (f *fakeDeviceLister) RevokeOwnedDevice(_ context.Context, userID, deviceID
 	return f.revokeErr
 }
 
+// fakePresenceReader is an in-memory PresenceReader. It is keyed by owner for the
+// reason fakeDeviceLister is: the acceptance criterion "the Reachable column shows
+// the CALLER's leases" is about the ARGUMENT the handler passes, and a device page
+// that rendered another human's leases would be invisible to a fake that ignored
+// the id.
+//
+// THE LEASES IT HANDS BACK ARE NOT FILTERED BY EXPIRY, and that is deliberate rather
+// than lazy. internal/web has no clock of its own to hand a lease — LiveForUser takes
+// no `now` (presence_reader.go's header says why) — so filtering here would mean the
+// fake reaching for time.Now() and the test sleeping, which is exactly the thing
+// presence.Registry's `now` parameter exists to avoid. What the fake guarantees
+// instead is that every lease it returns is a LIVE one at the instant the test asks
+// for it, which is the contract LiveForUser documents; whether an expired lease
+// renders as blank is the TEMPLATE's property and
+// TestReachableColumnShowsNothingForADeviceWithNoLiveLease is where it is proven.
+type fakePresenceReader struct {
+	mu      sync.Mutex
+	leases  map[string][]Presence // owner user id -> leases, newest first
+	queried []string              // the user ids LiveForUser was asked about
+	listErr error
+}
+
+// newFakePresenceReader builds an empty fake: no human has a live lease.
+func newFakePresenceReader() *fakePresenceReader {
+	return &fakePresenceReader{leases: map[string][]Presence{}}
+}
+
+// set seeds one owner's leases, in the order given, which is the order the handler
+// will render them in.
+func (f *fakePresenceReader) set(userID string, leases ...Presence) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.leases[userID] = append([]Presence{}, leases...)
+}
+
+// LiveForUser returns the owner's leases. A user with no lease gets an EMPTY SLICE
+// and no error, which is a state rather than a failure: it is what a human whose
+// laptop is closed looks like, and the Reachable column's blank cell is its
+// rendering.
+func (f *fakePresenceReader) LiveForUser(_ context.Context, userID string) ([]Presence, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.queried = append(f.queried, userID)
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return append([]Presence{}, f.leases[userID]...), nil
+}
+
+// fakeDecisionRelay is an in-memory DecisionRelayer. It records every answer the
+// handler relayed, because the acceptance criteria on this route are about the
+// ARGUMENTS: the target the body named, the key the body named, the decision as one
+// of the two members, and — the field no device-token route could supply — the human
+// who answered.
+//
+// delivered and err are settable per test rather than derived, because the two
+// answers the seam owes are NOT INTERCHANGEABLE and a handler that collapsed them
+// would pass any fake that only ever answered one.
+type fakeDecisionRelay struct {
+	mu        sync.Mutex
+	relayed   []relayDecisionCall
+	delivered bool
+	err       error
+}
+
+// relayDecisionCall is one RelayDecision request as the fake recorded it.
+type relayDecisionCall struct {
+	targetID  string
+	requestID string
+	decision  string
+	humanID   string
+}
+
+// newFakeDecisionRelay builds a relay that delivers.
+func newFakeDecisionRelay() *fakeDecisionRelay {
+	return &fakeDecisionRelay{delivered: true}
+}
+
+// RelayDecision records the request and answers the configured pair.
+func (f *fakeDecisionRelay) RelayDecision(_ context.Context, targetID, requestID, decision, humanID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.relayed = append(f.relayed, relayDecisionCall{
+		targetID:  targetID,
+		requestID: requestID,
+		decision:  decision,
+		humanID:   humanID,
+	})
+	return f.delivered, f.err
+}
+
+// calls returns what was relayed so far.
+func (f *fakeDecisionRelay) calls() []relayDecisionCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]relayDecisionCall{}, f.relayed...)
+}
+
 // fakeMinter is an in-memory Minter. Every mint records the owner the handler
 // passed, because the acceptance criterion "the minted code's user_id is the
 // signed-in human's id" is about exactly that argument.
