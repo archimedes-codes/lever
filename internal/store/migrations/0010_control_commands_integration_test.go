@@ -329,6 +329,15 @@ func TestControlCommandsIdempotencyKeyIsThePrimaryKey(t *testing.T) {
 // answer, in the spirit of migrations_scope_test.go's header — a text assertion
 // proves what the file DECLARES, and only the catalog proves what the database
 // HOLDS.
+//
+// THE table_schema PREDICATE IS LOAD-BEARING, not a tidiness filter, and CI proved
+// it the hard way: without it the query returned every column TWICE (16 rows for
+// an 8-column table), because a shared database can hold control_commands in more
+// than one schema and information_schema.columns lists each. That is exactly the
+// hazard runner.go:153-171 already documents for the existence check — "a run that
+// used a different search_path, a restored dump" — and current_schemas(false) is
+// the same resolution this test now uses. It failed on CI's database and passed
+// against a local one, which is the shape of a bug that only a real catalog shows.
 func TestControlCommandsTableHasNoPayloadColumnAgainstTheCatalog(t *testing.T) {
 	pool := testPool(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -341,6 +350,7 @@ func TestControlCommandsTableHasNoPayloadColumnAgainstTheCatalog(t *testing.T) {
 	rows, err := pool.Query(ctx,
 		`SELECT column_name FROM information_schema.columns
 		  WHERE table_name = 'control_commands'
+		    AND table_schema = ANY (current_schemas(false))
 		  ORDER BY ordinal_position`,
 	)
 	if err != nil {
