@@ -157,6 +157,19 @@ func TestControlAuthorizerOwnsAndRecheckAreTheSameQuestion(t *testing.T) {
 		}
 	}
 
+	// THE POOL GUARD IS PINNED WITH IT, because the read it guards is the one this
+	// package performs itself: Pool() hands back the pool, a nil one would panic in a
+	// request goroutine, and a guard deleted for looking redundant is a crash on the
+	// no-database path rather than a tidy-up.
+	guard, ok := funcBodyOf(src, "func (a controlAuthorizerAdapter) deviceIsDrivable(")
+	if !ok {
+		t.Fatal("presence.go has no deviceIsDrivable method on controlAuthorizerAdapter")
+	}
+	if !strings.Contains(guard, "a.pg.Pool() == nil") {
+		t.Errorf("deviceIsDrivable does not guard a nil pool, so a poolless *store.PG panics "+
+			"instead of answering \"no\":\n%s", guard)
+	}
+
 	// The predicate is ONE statement and it is owner-scoped: `user_id` binds FIRST, per
 	// the owner-scoping rule store_control.go's bind order records, and a revoked device
 	// is refused by the same statement rather than by a Go check a caller can forget.

@@ -284,6 +284,17 @@ func (a controlAuthorizerAdapter) RecheckTarget(ctx context.Context, userID, tar
 // would close a live session over a blip, and one that read a refusal as a failure
 // would let a revoked device keep its stream.
 func (a controlAuthorizerAdapter) deviceIsDrivable(ctx context.Context, userID, targetID string) (bool, error) {
+	// THE POOL GUARD IS internal/store's OWN IDIOM APPLIED AT THE SEAM, and every method
+	// on *PG carries it ("every method short-circuits on pool == nil before it can reach
+	// the field", store.go). Pool() hands back the pool itself, so a nil one is reachable
+	// from here and a QueryRow on it would panic in a request goroutine — which is the one
+	// failure mode internal/server has no answer for. The answer is "no", the same one a
+	// miss gets, because a poolless store is the no-database deployment rather than a
+	// refusal about this device.
+	if a.pg == nil || a.pg.Pool() == nil {
+		return false, nil
+	}
+
 	var drivable bool
 	err := a.pg.Pool().QueryRow(ctx, controlDeviceOwnerSQL, userID, targetID).Scan(&drivable)
 	switch {
