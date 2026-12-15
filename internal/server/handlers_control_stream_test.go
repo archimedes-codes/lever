@@ -53,8 +53,15 @@ import (
 // can be mistaken for a pairing code, and none is a real credential: they are
 // accepted by a verifier that lives only in this package's tests.
 const (
-	// controlTestToken is the authenticated Controller.
-	controlTestToken = "lever_dev_control-test"
+	// controlStreamToken is the authenticated Controller.
+	//
+	// IT IS NAMED FOR THE STREAM AND NOT FOR THE ROLE, and the reason is a collision
+	// this file did not create: the command and presence tests drive a Controller and
+	// its Target as TWO devices, which is the only way the ownership check has
+	// something to say, and the fixture tokens are package-scope constants shared by
+	// every file in the package. Two files that name a token after its ROLE cannot
+	// both be right.
+	controlStreamToken = "lever_dev_control-test"
 	// controlTestDevice is the device that token resolves to, and it is ALSO the
 	// Target the stream is scoped to: a control session's Controller and its Target
 	// are two devices of one owner, and this fixture drives the same device in both
@@ -87,17 +94,22 @@ const (
 	controlTestRecheckBudget = 2 * time.Second
 )
 
-// controlVerifier authenticates the three fixture credentials.
+// controlStreamVerifier authenticates the three stream fixtures.
+//
+// IT IS NAMED FOR THE FILE AND NOT FOR THE ROLE, on the same ground controlStreamToken's
+// doc gives: the command and presence tests declare a controlVerifier of their own, because
+// their fixtures need the Controller and its Target to be two devices and this file's needs
+// them to be one.
 //
 // EVERY Device CARRIES A SCOPE, and that field is load-bearing: RequireDeviceToken
 // compares the route's requirement against Device.Scope, so a Device with an empty
 // Scope answers 403 and no handler in this file would ever run.
-type controlVerifier struct{}
+type controlStreamVerifier struct{}
 
-// VerifyDeviceToken implements auth.TokenVerifier for the control fixtures.
-func (*controlVerifier) VerifyDeviceToken(_ context.Context, token string) (auth.Device, error) {
+// VerifyDeviceToken implements auth.TokenVerifier for the stream fixtures.
+func (*controlStreamVerifier) VerifyDeviceToken(_ context.Context, token string) (auth.Device, error) {
 	switch token {
-	case controlTestToken:
+	case controlStreamToken:
 		return auth.Device{ID: controlTestDevice, Name: "control-test", Scope: auth.ScopeDevice, UserID: controlTestUser}, nil
 	case controlTestUnownedToken:
 		return auth.Device{ID: controlTestUnownedDevice, Name: "control-test-unowned", Scope: auth.ScopeDevice}, nil
@@ -297,7 +309,7 @@ func newControlFixture(t *testing.T) *controlFixture {
 
 	authDouble := newControlAuthorizer()
 	deps := testDeps()
-	deps.Verifier = &controlVerifier{}
+	deps.Verifier = &controlStreamVerifier{}
 	deps.Control = ControlDeps{
 		Auth:            authDouble,
 		Store:           controlStoreDouble{},
@@ -342,7 +354,7 @@ func TestControlStreamSetsTheSSEHeadersAndFlushes(t *testing.T) {
 	f := newControlFixture(t)
 	f.auth.live[controlTestDevice] = false
 
-	rec := f.do(t, http.MethodGet, controlStreamPath, controlTestToken)
+	rec := f.do(t, http.MethodGet, controlStreamPath, controlStreamToken)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET %s with a valid device token = %d, want 200 (body %q)",
 			controlStreamPath, rec.Code, rec.Body.String())
@@ -394,7 +406,7 @@ func TestControlStreamIsNotGzippedForAClientThatAsksForIt(t *testing.T) {
 	f.auth.live[controlTestDevice] = false
 
 	req := httptest.NewRequest(http.MethodGet, controlStreamPath, nil)
-	req.Header.Set("Authorization", "Bearer "+controlTestToken)
+	req.Header.Set("Authorization", "Bearer "+controlStreamToken)
 	req.Header.Set("Accept-Encoding", "gzip")
 	rec := httptest.NewRecorder()
 	f.srv.Router().ServeHTTP(rec, req)
@@ -518,7 +530,7 @@ func TestControlStreamAnswers503WithoutADatabase(t *testing.T) {
 	}
 
 	deps := testDeps()
-	deps.Verifier = &controlVerifier{}
+	deps.Verifier = &controlStreamVerifier{}
 	logger, logBuf := newTestLogger()
 	withVerifier, err := New(testConfig(), logger, deps)
 	if err != nil {
@@ -526,7 +538,7 @@ func TestControlStreamAnswers503WithoutADatabase(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, controlStreamPath, nil)
-	req.Header.Set("Authorization", "Bearer "+controlTestToken)
+	req.Header.Set("Authorization", "Bearer "+controlStreamToken)
 	rec = httptest.NewRecorder()
 	withVerifier.Router().ServeHTTP(rec, req)
 
@@ -538,7 +550,7 @@ func TestControlStreamAnswers503WithoutADatabase(t *testing.T) {
 	if body := rec.Body.String(); !strings.Contains(body, "unavailable") {
 		t.Errorf("the 503 body %q does not say the surface is unavailable", body)
 	}
-	if strings.Contains(logBuf.String(), controlTestToken) {
+	if strings.Contains(logBuf.String(), controlStreamToken) {
 		t.Error("the bearer token appears in the log stream, and a credential is never logged")
 	}
 }
@@ -554,7 +566,7 @@ func TestControlStreamAnswers503WithoutADatabase(t *testing.T) {
 func TestControlDecisionsIsForbiddenForADeviceToken(t *testing.T) {
 	f := newControlFixture(t)
 
-	rec := f.do(t, http.MethodPost, controlDecisionsPath, controlTestToken)
+	rec := f.do(t, http.MethodPost, controlDecisionsPath, controlStreamToken)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("POST %s with a valid device token = %d, want 403 (body %q): a device "+
 			"token proves a machine and only a human session may answer a permission "+
@@ -573,13 +585,13 @@ func TestControlDecisionsIsForbiddenForADeviceToken(t *testing.T) {
 	// THE 403 DOES NOT DEPEND ON THE COLLABORATORS, which is why this route answers
 	// 403 rather than the group's 503: R3 is a fact about principals.
 	deps := testDeps()
-	deps.Verifier = &controlVerifier{}
+	deps.Verifier = &controlStreamVerifier{}
 	withoutControl, err := New(testConfig(), quietTestLogger(), deps)
 	if err != nil {
 		t.Fatalf("New() returned an error: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodPost, controlDecisionsPath, nil)
-	req.Header.Set("Authorization", "Bearer "+controlTestToken)
+	req.Header.Set("Authorization", "Bearer "+controlStreamToken)
 	rec = httptest.NewRecorder()
 	withoutControl.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
@@ -721,7 +733,7 @@ func openControlStream(t *testing.T, srv *Server) net.Conn {
 	if err != nil {
 		t.Fatalf("building the stream request: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+controlTestToken)
+	req.Header.Set("Authorization", "Bearer "+controlStreamToken)
 	req.Header.Set("Accept", "text/event-stream")
 
 	transport := &http.Transport{DisableCompression: true}

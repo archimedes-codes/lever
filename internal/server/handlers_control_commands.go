@@ -77,27 +77,30 @@ import (
 	"github.com/archimedes-codes/lever/internal/store"
 )
 
-// controlCommandSender is the one seam this file declares, and it is the narrowest
-// thing step (5) needs: put one command on one Target's open stream.
+// THERE IS NO controlCommandSender INTERFACE, and the absence is the Wave 2 seam
+// decision this card settled rather than an omission.
 //
-// THE NAME IS DELIBERATELY NOT ControlAuthorizer, ControlStore, ControlDeps or
-// anything else in Task 3's namespace, because a same-named type in the same package
-// is a compile error at fan-in. This is a DIFFERENT seam from those three: it is the
-// registry of open streams, which is Task 3's control.go, and which holds STREAMS
-// ONLY.
+// Task 4's sibling draft declared one — SendCommand(ctx, targetID, row) (delivered, err) —
+// and hung it on a SECOND ControlDeps field named `Sender`. The registry behind it is the
+// registry ControlDeps.Streams already is, so one field carries both duties: a `Streams` with
+// no `Sender` compiles and silently 202s every command, which is exactly the partially wired
+// state ControlDeps' own doc refuses to represent.
 //
-// The signature takes the ledger ROW rather than the request body, and that is the
-// never-store rule enforced on a parameter list: there is no payload to pass, and
-// passing the recorded row is what makes it structurally impossible for a field this
-// handler never validated to reach a Target.
-type controlCommandSender interface {
-	// SendCommand hands one command to the open stream for targetID, and reports
-	// whether a stream was open at all. The bool is false when the Target has no
-	// stream, which is a STATE and not an error: the command was recorded and
-	// nothing will deliver it.
-	SendCommand(ctx context.Context, targetID string, command store.CommandRow) (delivered bool, err error)
-}
-
+// THE SIGNATURE SURVIVES AS THE METHOD'S, on control.go's *controlStreamRegistry.SendCommand,
+// and with it the two facts the interface existed to state: the ledger ROW is the parameter
+// rather than the request body, which is the never-store rule enforced on a parameter list —
+// there is no payload to pass, and passing the recorded row makes it structurally impossible
+// for a field this handler never validated to reach a Target — and the bool is a STATE and not
+// an error. A false bool means the Target has no stream: the command was recorded and nothing
+// will deliver it, which the handler renders as 202. An error means a stream was there and the
+// write could not be made, which it renders as 502 with the row still recorded.
+//
+// THE TYPE IS *controlStreamRegistry AND NOT AN INTERFACE FOR ONE REASON: it is
+// unexported, so it can only be named inside this package, and a seam that only this package
+// can satisfy is not a seam — it is a field. controlCommandRateLimiter is the counterexample
+// and it stays an interface, because Task 7 wires a ratelimit.Limiter from another package
+// into it.
+//
 // controlCommandVerb is one member of the closed verb set.
 //
 // It is a named string type rather than a bare constant so the five members are one
@@ -328,10 +331,11 @@ var controlOutstandingCommands = &controlCommandBound{}
 func (s *Server) handleControlCommand(w http.ResponseWriter, r *http.Request) {
 	// The nil check first, on every control route, before any body is read.
 	//
-	// s.deps.Control is Task 3's field on server.Deps and it does not exist in this
-	// worktree: the two tasks are in the same wave and this one may not edit
-	// server.go. The field lands at fan-in and this handler reads it there.
-	if s.deps.Control == nil {
+	// Deps.Control is a ControlDeps VALUE, so the absence answer is controlReady's
+	// rather than a comparison against nil: a surface with no Auth, no Store or no
+	// Presence cannot serve a control session, and that is the one fact this arm
+	// reports. Every other control route reads it the same way.
+	if !s.deps.Control.controlReady() {
 		respondError(w, http.StatusServiceUnavailable, controlUnavailableMessage)
 		return
 	}
@@ -372,7 +376,7 @@ func (s *Server) handleControlCommand(w http.ResponseWriter, r *http.Request) {
 	// THE BOUND IS THIS FILE'S OWN AND IT IS NOT ON THE REGISTRY: Task 3's registry
 	// holds STREAMS ONLY and exposes a stream count for the shutdown log, so the
 	// count cannot live there even by delegation.
-	acquired, _ := controlOutstandingCommands.controlAcquire(device.ID)
+	acquired := controlOutstandingCommands.controlAcquire(device.ID)
 	if !acquired {
 		respondError(w, http.StatusTooManyRequests, controlTooManyCommandsMessage)
 		return
@@ -483,7 +487,11 @@ func (s *Server) handleControlCommand(w http.ResponseWriter, r *http.Request) {
 	// cannot fail open.
 	defer controlOutstandingCommands.controlRelease(device.ID)
 
-	delivered, err := s.deps.Control.Sender.SendCommand(r.Context(), req.TargetID, row)
+	// STEP (5), and it reaches the SAME registry ControlDeps.Streams is: the field
+	// carries the open-stream count for Task 7's shutdown log AND the delivery, so
+	// there is one registry per process and the handler cannot deliver to a different
+	// one than it counted.
+	delivered, err := s.deps.Control.Streams.SendCommand(r.Context(), req.TargetID, row)
 	if err != nil {
 		// 502, and the command IS recorded: the body says so, because a caller that
 		// read this as "nothing happened" would retry a key the ledger already holds.
@@ -543,7 +551,7 @@ func (s *Server) handleControlCommand(w http.ResponseWriter, r *http.Request) {
 // THE OWNER COMES FROM THE CONTEXT, so this route is self-scoped by construction and
 // the ledger's own user_id predicate is the second bound rather than the first.
 func (s *Server) handleControlRecentCommands(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Control == nil {
+	if !s.deps.Control.controlReady() {
 		respondError(w, http.StatusServiceUnavailable, controlUnavailableMessage)
 		return
 	}

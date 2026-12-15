@@ -67,7 +67,6 @@ import (
 	"time"
 
 	"github.com/archimedes-codes/lever/internal/auth"
-	"github.com/archimedes-codes/lever/internal/presence"
 )
 
 // The Last Will's CLOSED vocabulary, and the point of the closure is that lever
@@ -259,8 +258,9 @@ type controlTargetsResponse struct {
 // re-pointed at another device.
 func (s *Server) handleControlBeat(w http.ResponseWriter, r *http.Request) {
 	// First statement, before any body is read: a deployment with no control
-	// surface must not spend a request's worth of parsing to answer 503.
-	if s.deps.Control == nil {
+	// surface must not spend a request's worth of parsing to answer 503. Deps.Control
+	// is a VALUE, so the absence answer is controlReady's and not a nil comparison.
+	if !s.deps.Control.controlReady() {
 		respondError(w, http.StatusServiceUnavailable, controlUnavailableMessage)
 		return
 	}
@@ -272,7 +272,9 @@ func (s *Server) handleControlBeat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req controlBeatRequest
-	if err := decodeControlBody(r.Body, &req, maxControlBodyBytes); err != nil {
+	// THE BOUND IS Baked INTO decodeControlBody's ONE limit — maxControlBodyBytes — and
+	// the caller does not repeat it: a second argument would be a second bound.
+	if err := decodeControlBody(r.Body, &req); err != nil {
 		respondControlDecodeError(w, err)
 		return
 	}
@@ -314,7 +316,7 @@ func (s *Server) handleControlBeat(w http.ResponseWriter, r *http.Request) {
 // matters" — so there is no 404 arm to write, and writing one would let a caller
 // learn whether a device had recently beaten.
 func (s *Server) handleControlRelease(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Control == nil {
+	if !s.deps.Control.controlReady() {
 		respondError(w, http.StatusServiceUnavailable, controlUnavailableMessage)
 		return
 	}
@@ -350,7 +352,7 @@ func (s *Server) handleControlRelease(w http.ResponseWriter, r *http.Request) {
 // that read absence as death would be guessing, which is what the lease exists to
 // avoid.
 func (s *Server) handleControlTargets(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Control == nil {
+	if !s.deps.Control.controlReady() {
 		respondError(w, http.StatusServiceUnavailable, controlUnavailableMessage)
 		return
 	}

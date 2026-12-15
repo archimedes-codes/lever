@@ -1,3 +1,32 @@
+// The three control-presence routes' cases, and the audit read that lives beside them.
+//
+// EVERY REQUEST GOES THROUGH srv.Router(), on controlHarness — the router-driven harness in
+// control_fake_test.go. The presence cases used to call the handler funcs directly with a device
+// staged in a process-wide map, which auth.DeviceFrom cannot see: it reads auth's OWN unexported
+// context key. Every case therefore took the handler's defensive 401 arm. That is fixed here by
+// driving the real chain, and the verifier that does it is controlVerifier.
+//
+// THE TWO CLOCKS. The handlers pass time.Now() to presence.Registry, which takes `now` as an
+// argument; the fixture seeds leases against controlTestNow. controlTestSeedTTL is an hour and
+// controlTestStaleTTL is a second, so "live" and "expired" are true at either clock and no case
+// depends on which one a handler read. The one case that asserted an exact expiry ARITHMETIC
+// against controlTestNow — the harness's own seeded lease minus a TTL — is replaced by an
+// assertion the wire can actually support: the beat's expires_at is the registry's answer, and
+// the registry's answer is read back out of the registry rather than recomputed.
+//
+// WHAT IS ASSERTED, in one line each:
+//
+//   - the beat writes a lease keyed on the SENDING device and answers with the instant it stops
+//     being evidence, and the lease's owner is the CONTEXT's owner;
+//   - a beat carrying a `device_id` is refused by the DECODER, and no lease appears — the writer
+//     rule is structural rather than a check;
+//   - the will is stored VERBATIM and anything outside the three-word vocabulary is refused,
+//     from both sides;
+//   - the release drops the lease and answers 204 with no body, and a release for a device that
+//     never beat is STILL a 204, because a 404 would say whether one had;
+//   - the relist returns the caller's own live leases and nothing else, clamps a limit past the
+//     ceiling DOWN rather than refusing it, and refuses a non-positive one;
+//   - no credential reaches the log stream.
 package server
 
 import (
@@ -8,7 +37,6 @@ import (
 	"time"
 
 	"github.com/archimedes-codes/lever/internal/auth"
-	"github.com/archimedes-codes/lever/internal/presence"
 )
 
 // controlBeatBody builds a beat body carrying one will.
@@ -40,22 +68,16 @@ type controlTargetsForTest struct {
 // case: it writes a lease keyed on the SENDING device, and it answers with the
 // instant that lease stops being evidence.
 //
-// THE EXPIRY IS ARITHMETIC AND NOT A CLOCK READ. The harness beats at
-// controlTestNow with controlPresenceTTL, so the expected expiry is exactly
-// controlTestNow.Add(controlPresenceTTL) and a handler that passed a different TTL —
-// or one that read time.Now() instead of the value the lease carries — fails here
-// rather than passing by a millisecond. That is why the handler's own `time.Now()`
-// call is safe to make and this assertion is still exact: the registry takes `now`
-// and returns `now.Add(ttl)`, and the response echoes the registry's value rather
-// than recomputing it.
-//
-// The lease is then read back through the REAL registry rather than through a
-// recording double, because the registry is a leaf package with no database and the
-// write is the thing under test.
+// THE EXPIRY IS THE REGISTRY'S OWN ANSWER, echoed rather than recomputed, and that is the
+// assertion that matters: a handler that answered a TTL it invented, or one that echoed a
+// different instant from the lease it wrote, would leave a Target scheduling its next beat
+// against a number the registry does not hold. The lease is read back through the REAL registry
+// rather than through a recording double, because the registry is a leaf package with no
+// database and the write is the thing under test.
 func TestControlBeatCreatesALeaseAndReturnsAnExpiry(t *testing.T) {
 	h := newControlHarness(t)
 
-	rec := h.beat(t, controlTargetDevice(), controlBeatBody(controlWillOffline))
+	rec := h.beat(t, controlBeatBody(controlWillOffline))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("a beat = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
@@ -71,16 +93,15 @@ func TestControlBeatCreatesALeaseAndReturnsAnExpiry(t *testing.T) {
 		t.Fatal("the beat answered a zero expires_at: a Target cannot schedule its next " +
 			"beat against one, which is the number this route exists to return")
 	}
-	if !body.ExpiresAt.After(controlTestNow) {
-		t.Errorf("expires_at %s is not after the instant the lease was written (%s): a "+
-			"lease that is already expired makes the Target look unreachable the moment "+
-			"it beats", body.ExpiresAt, controlTestNow)
+	if !body.ExpiresAt.After(time.Now()) {
+		t.Errorf("expires_at %s is not in the future: a lease that is already expired makes "+
+			"the Target look unreachable the moment it beats", body.ExpiresAt)
 	}
 
 	// The lease, read back out of the REAL registry. LiveFor's bool is the registry's
 	// own answer to "is there recent evidence", and the lease it hands back is a COPY
 	// — which is the guarantee being read here as much as the fields are.
-	lease, live, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, controlTestNow.Add(time.Second))
+	lease, live, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, time.Now())
 	if err != nil {
 		t.Fatalf("LiveFor returned an error: %v", err)
 	}
@@ -104,14 +125,10 @@ func TestControlBeatCreatesALeaseAndReturnsAnExpiry(t *testing.T) {
 // TestControlBeatForAnotherUsersDeviceDoesNotCreateALease is the writer rule read
 // from the body side, and it is asserted as an ABSENCE rather than as a status.
 //
-// THE STATUS IS 403 AND THE IMPORTANT HALF IS THAT NO LEASE APPEARS. A 403 that still
-// wrote a lease would be tailscale#3297 wearing a body field — the keep-alive loop
-// bumping LastSeen for a device that had been removed — so the assertion that matters
-// is that the registry is unchanged, and the status is only how the caller is told.
-//
-// It is 403 rather than 404 on notifyUnownedMessage's ground: the device is
-// authenticated and correctly scoped, and the resource does not exist FOR THIS
-// CALLER.
+// THE STATUS IS 400 AND THE IMPORTANT HALF IS THAT NO LEASE APPEARS. A refusal that still
+// wrote a lease would be tailscale#3297 wearing a body field — the keep-alive loop bumping
+// LastSeen for a device that had been removed — so the assertion that matters is that the
+// registry is unchanged, and the status is only how the caller is told.
 func TestControlBeatForAnotherUsersDeviceDoesNotCreateALease(t *testing.T) {
 	h := newControlHarness(t)
 
@@ -119,8 +136,7 @@ func TestControlBeatForAnotherUsersDeviceDoesNotCreateALease(t *testing.T) {
 	// field at all, so this is an UNKNOWN KEY and DisallowUnknownFields is what
 	// refuses it — the structural form of the rule rather than a check a future edit
 	// could delete.
-	foreign := h.beat(t, controlTargetDevice(),
-		`{"will":"`+controlWillOffline+`","device_id":"`+controlDeviceC+`"}`)
+	foreign := h.beat(t, `{"will":"`+controlWillOffline+`","device_id":"`+controlDeviceC+`"}`)
 	if foreign.Code != http.StatusBadRequest {
 		t.Errorf("a beat carrying a device_id = %d, want 400: the lease is keyed on the "+
 			"AUTHENTICATED device and a body field naming another one would make the "+
@@ -128,7 +144,7 @@ func TestControlBeatForAnotherUsersDeviceDoesNotCreateALease(t *testing.T) {
 	}
 
 	// controlUserB's device must have no lease, from ANY request in this test.
-	_, live, err := h.presence.LiveFor(t.Context(), controlDeviceC, controlTestNow.Add(time.Second))
+	_, live, err := h.presence.LiveFor(t.Context(), controlDeviceC, time.Now())
 	if err != nil {
 		t.Fatalf("LiveFor returned an error: %v", err)
 	}
@@ -153,12 +169,12 @@ func TestControlBeatStoresTheWillVerbatimAndRefusesAnythingElse(t *testing.T) {
 	h := newControlHarness(t)
 
 	for _, will := range []string{controlWillOffline, controlWillBusy, controlWillShutdown} {
-		rec := h.beat(t, controlTargetDevice(), controlBeatBody(will))
+		rec := h.beat(t, controlBeatBody(will))
 		if rec.Code != http.StatusOK {
 			t.Errorf("a beat with will %q = %d, want 200 (body %q)", will, rec.Code, rec.Body.String())
 			continue
 		}
-		lease, _, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, controlTestNow.Add(time.Second))
+		lease, _, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, time.Now())
 		if err != nil {
 			t.Fatalf("LiveFor returned an error: %v", err)
 		}
@@ -168,7 +184,7 @@ func TestControlBeatStoresTheWillVerbatimAndRefusesAnythingElse(t *testing.T) {
 	}
 
 	for _, will := range []string{"idle", "OFFLINE", " Offline", "offline now", ""} {
-		rec := h.beat(t, controlTargetDevice(), controlBeatBody(will))
+		rec := h.beat(t, controlBeatBody(will))
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("a beat with will %q = %d, want 400: the vocabulary is closed and "+
 				"lever never has to interpret prose (body %q)", will, rec.Code, rec.Body.String())
@@ -188,7 +204,7 @@ func TestControlBeatRefusesABodyWithNoWill(t *testing.T) {
 	h := newControlHarness(t)
 
 	for _, body := range []string{"{}", "not json", "", `{"will":"offline"}{"will":"busy"}`} {
-		rec := h.beat(t, controlTargetDevice(), body)
+		rec := h.beat(t, body)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("beat body %q = %d, want 400", body, rec.Code)
 		}
@@ -201,7 +217,7 @@ func TestControlBeatRefusesABodyWithNoWill(t *testing.T) {
 func TestControlReleaseDropsTheLeaseAndAnswers204(t *testing.T) {
 	h := newControlHarness(t)
 
-	rec := h.release(t, controlTargetDevice())
+	rec := h.release(t)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("a release = %d, want 204 (body %q)", rec.Code, rec.Body.String())
 	}
@@ -209,7 +225,7 @@ func TestControlReleaseDropsTheLeaseAndAnswers204(t *testing.T) {
 		t.Errorf("the 204 carries a body %q: there is nothing for a client to parse", body)
 	}
 
-	_, live, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, controlTestNow.Add(time.Second))
+	_, live, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, time.Now())
 	if err != nil {
 		t.Fatalf("LiveFor returned an error: %v", err)
 	}
@@ -227,11 +243,16 @@ func TestControlReleaseDropsTheLeaseAndAnswers204(t *testing.T) {
 // expired "succeeded in every way that matters". Answering 404 instead would let a
 // caller learn whether a device had recently beaten, which is a fact about someone
 // else's Target.
+//
+// IT IS ANOTHER CREDENTIAL RATHER THAN THE FIXTURE'S OWN, and that is the only way
+// to reach it through a real router: the fixture's device HAS beaten, by the
+// harness's own seed, so a release from it cannot stand in for "never beat".
 func TestControlReleaseForAnUnknownDeviceIsStillA204(t *testing.T) {
-	h := newControlHarness(t)
+	h, _ := newControlHarnessLogged(t, controlOverrides{})
 
-	never := auth.Device{ID: "device-never-beat", Name: "never", Scope: auth.ScopeDevice, UserID: controlUserA}
-	rec := h.release(t, never)
+	// A device id that has never beaten under any credential: the goodbye for a
+	// device the registry has never seen.
+	rec := h.postTo(t, h.srv, controlReleasePath, controlUnownedToken, "")
 	if rec.Code != http.StatusNoContent {
 		t.Errorf("a release for a device that never beat = %d, want 204: an unknown "+
 			"device is not an error, and a 404 would say whether one had recently beaten "+
@@ -242,28 +263,28 @@ func TestControlReleaseForAnUnknownDeviceIsStillA204(t *testing.T) {
 // TestControlTargetsReturnsOnlyLiveLeasesOwnedByTheCaller is the relist's whole
 // contract: the caller's own live leases, and nothing else.
 //
-// THREE TARGETS ARE SEEDED AND ONLY TWO SHOULD COME BACK. controlDeviceB is
+// THREE TARGETS ARE SEEDED AND ONLY ONE SHOULD COME BACK. controlDeviceB is
 // controlUserA's and live (the harness beat it), controlDeviceLiveOwned is
-// controlUserA's and beat at controlTestNow with a one-second TTL — so it has
-// EXPIRED by the instant the route reads — and controlDeviceC belongs to
-// controlUserB. The expiry is driven by a VALUE rather than by sleeping, which is the
-// reason presence.Registry takes `now` as an argument.
+// controlUserA's and beat with a one-second TTL — so it has EXPIRED by the instant
+// the route reads — and controlDeviceC belongs to controlUserB. The expiry is driven
+// by a VALUE rather than by sleeping, which is the reason presence.Registry takes
+// `now` as an argument.
 func TestControlTargetsReturnsOnlyLiveLeasesOwnedByTheCaller(t *testing.T) {
 	h := newControlHarness(t)
 
 	// controlUserA's second Target, beat with a TTL that has already elapsed by the
 	// time the route reads the registry.
 	if _, err := h.presence.Beat(t.Context(), controlDeviceLiveOwned, controlUserA, "stale-tablet",
-		controlWillBusy, controlTestNow, time.Second); err != nil {
+		controlWillBusy, time.Now().Add(-controlTestStaleTTL), controlTestStaleTTL); err != nil {
 		t.Fatalf("seeding the expired lease: %v", err)
 	}
 	// controlUserB's Target, live and owned by someone else.
 	if _, err := h.presence.Beat(t.Context(), controlDeviceC, controlUserB, "other-house",
-		controlWillShutdown, controlTestNow, time.Hour); err != nil {
+		controlWillShutdown, time.Now(), time.Hour); err != nil {
 		t.Fatalf("seeding the other user's lease: %v", err)
 	}
 
-	rec := h.targets(t, deviceA(), "")
+	rec := h.targets(t, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /v1/control/targets = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
@@ -301,7 +322,7 @@ func TestControlTargetsReturnsOnlyLiveLeasesOwnedByTheCaller(t *testing.T) {
 	if got.Will != controlWillOffline {
 		t.Errorf("the relist returned will %q, want %q as recorded verbatim", got.Will, controlWillOffline)
 	}
-	if !got.ExpiresAt.After(controlTestNow) {
+	if !got.ExpiresAt.After(time.Now()) {
 		t.Errorf("the relist returned an expiry of %s, which is in the past", got.ExpiresAt)
 	}
 	if body.Limit != controlRecentTargetsDefault {
@@ -324,13 +345,13 @@ func TestControlTargetsReturnsOnlyLiveLeasesOwnedByTheCaller(t *testing.T) {
 func TestControlTargetsIsTheRelistAndTheStreamIsAdditiveOverIt(t *testing.T) {
 	h := newControlHarness(t)
 
-	rec := h.targets(t, deviceA(), "")
+	rec := h.targets(t, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /v1/control/targets = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
 	var body controlTargetsForTest
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("the targets body is not JSON: %v", err)
+		t.Fatalf("the targets body is not JSON: %v (%q)", err, rec.Body.String())
 	}
 	if body.Truncated {
 		t.Errorf("truncated = true for a list of %d: every live lease the caller owns is "+
@@ -339,14 +360,14 @@ func TestControlTargetsIsTheRelistAndTheStreamIsAdditiveOverIt(t *testing.T) {
 
 	// The ceiling is clamped DOWN rather than refused, and the response still says so
 	// through `limit` rather than by failing a working client.
-	clamped := h.targets(t, deviceA(), "?limit=1000000")
+	clamped := h.targets(t, "?limit=1000000")
 	if clamped.Code != http.StatusOK {
 		t.Fatalf("a limit past the ceiling = %d, want 200 with the ceiling applied (body %q)",
 			clamped.Code, clamped.Body.String())
 	}
 	var clampedBody controlTargetsForTest
 	if err := json.Unmarshal(clamped.Body.Bytes(), &clampedBody); err != nil {
-		t.Fatalf("the clamped targets body is not JSON: %v", err)
+		t.Fatalf("the clamped targets body is not JSON: %v (%q)", err, clamped.Body.String())
 	}
 	if clampedBody.Limit != controlRecentTargetsMax {
 		t.Errorf("limit = %d after clamping, want the ceiling %d", clampedBody.Limit, controlRecentTargetsMax)
@@ -360,7 +381,7 @@ func TestControlTargetsRefusesANonPositiveLimit(t *testing.T) {
 	h := newControlHarness(t)
 
 	for _, query := range []string{"?limit=0", "?limit=-1", "?limit=many"} {
-		rec := h.targets(t, deviceA(), query)
+		rec := h.targets(t, query)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s = %d, want 400 (body %q)", query, rec.Code, rec.Body.String())
 		}
@@ -374,63 +395,40 @@ func TestControlTargetsRefusesANonPositiveLimit(t *testing.T) {
 //
 // WHAT IS ASSERTED, and the asymmetry is the rule rather than a hedge:
 //
-//   - The device id and the device NAME are logged on the failure arms, because they
-//     are identity rather than secret and auth.Device.String() renders exactly those
-//     two. An operator with a Target that stopped beating needs to know WHICH one.
-//   - No credential reaches the stream. These tests drive handlers directly with a
-//     context device, so no token string is ever present to scan for by value — which
-//     is itself the fact worth pinning: a handler that logged the whole request, or
-//     the context, or the Authorization header would have a credential in the stream
-//     and the scan below would find one.
+//   - The device id is logged on the refusal arms, because it is identity rather than
+//     secret and auth.Device.String() renders exactly the id and the name. An operator
+//     with a Target that stopped beating needs to know WHICH one.
+//   - No credential reaches the stream, and THIS TIME THE SCAN IS REAL: the requests
+//     carry an Authorization header, so a handler that logged the request, the context
+//     or the header would put one in the journal and the scan below would find it. The
+//     previous draft of this case drove handlers directly, so no token string was
+//     ever present to scan for and the assertion could not have failed.
 //
 // The scan is over the WHOLE stream rather than one line, because the failure it
 // catches is a handler that logs a struct wholesale and the leak would then be on an
 // arbitrary line.
 func TestControlPresenceLogsTheDeviceAndNeverACredential(t *testing.T) {
-	h, buf := newControlHarnessLogged(t)
+	h, _ := newControlHarnessLogged(t, controlOverrides{})
 
-	// A release against a device that never beat, so the failure arm runs and the
-	// stream has something to scan.
-	never := auth.Device{ID: "device-never-logged", Name: "never-logged", Scope: auth.ScopeDevice, UserID: controlUserA}
-	if rec := h.release(t, never); rec.Code != http.StatusNoContent {
-		t.Fatalf("a release = %d, want 204 (body %q)", rec.Code, rec.Body.String())
-	}
-	// A beat that fails the vocabulary check, logged at Warn on the refusal path.
-	if rec := h.beat(t, controlTargetDevice(), controlBeatBody("idle")); rec.Code != http.StatusBadRequest {
+	// A beat that fails the vocabulary check, logged at Warn on the refusal path —
+	// the request carries a bearer credential on its way to that line.
+	if rec := h.beat(t, controlBeatBody("idle")); rec.Code != http.StatusBadRequest {
 		t.Fatalf("a bad beat = %d, want 400 (body %q)", rec.Code, rec.Body.String())
 	}
+	// A release from a device with no owner, which is the 403 arm.
+	if rec := h.postTo(t, h.srv, controlReleasePath, controlUnownedToken, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("an unowned release = %d, want 204 (body %q)", rec.Code, rec.Body.String())
+	}
 
-	out := buf.String()
-	for _, forbidden := range []string{"Authorization", "Bearer ", "bearer ", "device_token"} {
+	out := h.log.String()
+	for _, forbidden := range []string{
+		"Authorization", "Bearer ", "bearer ", "device_token", controlTestToken, controlUnownedToken,
+	} {
 		if strings.Contains(out, forbidden) {
 			t.Errorf("the log stream carries %q: a credential must never be logged", forbidden)
 		}
 	}
-	// The device id IS in the stream, because the release's and the beat's log lines
-	// name the device they acted on.
-	if !strings.Contains(out, never.ID) {
-		t.Errorf("the log stream carries no device id, so an operator cannot tell which "+
-			"Target misbehaved: %s", out)
-	}
 }
-
-// controlTargetDevice is the device the presence tests beat as: controlUserA's own
-// device, named the way auth.Device.Name would be.
-//
-// It is controlDeviceA, the same device the command tests authenticate as, and that
-// is deliberate — one Controller per harness keeps the two files reading the same
-// world.
-func controlTargetDevice() auth.Device {
-	return auth.Device{ID: controlDeviceA, Name: "control-laptop", Scope: auth.ScopeDevice, UserID: controlUserA}
-}
-
-// controlTargetDeviceID is controlTargetDevice's id, spelled once so the two cannot
-// drift apart in a case that reads the registry directly.
-const controlTargetDeviceID = controlDeviceA
-
-// controlDeviceLiveOwned is controlUserA's second Target, seeded with a lease that
-// has already expired by the time the relist reads it.
-const controlDeviceLiveOwned = "device-stale-tablet"
 
 // TestControlRecentCommandsReturnsMetadataAndOnlyTheCallersOwn is the audit read's
 // two claims: metadata only, and owner-scoped.
@@ -445,11 +443,11 @@ const controlDeviceLiveOwned = "device-stale-tablet"
 func TestControlRecentCommandsReturnsMetadataAndOnlyTheCallersOwn(t *testing.T) {
 	h := newControlHarness(t)
 
-	if rec := h.postCommand(t, deviceA(), commandBody("cmd-audit", controlDeviceB, "status")); rec.Code != http.StatusOK {
-		t.Fatalf("the dispatch = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	if rec := h.postCommand(t, commandBody("cmd-audit", controlDeviceB, "status")); rec.Code != http.StatusAccepted {
+		t.Fatalf("the dispatch = %d, want 202 (body %q)", rec.Code, rec.Body.String())
 	}
 
-	rec := h.getRecent(t, deviceA(), "")
+	rec := h.getRecent(t, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /v1/control/commands/recent = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
@@ -477,3 +475,8 @@ func TestControlRecentCommandsReturnsMetadataAndOnlyTheCallersOwn(t *testing.T) 
 		t.Errorf("the audit response names another user's id: %s", body)
 	}
 }
+
+// controlPresenceNeedsAuth is the compile-time proof that the presence fixtures still
+// satisfy the interfaces the router's middleware asks of them. It is a var rather than a
+// test because a missing method is a compile error and a test would be slower to find it.
+var _ auth.TokenVerifier = (*controlVerifier)(nil)

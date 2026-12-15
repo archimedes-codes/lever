@@ -185,8 +185,12 @@ func (s *Server) handleControlStream(w http.ResponseWriter, r *http.Request) {
 	// pattern read after this handler returns may belong to another request
 	// entirely. Reading it once, into a local, is the only safe moment.
 	routePattern := controlStreamRoutePattern(r)
-	opened := streams.Open()
-	defer streams.Close()
+	// THE REGISTRATION IS WHAT MAKES STEP (5) OF THE COMMAND ROUTE REACHABLE. Open
+	// hands back the handle this handler writes to and the count including it, and
+	// the deferred Close is what keeps the count honest when this request ends —
+	// on every path out, including the revoked ones and the cancelled one.
+	stream, opened := streams.Open(device.ID)
+	defer streams.controlRelease(stream)
 
 	s.logger.Info("control: stream opened",
 		"device_id", device.ID,
@@ -265,6 +269,27 @@ func (s *Server) handleControlStream(w http.ResponseWriter, r *http.Request) {
 				return
 			case !live:
 				s.closeRevoked(w, r)
+				return
+			}
+		case frame, ok := <-stream.out:
+			// A COMMAND ARRIVED. This is the read end of the channel
+			// control.go's SendCommand writes to, and the reason it is a select
+			// arm rather than a second goroutine is that the writer must not hold
+			// a mutex over the write: the handler drains here, so a send is one
+			// non-blocking channel write and never an HTTP write.
+			//
+			// A closed channel is not reachable — Close only removes the handle
+			// from the registry, and a handle nobody holds is one nobody writes to
+			// — so `!ok` is guarded anyway rather than left to be discovered: a
+			// closed channel reads forever in a select and would pin this
+			// goroutine at 100% CPU with the stream still open.
+			if !ok {
+				return
+			}
+			if !s.writeSSE(w, r, EventCommand, frame) {
+				// The connection is gone. R2 makes this a deny and there is
+				// nothing to queue for: the frame is dropped and the loop ends,
+				// which is the same answer the ctx.Done() arm gives.
 				return
 			}
 		}

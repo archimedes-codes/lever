@@ -18,12 +18,16 @@
 package server
 
 import (
+	"context"
+	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/archimedes-codes/lever/internal/presence"
+	"github.com/archimedes-codes/lever/internal/store"
 )
 
 // TestControlStreamRegistryCountsUpDown is the arithmetic, in the order a session
@@ -36,22 +40,191 @@ func TestControlStreamRegistryCountsUpDown(t *testing.T) {
 			"an init", got)
 	}
 
-	if got := registry.Open(); got != 1 {
+	first, got := registry.Open("device-a")
+	if got != 1 {
 		t.Errorf("the first Open() returned %d, want 1", got)
 	}
-	if got := registry.Open(); got != 2 {
+	second, got := registry.Open("device-b")
+	if got != 2 {
 		t.Errorf("the second Open() returned %d, want 2: the return value is the count "+
 			"INCLUDING this stream, so a caller can log it without a second read that "+
 			"would race", got)
 	}
 
-	registry.Close()
+	registry.controlRelease(first)
 	if got := registry.Live(); got != 1 {
 		t.Errorf("Live() = %d after one of two streams closed, want 1", got)
 	}
-	registry.Close()
+	registry.controlRelease(second)
 	if got := registry.Live(); got != 0 {
 		t.Errorf("Live() = %d after both closed, want 0", got)
+	}
+}
+
+// TestControlStreamRegistryCloseIsPerStreamAndNotPerTarget is the handle's whole
+// reason for existing, and it is the case a device-id-keyed map cannot express.
+//
+// ONE DEVICE, TWO STREAMS — a Controller that reconnects before anything has noticed
+// the old connection — and closing one must leave the other counted and reachable. A map
+// keyed on the target id would have deregistered both.
+func TestControlStreamRegistryCloseIsPerStreamAndNotPerTarget(t *testing.T) {
+	registry := &controlStreamRegistry{}
+
+	first, _ := registry.Open("device-a")
+	second, _ := registry.Open("device-a")
+
+	registry.controlRelease(first)
+	if got := registry.Live(); got != 1 {
+		t.Fatalf("Live() = %d after closing one of two streams for the same device, want 1", got)
+	}
+
+	// The surviving stream is still the delivery target, which is the half that
+	// matters: a count that stayed right while the delivery went nowhere would be a
+	// quieter bug than a count that went wrong.
+	delivered, err := registry.SendCommand(t.Context(), "device-a",
+		store.CommandRow{CommandID: "cmd-alive", TargetID: "device-a", Verb: "status"})
+	if err != nil {
+		t.Fatalf("SendCommand returned an error on the surviving stream: %v", err)
+	}
+	if !delivered {
+		t.Error("SendCommand reported no stream for a device that still has one open")
+	}
+
+	registry.controlRelease(second)
+	if got := registry.Live(); got != 0 {
+		t.Errorf("Live() = %d after both closed, want 0", got)
+	}
+}
+
+// TestControlStreamRegistrySendCommandReachesTheStreamsChannel is step (5)'s delivery
+// arm, asserted on the registry rather than through a handler.
+//
+// THE FRAME IS THE CONTRACT, and the three claims in it are the ones a Controller depends
+// on: the event name is one of the five the vocabulary allows, the body is CommandEnvelope and
+// not a bare id, and the client-issued key is in it so a retry is recognisable rather than a
+// second execution (R4).
+func TestControlStreamRegistrySendCommandReachesTheStreamsChannel(t *testing.T) {
+	registry := &controlStreamRegistry{}
+	stream, _ := registry.Open("device-b")
+
+	row := store.CommandRow{
+		CommandID:    "cmd-send",
+		UserID:       "user-a",
+		TargetID:     "device-b",
+		ControllerID: "device-a",
+		Verb:         "prompt",
+	}
+	delivered, err := registry.SendCommand(t.Context(), "device-b", row)
+	if err != nil {
+		t.Fatalf("SendCommand returned an error: %v", err)
+	}
+	if !delivered {
+		t.Fatal("SendCommand reported no stream for a Target that has one open")
+	}
+
+	select {
+	case frame := <-stream.out:
+		if !strings.HasPrefix(frame, "event: "+EventCommand+"\n") {
+			t.Errorf("the frame is %q, want the %q event", frame, EventCommand)
+		}
+		for _, want := range []string{`"id":"cmd-send"`, `"verb":"prompt"`,
+			`"target_id":"device-b"`, `"controller_id":"device-a"`} {
+			if !strings.Contains(frame, want) {
+				t.Errorf("the frame %q does not carry %s", frame, want)
+			}
+		}
+	default:
+		t.Fatal("the frame never reached the stream's channel")
+	}
+}
+
+// TestControlStreamRegistrySendCommandAnswersThreeStates is the distinction the
+// at-most-once design turns on, and all three are asserted from one registry.
+//
+//   - no stream for the Target → (false, nil): the 202. Recorded and undelivered,
+//     which is the unknown state and NOT an error.
+//   - a stream that is not reading → (false, err): the 502. The write could not be
+//     made, which is a different fact from no stream at all.
+//   - a cancelled context → (false, err), before the channel is touched.
+//
+// Collapsing the first into the second would tell a Controller its command was lost when it
+// was merely queued; collapsing the second into the first would answer a success status for a
+// command that will not arrive.
+func TestControlStreamRegistrySendCommandAnswersThreeStates(t *testing.T) {
+	registry := &controlStreamRegistry{}
+
+	// (1) No stream for this Target.
+	delivered, err := registry.SendCommand(t.Context(), "device-nobody",
+		store.CommandRow{CommandID: "cmd-none", TargetID: "device-nobody"})
+	if err != nil {
+		t.Errorf("a Target with no stream answered an error %v, want (false, nil): it is a "+
+			"STATE the handler renders as 202, not a failure", err)
+	}
+	if delivered {
+		t.Error("SendCommand delivered to a Target with no stream")
+	}
+
+	// (2) A stream that is not reading.
+	stream, _ := registry.Open("device-b")
+	for range controlStreamQueueDepth {
+		select {
+		case stream.out <- "unread":
+		default:
+		}
+	}
+	delivered, err = registry.SendCommand(t.Context(), "device-b",
+		store.CommandRow{CommandID: "cmd-wedged", TargetID: "device-b"})
+	if err == nil {
+		t.Error("a full queue answered (false, nil), want an error: the write could not be " +
+			"made, and reporting it as \"no stream\" would tell a Controller the command " +
+			"was never going to arrive anywhere")
+	}
+	if delivered {
+		t.Error("SendCommand delivered to a queue that is full")
+	}
+
+	// (3) A cancelled context, refused before the channel is touched.
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	stream2, _ := registry.Open("device-c")
+	if _, err := registry.SendCommand(cancelled, "device-c",
+		store.CommandRow{CommandID: "cmd-cancelled", TargetID: "device-c"}); err == nil {
+		t.Error("a cancelled context answered no error, want one: a command for a caller " +
+			"who has gone away is not worth a slot in anyone's queue")
+	}
+	registry.controlRelease(stream2)
+}
+
+// TestControlStreamRegistryNilIsZeroAndNotAPanic is the nil-registry guard, and it
+// is worth a test rather than a comment because the nil is a REAL state: a
+// deployment with no database has no control surface, and the shutdown watcher
+// reads this count while the process is already exiting. A panic there would turn a
+// bounded shutdown into a crash.
+//
+// SendCommand is on the list too, and its answer is the 202 rather than a panic: a nil
+// registry means no streams, and "no streams" is exactly what a Target that is not
+// connected looks like.
+func TestControlStreamRegistryNilIsZeroAndNotAPanic(t *testing.T) {
+	var registry *controlStreamRegistry
+
+	if got := registry.Live(); got != 0 {
+		t.Errorf("a nil registry's Live() = %d, want 0", got)
+	}
+	if stream, got := registry.Open("device-a"); got != 0 || stream != nil {
+		t.Errorf("a nil registry's Open() = (%v, %d), want (nil, 0): nothing is being "+
+			"counted", stream, got)
+	}
+	// Close on a nil registry must not panic either, and the only way to assert
+	// that is to call it.
+	registry.controlRelease(nil)
+
+	delivered, err := registry.SendCommand(t.Context(), "device-a",
+		store.CommandRow{CommandID: "cmd-nil", TargetID: "device-a"})
+	if err != nil {
+		t.Errorf("a nil registry's SendCommand answered %v, want no error", err)
+	}
+	if delivered {
+		t.Error("a nil registry delivered a command")
 	}
 }
 
@@ -70,14 +243,18 @@ func TestControlStreamRegistryIsSafeUnderConcurrentOpenAndClose(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Add(goroutines)
-	for range goroutines {
-		go func() {
+	for i := range goroutines {
+		go func(i int) {
 			defer wg.Done()
 			for range perGoroutine {
-				registry.Open()
-				registry.Close()
+				// A distinct target per goroutine, so the map is not being written
+				// to the same key from eight goroutines at once — the race detector
+				// would be right to complain about that and the arithmetic under
+				// test would not change.
+				stream, _ := registry.Open(fmt.Sprintf("device-%d", i))
+				registry.controlRelease(stream)
 			}
-		}()
+		}(i)
 	}
 	wg.Wait()
 
@@ -85,25 +262,6 @@ func TestControlStreamRegistryIsSafeUnderConcurrentOpenAndClose(t *testing.T) {
 		t.Errorf("Live() = %d after %d balanced open/close pairs, want 0", got,
 			goroutines*perGoroutine)
 	}
-}
-
-// TestControlStreamRegistryNilIsZeroAndNotAPanic is the nil-registry guard, and it
-// is worth a test rather than a comment because the nil is a REAL state: a
-// deployment with no database has no control surface, and the shutdown watcher
-// reads this count while the process is already exiting. A panic there would turn a
-// bounded shutdown into a crash.
-func TestControlStreamRegistryNilIsZeroAndNotAPanic(t *testing.T) {
-	var registry *controlStreamRegistry
-
-	if got := registry.Live(); got != 0 {
-		t.Errorf("a nil registry's Live() = %d, want 0", got)
-	}
-	if got := registry.Open(); got != 0 {
-		t.Errorf("a nil registry's Open() = %d, want 0: nothing is being counted", got)
-	}
-	// Close on a nil registry must not panic either, and the only way to assert
-	// that is to call it.
-	registry.Close()
 }
 
 // TestControlDepsZeroMeansThirtySeconds pins the interval default, and the reason
@@ -181,7 +339,7 @@ func TestControlStreamRoutePatternSurvivesTheHandlerIsTheOnechiRecycles(t *testi
 	f := newControlFixture(t)
 	f.auth.live[controlTestDevice] = false
 
-	rec := f.do(t, http.MethodGet, controlStreamPath, controlTestToken)
+	rec := f.do(t, http.MethodGet, controlStreamPath, controlStreamToken)
 	if rec.Code != 200 {
 		t.Fatalf("GET %s = %d, want 200", controlStreamPath, rec.Code)
 	}

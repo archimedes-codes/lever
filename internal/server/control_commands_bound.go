@@ -77,8 +77,7 @@ type controlCommandBound struct {
 	outstanding map[string]int
 }
 
-// controlAcquire claims one slot for controllerID and reports whether it got one,
-// along with how many slots are still free for that controller.
+// controlAcquire claims one slot for controllerID and reports whether it got one.
 //
 // IT SPENDS THE SLOT AND DOES NOT RELEASE IT. The caller owns the release, and
 // handleControlCommand's step (4) says exactly when the release is allowed — which is
@@ -90,7 +89,13 @@ type controlCommandBound struct {
 // that is the ONLY reason it is false: a cancelled context, a clock and a config are
 // all absent from this method on purpose, because a bound that could fail for a
 // reason other than "your backlog is full" would make the refusal ambiguous.
-func (b *controlCommandBound) controlAcquire(controllerID string) (acquired bool, remaining int) {
+//
+// IT RETURNS THE BOOL AND NOTHING ELSE. An earlier signature also returned the number
+// of slots still free, and no caller ever read it: the refusal is a refusal, and a
+// remaining count would have been a second answer to a question the route does not ask.
+// Dropping it is what made the linter's unparam pass clean, and the count it computed
+// was derivable from controlCommandsBound and this method's own map anyway.
+func (b *controlCommandBound) controlAcquire(controllerID string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -98,10 +103,28 @@ func (b *controlCommandBound) controlAcquire(controllerID string) (acquired bool
 		b.outstanding = make(map[string]int)
 	}
 	if b.outstanding[controllerID] >= controlCommandsBound {
-		return false, 0
+		return false
 	}
 	b.outstanding[controllerID]++
-	return true, controlCommandsBound - b.outstanding[controllerID]
+	return true
+}
+
+// controlDrain gives back every slot controllerID holds.
+//
+// IT EXISTS BECAUSE THE BOUND IS A PROCESS-WIDE VALUE AND A TEST THAT FILLS IT MUST BE
+// ABLE TO EMPTY IT. The production release is the handler's own — one slot per request, on
+// every path out — and a test that drove thirty requests through a wedged Target would leave
+// the counter full for every test that ran after it. Draining is the direction that cannot
+// fail open: releasing a controller that holds nothing decrements nothing, the same floor
+// controlRelease has.
+//
+// IT IS NOT ON THE PRODUCTION PATH AND NOTHING IN internal/server calls it; the unexported
+// name is the evidence, and the only caller is the test harness's reset.
+func (b *controlCommandBound) controlDrain(controllerID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	delete(b.outstanding, controllerID)
 }
 
 // controlRelease gives back one slot for controllerID.

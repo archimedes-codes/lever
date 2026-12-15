@@ -1,4 +1,4 @@
-// Package server — the three capability seams a control session reaches through, and the struct
+// Package server — the capability seams a control session reaches through, and the struct
 // Deps holds them in.
 //
 // WHY A FILE OF ITS OWN, on notifications_seams.go's stated ground: a seam is
@@ -80,7 +80,7 @@ type ControlStore interface {
 const defaultControlRecheckInterval = 30 * time.Second
 
 // ControlDeps is the remote-control collaborator set. It is a struct rather than
-// three Deps fields because the control routes are one subject and a partially
+// four Deps fields because the control routes are one subject and a partially
 // wired control surface is not a state worth representing: Deps.Control == nil is
 // the whole "absent" answer.
 type ControlDeps struct {
@@ -97,18 +97,56 @@ type ControlDeps struct {
 	// can test a value and Task 7 can fill it from config without editing this
 	// file.
 	RecheckInterval time.Duration
-	// Streams is the open-STREAM registry (control.go) — the count of streams
-	// this process is holding right now, which is the only number an operator can
-	// read after a drain expires.
+	// Streams is the open-STREAM registry (control.go), and it carries BOTH duties
+	// the control surface has on streams: the count Task 7 logs when a drain
+	// expires, and the only route from a recorded command to a Target that is
+	// reading its stream (SendCommand).
 	//
-	// IT IS A FOURTH FIELD, and the plan named three, so the deviation is stated
-	// rather than buried: the registry has to be reachable from the shutdown log
-	// line Task 7 writes, the only way to reach it is a Deps field, and Task 7
-	// owns NEITHER routes.go NOR server.go's field block. Naming it here means
-	// Task 7 reads it and edits no file this card owns. The handler takes it from
-	// here too rather than constructing one, so there is exactly one registry per
-	// process and the count is the count.
+	// IT IS ONE FIELD AND NOT TWO, and the decision is recorded here because the
+	// two sibling cards that produced this seam disagreed and a future reader must
+	// not have to re-derive it. Task 3 named the field `Streams` and justified a
+	// fourth field on the registry being unreachable from Task 7's shutdown log
+	// line; Task 4 then wrote handlers that read a SECOND, differently-named field
+	// `Sender` for the same underlying thing. They are the same registry:
+	//
+	//   - A `Streams` with no `Sender` COMPILES and silently 202s every command.
+	//     That is precisely the state this struct's own doc refuses to represent —
+	//     "a partially wired control surface is not a state worth representing" —
+	//     and two fields is how it becomes representable.
+	//   - The wiring mistake would be silent in the worst direction: 202 is a
+	//     success status, so a half-wired process would answer as though it had
+	//     delivered, and the Controller would learn nothing until a Target reported
+	//     that no command had arrived.
+	//   - Both duties are already in one place. control.go holds the count AND the
+	//     per-stream write channel, and the handler that opens the stream is the
+	//     handler that registers it.
+	//
+	// THE COST IS NAMED rather than hidden: *controlStreamRegistry is unexported,
+	// so Task 7 cannot name the type in cmd/lever — it reaches the registry through
+	// Deps.Control.Streams and reads Live(), which is all the shutdown log line
+	// needs.
+	//
+	// IT IS A FIELD RATHER THAN SOMETHING THE HANDLER CONSTRUCTS, on Task 3's
+	// stated ground: there is exactly one registry per process, so the count is the
+	// count and the delivery target is the same registry the count came from.
 	Streams *controlStreamRegistry
+	// Rate bounds how many commands ONE Controller may dispatch, and it is step (3)
+	// of the six-step order in handlers_control_commands.go.
+	//
+	// A NIL Rate MEANS NO BOUND IS APPLIED, and that is decided here rather than
+	// left to the handler: the handler's guard is `if rate := …Rate; rate != nil`,
+	// so a nil field skips step (3) entirely and the request proceeds to the
+	// record. That is Deps.Limiter's stated rule turned around — "a budget nobody
+	// configured must not invent one" — and it is the reading LEVER_CONTROL_COMMAND_
+	// BURST=0 wants too, because internal/ratelimit's own New() answers "disabled"
+	// for a zero burst: a deployment that sets zero gets an ALLOWING limiter, and
+	// a deployment that wires nothing gets no limiter. Both are "no bound", and
+	// neither is a refusal.
+	//
+	// THE METHOD SET IS ratelimit.Limiter's Allow AND ALONE, so the value Task 7
+	// wires is a ratelimit.Limiter with no adapter, on the NotifierAddress
+	// precedent. See controlCommandRateLimiter for why Sweep is not in it.
+	Rate controlCommandRateLimiter
 }
 
 // controlRecheckInterval returns the interval this struct asks for, with the zero
@@ -134,7 +172,7 @@ func (c ControlDeps) controlRecheckInterval() time.Duration {
 }
 
 // controlReady reports whether this collaborator set is wired enough to serve a
-// control session: all three collaborators present.
+// control session: the three collaborators that must be present.
 //
 // ALL THREE AND NOT ONE, because a partially wired control surface is not a state
 // worth representing — that is the reason ControlDeps is a struct rather than three
@@ -142,6 +180,20 @@ func (c ControlDeps) controlRecheckInterval() time.Duration {
 // cannot authorise, a nil Presence cannot answer "is the Target live", and a nil
 // Store cannot record what was asked; a stream that opened on any one of those
 // would be a session lever cannot vouch for.
+//
+// STREAMS IS NOT CHECKED HERE AND THAT IS THE ONE ASYMMETRY WORTH NAMING. The
+// registry is a *controlStreamRegistry rather than an interface, so the nil answer
+// is the concrete type's own and the stream handler checks it separately — it
+// answers 503 for a nil registry, because a surface that cannot count what it is
+// holding cannot report that a drain expired, which ADR 0012's measurement makes
+// the only observable signal that one did. The command handler needs no such check:
+// SendCommand on a nil registry answers "no stream was open", which is the 202 the
+// route already owes a Target that is not reading.
+//
+// RATE IS NOT CHECKED EITHER, and its zero is a DEPLOYMENT STATE rather than a
+// wiring bug: a nil Rate means no bound is applied, which is what
+// LEVER_CONTROL_COMMAND_BURST=0 means too. Refusing a request for want of a
+// budget nobody configured would invent the bound this package is not owed.
 //
 // THE RECHECK INTERVAL IS NOT CHECKED, and the reason is that a zero there IS a
 // deployment state — nobody set LEVER_CONTROL_RECHECK_INTERVAL — rather than a
