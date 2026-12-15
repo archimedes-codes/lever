@@ -30,9 +30,45 @@ SMTP cross-field rule (`internal/config/config_load.go:541-544`), refuses boot w
 `LEVER_ENV=prod` and `LEVER_DATABASE_URL` names a posture lever cannot verify. In prod the accepted
 modes are exactly two, `verify-ca` and `verify-full`; `disable`, `allow`, `prefer` — which is what
 an *absent* `sslmode` is — and `require` are all refused, because each is plaintext, unverified TLS
-with a plaintext fallback, or unverified TLS (see "The floor" below). A socket-shaped URL is refused
-in prod rather than exempted (limit 2 below). Under `LEVER_ENV=dev` nothing changes: the store-less
-boot, the compose default and the integration suite keep working exactly as before. This is ADR
+with a plaintext fallback, or unverified TLS (see "The floor" below).
+
+**Two things sit above that mode list, and neither is a mode.** A root certificate promotes
+`require` to `verify-ca` (`pgconn/config.go:989-997`, `goto nextCase` at `:995`) — it is the one
+statement that raises `require` above the floor, and it never reaches the hostname. And the literal
+`sslrootcert=system` promotes **anything but `disable`** to `verify-full`: pgx's `if sslrootcert ==
+"system"` branch (`pgconn/config.go:957`) loads `x509.SystemCertPool()` and then assigns `sslmode =
+"verify-full"` at `:965` **unconditionally** — no guard on the incoming mode, and the assignment runs
+*before* the switch at `:984` — so an **absent** `sslmode` is promoted too (`:938-940`'s
+default-to-`prefer` runs first and `:965` overwrites it), and so is `prefer` and `allow`. That is
+why `isVerifyingTLSMode` accepts `sslrootcert=system` on its own (`internal/config/config_dbtls.go:82`),
+which is a promise the refusal's own `Detail` and `docs/deployment.md` §3 way 2 had always made while
+the predicate refused the very URL both recommended. The promotion is **MEASURED** against the pinned
+`v5.13.0`, not read off the source: `ParseConfig` of `?sslrootcert=system` with `PGSSLMODE` unset
+yields `InsecureSkipVerify=false`, `VerifyPeerCertificate=nil` and `ServerName` set — the shape
+`?sslmode=verify-full` yields (recorded at `internal/config/config_dbtls.go:52-56` and in `f767cbb`'s
+message). The ordering above is read from the source directly; the two agree.
+
+It has **one boundary, and the rule keeps it**: `case "disable"` returns at `:985-986` with the value
+`:965` just wrote, so `sslmode=disable&sslrootcert=system` is not rescued — pgx leaves its `TLSConfig`
+nil and the connection is plaintext — and the refusal still refuses it. The predicate's
+`sslmode != "disable"` guard is therefore a mirror of pgx's own ordering and not a stricter rule
+invented here.
+
+**A third refusal path is not a mode at all: a REPEATED key in the ssl family refuses whatever its
+values are.** `sslmode`, `sslrootcert` and `ssl` may each be spelled once
+(`sslFamilyKeys`, `internal/config/config_dbtls.go:114`; the check at `:231-235`). The reason is a
+**measured over-accept**, not a style choice: `url.Values.Get` reads the FIRST occurrence of a
+repeated key while pgx honours the LAST (`parseURLQueryParams` assigns `settings[key] = value` once
+per pair at `pgconn/parse_url.go:281`, under the comment "last occurrence wins" at `:222`), so
+`?sslmode=verify-full&sslmode=disable` classifies as `verify-full` while pgx connects with `TLSConfig`
+nil — **no TLS at all**. The rule refuses either ordering rather than replicating pgx's parser:
+knowing which occurrence pgx would honour means forking its query parser into a config validator,
+which is the fork this record declines everywhere else, and an operator who means the posture spells
+the key once. `docs/deployment.md` §3.1 carries the operator's half, including the two-row table.
+
+A socket-shaped URL is refused in prod rather than exempted (limit 2 below). Under `LEVER_ENV=dev`
+nothing changes: the store-less boot, the compose default and the integration suite keep working
+exactly as before. This is ADR
 0004's split taken to its enforced half — `0004:17-28` refused a plaintext public exposure at boot
 *and* added no TLS machinery; this record does the same for the database leg.
 
@@ -63,7 +99,7 @@ sets — nine bullets, every one verified against the package or standard it nam
   ASVS v5.0.0-12.3.1 (L2) is MUST-flavoured ("TLS on all connections including … databases"), which
   a warning does not discharge. Recorded honestly: B was the only placement that could see
   `PGSSLMODE` and the Unix-socket case, because it reads the pool *after* pgx merges the effective
-  configuration — and its loss is the reason the two limits in "What this decision does NOT close"
+  configuration — and its loss is the reason the limits in "What this decision does NOT close"
   exist. That is a cost of A, stated rather than buried.
 - **C — a floor in prod plus an escape declaration beside the URL.** Rejected. It adds a variable,
   and `README.md`'s `LEVER_TRUSTED_PROXIES` row is the standing warning about a declaration set
@@ -102,9 +138,18 @@ are the two the driver's own documentation puts on the safe side of that sentenc
 
 ## What this decision does NOT close
 
-Three limits, stated rather than hidden, in the register `config_prod.go:85-93` sets for the public
+Four named limits, stated rather than hidden, in the register `config_prod.go:85-93` sets for the public
 leg's own remaining limit — a limit an ADR names is a limit the next reader can inherit; a limit an
 ADR omits is a limit they will find.
+
+**`docs/deployment.md` §7 is numbered "The three limits, named" and it reproduces limits 1–3 below in
+that order, each with an explicit back-pointer to this section.** Limit 4 is **not** in §7. It
+deliberately stays out, because §7 is the operator's list and limit 4 is a property of the code's
+refusal path rather than of where the rule sits — §7's own frame — while the `ssl=true` residual is
+something an operator meets as a URL they typed. So the operator's copy lives in §3.1, whose closing
+paragraph names it and tells them what to do ("Drop the `ssl=` key and name the mode instead"). A
+reader who expects four limits on both pages should read this paragraph rather than filing a
+disagreement.
 
 1. **`PGSSLMODE` / `PGSERVICE` / `~/.postgresql/root.crt`.** pgx merges settings
    `defaults < env < service < connection string` (`pgconn/config.go:455`, with the env mapping at
@@ -139,6 +184,34 @@ ADR omits is a limit they will find.
    that branch calls `config.Load()` (`rewrap_keys.go:225`). `mintpair`
    (`internal/cmd/mintpair/main.go:87`) and `lever -migrate` (`cmd/lever/migrate.go:49`) both inherit
    it through `config.Load()` as well.
+4. **A SINGLE `sslmode=verify-full&ssl=true` — pgx's `ssl=true` alias, measured as an over-accept the
+   rule does not close.** pgx's URI parser rewrites a `ssl` key whose value is the literal `true` to
+   `sslmode=require`, but only when `ssl` is the LAST of the two keys in the query: `parseURLQueryParams`
+   tracks `sslWasLast` (`pgconn/parse_url.go:226-229`, "the alias wins only when it occurs after the
+   final explicit sslmode") and applies the rewrite at `:284-289`. Measured against the pinned
+   `v5.13.0`, the same two keys in opposite orders give opposite answers:
+
+   | `LEVER_DATABASE_URL` query | what lever's guard read | what pgx actually did |
+   |---|---|---|
+   | `?sslmode=verify-full&ssl=true` | `verify-full` — **accepted** | `require` — **UNVERIFIED** |
+   | `?ssl=true&sslmode=verify-full` | `verify-full` — accepted | `verify-full` — agrees |
+
+   The first row is an over-accept — the guard says the leg is vouched for while pgx connects
+   unverified — and it is left open on purpose. **No key repeats**, so the repeat rule recorded in "The
+   decision" above cannot see it; the query read says `verify-full` and is right about what it read;
+   and the only way
+   to know pgx landed on `require` is to reimplement `parseURLQueryParams` inside a config validator —
+   the fork this record refuses everywhere else, and the same fork that makes limits 1 and 2
+   uncloseable from here. Closing it is therefore **pool-side**, the one place that sees pgx's merged
+   effective configuration: drop the key and name the mode (the operator's instruction, `docs/deployment.md`
+   §3.1), or `pgxpool.ParseConfigWithOptions` with `ConnStringAllowedKeys` — the same mechanism limit 1
+   would be closed with, which is a reason to close both together rather than twice. A **repeated**
+   `ssl` is already refused by the repeat rule, so the residual is the single-spelling case alone.
+
+   **UNVERIFIED: no test pins this residual** — a test would have to assert a defect, and a test that
+   reddens when the driver behaves badly is a test nobody can keep green. The two rows above are
+   measured against the pinned `v5.13.0` and recorded in `f767cbb`'s message and at
+   `internal/config/config_dbtls.go:157-179`; re-measure before acting on the table.
 
 ## The in-transit guarantee, in ADR 0006's frame
 
@@ -266,6 +339,24 @@ edited where it stands.
   and fails closed; the pool-side placement is the alternative. Whoever takes it inherits the
   report's cross-cutting sub-fork (`db-leg-tls-sslmode-policy.md:375-384`) — config-side for the
   refusal, pool-side for what the pool actually is — and must say why two placements are not drift.
+- **The `ssl=true` residual (limit 4 above) belongs to that same card, not to a second one.** Both it
+  and limit 1 close at `pgxpool.ParseConfigWithOptions` + `ConnStringAllowedKeys`, because both are
+  cases a config-side query read cannot see: one because pgx merges `PGSSLMODE` after the URL, the
+  other because pgx rewrites the alias inside its own URI parser. A card that takes either should say
+  so for both, or the tree ends up with two cards describing one placement and one of them reading as
+  drift.
+- **This record's own text was corrected in place, which the next section's rule forbids for a
+  shipped body — and that is a distinction a future reader should inherit rather than rediscover.**
+  The never-edit-in-place rule at `0006:432-437` exists so that a record other documents quote stays
+  quotable: ADR 0006's body is a shipped record, and its gap note and Consequences bullet are amended
+  by ADR 0013 through 0006's Addendum rather than edited. **0013 was written by this branch and has
+  never shipped**, so commit `f767cbb`'s two behaviour changes are recorded here by correcting this
+  record's own sentences and not by bolting an Addendum onto it: an ADR that documents an amendment to
+  itself on the day it is written is a record of a conversation, not of a decision. What the rule does
+  keep is the *evidence* discipline — every sentence added above is cited to the code line or the
+  measured driver behaviour that forced it, and the claims the change invalidated are named rather
+  than quietly deleted: the refusal `Detail`'s `sslrootcert=system` clause (once a promise the
+  predicate broke) and the "two limits" count in "Considered options" B (now four).
 - **`require` may never be described as "the floor"** — in any document, in any card, in any comment
   — without contradicting this ADR and `pgconn/config.go:989-997` at the same time. The accepted
   modes in prod are `verify-ca` and `verify-full`, and the difference between them (hostname
@@ -273,8 +364,12 @@ edited where it stands.
 - **`docs/deployment.md` is the operator's document, and it is created in wave 2 of this plan**
   (Task 4), so this ADR names it as the destination rather than describing its contents: the
   refusal's remediation, the CA story, and the socket case belong on the operator's page, not in
-  this record. The `sslmode=disable` examples in the `Makefile`'s `DATABASE_URL ?=` assignment and at
-  `README.md:160` are re-justified there as dev/CI values.
+  this record. That division now holds, and §7 is the seam to watch: it is titled "The three limits,
+  named" and opens "These are ADR 0013's limits", so **a limit added to this record without a
+  matching sentence in §7 is a chain the operator's page hangs off and does not carry** — which is
+  why the count note above records limit 4 as deliberately absent from §7 rather than as a
+  disagreement between the two pages. The `sslmode=disable` examples in the `Makefile`'s
+  `DATABASE_URL ?=` assignment and at `README.md:160` are re-justified there as dev/CI values.
 - **What a future card inherits from ADR 0006:** the gap note at `0006:362-372` and the
   Consequences bullet at `0006:423-428` are amended by ADR 0013 through 0006's new Addendum, per
   the never-edit-in-place rule; nothing above either sentence in 0006's body changed.
