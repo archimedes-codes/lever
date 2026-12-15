@@ -1663,14 +1663,27 @@ control surface's. Read a bullet as covering only the surface it names.
   total, which is the storage bullet's subject. A client must not read `total_size` as the size of the
   whole corpus when `truncated` is true, and must not read a 400 on a push as "your body was too big" —
   the byte bound answers 413 for that.
-- **TLS on the DATABASE leg is not lever's to guarantee, and total sync made that gap load-bearing.**
-  These five routes move ciphertext, so what crosses that pool is unreadable to anyone holding it —
-  but the ciphertext is not nothing, and a record's metadata (its id, its version, its size, when it
-  moved) is plaintext in that pool. `internal/store` passes `LEVER_DATABASE_URL` straight to
-  `pgxpool.ParseConfig`, `sslmode` is neither enforced nor defaulted, and every example URL in the
-  tree uses `sslmode=disable`. That is card **#36**, and ADR 0006 named it as a property of the whole
-  database leg rather than of settings sync; total sync does not close it, it makes it worse to leave
-  open. See ADR 0007's "Two corrections to the design".
+- **TLS on the DATABASE leg: lever guarantees no TLS of its own, and `prod` now refuses a leg it
+  cannot verify — but total sync made the plaintext half of that guarantee load-bearing.** These
+  five routes move ciphertext, so what crosses that pool is unreadable to anyone holding it — but the
+  ciphertext is not nothing, and a record's metadata (its id, its version, its size, when it moved)
+  is plaintext in that pool, and so is `users.email`, which is plaintext at rest AND in transit.
+  `internal/store` passes `LEVER_DATABASE_URL` straight to `pgxpool.ParseConfig`, so lever sets no
+  `sslmode`, enforces none and defaults none — the posture is whatever the operator's URL says. What
+  changed is that the posture is now **checked**: under `LEVER_ENV=prod`, `checkDatabaseTLS`
+  (`internal/config/config_dbtls.go`, wired into `config_load.go`'s tail beside the prod-exposure
+  guard) refuses a boot whose `LEVER_DATABASE_URL` names no posture lever can verify. The accepted
+  postures are `verify-ca` and `verify-full`; `disable`, `allow`, `prefer` and `require` are refused,
+  and so is an *absent* `sslmode`, because absent is not plaintext — it is pgx's `prefer`, unverified
+  TLS **with a plaintext fallback** (`pgconn/config.go:937-940`, `:1092-1094`). The decision, the
+  three ways out, the CA story and the three limits are ADR **0013**
+  (`docs/decisions/0013-database-leg-tls-and-the-prod-refusal.md`); the operator's page is
+  [`docs/deployment.md`](deployment.md). The examples in this tree state the shape rather than one
+  number: **every example that *states* `sslmode` states `disable`**, and the operator-facing ones
+  that state nothing (`.env.example`, `Makefile`, `README.md`) are dev/CI values labelled as such —
+  absent means `prefer`, which is weaker than `disable`. ADR 0006 named this as a property of
+  the whole database leg rather than of settings sync, and total sync does not close it — it makes
+  the plaintext half worse to leave open. See ADR 0007's "Two corrections to the design".
 
 ### Not a guarantee: the Control surface (sections 13 to 19)
 

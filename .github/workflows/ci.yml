@@ -60,6 +60,15 @@ jobs:
     # A real PostgreSQL 16 for the `//go:build integration` tests. Those tests
     # also skip when LEVER_DATABASE_URL is unset, so the service is what makes
     # them run here rather than silently pass as skipped.
+    #
+    # THE SERVICE SPEAKS NO TLS. It is the plain `postgres:16-alpine` image with
+    # no server certificate, and the `options:` block below is HEALTH-CHECK
+    # FLAGS ONLY — there is no `ssl=on`, no `-c ssl_cert_file`, nothing that
+    # turns the listener into a TLS one. So `sslmode=disable` on the URL at :81
+    # is the honest description of this service, and it is a DEV/CI fact rather
+    # than a recommendation to copy. A TLS-enabled service in CI is a real
+    # project (a certificate, a CA, a mount, a renewal) and is deliberately NOT
+    # this workflow's subject; it would be its own card.
     services:
       postgres:
         image: postgres:16-alpine
@@ -77,7 +86,26 @@ jobs:
     env:
       # Consumed by the integration tests and by nothing else; the plain test
       # step deliberately does not set it, so `go test ./...` stays honest about
-      # needing no database.
+      # needing no database. (The two unit steps below BLANK it explicitly,
+      # which is what "no database on purpose" means in a job that has this
+      # job-level value.)
+      #
+      # THIS VALUE IS DEV-SHAPED, deliberately, and the three facts that make
+      # that safe rather than sloppy:
+      #
+      #   1. It matches the `postgres:16-alpine` service above, which is
+      #      configured with NO TLS — the `options:` block is health-check flags
+      #      only. `sslmode=disable` describes what that service actually is.
+      #   2. `grep -n LEVER_ENV .github/workflows/ci.yml` returns NOTHING: this
+      #      workflow never sets LEVER_ENV, so every test and every `make`
+      #      target here runs under the default EnvDev.
+      #   3. Therefore the prod-only database-leg TLS refusal
+      #      (checkDatabaseTLS, internal/config/config_dbtls.go — ADR 0013) can
+      #      never fire in this workflow, with or without the integration tag:
+      #      its first line is `if cfg.Env != EnvProd { return nil }`. No
+      #      `sslmode=disable` here can redden CI, and none of these values
+      #      should be read as the value a production deployment carries — that
+      #      is docs/deployment.md.
       LEVER_DATABASE_URL: postgres://postgres:postgres@localhost:5432/lever?sslmode=disable
 
     steps:

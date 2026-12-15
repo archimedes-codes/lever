@@ -37,6 +37,67 @@
 # machine with an empty environment file. An unset LEVER_SETTINGS_MASTER_KEY is
 # the same class of optional configuration: the unit still boots, and
 # GET/PUT /v1/settings answer 503 rather than storing plaintext.
+#
+# ---- The database leg's certificate, which the file above does NOT carry -----
+#
+# A LEVER_DATABASE_URL that verifies TLS names a root CA with
+# `sslrootcert=/path/to/ca.pem`. That file lives at **/etc/lever/db-ca.pem**,
+# beside this unit's EnvironmentFile, and **read-only is enough**:
+#
+#   sudo install -m 0644 -o root -g root /path/to/your-db-ca.pem /etc/lever/db-ca.pem
+#
+# Mode 0644 root:root is CORRECT for a CA bundle and is deliberately not this
+# file's 0640 rule: a bundle holds public keys and no private material, so it
+# is not one of the three secrets the 0640 prose above is about. Do not
+# generalise the 0640 advice to it, and do not relax the 0640 advice for it.
+#
+# READ-ONLY IS ENOUGH, AND THAT IS A MEASUREMENT, not an assumption.
+# ProtectSystem=strict (:69) already mounts the hierarchy read-only, and pgx's
+# only access to the file is `os.ReadFile(caPath)` at parse time
+# (pgconn/config.go:969) — one read, no write, no lock, no re-read. A rotated
+# CA is a file replacement plus a RESTART of this unit, because the root CA is
+# read once and never again (client certificates are the exception: they reload
+# per handshake, pgconn/config.go:1064-1080).
+#
+# **ReadWritePaths (:75) MUST NOT BE WIDENED to make room for it.** The comment
+# at :72-75 names `ReadWritePaths=/var/lib/lever` as the unit's only writable
+# path, and widening that to `/etc/lever` — "so lever can refresh the CA", or
+# for any other reason — would make this EnvironmentFile WRITABLE BY THE LEVER
+# PROCESS, i.e. hand the 0640 root:lever file described at :13-30 (the database
+# URL, the SMTP password, the settings master key) to the process it is meant to
+# protect. One line of hardening would undo thirty lines of argument above.
+# Nothing in lever writes to sslrootcert; if a future card needs to, that card
+# re-argues this block rather than turning a directive here.
+#
+# AND UNDER LEVER_ENV=prod A LEVER_DATABASE_URL THAT DOES NOT VERIFY **REFUSES
+# THE BOOT** — checkDatabaseTLS (internal/config/config_dbtls.go), in the same
+# shape and immediately after the prod-exposure guard. That is new information
+# for anyone reading the paragraph above, and it does NOT contradict it: the
+# "boots on a fresh machine with an empty environment file" property is exactly
+# as true, because an UNSET (or empty) LEVER_DATABASE_URL is not a refusal — no
+# leg is configured, so there is no posture to vouch for. The refusal is about
+# the posture of a leg you DID configure. Under the default LEVER_ENV=dev no
+# such rule fires at all. The decision, the three ways out and the three limits
+# are ADR 0013
+# (docs/decisions/0013-database-leg-tls-and-the-prod-refusal.md); the operator's
+# page is docs/deployment.md.
+#
+# ONE MORE THING THE FILE CARRIES, and it is a limit rather than a feature: an
+# operator can set PGSSLMODE=disable in this EnvironmentFile and the prod rule
+# never sees it, because the rule reads LEVER_DATABASE_URL and pgx merges the
+# environment over the connection string (pgconn/config.go:455, :739-779). A
+# named limit of the rule, recorded as ADR 0013's first one — do not "fix" it by
+# teaching the guard to read the environment.
+#
+# ALSO NOTE PrivateTmp=true (:71), because it changes what an authority-less
+# LEVER_DATABASE_URL resolves to. pgx ignores every TLS setting when the
+# RESOLVED host is an absolute path, and it resolves a hostless URL by os.Stat-ing
+# /var/run/postgresql, /private/tmp and /tmp in turn (pgconn/defaults.go:92-106);
+# PrivateTmp namespaces the two /tmp candidates away, so the candidate that can
+# still resolve on a host is /var/run/postgresql. The same URL therefore means
+# different things on different machines, which is why lever refuses a
+# socket-shaped or authority-less URL in prod instead of exempting it, and why
+# the operator answer is to NAME A HOST and NAME THE MODE. docs/deployment.md §8.
 
 [Unit]
 Description=lever — Archimedes backend (pairing, settings sync, notifications)

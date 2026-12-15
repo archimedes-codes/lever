@@ -24,6 +24,33 @@ GOFLAGS  := -trimpath
 
 # DATABASE_URL is what the integration tests and the migration targets connect
 # with. Override it: `make test-integration DATABASE_URL=postgres://...`.
+#
+# THE DEFAULT BELOW IS A DEV/CI VALUE AND NOT A RECOMMENDATION. It exists to
+# match `make db-up`'s throwaway `postgres:16-alpine` (db-up at :215), which is
+# started with no TLS option at all — so `sslmode=disable` is the only value
+# that speaks to it. `disable` is one of the postures lever refuses under
+# LEVER_ENV=prod (checkDatabaseTLS, internal/config/config_dbtls.go), and
+# DO NOT export LEVER_ENV=prod for a local run against that container: the two
+# are contradictory, not merely unusual. The policy and the accepted values are
+# docs/deployment.md; the decision is ADR 0013.
+#
+# NOTHING HERE CAN BE REDDENED BY THAT PROD-ONLY RULE, and the reason is
+# structural rather than hopeful, so a reader need not go and check:
+#
+#   - Every target that consumes this variable runs with LEVER_ENV UNSET, so
+#     it resolves to EnvDev and the rule's first line returns nil. The four
+#     consumers are test-integration (:82), migrate-up (:149), migrate-down
+#     (:155) and verify-integration (:244).
+#   - The integration targets are ALSO safe with or without the build tag,
+#     because NO file behind `//go:build integration` calls config.Load():
+#     they build `config.Config{DatabaseURL: …}` literals for store.Open, or
+#     hand the URL straight to pgxpool.ParseConfig. The rule lives in
+#     config.Load()'s tail, so it cannot reach them from either side of the
+#     tag.
+#
+# DO NOT CHANGE THE VALUE ITSELF. It is the container's own credential and
+# database name; editing it breaks `make test-integration`, `make migrate-up`
+# and `make verify-integration` against the local container.
 DATABASE_URL ?= postgres://lever:lever@localhost:5432/lever?sslmode=disable
 
 .DEFAULT_GOAL := help
