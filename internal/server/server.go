@@ -427,6 +427,26 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	stopped := make(chan struct{})
 	returned := make(chan struct{})
 
+	// THE WATCHER READS LOCALS AND NOT THE STRUCT, and every value it needs is
+	// captured HERE, before the goroutine starts, rather than read inside it.
+	//
+	// WHY. The watcher outlives the caller: it is what performs the drain when ctx is
+	// cancelled, and a caller whose Serve has already returned (a failed bind, a test
+	// that stopped here) can move on while it runs. Reading s.deps or s.logger from
+	// inside it would be a read of shared state after the fact — and `s.deps.Control.
+	// Streams.Live()` was a NIL-INTERFACE CALL on that path, which is a SIGSEGV inside
+	// argument evaluation: no test can report it, so the whole package dies with a
+	// panic rather than a failure. That is how `go test ./cmd/lever/ -count=8 -race`
+	// reddened on a no-database boot, where buildControlDeps hands back a zero
+	// ControlDeps and Deps.Control.Streams is a nil interface.
+	//
+	// Capturing the three values removes the after-the-fact read instead of narrowing
+	// it: a local cannot be moved by another goroutine, and the nil check on `streams`
+	// is the one the log line needs either way.
+	logger := s.logger
+	drainBudget := s.shutdownTimeout()
+	streams := s.deps.Control.Streams
+
 	go func() {
 		defer close(stopped)
 		select {
@@ -435,7 +455,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			// this exact moment, so deriving from it would give the drain a
 			// deadline of zero and turn graceful shutdown into dropped
 			// connections.
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout())
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), drainBudget)
 			defer cancel()
 			// The error is reported by Serve's return value below; a failure
 			// here would be the same failure reported twice.
@@ -450,11 +470,24 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			// event and there is nothing to log about it; what IS observable is
 			// this return value, and the count beside it, which is how an
 			// operator learns the process left sessions hanging.
+			//
+			// THE COUNT IS BEHIND A NIL CHECK, and the nil is the NO-DATABASE
+			// BOOT rather than a defensive fiction: Deps.Control.Streams is an
+			// interface field, buildControlDeps answers a zero ControlDeps when
+			// there is no store, and Live() on a nil interface is the SIGSEGV
+			// this capture was written to make impossible. What the line reports
+			// when no registry is wired is the honest answer for that state —
+			// zero streams open — and not a second panic on the way out of a
+			// shutdown that has already failed.
 			if shutdownErr := s.Shutdown(shutdownCtx); shutdownErr != nil { //nolint:contextcheck // deliberately not derived from the cancelled ctx
-				s.logger.Error("server: shutdown did not drain within its budget",
+				openStreams := int64(0)
+				if streams != nil {
+					openStreams = streams.Live()
+				}
+				logger.Error("server: shutdown did not drain within its budget",
 					"error", shutdownErr,
-					"open_control_streams", s.deps.Control.Streams.Live(),
-					"timeout", s.shutdownTimeout(),
+					"open_control_streams", openStreams,
+					"timeout", drainBudget,
 				)
 			}
 		case <-returned:
