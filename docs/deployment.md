@@ -109,7 +109,10 @@ What breaks **silently** is `prefer`, which is what an absent `sslmode` gives yo
 `InsecureSkipVerify` **and returns a plaintext second config to fall back to**
 (`pgconn/config.go:987-988`, `:1092-1094` — the `prefer` case at `:1093-1094`), so a private-CA server
 connects fine — with no verification at all — and nothing in lever's own output says so, because
-`Config.Safe()` masks the whole URL as `[set]` in the startup line (`internal/config/config.go:402`). A
+`Config.Safe()` masks the whole URL as `[set]` in the startup line — `Safe()`'s
+`"LEVER_DATABASE_URL"` entry is `secret(...)`, and the literal lives in `Safe()`'s own `redacted`
+constant, which is `"[set]"` (`internal/config/config.go`, cited by name with no line number: the
+map entry and the literal are two declarations apart, and a name covers both). A
 `[set]` tells you a URL is configured. It tells you nothing about its posture. That is why the refusal
 reads the URL rather than trusting the log line.
 

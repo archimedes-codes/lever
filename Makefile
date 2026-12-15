@@ -154,10 +154,17 @@ lint: ## Run golangci-lint (install it first; this fails loudly if absent).
 		exit 127; \
 	}
 	golangci-lint run ./...
-	# The integration-tagged files are 22 of the module's 290 Go files. Linting only
-	# untagged files is a 268-of-290 gate that reports green while the integration
-	# tests go unlinted, which is the quiet-failure shape this file's header warns
-	# about. Both invocations run: the second adds the tag, it does not replace.
+	# The integration-tagged files are counted BY COMMAND, not by number: they are
+	# `grep -rl '//go:build integration' --include='*.go' . | wc -l` and the module's
+	# whole Go set is `find . -name '*.go' | wc -l`. (An earlier revision of this
+	# comment asserted "22 of 290 … a 268-of-290 gate"; neither figure was ever
+	# right — at the revision that wrote it, 054e7cb, the tagged count was already
+	# 31 of 290, and the module has grown since. A stale count is exactly the
+	# shape of drift this file's DATABASE_URL block warns about, so the command
+	# stands in place of its output.) Linting only untagged files is a partial gate
+	# that reports green while the integration tests go unlinted, which is the
+	# quiet-failure shape this file's header warns about. Both invocations run: the
+	# second adds the tag, it does not replace.
 	golangci-lint run --build-tags integration ./...
 
 .PHONY: ci

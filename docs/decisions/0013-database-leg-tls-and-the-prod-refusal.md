@@ -46,9 +46,12 @@ sets — nine bullets, every one verified against the package or standard it nam
   *Precedent:* `0004:17-28` is the exact shape — a refusal at boot, no new TLS surface, the
   operator free to do anything the refusal does not contradict; the dev exemption comes free from
   the existing guard's ordering (`config_prod.go:95-97`, `cfg.Env != EnvProd` returns nil first).
-  *Cost:* `ARCHITECTURE.md` crosses 600 lines, and the `sslmode=disable` examples in `Makefile:27`,
-  `.github/workflows/ci.yml` and `README.md:160` must be re-justified as dev/CI values rather than
-  left reading as the recommended value. *Risk:* a rule that only looks for `disable` misses the
+  *Cost:* `ARCHITECTURE.md` would grow past 600 lines (measured after the fact: it was 599 at
+  `7054dc0` and is 483 at this branch's tip, Task 3 having split the file rather than grown it, so
+  the cost did not land), and the `sslmode=disable` examples in the `Makefile`'s `DATABASE_URL ?=`
+  assignment, `.github/workflows/ci.yml`'s `LEVER_DATABASE_URL` service env and `README.md:160`
+  must be re-justified as dev/CI values rather than left reading as the recommended value.
+  *Risk:* a rule that only looks for `disable` misses the
   tree's own `.env.example:31`, which states no `sslmode` at all — and absent is `prefer`, weaker
   than `disable` because pgx gives it unverified TLS *with a plaintext fallback*
   (`pgconn/config.go:987-988`, `:1092-1094`). Deciding what "absent" means is therefore part of the
@@ -63,9 +66,12 @@ sets — nine bullets, every one verified against the package or standard it nam
   configuration — and its loss is the reason the two limits in "What this decision does NOT close"
   exist. That is a cost of A, stated rather than buried.
 - **C — a floor in prod plus an escape declaration beside the URL.** Rejected. It adds a variable,
-  and `README.md:216` is the standing warning about a declaration set "merely to silence the guard"
-  — `LEVER_TRUSTED_PROXIES` already carries that failure mode and a second one would widen it. It
-  must name `require`'s caveat or ship a false claim (the section below). And it moves lever from
+  and `README.md`'s `LEVER_TRUSTED_PROXIES` row is the standing warning about a declaration set
+  "merely to silence the guard" (cited by variable rather than by line: that row is `:227` at this
+  branch's tip and was `:216` when this ADR was written — the same row either way, and the phrase
+  survives there verbatim). That variable already carries the failure mode, and a second declaration
+  would widen it. It must name `require`'s caveat or ship a false claim (the section below). And it
+  moves lever from
   "we do not implement TLS" to "we police TLS" — a different relationship to the operator's
   infrastructure than `0004:18` established. Noted for a future reader: C is the **strongest
   security answer** and the only one that closes the `prefer` hole by construction; the choice of A
@@ -176,14 +182,25 @@ position given, because this record's accepted body is never edited in place" �
 shipped documents are wrong, each quoted with its `path:line` and corrected here rather than
 edited where it stands.
 
-1. **`ARCHITECTURE.md:546-547`: "TWO of the four bullets still stand — the device-token expiry sweep
-   and key rotation; notifications and the DB leg's TLS have both closed since."** False when
-   written and false now: four independent documents said the DB leg's TLS was open —
-   `ARCHITECTURE.md:562-570` itself (one file contradicting itself two sections later),
+1. **`ARCHITECTURE.md`'s "Seams left open on purpose" tally — "TWO of the four bullets still stand —
+   the device-token expiry sweep and key rotation; notifications and the DB leg's TLS have both
+   closed since."** Cited by heading because the file is shorter now than when this record measured
+   it: `ARCHITECTURE.md` was 599 lines
+   at `7054dc0` and is 483 at this branch's tip, so the tally's old `:546-547` runs past EOF. **That
+   quoted sentence no longer exists as a sentence in the file — this branch rewrote it** into "ONE
+   bullet still stands — the device-token expiry sweep; notifications, key rotation and the DB leg's
+   TLS are CLOSED…", with the correction recorded in the parenthetical beside it. The quote above is
+   therefore `7054dc0`'s text, kept as the record of what was wrong rather than as a live quotation.
+   False when written and false now: four independent documents said the DB leg's TLS was open —
+   that same section's own DB-leg bullet (cited as `:562-570` at `7054dc0`; one file contradicting
+   itself two sections later),
    `docs/api-v1.md:1666-1673`, `docs/decisions/0007-total-sync-e2ee.md:528-535`, and this record's
-   evidence report. The sentence is corrected here; Task 3 of this wave fixes the file.
-2. **The "every example URL in the tree uses `sslmode=disable`" claim**, standing at
-   `ARCHITECTURE.md:564-565` and `docs/api-v1.md:1669-1671` (and in three frozen `docs/research/*`
+   evidence report. The sentence is corrected here, and this branch's Task 3 did fix the file: the
+   bullet now reads CLOSED and the tally counts ONE seam.
+2. **The "every example URL in the tree uses `sslmode=disable`" claim**, standing in that same
+   section's DB-leg bullet (cited as `ARCHITECTURE.md:564-565` at `7054dc0`; that bullet is now
+   CLOSED and its sentence rewritten, so the claim is gone from the file) and at
+   `docs/api-v1.md:1669-1671` (and in three frozen `docs/research/*`
    files, which are not edited). The claim is wrong, and the correction carries the command that
    proves it rather than a bare number — an undated, unsourced count is what let the original claim
    stand unchallenged across five documents. Measured at `7054dc0`:
@@ -199,9 +216,12 @@ edited where it stands.
    count is pinned to a command and a revision instead of asserted bare. Two comment URLs in
    `internal/config/config_dbtls.go` arrived (illustrative socket shapes inside a production
    comment, not operator-facing examples), and the README config-table row that used to stand at
-   `:195` — it is `:206` now — gained a sentence that mentions `sslmode`, so the `grep -v sslmode`
-   filter now drops it. The amended command — excluding the one new production file — is what a
-   future reader should run:
+   `:195` was EDITED, not merely moved: this branch's Task 4 (commit `8cfe7cc`) appended a sentence
+   that mentions `sslmode` to it, so `grep -v sslmode` now drops the row and the count falls to 3.
+   Its move from `:195` to `:206` is a CONSEQUENCE of that edit and not its cause — the row's own
+   content is what removed it from the count, which is the whole lesson here: a row that names the
+   accepted schemes is one sentence away from leaving the tally, and no line number records that.
+   The amended command — excluding the one new production file — is what a future reader should run:
    ```
    grep -rn 'postgres://\|postgresql://' . --exclude-dir=.git --exclude-dir=docs --exclude-dir=bin \
      | grep -v sslmode | grep -v '_test.go:' \
@@ -211,9 +231,9 @@ edited where it stands.
    nothing else — so the number stays stable across edits that add no new operator-facing example.
    Separately, **11 of the 21** connection-string literals in `*_test.go` stated no `sslmode` at
    `7054dc0`; on this branch's tip the same measurement is **15 of the 44**, the growth being this
-   wave's own tests. So the
-   truth is neither "every example states `disable`" nor "no example states anything": some state
-   `disable`, some state nothing, and **absent is `prefer`**, which is weaker than `disable` because
+   wave's own tests. So the truth is neither "every example states `disable`" nor "no example states
+   anything": some state `disable`, some state nothing, and **absent is `prefer`**, which is weaker
+   than `disable` because
    pgx gives it unverified TLS *with a plaintext fallback*
    (`pgconn/config.go:987-988`, `:1092-1094`).
    `docs/research/settings-sync-schema-contract-and-secrets.md:382` is the only place in the tree
@@ -221,7 +241,9 @@ edited where it stands.
    **6** places tree-wide (`grep -rn 'every example URL' . --exclude-dir=.git | wc -l` → 6), three
    of them frozen `docs/research/*` records.
 3. **ADR 0004's characterisation as "the topology is the operator's."** That summary — carried at
-   `0006:370-371` and `ARCHITECTURE.md:568-569`, among others — drops the enforced half. ADR 0004 is
+   `0006:370-371` and `ARCHITECTURE.md`'s DB-leg bullet in "Seams left open on purpose" (cited as
+   `:568-569` at `7054dc0`; the summary survives there, inside a bullet that now reads CLOSED),
+   among others — drops the enforced half. ADR 0004 is
    a split, per `0004:17-28`: the operator's topology, *and* a boot refusal on plaintext-plus-non-
    loopback-plus-no-declared-proxy. This record inherits the split, not the summary, and no card
    should inherit the summary either.
@@ -247,8 +269,8 @@ edited where it stands.
 - **`docs/deployment.md` is the operator's document, and it is created in wave 2 of this plan**
   (Task 4), so this ADR names it as the destination rather than describing its contents: the
   refusal's remediation, the CA story, and the socket case belong on the operator's page, not in
-  this record. The `sslmode=disable` examples in `Makefile:27` and `README.md:160` are re-justified
-  there as dev/CI values.
+  this record. The `sslmode=disable` examples in the `Makefile`'s `DATABASE_URL ?=` assignment and at
+  `README.md:160` are re-justified there as dev/CI values.
 - **What a future card inherits from ADR 0006:** the gap note at `0006:362-372` and the
   Consequences bullet at `0006:423-428` are amended by ADR 0013 through 0006's new Addendum, per
   the never-edit-in-place rule; nothing above either sentence in 0006's body changed.

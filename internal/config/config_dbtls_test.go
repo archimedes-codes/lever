@@ -296,9 +296,11 @@ func TestCheckDatabaseTLSRefusalNamesTheVariable(t *testing.T) {
 // TestLoadRefusesADatabaseTLSPostureProdCannotVerify is the WIRING test, and
 // the whole file above drives the RULE directly. It belongs HERE rather than
 // beside its sibling in config_test.go because the wiring of checkDatabaseTLS
-// is this rule's subject: the sibling (TestLoadRefusesEveryProdExposureShape,
-// config_test.go) proves the same three things about checkProdExposure, and
-// this is that test's shape applied to the second guard. Stdlib testing only.
+// is this rule's subject: its siblings in config_test.go
+// (TestLoadAcceptsEveryProdExposureShape and TestLoadRefusesEveryProdExposureShape)
+// walk checkProdExposure's compositions the same way, end to end
+// through load(), and this is that shape applied to the second guard. Stdlib
+// testing only.
 //
 // WHAT ONLY load() CAN PROVE. Every test above calls checkDatabaseTLS(cfg)
 // with a hand-built Config, so all of them would still pass if the call site
