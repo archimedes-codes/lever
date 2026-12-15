@@ -153,3 +153,200 @@ func TestEmptyPairingSweepIntervalKeepsTheDefault(t *testing.T) {
 			cfg.PairingSweepInterval)
 	}
 }
+
+// LEVER_PRESENCE_TTL's pins, and the two PRESENCE keys' in full.
+//
+// WHY A NEW FILE, which is this file's own stated ground rather than a new one: these
+// two keys belong to the control session, and burying them in config_sweep_test.go --
+// the pairing-sweep pins -- or in config_test.go would make them unfindable by anyone
+// looking for "what does presence read". config_control_test.go holds the two CONTROL
+// keys; fakeEnv stays in config_test.go and is shared, and nothing here duplicates it.
+//
+// The shape mirrors config_sweep_test.go: a default pin, a read-a-value test per key, a
+// must-be-positive rejection table, a Safe() render and the empty-value-keeps-the-default
+// case.
+//
+// THE 45s IS THE PIN THAT MATTERS, and the assertion below says why in as many words as
+// the code can afford: it is 1.5x the 30s beat, which is MQTT's keepalive rule, and the
+// pair has to move together. A future "optimisation" that sets the TTL to the beat
+// evicts a healthy Target on one missed beat and reads as a flapping presence list.
+func TestLoadDefaultsForPresence(t *testing.T) {
+	// THE BOOTS-WITH-NOTHING-CONFIGURED PROPERTY again, for both keys: an empty
+	// environment must load cleanly and leave presence ON.
+	cfg, err := load(fakeEnv(map[string]string{}))
+	if err != nil {
+		t.Fatalf("load() with an empty environment returned an error: %v", err)
+	}
+
+	// 45s, NOT the 30s beat. The Target beats every 30s, and a lease that lives exactly
+	// one beat dies on the first one the network loses. MQTT's rule is 1.5x the
+	// keepalive, so 30s x 1.5 = 45s: one missed beat survives and the second still
+	// evicts inside 45s.
+	if cfg.PresenceTTL != 45*time.Second {
+		t.Errorf("PresenceTTL = %v, want the default 45s (1.5x the 30s beat)", cfg.PresenceTTL)
+	}
+
+	// 15s, which is the half the shipped package derives for itself from the default
+	// TTL (internal/presence's sweepInterval). It is pinned here as a DEFAULT rather
+	// than as a wiring claim: see Config.PresenceSweepInterval for the fact that
+	// presence.Memory.Run derives its own period from the TTL today.
+	if cfg.PresenceSweepInterval != 15*time.Second {
+		t.Errorf("PresenceSweepInterval = %v, want the default 15s (half the TTL)",
+			cfg.PresenceSweepInterval)
+	}
+}
+
+func TestLoadReadsThePresenceTTL(t *testing.T) {
+	cfg, err := load(fakeEnv(map[string]string{"LEVER_PRESENCE_TTL": "2m"}))
+	if err != nil {
+		t.Fatalf("load() returned an unexpected error: %v", err)
+	}
+	if cfg.PresenceTTL != 2*time.Minute {
+		t.Errorf("PresenceTTL = %v, want 2m", cfg.PresenceTTL)
+	}
+
+	// The two presence keys are INDEPENDENT: turning the TTL up must not move the
+	// sweep's cadence, or an operator lengthening a lease would silently change how
+	// often the registry is pruned.
+	if cfg.PresenceSweepInterval != 15*time.Second {
+		t.Errorf("PresenceSweepInterval = %v after setting only the TTL, want the unrelated "+
+			"default 15s: the two presence knobs are independent", cfg.PresenceSweepInterval)
+	}
+
+	// And NEITHER is the session sweeper's, which is the pair this file already pins:
+	// one registry's cadence must not move a table's.
+	if cfg.SessionSweepInterval != time.Hour {
+		t.Errorf("SessionSweepInterval = %v after setting only the presence keys, want the "+
+			"unrelated default 1h", cfg.SessionSweepInterval)
+	}
+}
+
+func TestLoadReadsThePresenceSweepInterval(t *testing.T) {
+	cfg, err := load(fakeEnv(map[string]string{"LEVER_PRESENCE_SWEEP_INTERVAL": "1m"}))
+	if err != nil {
+		t.Fatalf("load() returned an unexpected error: %v", err)
+	}
+	if cfg.PresenceSweepInterval != time.Minute {
+		t.Errorf("PresenceSweepInterval = %v, want 1m", cfg.PresenceSweepInterval)
+	}
+
+	// Setting the sweep does not move the TTL, and that is the direction that matters
+	// most today: presence.Memory.Run derives its period from the TTL, so an operator
+	// who sets only this key must not find their lease lifetime changed with it.
+	if cfg.PresenceTTL != 45*time.Second {
+		t.Errorf("PresenceTTL = %v after setting only the sweep key, want the default 45s",
+			cfg.PresenceTTL)
+	}
+}
+
+// TestPresenceTTLAndSweepIntervalMustBePositive is the rejection table for both
+// presence durations, and the row that matters is zero in each.
+//
+// A ZERO TTL IS REJECTED, and the reading it would get is the opposite of "off":
+// presence.Registry.Beat computes ExpiresAt from the TTL it is handed, so zero is a
+// lease that has already expired and `GET /v1/control/targets` answers an empty set
+// with a Target connected. A ZERO SWEEP IS REJECTED for the pairing sweeper's reason:
+// a registry that never sweeps does not fail closed, it fails STALE, reporting as
+// online Targets that stopped beating months ago. Neither is the LEVER_CLAIM_INTERVAL
+// reading (zero disables a budget) nor LEVER_DATABASE_TIMEOUT's (zero means
+// unbounded).
+func TestPresenceTTLAndSweepIntervalMustBePositive(t *testing.T) {
+	for _, key := range []string{keyPresenceTTL, keyPresenceSweepInterval} {
+		t.Run(key, func(t *testing.T) {
+			tests := []struct {
+				name  string
+				value string
+			}{
+				{"zero", "0"},
+				{"zero spelled with a unit", "0s"},
+				{"negative", "-45s"},
+				{"not a duration", "often"},
+				{"blank-ish word", "forever"},
+			}
+			for _, tc := range tests {
+				t.Run(tc.name, func(t *testing.T) {
+					_, err := load(fakeEnv(map[string]string{key: tc.value}))
+					if err == nil {
+						t.Fatalf("load() with %s=%q returned nil error, want one", key, tc.value)
+					}
+					// The failure names the variable, which is what an operator needs:
+					// this is the typed *Error contract, not a string comparison.
+					var cfgErr *Error
+					if !errors.As(err, &cfgErr) {
+						t.Fatalf("load() returned %T (%v), want a *Error naming the variable", err, err)
+					}
+					if cfgErr.Key != key {
+						t.Errorf("the error names %q, want %q", cfgErr.Key, key)
+					}
+					if !strings.Contains(cfgErr.Error(), key) {
+						t.Errorf("the rendered error does not name the variable: %v", err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestSafeRendersThePresenceKeys(t *testing.T) {
+	// logStartup prints Safe() at Info on every boot, so both presence numbers belong
+	// there: "why is a Target showing offline" is answered by the TTL, and "how often
+	// does the registry get pruned" by the sweep. A duration must never be masked in
+	// the redacted dump -- neither is a secret, and masking one would cost the only
+	// line an operator can paste into an incident thread.
+	cfg, err := load(fakeEnv(map[string]string{
+		"LEVER_PRESENCE_TTL":            "90s",
+		"LEVER_PRESENCE_SWEEP_INTERVAL": "45s",
+	}))
+	if err != nil {
+		t.Fatalf("load() returned an unexpected error: %v", err)
+	}
+
+	safe := cfg.Safe()
+	if got := safe["LEVER_PRESENCE_TTL"]; got != "1m30s" {
+		t.Errorf("Safe()[LEVER_PRESENCE_TTL] = %q, want %q", got, "1m30s")
+	}
+	if got := safe["LEVER_PRESENCE_SWEEP_INTERVAL"]; got != "45s" {
+		t.Errorf("Safe()[LEVER_PRESENCE_SWEEP_INTERVAL] = %q, want %q", got, "45s")
+	}
+
+	// And the defaults render the same way an empty environment reads.
+	def, err := load(fakeEnv(map[string]string{}))
+	if err != nil {
+		t.Fatalf("load() returned an unexpected error: %v", err)
+	}
+	if got := def.Safe()["LEVER_PRESENCE_TTL"]; got != "45s" {
+		t.Errorf("Safe()[LEVER_PRESENCE_TTL] = %q with an empty environment, want %q", got, "45s")
+	}
+	if got := def.Safe()["LEVER_PRESENCE_SWEEP_INTERVAL"]; got != "15s" {
+		t.Errorf("Safe()[LEVER_PRESENCE_SWEEP_INTERVAL] = %q with an empty environment, want %q",
+			got, "15s")
+	}
+}
+
+func TestEmptyPresenceKeysKeepTheDefault(t *testing.T) {
+	// loader.field skips "" before it trims, so a blank line in a systemd
+	// EnvironmentFile leaves the default rather than reading as "expire immediately".
+	// Zero is rejected above; an EMPTY value is not a zero.
+	//
+	// A SLICE rather than a map on purpose: range over a map visits in a random
+	// order, and the repo's own map-table precedent (config_claim_test.go,
+	// config_oidc_test.go) is ordered precisely so a failure reads the same twice.
+	// The key is carried alongside its default so one table covers both keys.
+	for _, tc := range []struct {
+		key      string
+		want     time.Duration
+		readFrom func(*Config) time.Duration
+	}{
+		{"LEVER_PRESENCE_TTL", 45 * time.Second, func(c *Config) time.Duration { return c.PresenceTTL }},
+		{"LEVER_PRESENCE_SWEEP_INTERVAL", 15 * time.Second,
+			func(c *Config) time.Duration { return c.PresenceSweepInterval }},
+	} {
+		cfg, err := load(fakeEnv(map[string]string{tc.key: ""}))
+		if err != nil {
+			t.Fatalf("load() returned an unexpected error for %s=\"\": %v", tc.key, err)
+		}
+		if got := tc.readFrom(cfg); got != tc.want {
+			t.Errorf("%s left %v with an empty value, want the default %v", tc.key, got, tc.want)
+		}
+	}
+}
