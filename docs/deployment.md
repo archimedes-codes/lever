@@ -24,7 +24,8 @@ ADR 0004's split taken to its enforced half for the second leg: the topology sta
 and an explicit contradiction at boot is refused rather than warned about. The floor a `prod` URL
 must meet is `verify-ca`-equivalent, and **`require` is not it** — `require` encrypts without
 authenticating (`pgconn/config.go:989-997`), which is the one claim ADR 0013 exists to stop any
-document making.
+document making. The one thing that raises `require` above the floor is a root certificate, and
+§3 way 2 is the other way up: `sslrootcert=system` satisfies the floor by itself.
 
 ## 2. The refusal, and its exact wording
 
@@ -34,7 +35,7 @@ If you hit this, the startup fails and the message is verbatim this (the `*confi
 nothing of yours is echoed):
 
 ```
-config: LEVER_DATABASE_URL is invalid: must not carry a database leg whose TLS lever cannot verify when LEVER_ENV=prod, because the leg would cross the network unverified: names no verifying sslmode, or names require/prefer/allow/disable without a root certificate. Add sslmode=verify-full (or verify-ca) plus sslrootcert=/path/to/ca.pem to LEVER_DATABASE_URL; or use sslrootcert=system if the CA is in the system trust store; or leave LEVER_DATABASE_URL empty if this deployment should run without a database
+config: LEVER_DATABASE_URL is invalid: must not carry a database leg whose TLS lever cannot verify when LEVER_ENV=prod, because the leg would cross the network unverified: names no verifying sslmode, or names require/prefer/allow/disable without a root certificate, or spells one of those keys more than once (LEVER_DATABASE_URL names sslmode, sslrootcert and ssl once each so the posture is unambiguous). Add sslmode=verify-full (or verify-ca) plus sslrootcert=/path/to/ca.pem to LEVER_DATABASE_URL; or use sslrootcert=system if the CA is in the system trust store — on its own it is enough, because pgx promotes it to verify-full — or leave LEVER_DATABASE_URL empty if this deployment should run without a database
 ```
 
 Search that text in journald (`journalctl -u lever -o cat`) or in a boot log and it lands here,
@@ -53,17 +54,58 @@ degree of the same one:
 2. **`sslrootcert=system`** — the system trust store instead of a file. Note what pgx does with it:
    `sslrootcert=system` calls `x509.SystemCertPool()` and **promotes `sslmode` to `verify-full`**
    (`pgconn/config.go:954-982`; the promotion is the one statement at `:965`), so it satisfies the rule
-   on its own — but it also means the hostname must match a certificate a *public* CA issued. See §5
-   before reaching for it.
+   on its own — no `sslmode` needed, and **lever's rule accepts it on its own too**. That last clause is
+   a measured fix, not an assumption: the guard used to refuse this exact URL while the refusal's own
+   message recommended it, so an operator who followed the error text was refused again. It is pinned
+   now by `TestCheckDatabaseTLSAcceptsTheRemedyItsOwnDetailRecommends`
+   (`internal/config/config_dbtls_test.go`), which drives the URL through the guard under `prod`.
+   The promotion has one boundary worth knowing: `sslmode=disable&sslrootcert=system` is **not**
+   rescued, because `disable` returns from pgx's switch (`:985-986`) with the value `:965` just wrote —
+   so a `disable` beside a root cert is still plaintext, and still refused. And the promotion applies
+   to `prefer` and `allow` as well as to an absent `sslmode`, because `:965` runs before the switch
+   that would have made them unverified. Either way it also means the hostname must match a
+   certificate a *public* CA issued. See §5 before reaching for it.
 3. **Leave `LEVER_DATABASE_URL` empty** — no leg configured, nothing to vouch for, and the refusal
    does not fire. This is not an escape hatch, it is the documented store-less deployment: lever
    answers `/healthz` and runs the store-less paths (`AGENTS.md`'s invariant).
 
 The two accepted modes are `verify-full` and `verify-ca`. `verify-ca` verifies the chain and
 **not** the hostname, so it stops a rogue server on the path and not a mis-issued or stolen
-certificate. `disable`, `allow`, `prefer` and `require` are all refused; so is **an absent
-`sslmode`**, because absent is not plaintext — it is `prefer`, unverified TLS *with a plaintext
-fallback* (`pgconn/config.go:937-940`, `:1092-1094`).
+certificate. `disable`, `allow`, `prefer` and `require` are all refused on their own; so is **an
+absent `sslmode`**, because absent is not plaintext — it is `prefer`, unverified TLS *with a
+plaintext fallback* (`pgconn/config.go:937-940`, `:1092-1094`). Two things sit above that list and
+are not modes: a root certificate promotes `require` to `verify-ca` (way 1), and the literal
+`sslrootcert=system` promotes anything but `disable` to `verify-full` (way 2).
+
+### 3.1 A repeated key is refused, whatever its values
+
+**`sslmode`, `sslrootcert` and `ssl` may each be spelled ONCE.** A URL that repeats one of them is
+refused even when every occurrence is a verifying mode — `?sslmode=verify-full&sslmode=verify-full`
+does not boot, and neither does `?sslmode=verify-full&sslrootcert=/a.pem&sslrootcert=/b.pem`.
+
+The reason is that Go and pgx disagree about which occurrence wins, and lever will not become
+pgx's parser to find out. `url.Values.Get` returns the **first** value for a repeated key; pgx
+assigns once per pair and keeps the **last** (`pgconn/parse_url.go:281`, under the "last occurrence
+wins" comment at `:222`). Measured against the pinned `pgx/v5@v5.13.0`:
+
+| `LEVER_DATABASE_URL` query | what lever's guard read | what pgx actually did |
+|---|---|---|
+| `?sslmode=verify-full&sslmode=disable` | `verify-full` — **accepted** | `TLSConfig = nil` — **no TLS at all** |
+| `?sslmode=disable&sslmode=verify-full` | `disable` — refused | `verify-full` — over-refusal, safe |
+
+The first row is the reason the rule refuses in both directions. Reading only the first
+occurrence would have let prod boot and connect **in plaintext**, and the only way to know which
+row you were on is to reimplement pgx's query parser inside a config validator. Refusing costs an
+operator one edit — spell the key once — and needs no fork. The same ambiguity applies to a
+repeated `sslrootcert`: two candidate CA files, and the guard cannot say which one pgx reads,
+which for a trust anchor is the whole question.
+
+`ssl` is in the list because pgx rewrites it (§3 way 2's neighbour): a trailing `ssl=true` becomes
+`sslmode=require` (`pgconn/parse_url.go:284-289`), so `?sslmode=verify-full&ssl=true` is a URL
+whose `sslmode` reads `verify-full` and whose connection is unverified — measured. A repeated
+`ssl` is refused by the rule above. **A single `sslmode=verify-full&ssl=true` is NOT refused**, and
+that is a named residual rather than an oversight: closing it means parsing `ssl` in a query read,
+which is the fork this rule exists to avoid. Drop the `ssl=` key and name the mode instead.
 
 ## 4. Where the CA file goes
 
@@ -130,11 +172,26 @@ The asymmetry is in the driver, and it is the operational surprise of this page:
 So: **replace the CA file, then restart the unit** (`systemctl restart lever`). A deploy that
 swaps the file and does not restart keeps verifying against the old trust anchor.
 
-And it fails in the least convenient place. `MinConns: 0` (`internal/store/store.go:147`) means the
-pool holds **no** warm connections at rest, so a restart that picks up a stale or wrong CA does not
-show itself at deploy time — `openPool`'s ping is the only check, and after that the first user
-request pays it. **Verify the file's contents against a known-good copy and restart the unit in the
-same change**, rather than planning a separate restart for later.
+**And a restart that picks up a wrong CA takes lever DOWN, at boot, loudly.** The mechanism is
+`openPool` (`internal/store/store.go`): it calls `pool.Ping(ctx)`, and on error closes the pool it
+just built and returns the failure. `store.Open` passes that error to `cmd/lever`'s `run`, which
+logs it and exits non-zero — so the unit does not come up. A CA that cannot verify the server's
+current certificate cannot pass that ping, because the ping is a real connection and a real
+handshake.
+
+`MinConns: 0` does not skip the check, and this is the sentence that used to get it wrong: an
+earlier revision of this paragraph claimed the empty pool meant a bad CA "does not show itself at
+deploy time" and that "the first user request pays it". **That was backwards** — the advice it
+carried ("do the restart later, separately") would have taken a working deployment down on a
+schedule. `MinConns: 0` means the pool holds no *warm* connections at rest, which is what lets
+lever boot with the URL unset at all (`store.go`'s own comment on `MinConns`); `Ping` opens a
+connection anyway. The check is the first thing that happens, not the last.
+
+The actionable advice survives, for the opposite reason: **verify the file's contents against a
+known-good copy and restart the unit in the same change** — not because a bad CA would surface
+later, but because it surfaces *immediately and takes the service with it*. Keep the previous file
+to hand so the rollback is one command, and treat the restart as part of the change that swaps the
+file rather than as an errand for later.
 
 ## 7. The three limits, named
 

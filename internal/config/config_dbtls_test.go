@@ -1,5 +1,15 @@
-// The database-leg TLS guard's tests, mirroring config_dbtls.go: every case
-// here drives the three unexported functions directly, exactly as
+// The database-leg TLS guard's tests — the GUARD's half: checkDatabaseTLS's
+// verdicts and the wiring that calls it. The other two subjects of this rule
+// have their own files, per AGENTS.md's one-subject-per-file rule ("a split
+// file gets a split test file"), and this header used to describe all three:
+//
+//   - config_dbtls_query_test.go — the classification predicate and the query
+//     read (isVerifyingTLSMode, databaseTLSIsVerifying);
+//   - config_dbtls_message_test.go — the refusal's WORDING, including the
+//     no-echo discipline and the pin against docs/deployment.md;
+//   - this file — the guard itself and load()'s wiring of it.
+//
+// Every case here drives the unexported functions directly, exactly as
 // config_prod_test.go drives the unexported checkProdExposure. New subject,
 // new file — the package's convention for a new subject is a new test file
 // rather than growing an existing one (stated at config_oidc_test.go:353-358:
@@ -56,6 +66,108 @@ func TestIsVerifyingTLSMode(t *testing.T) {
 				t.Errorf("isVerifyingTLSMode(%q, %q) = %v, want %v", tc.sslmode, tc.sslrootcert, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestCheckDatabaseTLSRefusesARepeatedKeyIsTheSameRefusal asserts the repeat
+// rule THROUGH checkDatabaseTLS under prod, not only through the predicate: a
+// predicate-only test would still pass if the guard never called it, and the
+// hole being closed is a boot that connects in plaintext, which is what the
+// guard decides.
+func TestCheckDatabaseTLSRefusesARepeatedKeyIsTheSameRefusal(t *testing.T) {
+	const base = "postgres://lever:sup3rs3cret@db.internal:5432/lever"
+	for _, tc := range []struct {
+		name string
+		url  string
+	}{
+		{
+			name: "verify-full first — the over-accept this closes",
+			url:  base + "?sslmode=verify-full&sslmode=disable",
+		},
+		{
+			name: "disable first — the over-refusal kept as a refusal",
+			url:  base + "?sslmode=disable&sslmode=verify-full",
+		},
+		{
+			name: "a repeated sslrootcert",
+			url:  base + "?sslmode=verify-full&sslrootcert=/etc/lever/a.pem&sslrootcert=/etc/lever/b.pem",
+		},
+		{
+			name: "a repeated ssl=true alias beside a verifying sslmode",
+			url:  base + "?sslmode=verify-full&ssl=true&ssl=true",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkDatabaseTLS(&Config{Env: EnvProd, DatabaseURL: tc.url})
+			if err == nil {
+				t.Fatalf("checkDatabaseTLS = nil for %q, want a refusal: pgx may connect unverified "+
+					"when a key repeats and the guard cannot tell which occurrence it will honour", tc.url)
+			}
+			if err.Key != keyDatabaseURL {
+				t.Errorf("Error.Key = %q, want %q", err.Key, keyDatabaseURL)
+			}
+			// The refusal's Detail must still not echo the value — the URL
+			// carries a password in its userinfo, and the repeat is not a
+			// reason to start quoting the operator's text back.
+			msg := err.Error()
+			if strings.Contains(msg, "sup3rs3cret") || strings.Contains(msg, "db.internal") ||
+				strings.Contains(msg, "postgres://") {
+				t.Errorf("the refusal must never echo the password, host or scheme, got %q", msg)
+			}
+			if err.Value != "" {
+				t.Errorf("Error.Value = %q, want \"\" on the repeat path too", err.Value)
+			}
+		})
+	}
+}
+
+// TestCheckDatabaseTLSAcceptsTheRemedyItsOwnDetailRecommends is the REGRESSION
+// TEST for finding 2. The refusal's Detail sends an operator to
+// `sslrootcert=system` as an escape; this drives that exact spelling through
+// the guard under prod and asserts the guard takes it. Without this a future
+// edit that narrowed isVerifyingTLSMode back re-breaks the message the
+// operator was told to follow, and only the docs would notice.
+func TestCheckDatabaseTLSAcceptsTheRemedyItsOwnDetailRecommends(t *testing.T) {
+	// The URL the Detail's own clause recommends: sslrootcert=system and NO
+	// sslmode. Spelled without a query-string encoding of anything, exactly as
+	// docs/deployment.md §3 way 2 shows it.
+	url := "postgres://lever@db.internal:5432/lever?sslrootcert=system"
+	err := checkDatabaseTLS(&Config{Env: EnvProd, DatabaseURL: url})
+	if err != nil {
+		t.Fatalf("checkDatabaseTLS refused %q — but the refusal's own Detail names "+
+			"`sslrootcert=system` as an escape, and pgx promotes it to verify-full "+
+			"(pgconn/config.go:957-965, measured), so the message recommends a URL "+
+			"the rule rejects: %v", url, err)
+	}
+}
+
+// TestCheckDatabaseTLSRefusesARepeatedKeyEndToEnd drives the repeat rule
+// through load() rather than the guard, so a regression that unwired the
+// rule — or one that let a prod boot proceed past it — reddens. The URL is the
+// over-accepting ordering: pgx would have connected with no TLS, so a boot
+// that gets past load() here is the plaintext-in-prod outcome.
+func TestCheckDatabaseTLSRefusesARepeatedKeyEndToEnd(t *testing.T) {
+	_, err := load(fakeEnv(map[string]string{
+		"LEVER_ENV":          "prod",
+		"LEVER_BASE_URL":     "https://db.example.com",
+		"LEVER_DATABASE_URL": "postgres://lever:sup3rs3cret@db.internal:5432/lever?sslmode=verify-full&sslmode=disable",
+	}))
+	if err == nil {
+		t.Fatal("load() returned no error for ?sslmode=verify-full&sslmode=disable under prod: " +
+			"pgx honours the LAST occurrence and would have connected in plaintext")
+	}
+	var cfgErr *Error
+	if !errors.As(err, &cfgErr) {
+		t.Fatalf("load() returned %v, want a typed *Error", err)
+	}
+	if cfgErr.Key != keyDatabaseURL {
+		t.Errorf("Error.Key = %q, want %q", cfgErr.Key, keyDatabaseURL)
+	}
+	if !strings.Contains(err.Error(), "cannot verify") {
+		t.Errorf("error %q does not state the TLS rule", err.Error())
+	}
+	if strings.Contains(err.Error(), "sup3rs3cret") {
+		t.Errorf("load()'s error echoed the database password: %q", err.Error())
 	}
 }
 
@@ -195,106 +307,8 @@ func TestCheckDatabaseTLS(t *testing.T) {
 	}
 }
 
-func TestCheckDatabaseTLSRefusalDoesNotEchoTheURL(t *testing.T) {
-	// THE LEAK TEST. The refusal message must contain neither the password,
-	// nor the host, nor the scheme — mirroring cmd/lever's
-	// TestRewrapValidatesTheDatabaseEnvVarsOnTheNewKeySuppliedBranch, which
-	// forbids "s3cret" and its own scheme literal. Cited by NAME, not by line:
-	// the assertion moved when a test was inserted above it.
-	//
-	// SCOPE: the assertion forbids the PASSWORD, the HOST and the SCHEME —
-	// never the mode names. The Detail MUST name "verify-full", "verify-ca",
-	// "sslrootcert" and the literal "system", because those are the ways out,
-	// not the operator's value: a test that forbade mode names would demand a
-	// guard that cannot name its own escapes. A reader who greps the message
-	// for "sslrootcert" and finds it must read this comment, not file a bug.
-	cfg := &Config{
-		Env:            EnvProd,
-		DatabaseURL:    "postgres://lever:s3cret@db.internal:5432/lever?sslmode=disable",
-		TrustedProxies: nil,
-	}
-	err := checkDatabaseTLS(cfg)
-	if err == nil {
-		t.Fatal("checkDatabaseTLS = nil, want a refusal")
-	}
-	msg := err.Error()
-	// The URL is a secret: its userinfo carries the password, so neither the
-	// password nor the host nor the scheme may appear anywhere in the
-	// rendered error.
-	if strings.Contains(msg, "s3cret") || strings.Contains(msg, "db.internal") || strings.Contains(msg, "postgres://") {
-		t.Errorf("the error must never echo the database URL's password, host or scheme, got %q", msg)
-	}
-	// Value == "" is asserted EXPLICITLY: that is the field the no-echo
-	// discipline actually lives in — Error() renders Value as "(got %q)"
-	// (config.go:81-83) — and a Detail-only check would miss a future
-	// regression that repopulated it.
-	if err.Value != "" {
-		t.Errorf("Error.Value = %q, want \"\": the URL is a secret and Value is only ever populated for non-sensitive variables", err.Value)
-	}
-}
-
-func TestCheckDatabaseTLSNamesEveryEscape(t *testing.T) {
-	// Five strings, and they must stay DISTINCT ACTIONS: one clause each, so
-	// deleting a clause reddens this slice — config_prod_test.go:31-45's
-	// rule. The slice is the plan's, verbatim.
-	escapes := []string{
-		"verify-full",        // add verify-full ...
-		"verify-ca",          // ... or verify-ca ...
-		"sslrootcert=system", // ... or the system trust store ...
-		keyDatabaseURL,       // ... or name the variable itself ...
-		"root certificate",   // ... and name sslrootcert=/path/to/ca.pem as an escape
-	}
-	// The two properties that make THIS test and the leak test meaningful
-	// rather than vacuous: the slice is non-empty AND disjoint from the leak
-	// test's forbidden set (s3cret, db.internal, postgres://). One test
-	// proves the guard names its escapes; the other proves it does not name
-	// the operator's value. An empty or overlapping slice would satisfy both
-	// by accident — this asserts the overlap never happens.
-	if len(escapes) == 0 {
-		t.Fatal("the escapes slice is empty: the assertions below would pass vacuously")
-	}
-	cfg := &Config{
-		Env:         EnvProd,
-		DatabaseURL: "postgres://lever:s3cret@db.internal:5432/lever?sslmode=disable",
-	}
-	err := checkDatabaseTLS(cfg)
-	if err == nil {
-		t.Fatal("checkDatabaseTLS = nil, want a refusal")
-	}
-	msg := err.Error()
-	for _, escape := range escapes {
-		for _, forbidden := range []string{"s3cret", "db.internal", "postgres://"} {
-			if strings.Contains(escape, forbidden) {
-				t.Fatalf("escape %q overlaps the leak test's forbidden set %q", escape, forbidden)
-			}
-		}
-		if !strings.Contains(msg, escape) {
-			t.Errorf("the refusal must contain the escape %q — deleting a clause must redden this test; got %q", escape, msg)
-		}
-	}
-}
-
-func TestCheckDatabaseTLSRefusalNamesTheVariable(t *testing.T) {
-	// The operator has to be able to find the variable the refusal is about:
-	// Key is LEVER_DATABASE_URL, rendered by Error() into the message.
-	cfg := &Config{
-		Env:         EnvProd,
-		DatabaseURL: "postgres://lever@localhost:5432/lever?sslmode=disable",
-	}
-	err := checkDatabaseTLS(cfg)
-	if err == nil {
-		t.Fatal("checkDatabaseTLS = nil, want a refusal")
-	}
-	if err.Key != keyDatabaseURL {
-		t.Errorf("Error.Key = %q, want %q", err.Key, keyDatabaseURL)
-	}
-	if !strings.Contains(err.Error(), keyDatabaseURL) {
-		t.Errorf("the rendered refusal must name %q so the operator can find the variable, got %q", keyDatabaseURL, err.Error())
-	}
-}
-
 // TestLoadRefusesADatabaseTLSPostureProdCannotVerify is the WIRING test, and
-// the whole file above drives the RULE directly. It belongs HERE rather than
+// the tests above it in this file drive the RULE directly. It belongs HERE rather than
 // beside its sibling in config_test.go because the wiring of checkDatabaseTLS
 // is this rule's subject: its siblings in config_test.go
 // (TestLoadAcceptsEveryProdExposureShape and TestLoadRefusesEveryProdExposureShape)
