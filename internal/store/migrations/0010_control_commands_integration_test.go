@@ -57,7 +57,7 @@ type controlFixture struct {
 // seedControlFixture inserts one user, two devices and one command row, and
 // returns the ids. It fails the test rather than skipping on an error: a fixture
 // that cannot be inserted is a schema regression, not a database being unavailable.
-func seedControlFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, suffix string) controlFixture {
+func seedControlFixture(ctx context.Context, t *testing.T, pool *pgxpool.Pool, suffix string) controlFixture {
 	t.Helper()
 
 	fx := controlFixture{
@@ -97,7 +97,7 @@ func seedControlFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, s
 }
 
 // countControlCommands returns how many ledger rows carry the given key.
-func countControlCommands(t *testing.T, ctx context.Context, pool *pgxpool.Pool, commandID string) int {
+func countControlCommands(ctx context.Context, t *testing.T, pool *pgxpool.Pool, commandID string) int {
 	t.Helper()
 
 	var count int
@@ -128,8 +128,8 @@ func TestControlCommandsCascadeWithTheOwnerUser(t *testing.T) {
 		t.Fatalf("Up() returned an error: %v", err)
 	}
 
-	fx := seedControlFixture(t, ctx, pool, "user")
-	if got := countControlCommands(t, ctx, pool, fx.command); got != 1 {
+	fx := seedControlFixture(ctx, t, pool, "user")
+	if got := countControlCommands(ctx, t, pool, fx.command); got != 1 {
 		t.Fatalf("the probe command has %d rows before the DELETE, want 1: the fixture did "+
 			"not insert, so the cascade assertions below would prove nothing", got)
 	}
@@ -140,7 +140,7 @@ func TestControlCommandsCascadeWithTheOwnerUser(t *testing.T) {
 
 	// The ledger row is gone with its owner: a command for a deleted human
 	// authenticates nobody and audits nobody, so it must not survive them.
-	if got := countControlCommands(t, ctx, pool, fx.command); got != 0 {
+	if got := countControlCommands(ctx, t, pool, fx.command); got != 0 {
 		t.Errorf("%d control_commands rows survived the deletion of their user, want 0: "+
 			"0010's user_id ON DELETE CASCADE is what makes a command for a human who no "+
 			"longer exists go away with them", got)
@@ -184,8 +184,8 @@ func TestControlCommandsCascadeWithTheTargetDevice(t *testing.T) {
 		t.Fatalf("Up() returned an error: %v", err)
 	}
 
-	fx := seedControlFixture(t, ctx, pool, "target")
-	if got := countControlCommands(t, ctx, pool, fx.command); got != 1 {
+	fx := seedControlFixture(ctx, t, pool, "target")
+	if got := countControlCommands(ctx, t, pool, fx.command); got != 1 {
 		t.Fatalf("the probe command has %d rows before the DELETE, want 1", got)
 	}
 
@@ -193,7 +193,7 @@ func TestControlCommandsCascadeWithTheTargetDevice(t *testing.T) {
 		t.Fatalf("delete the probe target device: %v", err)
 	}
 
-	if got := countControlCommands(t, ctx, pool, fx.command); got != 0 {
+	if got := countControlCommands(ctx, t, pool, fx.command); got != 0 {
 		t.Errorf("%d control_commands rows survived the deletion of their TARGET device, "+
 			"want 0: 0010's target_id ON DELETE CASCADE is what makes a command for a device "+
 			"that no longer exists go away with it", got)
@@ -241,8 +241,8 @@ func TestControlCommandsCascadeWithTheControllerDevice(t *testing.T) {
 		t.Fatalf("Up() returned an error: %v", err)
 	}
 
-	fx := seedControlFixture(t, ctx, pool, "controller")
-	if got := countControlCommands(t, ctx, pool, fx.command); got != 1 {
+	fx := seedControlFixture(ctx, t, pool, "controller")
+	if got := countControlCommands(ctx, t, pool, fx.command); got != 1 {
 		t.Fatalf("the probe command has %d rows before the DELETE, want 1", got)
 	}
 
@@ -250,7 +250,7 @@ func TestControlCommandsCascadeWithTheControllerDevice(t *testing.T) {
 		t.Fatalf("delete the probe controller device: %v", err)
 	}
 
-	if got := countControlCommands(t, ctx, pool, fx.command); got != 0 {
+	if got := countControlCommands(ctx, t, pool, fx.command); got != 0 {
 		t.Errorf("%d control_commands rows survived the deletion of their CONTROLLER "+
 			"device, want 0: 0010's controller_id ON DELETE CASCADE is what makes a command "+
 			"whose issuer no longer exists go away with it", got)
@@ -291,7 +291,7 @@ func TestControlCommandsIdempotencyKeyIsThePrimaryKey(t *testing.T) {
 		t.Fatalf("Up() returned an error: %v", err)
 	}
 
-	fx := seedControlFixture(t, ctx, pool, "key")
+	fx := seedControlFixture(ctx, t, pool, "key")
 
 	// The same key again, with the same content: the database refuses it, because
 	// command_id is the primary key and the ledger is keyed rather than queued.
@@ -312,7 +312,7 @@ func TestControlCommandsIdempotencyKeyIsThePrimaryKey(t *testing.T) {
 	// AND THE ROW IS STILL EXACTLY ONE, which is the at-most-once property the key
 	// exists for: a refused insert leaves the original row standing rather than
 	// half-writing a second one.
-	if got := countControlCommands(t, ctx, pool, fx.command); got != 1 {
+	if got := countControlCommands(ctx, t, pool, fx.command); got != 1 {
 		t.Errorf("the probe command has %d rows after a refused duplicate, want 1: a keyed "+
 			"ledger holds one row per key, and a second row under one key is the "+
 			"at-least-once-without-dedupe failure the design refuses", got)
