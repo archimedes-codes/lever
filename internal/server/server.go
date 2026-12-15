@@ -219,6 +219,33 @@ type Deps struct {
 	// evaded by sending one. See internal/server/clientip.go.
 	Limiter ratelimit.Limiter
 
+	// Control is the remote-control collaborator set: who may drive which Target,
+	// the keyed command ledger, the lease registry, and how often a held stream
+	// re-reads its Target's row. When nil — more precisely, when any of its three
+	// collaborators is nil — every /v1/control route answers 503: there is no
+	// database, so there is no ledger to record a command in, no lease to refresh,
+	// and no way to re-authorise a session that is already open.
+	//
+	// IT IS A STRUCT RATHER THAN THREE FIELDS, and the reason is that the control
+	// routes are one subject: a partially wired control surface is not a state
+	// worth representing, so Deps.Control carries all three or none of them. The
+	// type is declared in control_seams.go, beside the interfaces it holds, on
+	// NotifierAddress's and NotificationQueue's stated ground — a seam is declared
+	// where it is CONSUMED — and server.go holds the FIELD.
+	//
+	// THE NIL IS THE ABSENCE ANSWER AND NOT A PERMISSIVE STAND-IN, on Limiter's
+	// stated ground, and New deliberately does NOT default it (contrast the
+	// notifier's defaulting in New below). The one default that does live inside
+	// it is RecheckInterval's: a zero means 30 s, because nobody setting
+	// LEVER_CONTROL_RECHECK_INTERVAL is a deployment state rather than a missing
+	// collaborator.
+	//
+	// THE ONE EXCEPTION IS POST /v1/control/decisions, which answers 403 rather
+	// than 503: R3 is a fact about PRINCIPALS — only a human session may answer a
+	// permission prompt — and it holds whether or not there is a database. See
+	// handlers_control_decisions_denied.go.
+	Control ControlDeps
+
 	// Web is the website: the HTML views and the human routes a signed-in
 	// browser reaches, mounted at "/" by buildRouter. When nil the mount is
 	// skipped entirely and every path outside /v1 and /healthz answers the JSON

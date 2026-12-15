@@ -55,6 +55,7 @@ func (s *Server) buildRouter() http.Handler {
 	s.routeDevices(r)
 	s.routeSettings(r)
 	s.routeSync(r)
+	s.routeControl(r)
 
 	// The website mounts LAST and at "/", so every route registered above still
 	// wins: chi's trie puts a registered pattern ahead of a mounted subtree, and
@@ -342,9 +343,9 @@ func (s *Server) routeSettings(r chi.Router) {
 }
 
 // routeSync registers the five total-sync endpoints. They are the fourth group
-// behind RequireDeviceToken and the first whose collaborator holds ciphertext
-// and nothing else — no cipher, because the records are sealed client-side
-// (ADR 0007).
+// behind RequireDeviceToken (the fifth is routeControl) and the first whose
+// collaborator holds ciphertext and nothing else — no cipher, because the records
+// are sealed client-side (ADR 0007).
 //
 // The group's shape is routeSettings' shape and for routeSettings' three stated
 // reasons: a NEW r.Group rather than a line added to routeSettings (a
@@ -382,6 +383,66 @@ func (s *Server) routeSync(r chi.Router) {
 		r.Get("/v1/sync/manifest", s.handleSyncManifest)
 		r.Get("/v1/sync/vault", s.handleGetVault)
 		r.Put("/v1/sync/vault", s.handlePutVault)
+	})
+}
+
+// routeControl registers the seven remote-control endpoints. They are the FIFTH
+// group behind RequireDeviceToken and the first that streams: one leaf answers
+// text/event-stream and holds a connection open for the life of a session, the
+// other six are ordinary JSON.
+//
+// The group's shape is routeSync's shape and for routeSync's stated reasons: a NEW
+// r.Group rather than a line added to routeSync (a group-level r.Use wraps every
+// sibling, so mounting these routes there would silently change what routeSync's
+// doc claims), its own ThrottleBacklog line (the concurrency throttle is PER-GROUP
+// and does not carry across groups), and no s.claimBudget (the budget exists for
+// the one route an unauthenticated client can reach).
+//
+// THE LEAVES ARE FLAT, NOT r.Route("/v1/control", …), and this is the most
+// consequential routing fact about the group: scope_resolver.go's key is what
+// chi.Walk reports, and a nested r.Route makes Walk report a trailing-slash pattern
+// that is not a key — which answers 503 to EVERY caller while holding a perfectly
+// valid token. routeSettings' doc carries the measured Walk/Find table, including
+// the fourth form (r.Get("", …)) that PANICS at construction.
+//
+// THE SEVEN KEYS AND NO EIGHTH. /v1/control/commands is POST ONLY and
+// /v1/control/commands/recent is GET: two patterns and therefore two keys. Do NOT
+// register a GET on /v1/control/commands to "complete" the pair — the pattern is
+// already declared, so TestEveryProtectedRouteHasADeclaredScope would stay green
+// while TestUndeclaredRouteScopeTableHasNoWebEntries' allowlist silently stopped
+// matching what the router registers.
+//
+// THE STREAM LEAF IS THE ONE LEAF WHOSE COST IS NOT A REQUEST. ThrottleBacklog
+// bounds requests in flight, and a stream occupies one for as long as it is open,
+// so a deployment that opens many streams is spending the same budget as one
+// serving many claims. That is accepted rather than engineered around: the pool is
+// the real ceiling on concurrent sessions (MaxConns = 10) and the stream holds NO
+// pool slot for its life — the re-check is a point query that starts and ends
+// inside one tick — so the throttle is the bound that applies, and it is the same
+// number every other group carries.
+//
+// The registry the stream opens lives in Deps.Control.Streams and Task 7 reads its
+// count at shutdown; nothing here holds it.
+func (s *Server) routeControl(r chi.Router) {
+	r.Group(func(r chi.Router) {
+		r.Use(
+			chimw.ThrottleBacklog(apiThrottle, apiThrottleBacklog, apiThrottleBacklogTimeout),
+			s.requireDeviceToken(),
+		)
+		// FLAT patterns, not r.Route("/v1/control", …): scope_resolver.go's key is
+		// a chi.Walk pattern and only the flat form makes it match.
+		r.Get("/v1/control/stream", s.handleControlStream)
+		r.Post("/v1/control/beat", s.handleControlBeat)
+		r.Post("/v1/control/release", s.handleControlRelease)
+		r.Get("/v1/control/targets", s.handleControlTargets)
+		r.Post("/v1/control/commands", s.handleControlCommand)
+		r.Get("/v1/control/commands/recent", s.handleControlRecentCommands)
+		// THE 403 ARM, and it is a route rather than an absence: R3 says only a
+		// human session may answer a permission prompt, so the device-token side
+		// exists to refuse. handlers_control_decisions_denied.go carries the rule
+		// and the silent-shadow hazard that keeps this path different from the
+		// website's /control/decisions.
+		r.Post("/v1/control/decisions", s.handleControlDecisionDenied)
 	})
 }
 
