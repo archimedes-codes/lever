@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/archimedes-codes/lever/internal/presence"
 )
 
 // --- the background sweepers -------------------------------------------------
@@ -16,9 +18,13 @@ import (
 // holds nil-able references and "whoever opened it owns it" is the rule that put the
 // limiter's sweeper here in the first place.
 //
-// THE FIFTH'S OWN TESTS ARE IN notify_worker_test.go, and the split is deliberate: this
-// file's subject is the SET and the joins, and the queue's is the goroutine's own five
-// rules plus the goroutine-count pin that makes this file's header claim true.
+// THE FIFTH'S OWN TESTS ARE IN notify_worker_lifecycle_test.go, and the split is
+// deliberate: this file's subject is the SET and the joins, and the queue's is the
+// goroutine's own five rules plus the goroutine-count pin that makes this file's header
+// claim true. (The citation here used to name notify_worker_test.go, which does not
+// exist; the pointer went stale in the commit that split the queue's tests out of an
+// 853-line file. Same correction as the one inside TestRunBackgroundSweepersJoinsEvery-
+// Goroutine's doc, and it is a comment fix with no assertion behind it.)
 // fakePairingSweeper is the same double for the pairing sweep: the same single
 // guarded counter, and the same reasoning about why the JOIN is observed through
 // the loop's return rather than through a channel on the double.
@@ -66,7 +72,7 @@ func waitForSweep(t *testing.T, served func() bool) bool {
 	return false
 }
 
-// TestRunBackgroundSweepersJoinsEveryGoroutineIsTheOneThatrunCalls: four
+// TestRunBackgroundSweepersJoinsEveryGoroutineIsTheOneThatrunCalls: SIX
 // sweepers in, one function out, and EVERY goroutine joined before it returns.
 //
 // THE CLAIM THIS TEST USED TO MAKE WAS STRONGER THAN THE CODE, AND THIS IS THE CARD
@@ -78,10 +84,23 @@ func waitForSweep(t *testing.T, served func() bool) bool {
 //
 // SO THE PIN IS PER-SWEEPER HERE, and the count is asserted somewhere else: the
 // goroutine-count form is TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline in
-// notify_worker_test.go, which snapshots runtime.NumGoroutine() before and after with a
-// bounded retry and is the only version that survives a SIXTH sweeper. What remains here
-// is the stronger-per-sweeper half: that each of the four is ENTERED and JOINED, which no
-// count can say about an individual one.
+// notify_worker_lifecycle_test.go, which snapshots runtime.NumGoroutine() before and after
+// with a bounded retry and is the only version that survives a SIXTH sweeper. What remains
+// here is the stronger-per-sweeper half: that each of the six is ENTERED and JOINED, which
+// no count can say about an individual one.
+//
+// THE CITATION IN THIS PARAGRAPH USED TO NAME notify_worker_test.go, A FILE THAT DOES NOT
+// EXIST — the count pin has lived in notify_worker_lifecycle_test.go since the queue's
+// tests were split out of an 853-line file, and the pointer went stale in the same commit
+// that split them. Corrected here rather than left for the next reader to re-derive, and
+// it is a comment fix only: no assertion moved.
+//
+// THE SIXTH IS THE PRESENCE REGISTRY, and it is entered and joined like the other five —
+// with one structural difference worth knowing before reading the join assertion: its
+// goroutine is started and joined INSIDE runPresenceSweeper, so "joined" for it means the
+// OUTER goroutine in runBackgroundSweepers came back, which is the same event the other
+// five's join assertion observes. A missing joinSweeper line for it reddens here AND in
+// the count pin, which is the two-layer answer to "nothing reddens automatically".
 func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -102,6 +121,17 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	sessions := &fakeSessionSweeper{}
 	pairing := &fakePairingSweeper{}
 
+	// THE SIXTH, entered the same way the two loops are: a real registry, a short
+	// period, and the sweep it performs as the only evidence the goroutine started.
+	// A lease is written FIRST so there is something for the sweep to evict — an empty
+	// registry sweeps to zero every tick, and "that lease is gone" is the only
+	// observation that distinguishes a sweeper that ran from one that never did.
+	presences := presence.New()
+	const leaseTTL = 20 * time.Millisecond
+	if _, err := presences.Beat(ctx, "device-1", "user-1", "laptop", "", time.Now(), leaseTTL); err != nil {
+		t.Fatalf("seed the presence registry: %v", err)
+	}
+
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
@@ -112,7 +142,11 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 			pairingInterval: 5 * time.Millisecond,
 			claim:           claim,
 			login:           login,
-			logger:          quietLogger(),
+			presence:        presences,
+			// The lease's TTL is 20 ms, so the sweeper's period has to be shorter than
+			// it for the eviction to be observable before the test cancels.
+			presenceInterval: 2 * time.Millisecond,
+			logger:           quietLogger(),
 		})
 	}()
 
@@ -138,6 +172,23 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	if !waitForSweep(t, func() bool { return pairing.sweptCount() > 0 }) {
 		cancel()
 		t.Fatal("runBackgroundSweepers never ran the pairing sweeper")
+	}
+
+	// THE SIXTH, and its entry is observed the same way the two loops' are: by the work
+	// it performs. presence.Memory.Sweep returns a count but records nothing, so the
+	// observation is the REGISTRY ITSELF — the lease seeded above has a 20 ms TTL, so
+	// the first sweep after that window finds it gone. LiveFor answering false is the
+	// same fact read from the other side, and it is the read a Controller makes, so it
+	// is the one asserted.
+	leaseGone := func() bool {
+		_, live, err := presences.LiveFor(ctx, "device-1", time.Now())
+		return err == nil && !live
+	}
+	if !waitForSweep(t, leaseGone) {
+		cancel()
+		t.Fatal("runBackgroundSweepers never ran the presence sweeper: the seeded lease was " +
+			"never evicted, so either the goroutine never started or the configured interval " +
+			"is not the period it sweeps at")
 	}
 
 	cancel()
@@ -166,13 +217,32 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	if pairing.sweptCount() == 0 {
 		t.Error("the pairing sweeper never swept: runBackgroundSweepers did not run it")
 	}
+	// THE SIXTH WAS JOINED, and its join is the same event the other five's are:
+	// runBackgroundSweepers returned, which happens only after every joinSweeper line
+	// ran — including the one for the presence registry. The eviction observed above is
+	// the ENTRY half of that assertion; this is the EXIT half, and it is worth an
+	// assertion of its own because the sixth sweeper's goroutine is nested (an outer one
+	// holding an inner join) and a nested join is exactly the shape a hand-declared
+	// `chan error` group forgets.
+	//
+	// It re-reads the registry rather than trusting the wait above: after cancellation
+	// the sweeper sweeps once more on the way out, and a lease that is gone here and was
+	// gone there proves nothing new — but a registry that still holds it would mean the
+	// shutdown sweep never ran, which is the property "nothing outlives the process" is
+	// about.
+	if _, live, err := presences.LiveFor(ctx, "device-1", time.Now()); err != nil {
+		t.Errorf("read the presence registry after the join: %v", err)
+	} else if live {
+		t.Error("the presence sweeper's lease survived the shutdown sweep: the goroutine's " +
+			"final sweep did not run, so the join returned before the sweeper finished")
+	}
 }
 
 // TestRunBackgroundSweepersToleratesTheNoDatabaseCaseIsTheBootProperty'sSweeper
 // Half: with no database there is no session service, no pairing-code rows and no
-// notification queue, and with no login budget configured there is no second limiter.
-// None of the four may stop the process from booting, and none may start a goroutine
-// that blocks.
+// notification queue, no login budget is configured, and no presence registry is
+// swept. None of the six may stop the process from booting, and none may start a
+// goroutine that blocks.
 func TestRunBackgroundSweepersToleratesTheNoDatabaseCase(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -193,7 +263,14 @@ func TestRunBackgroundSweepersToleratesTheNoDatabaseCase(t *testing.T) {
 			// answered.
 			queue:         nil,
 			queueInterval: 0,
-			logger:        quietLogger(),
+			// THE SIXTH, nil too — and a nil registry here is the HAND-BUILT-app case
+			// rather than a deployment one, since buildApp always builds a registry. It
+			// is named because the boot property this test pins is about a field set
+			// that is EMPTY, and a sweeper left out of the literal would pass this test
+			// while the field it stands for blocked.
+			presence:         nil,
+			presenceInterval: 0,
+			logger:           quietLogger(),
 		})
 	}()
 

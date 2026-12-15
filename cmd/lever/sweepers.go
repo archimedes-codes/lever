@@ -19,6 +19,12 @@
 // limiter's sweeper in cmd/lever in the first place. A sweeper started in the
 // server package would outlive the store it sweeps, which is a use-after-close
 // rather than a leak — and no health check shows it.
+//
+// THE SET IS SIX NOW, AND THE SIXTH IS THE PRESENCE REGISTRY (presence.go). It is
+// the only one of the six that sweeps memory rather than a table, and the only one
+// whose goroutine is started and joined by a function in another file:
+// runBackgroundSweepers holds that join, which is why the sixth sweeper still has to
+// be added to both of this package's pins by hand rather than discovered by them.
 package main
 
 import (
@@ -29,6 +35,7 @@ import (
 	"time"
 
 	"github.com/archimedes-codes/lever/internal/notify"
+	"github.com/archimedes-codes/lever/internal/presence"
 	"github.com/archimedes-codes/lever/internal/ratelimit"
 	"github.com/archimedes-codes/lever/internal/store"
 )
@@ -301,15 +308,16 @@ func runPairingSweeperLoop(ctx context.Context, logger *slog.Logger, sweeper pai
 	}
 }
 
-// backgroundSweepers are the FIVE goroutines run() starts and joins. They are one
-// struct rather than five call sites because the JOIN ORDER is the property being
+// backgroundSweepers are the SIX goroutines run() starts and joins. They are one
+// struct rather than six call sites because the JOIN ORDER is the property being
 // owned: every sweeper has to be stopped and waited for before the store is
 // closed, and one function is one place to read that off.
 //
 // Every field is nil-able, and nil means "there is nothing to sweep" rather than
 // "something is wrong": no database means no session service, no pairing-code rows
-// and no notification queue, and an un-configured login budget means no second
-// limiter. Neither may stop the process from booting.
+// and no notification queue, an un-configured login budget means no second
+// limiter, and a nil registry means the registry the control surface reads is not
+// one this process sweeps. Neither may stop the process from booting.
 type backgroundSweepers struct {
 	// sessions sweeps expired session rows. Nil when there is no database.
 	sessions sessionSweeper
@@ -351,6 +359,30 @@ type backgroundSweepers struct {
 	// defaultShutdownDrainTimeout inside runNotifyQueue, the shape server's
 	// shutdownTimeout uses for a hand-built Config.
 	queueShutdownTimeout time.Duration
+	// presence expires leases in the in-memory presence registry. Nil when there is
+	// no registry to sweep, and the nil is a logged no-op rather than a goroutine
+	// that blocks.
+	//
+	// IT IS THE INTERFACE AND NOT A *presence.Memory, which is the one place this
+	// struct departs from notifyQueueFor's rule and the departure is deliberate:
+	// the value is built by ONE constructor (presence.New) that can only return a
+	// usable registry, so there is no typed-nil conversion to guard, and taking the
+	// interface keeps the JOIN free of internal/presence — this file's other five
+	// collaborators are named by their own packages and the registry is the only one
+	// reached through a capability rather than a concrete type. runPresenceSweeper
+	// checks for nil at its own top, so a nil here is one Info line and no goroutine.
+	presence presence.Registry
+	// presenceInterval is how often the presence sweeper wakes, from
+	// LEVER_PRESENCE_SWEEP_INTERVAL. Zero means no ticker, and the loop still sweeps
+	// once on the way out — runSessionSweepLoop's zero-interval branch, for the same
+	// reason: time.NewTicker(0) panics.
+	//
+	// THE CONFIGURED VALUE IS THE PERIOD AND NOT A TTL HALVED, and that is the
+	// reconciliation this card makes: internal/presence's own Memory.Run derives
+	// ttl/2 for itself, which is why LEVER_PRESENCE_SWEEP_INTERVAL was parsed and
+	// read by nothing. presence.go's runPresenceSweepLoop drives the registry's
+	// exported Sweep at this interval instead.
+	presenceInterval time.Duration
 	// logger records what the sweepers did.
 	logger *slog.Logger
 	// sessionsEntered, when non-nil, is closed when the session sweeper's
@@ -363,14 +395,14 @@ type backgroundSweepers struct {
 // runBackgroundSweepers owns every background goroutine cmd/lever starts, and it
 // JOINS every one of them before returning.
 //
-// ONE FUNCTION RATHER THAN FIVE CALL SITES, and the reason is the join rather
-// than the tidy-up: run() has to stop all five before `defer a.store.Close()`
+// ONE FUNCTION RATHER THAN SIX CALL SITES, and the reason is the join rather
+// than the tidy-up: run() has to stop all six before `defer a.store.Close()`
 // runs, in reverse order of their start, and a sweeper still holding a pool
-// reference while the pool closes is a use-after-close rather than a leak. Five
-// goroutines started from five places is five places to get that order wrong.
+// reference while the pool closes is a use-after-close rather than a leak. Six
+// goroutines started from six places is six places to get that order wrong.
 //
 // Each sweeper gets its own cancellable context derived from ctx, so a shutdown
-// stops all five at once and each join is independent: one sweeper failing to
+// stops all six at once and each join is independent: one sweeper failing to
 // stop cannot keep the others running.
 func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	logger := sweepers.logger
@@ -378,7 +410,7 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 		logger = slog.Default()
 	}
 
-	// One context for all five, cancelled by the caller's ctx. runSweeper's own
+	// One context for all six, cancelled by the caller's ctx. runSweeper's own
 	// contract is cancellation-only, and a defer that only cancels does not wait —
 	// so each goroutine announces its own exit through a channel and this function
 	// waits on all of them.
@@ -392,11 +424,18 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	// returns on it immediately: receiving from a nil channel blocks forever, so
 	// the no-database, no-budget boot path would hang here rather than boot.
 	//
-	// THE GROUP IS DECLARED BY HAND AND THAT IS THE HOLE sweeper_background_test.go's
-	// goroutine-count pin exists to close: a sixth sweeper added here with no
-	// joinSweeper line would leave `returned` closing while its goroutine still
-	// ran, and no field enumeration would notice.
-	var claimDone, loginDone, sessionDone, pairingDone, queueDone chan error
+	// THE GROUP IS DECLARED BY HAND AND THAT IS THE HOLE the two pins in this
+	// package's tests exist to close, and the sentence is worth reading twice
+	// because an earlier draft of the plan claimed otherwise: NOTHING reddens
+	// automatically when a seventh sweeper is added here. This declaration is not an
+	// assertion — a sweeper added below with no joinSweeper line leaves `returned`
+	// closing while its goroutine still runs — so every new sweeper has to be added
+	// to TestRunBackgroundSweepersJoinsEveryGoroutine (per-sweeper, in
+	// sweeper_background_test.go) and to
+	// TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline (the count, in
+	// notify_worker_lifecycle_test.go), and both of those pins stay green while the
+	// collaborator is simply ABSENT from their literals.
+	var claimDone, loginDone, sessionDone, pairingDone, queueDone, presenceDone chan error
 
 	if sweepers.claim != nil {
 		if sw, ok := sweepers.claim.(sweeper); ok {
@@ -440,9 +479,29 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 				sweepers.queueInterval, sweepers.queueShutdownTimeout)
 		}()
 	}
+	if sweepers.presence != nil {
+		// The sixth, and the only one whose goroutine is started through a function
+		// that owns its OWN join rather than through the loop this function would
+		// call. runPresenceSweeper IS the join — it starts the ticker goroutine and
+		// waits for it before returning — so the goroutine below holds that join and
+		// presenceDone is what makes the OUTER goroutine joinable like the other
+		// five. Both are real: the inner one stops the ticker before this function
+		// returns, and the outer one is what a missing joinSweeper line would leak.
+		//
+		// The nil check here is the same guard the other five take. runPresenceSweeper
+		// answers a nil registry with one Info line and no goroutine, so the two agree
+		// on what a nil means rather than disagreeing about who says so.
+		presenceDone = make(chan error, 1)
+		go func() {
+			runPresenceSweeper(sweepCtx, sweepers.presence, sweepers.presenceInterval, logger)
+			presenceDone <- sweepCtx.Err()
+		}()
+	}
 
-	// The five joins, and THE QUEUE IS JOINED FIRST: it holds pool references, so it
-	// is the one that has to stop before the others rather than after them. Each
+	// The six joins, and THE QUEUE IS JOINED FIRST: it holds pool references, so it
+	// is the one that has to stop before the others rather than after them. The
+	// presence registry holds NO pool reference — it is a map — so it joins LAST,
+	// after every sweeper that can still be holding a connection open. Each join
 	// waits for its own goroutine, so a sweeper that stopped early is reported
 	// rather than left running behind a silent process.
 	joinSweeper(queueDone, "notify queue", logger)
@@ -450,6 +509,7 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	joinSweeper(loginDone, "login budget", logger)
 	joinSweeper(sessionDone, "session sweeper", logger)
 	joinSweeper(pairingDone, "pairing sweeper", logger)
+	joinSweeper(presenceDone, "presence sweeper", logger)
 }
 
 // joinSweeper waits for one sweeper's goroutine and reports anything other than a

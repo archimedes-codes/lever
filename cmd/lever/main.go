@@ -26,6 +26,7 @@ import (
 	"github.com/archimedes-codes/lever/internal/auth"
 	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/notify"
+	"github.com/archimedes-codes/lever/internal/presence"
 	"github.com/archimedes-codes/lever/internal/ratelimit"
 	"github.com/archimedes-codes/lever/internal/server"
 	"github.com/archimedes-codes/lever/internal/store"
@@ -152,6 +153,16 @@ type app struct {
 	// internal/server knows the queue only as its own NotificationQueue interface, and
 	// the composition root needs the concrete type to hand to runBackgroundSweepers.
 	notifyQueue *notify.Queue
+	// presence is the ONE lease registry the control surface reads, and run's SIXTH
+	// background goroutine sweeps it. It rides on app for notifyQueue's reason: Deps.
+	// Control holds the registry only as the presence.Registry interface, and the
+	// sweeper needs the value run built.
+	//
+	// IT IS NEVER NIL FROM buildApp — presence.New is the sole constructor and cannot
+	// return one — so the sweeper's nil branch is reached by a HAND-BUILT app in a
+	// test rather than by a deployment. Saying so here is the difference between a
+	// guard that documents a state and one that invents one.
+	presence *presence.Memory
 }
 
 // buildApp opens the collaborators: the store, and the notifier the SMTP
@@ -192,6 +203,26 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 		notifyEnqueue = pg
 	}
 
+	// THE ONE PRESENCE REGISTRY, AND IT IS BUILT HERE AND HANDED TWICE — the pattern
+	// settings and notifyQueue already set, and the reason is the same in both cases:
+	// two consumers of one collaborator must not be able to disagree about which one
+	// is live. server.Deps.Control.Presence gets it through buildControlDeps below and
+	// the website's Presence seam gets it through buildWeb's argument, so a Target that
+	// beat cannot be online on the API and offline on the page.
+	//
+	// IT IS BUILT UNCONDITIONALLY AND NOT TIED TO THE DATABASE. The registry is a map
+	// and holds no pool slot, so there is no cause that makes it impossible to build —
+	// but it is only WIRED where there is a database, because a registry with no ledger
+	// and no authorizer behind it is a control surface internal/server refuses to serve
+	// anyway. buildControlDeps' own nil branch is where that decision lives, and the
+	// sweeper's nil branch is where run() reports it.
+	presenceRegistry := presence.New()
+
+	// THE CONTROL COLLABORATOR SET, over the same *store.PG and the same registry the
+	// website was just handed. It is a struct rather than four fields because
+	// server.ControlDeps is one, and a zero set is the no-database answer.
+	control := buildControlDeps(st, presenceRegistry, cfg, logger)
+
 	// The boot context is threaded into the registry builder and consumed
 	// there: buildOIDC hands it to oidc.New, which bounds the discovery fetch
 	// every provider performs at boot. Cancelling it cancels that fetch, so a
@@ -213,7 +244,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	// exactly the two deployment states Deps.Settings is nil in — no database, or
 	// no master key — and the two can never disagree about whether there is a
 	// settings collaborator.
-	webHandler, err := buildWeb(st, sessions, registry, pairing, settings, loginLimiter, cfg, logger)
+	webHandler, err := buildWeb(st, sessions, registry, pairing, settings, presenceRegistry, loginLimiter, cfg, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +259,13 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 		// to reach the concrete *notify.Queue to hand it to the worker. It is nil
 		// exactly when Deps.NotificationQueue is nil, because both are this one value.
 		notifyQueue: notifyQueue,
+		// presence is the SAME registry the two consumers above were built over, and it
+		// rides on app for the same reason: run() has to reach it to hand it to the
+		// sweeper, and Deps.Control holds it only as the presence.Registry interface.
+		// It is NEVER nil — presence.New cannot return one — which is why the sweeper's
+		// nil branch is a configuration answer for a hand-built app rather than a state
+		// buildApp produces.
+		presence: presenceRegistry,
 		// buildServerDeps assembles the injection point. See server_deps.go.
 		deps: buildServerDeps(serverDepsArgs{
 			store:         st,
@@ -240,6 +278,8 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 			notifyAddress: notifyAddress,
 			notifyEnqueue: notifyEnqueue,
 			limiter:       limiter,
+			presence:      presenceRegistry,
+			control:       control,
 			web:           webHandler,
 			version:       version,
 			commit:        commit,
@@ -247,40 +287,10 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	}, nil
 }
 
-// buildLimiter builds the claim attempt budget from configuration, or returns
-// nil when there is none.
-//
-// nil is a configuration answer, not a failure: ratelimit.New disables the
-// budget on a zero Burst or a zero Interval, exactly as an unset
-// LEVER_DATABASE_URL means "no store", and buildApp must not fail on it. The
-// check here is deliberately kept even though New handles the disabled case,
-// because what Deps carries must be visibly nil rather than a limiter that
-// happens to permit everything.
-//
-// It does NOT depend on the database, so unlike buildPairing it is not tied to
-// a *store.PG — tying it there would drop the budget precisely when there is no
-// database, which is backwards: "no budget" is a stated configuration, not a
-// side effect.
-//
-// What the budget bounds is the resource cost of a claim, not the odds of
-// guessing one: pairing codes are 256 bits (internal/auth randomBytes = 32), so
-// guessing is dead at every constructible rate. Do not describe this as
-// anti-brute-force.
-//
-// The key is the client address the server resolved: the TCP peer, unless
-// LEVER_TRUSTED_PROXIES names a proxy whose X-Forwarded-For lever believes. With
-// no allowlist configured — the default — that value cannot be renamed by a
-// header, so this is a bound on an address the connection actually arrived from
-// rather than one a client chose. See internal/server/clientip.go.
-func buildLimiter(cfg *config.Config, logger *slog.Logger) ratelimit.Limiter {
-	budget := config.AttemptBudget{Burst: cfg.ClaimBurst, Interval: cfg.ClaimInterval}
-	if budget.Burst == 0 || budget.Interval == 0 {
-		logger.Info("claim budget: disabled (LEVER_CLAIM_BURST or LEVER_CLAIM_INTERVAL is zero)")
-		return nil
-	}
-	logger.Info("claim budget: enabled", "burst", budget.Burst, "interval", budget.Interval.String())
-	return ratelimit.New(budget)
-}
+// buildLimiter MOVED TO attempt_budget.go, on the card that added the control
+// wiring: main.go crossed AGENTS.md's tripwire and the rule for a file about to be
+// grown is a split in the same commit. No line of it was reworded, and its callers
+// (buildApp, web_test.go, login_budget_test.go) are unchanged.
 
 // buildPairing returns the two collaborators the composition root hands to the
 // server, or nil for both when there is no database to back either.
@@ -490,6 +500,14 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	// out of the very store `defer a.store.Close()` below is about to close, which is why
 	// runBackgroundSweepers joins it FIRST rather than last.
 	//
+	// AND THERE IS A SIXTH NOW, the presence registry's, which is the one the remote-
+	// control card added: it sweeps memory rather than a table, holds no pool reference,
+	// and joins LAST of the six. Its goroutine is started and joined inside
+	// runPresenceSweeper (presence.go), and runBackgroundSweepers holds that join —
+	// see sweepers.go's note on the hand-declared `chan error` group for why adding a
+	// sixth sweeper reddens nothing until a TEST is extended by hand, and for the two
+	// tests that now cover it.
+	//
 	// The session service is reached through the capability interface
 	// sessionSweeper rather than through *web.SessionService, so the dependency is
 	// on the METHOD — the same move the sweeper interface makes for Run. The
@@ -549,7 +567,20 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		// drain cannot outlive the shutdown it belongs to. A non-positive value is
 		// impossible from config.Load and falls back inside runNotifyQueue.
 		queueShutdownTimeout: cfg.ShutdownTimeout,
-		logger:               logger,
+		// THE SIXTH, and it is the presence registry buildApp built and the tick
+		// LEVER_PRESENCE_SWEEP_INTERVAL set. THE CONFIGURED VALUE IS THE PERIOD and
+		// not a TTL halved, which is the reconciliation this card makes: internal/
+		// presence's own Memory.Run derives ttl/2 for itself and would have left the
+		// key parsed, validated and read by nothing.
+		//
+		// The registry is never nil from buildApp, so the sweeper's nil branch is
+		// reached by a hand-built app rather than by a deployment — and both are
+		// zero-value-safe in the same way the fifth's are: a nil registry is a logged
+		// no-op rather than a goroutine, and a zero interval waits on ctx instead of
+		// panicking in time.NewTicker.
+		presence:         a.presence,
+		presenceInterval: cfg.PresenceSweepInterval,
+		logger:           logger,
 	})
 
 	// Cancelling ctx — SIGINT, SIGTERM, or a test — triggers the graceful

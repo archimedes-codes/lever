@@ -131,6 +131,19 @@ func TestRunNotifyQueueWithAZeroIntervalDoesNotPanicAndStillDrains(t *testing.T)
 // a goroutine leaks. The goroutine count is the only observable the test has that the
 // struct does not already spell out, and it is therefore the only version that survives
 // the next card.
+//
+// "...AND IT SURVIVES ONLY IF THE SIXTH SWEEPER IS PASSED TO IT", which is the fact the
+// remote-control card had to act on rather than read. A count can only see a goroutine
+// that was STARTED, and a literal that omits a collaborator starts none — so this pin
+// was green while the presence sweeper shipped unjoined, and it stays green while the
+// next sweeper ships unjoined unless the collaborator is added HERE by hand. That is
+// what the `presence` field below is: not coverage of the presence sweeper (that is
+// sweeper_background_test.go's per-sweeper pin and presence_test.go's own tests), but
+// the sixth goroutine in the count, so a missing joinSweeper line for IT reddens this.
+//
+// The interval is short for the same reason the queue's is: the property under test is
+// that the goroutine is started AND reaped, and a 15 s sweep period would leave this
+// test waiting on a tick it never needs.
 func TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline(t *testing.T) {
 	// A baseline is taken with a little slack and re-sampled, because a goroutine from
 	// an unrelated test can still be finishing. t.Parallel is not used in this package,
@@ -144,7 +157,13 @@ func TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline(t *testing.T) {
 		runBackgroundSweepers(ctx, backgroundSweepers{
 			queue:         notify.NewQueue(&blockingStore{entered: make(chan struct{})}, &blockingStore{entered: make(chan struct{})}, notify.Prose{}, notify.NewLog(quietLogger()), quietLogger()),
 			queueInterval: 5 * time.Millisecond,
-			logger:        quietLogger(),
+			// THE SIXTH, and it is the real registry rather than a double: the goroutine
+			// under test is runBackgroundSweepers' own, and what this pin counts is that
+			// goroutine and the one inside runPresenceSweeper. A fake would prove the
+			// same thing about a type this package does not start.
+			presence:         presence.New(),
+			presenceInterval: 5 * time.Millisecond,
+			logger:           quietLogger(),
 		})
 	}()
 

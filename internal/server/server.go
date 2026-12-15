@@ -439,7 +439,24 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			defer cancel()
 			// The error is reported by Serve's return value below; a failure
 			// here would be the same failure reported twice.
-			_ = s.Shutdown(shutdownCtx) //nolint:contextcheck // deliberately not derived from the cancelled ctx
+			//
+			// EXCEPT WHEN IT IS NOT, AND THIS IS THE ONE LINE THIS FILE CHANGES
+			// FOR THE REMOTE-CONTROL CARD. A drain that runs out of its budget
+			// leaves the sessions still holding it exactly where they were:
+			// ADR 0012 measured it with a real listener and a 1 s budget —
+			// Shutdown returned context deadline exceeded, the client's
+			// connection stayed open, and the handler's context was NEVER
+			// cancelled. So "a stream was cut at shutdown" is not an observable
+			// event and there is nothing to log about it; what IS observable is
+			// this return value, and the count beside it, which is how an
+			// operator learns the process left sessions hanging.
+			if shutdownErr := s.Shutdown(shutdownCtx); shutdownErr != nil { //nolint:contextcheck // deliberately not derived from the cancelled ctx
+				s.logger.Error("server: shutdown did not drain within its budget",
+					"error", shutdownErr,
+					"open_control_streams", s.deps.Control.Streams.Live(),
+					"timeout", s.shutdownTimeout(),
+				)
+			}
 		case <-returned:
 			// Someone else stopped the server. It has already drained, so
 			// there is nothing to do but let Serve return.
