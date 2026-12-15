@@ -328,7 +328,7 @@ func (a controlAuthorizerAdapter) deviceIsDrivable(ctx context.Context, userID, 
 // Compile-time pin: the adapter really is the seam internal/server declares.
 var _ server.ControlAuthorizer = controlAuthorizerAdapter{}
 
-// presenceControlGapNames the ONE collaborator this file could not wire, and the
+// THE ONE GAP LEFT HERE IS ControlDeps.Rate — the control command budget — and the
 // paragraph exists because an unwired field in a composition root is invisible until
 // something answers 503 for it.
 //

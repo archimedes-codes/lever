@@ -1,10 +1,12 @@
-// The background sweepers: the session sweeper, the pairing-code sweeper, the
-// notification queue's worker, and the one function that owns and JOINS every
-// goroutine cmd/lever starts.
+// The background sweepers: the SIX collaborators run() hands to the one function that
+// owns and JOINS every goroutine cmd/lever starts — the session sweeper, the
+// pairing-code sweeper, the claim and login budgets' limiters, the notification queue's
+// worker and the presence registry.
 //
 // SPLIT OUT OF web.go for the reason login_budget.go's header states, and the
 // seam is the same one: runSweeper is the precedent for a sweeper owner in its own
-// file, and this file is that precedent extended to four.
+// file, and this file is that precedent extended from three collaborators to the SIX
+// named below.
 //
 // THE PRECEDENT IS NOW sweeper_claim.go, AND IT WAS sweeper.go — renamed because
 // two files one letter apart claimed the same subject in navigation. THE SUBJECTS
@@ -24,7 +26,10 @@
 // the only one of the six that sweeps memory rather than a table, and the only one
 // whose goroutine is started and joined by a function in another file:
 // runBackgroundSweepers holds that join, which is why the sixth sweeper still has to
-// be added to both of this package's pins by hand rather than discovered by them.
+// be added to this package's pins by hand rather than discovered by them — and the pin
+// that says the JOIN happened rather than that the sweeper ran is
+// TestRunBackgroundSweepersJoinsThePresenceSweeperAfterOfferingIt, in
+// sweeper_background_test.go.
 package main
 
 import (
@@ -426,17 +431,28 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	// returns on it immediately: receiving from a nil channel blocks forever, so
 	// the no-database, no-budget boot path would hang here rather than boot.
 	//
-	// THE GROUP IS DECLARED BY HAND AND THAT IS THE HOLE the two pins in this
-	// package's tests exist to close, and the sentence is worth reading twice
-	// because an earlier draft of the plan claimed otherwise: NOTHING reddens
-	// automatically when a seventh sweeper is added here. This declaration is not an
-	// assertion — a sweeper added below with no joinSweeper line leaves `returned`
-	// closing while its goroutine still runs — so every new sweeper has to be added
-	// to TestRunBackgroundSweepersJoinsEveryGoroutine (per-sweeper, in
-	// sweeper_background_test.go) and to
+	// THE GROUP IS DECLARED BY HAND AND THAT IS THE HOLE the pins in this package's
+	// tests exist to close, and the sentence is worth reading twice because an earlier
+	// draft of the plan claimed otherwise: NOTHING reddens automatically when a seventh
+	// sweeper is added here. This declaration is not an assertion — a sweeper added below
+	// with no joinSweeper line leaves `returned` closing while its goroutine still runs —
+	// so every new sweeper has to be added to TestRunBackgroundSweepersJoinsEveryGoroutine
+	// (per-sweeper, in sweeper_background_test.go) and to
 	// TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline (the count, in
 	// notify_worker_lifecycle_test.go), and both of those pins stay green while the
 	// collaborator is simply ABSENT from their literals.
+	//
+	// WHAT NOW COVERS THE LINE BELOW, and what it still does not. MEASURED, with
+	// `joinSweeper(presenceDone, …)` deleted: the per-sweeper pin stayed GREEN (its
+	// presence assertion was the sweeper TICKING, not the join WAITING) and the count pin
+	// stayed GREEN (a goroutine that has merely FINISHED is reaped inside the count's
+	// bounded retry, so only a sweeper that never returns is visible to it). The pin that
+	// reddens is TestRunBackgroundSweepersJoinsThePresenceSweeperAfterOfferingIt, which
+	// asserts the OFFERED collaborator's goroutine has finished by the time this function
+	// returns — mutation-checked, and it is the only pin of the three that says what the
+	// join does. The absent-collaborator route is still not covered by any of them: a
+	// field left out of a test literal starts nothing, joins nothing and reddens nothing,
+	// because run() is the only caller and it fills all six.
 	var claimDone, loginDone, sessionDone, pairingDone, queueDone, presenceDone chan error
 
 	if sweepers.claim != nil {
@@ -487,7 +503,11 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 		// and waits for it before returning, so the goroutine below wraps that join and
 		// presenceDone is what makes the OUTER goroutine joinable like the other five.
 		// Both waits are real: the inner one stops the ticker before it returns, and the
-		// outer one is what a missing joinSweeper line would leak.
+		// outer one is what a missing joinSweeper line would leak. MEASURED, with the outer
+		// join deleted, the goroutine below keeps sweeping behind a runBackgroundSweepers
+		// that has already returned — which is the leak TestRunBackgroundSweepersJoinsThe-
+		// PresenceSweeperAfterOfferingIt reddens, and the reason this paragraph does not
+		// claim the two pins that used to be cited for it.
 		//
 		// The nil check here is the same guard the other five take. runPresenceSweeper
 		// answers a nil registry with one Info line and no goroutine, so the two agree

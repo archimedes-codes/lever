@@ -33,9 +33,9 @@
 //   - this file owns ONE limiter's eviction: the `sweeper` capability interface and
 //     runSweeper, which is the precedent the other file's header cites rather than
 //     part of the set. It is the claim budget's subject the way login_budget.go is
-//     the login budget's — and unlike the other three sweepers it is NOT a field on
-//     backgroundSweepers that runSweeper feeds; runBackgroundSweepers starts the
-//     claim and login limiters ITSELF, from the two ratelimit.Limiter fields, so
+//     the login budget's — and unlike the other FIVE sweepers of the set it is NOT a
+//     field on backgroundSweepers that runSweeper feeds; runBackgroundSweepers starts
+//     the claim and login limiters ITSELF, from the two ratelimit.Limiter fields, so
 //     this file's goroutine and joins are a shape runBackgroundSweepers never calls.
 //
 // So the merge was refused on the evidence rather than on the letter count: a merged
@@ -53,10 +53,20 @@
 // other three sweeper test files (sweeper_background_test.go, sweeper_pairing_test.go,
 // sweeper_session_test.go) test sweepers.go's set and joins and keep their names.
 //
-// WHAT IS NOT HERE. The other three sweepers (session, pairing-code, login
-// budget), the typed-nil guard, and runBackgroundSweepers, which owns and joins
-// all four: those are sweepers.go's. This file is the ONE that came first, and its
+// WHAT IS NOT HERE. The other FIVE members of the set — the session sweeper, the
+// pairing-code sweeper, the notification queue's worker, the login budget and the
+// presence registry — the typed-nil guard, and runBackgroundSweepers, which owns and
+// JOINS all SIX: those are sweepers.go's. This file is the ONE that came first, and its
 // two declarations are unchanged apart from the move and the name.
+//
+// THE COUNTS IN THIS HEADER ARE CHECKED AGAINST THE TREE rather than against the
+// sentence they replace, because a count that has stopped being true is the failure this
+// repo's ADR culture exists to prevent:
+//
+//	grep -c '^	joinSweeper(' cmd/lever/sweepers.go   # 6
+//
+// and the six names on those lines — notify queue, claim budget, login budget, session
+// sweeper, pairing sweeper, presence sweeper — are the six backgroundSweepers fields.
 package main
 
 import (
