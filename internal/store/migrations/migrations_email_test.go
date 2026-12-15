@@ -119,16 +119,18 @@ func TestUsersEmailMigrationIsDiscovered(t *testing.T) {
 	// still real and it STILL has to move — its own error string says a
 	// newest-file assertion that has not moved is a card that landed out of
 	// order — so it now points at the file that owns "last" today, whose
-	// constant is declared in migrations_queue_test.go and REUSED here rather
-	// than spelled a second time in this package.
+	// constant is declared in 0010_control_commands_test.go and REUSED here
+	// rather than spelled a second time in this package. 0010 is that file
+	// today; 0009_notification_queue.sql owned it until that card landed, and
+	// the pin moves again for exactly the reason it moved from 0008 to 0009.
 	if len(names) != 10 {
 		t.Errorf("Names() has %d migrations (%v), want 10 — the schema is 0001..0010", len(names), names)
 	}
-	if names[len(names)-1] != notificationQueueMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0009_notification_queue.sql is the newest "+
+	if names[len(names)-1] != controlCommandsMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0010_control_commands.sql is the newest "+
 			"migration until a card adds one, and a newest-file assertion that has not moved "+
 			"is a card that landed out of order — the full list is %v",
-			names[len(names)-1], notificationQueueMigration, names)
+			names[len(names)-1], controlCommandsMigration, names)
 	}
 }
 
