@@ -132,6 +132,15 @@ func controlRecentCommandsLimit(r *http.Request) (int, bool) {
 //
 // THE EMPTY SLICE IS EMPTY AND NOT nil, which is what makes a ledger with no rows answer
 // `"commands":[]` rather than `"commands":null`.
+//
+// THE RESULT CODE IS RENDERED FROM A POINTER, and this is where the row's nil becomes
+// the wire's "": CommandRow.ResultCode is a *string because result_code is a NULLable
+// column and pgx refuses a NULL into a plain string (see store_control.go), while
+// controlCommandResponse.ResultCode is a string on purpose — the audit wire has always
+// spelled "not known yet" as the empty string, `"result_code":""` is the shape
+// TestControlCommandResponseReportsWhatIsKnown pins, and a null there would be a second
+// spelling of one fact for a client to reconcile. So the pointer stops here: nil means
+// unknown and renders as "", exactly as the coalesced projection's empty string does.
 func controlCommandResponsesFor(rows []store.CommandRow) []controlCommandResponse {
 	out := make([]controlCommandResponse, 0, len(rows))
 	for _, row := range rows {
@@ -140,10 +149,20 @@ func controlCommandResponsesFor(rows []store.CommandRow) []controlCommandRespons
 			Verb:        row.Verb,
 			AcceptedAt:  row.AcceptedAt,
 			DeliveredAt: row.DeliveredAt,
-			ResultCode:  row.ResultCode,
+			ResultCode:  controlResultCodeFor(row),
 		})
 	}
 	return out
+}
+
+// controlResultCodeFor is the ONE place a ledger row's nullable result code becomes
+// the wire's string, and it is a helper rather than two inline dereferences because
+// the dispatch and the audit read must not disagree about what nil means.
+func controlResultCodeFor(row store.CommandRow) string {
+	if row.ResultCode == nil {
+		return ""
+	}
+	return *row.ResultCode
 }
 
 // controlCommandResponseFor renders ONE ledger row as the same shape, and it is the
@@ -154,7 +173,7 @@ func controlCommandResponseFor(row store.CommandRow) controlCommandResponse {
 		Verb:        row.Verb,
 		AcceptedAt:  row.AcceptedAt,
 		DeliveredAt: row.DeliveredAt,
-		ResultCode:  row.ResultCode,
+		ResultCode:  controlResultCodeFor(row),
 	}
 }
 

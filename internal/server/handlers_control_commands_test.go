@@ -430,14 +430,20 @@ func TestControlCommandWithNoRateLimiterIsNotRefused(t *testing.T) {
 }
 
 // TestControlCommandReachesTheStreamsOwnChannel is the seam this card settled, asserted from
-// the delivery side: step (5) writes to ControlDeps.Streams, and the frame that arrives is the
-// recorded row in CommandEnvelope's shape.
+// the delivery side: step (5) writes to ControlDeps.Streams, and what arrives is the recorded
+// row in CommandEnvelope's shape.
 //
 // WHY THIS CASE EXISTS BESIDE THE 502 ONE. The record-before-send proof drives the FAILURE arm
 // of step (5) and so never looks at what a successful write contains. Without this case a
 // handler could deliver a body with no verb in it, or a bare id, and every other pin in the
 // package would still be green — which is the difference between a green test and a proof that
 // the WIRE is right.
+//
+// WHAT PROVES THE WIRE IS THE SOCKET TEST, not this one. This case sees the queue's content,
+// which is the CommandEnvelope's DATA; TestControlCommandArrivesOnTheWireAsOneFrame reads the
+// bytes a Target actually receives and decodes them, and it is that one a double-framed write
+// reddens. The two are not duplicates: this proves the DISPATCH put the right row on the
+// channel, that one proves the CHANNEL became one well-formed frame on the wire.
 func TestControlCommandReachesTheStreamsOwnChannel(t *testing.T) {
 	h := newControlHarness(t)
 	stream := h.streamForTarget(t, controlDeviceB)
@@ -452,10 +458,15 @@ func TestControlCommandReachesTheStreamsOwnChannel(t *testing.T) {
 		t.Fatalf("the Target's stream took %d frame(s), want 1: %q", len(frames), frames)
 	}
 	frame := frames[0]
-	if !strings.HasPrefix(frame, "event: "+EventCommand+"\n") {
-		t.Errorf("the frame is %q, want it to open with the %q event: the vocabulary is "+
-			"closed and a command that arrives under another name is a protocol change",
-			frame, EventCommand)
+	// THE QUEUE CARRIES THE PAYLOAD AND NOT THE FRAME, and the assertion that the
+	// framing is right lives in control_wire_frame_test.go, which reads a real SSE
+	// socket. Checking the event name HERE is what let the double framing pass: the
+	// value in the queue used to already be `event: command\ndata: …`, writeSSE
+	// framed that again, and this pin stayed green on the way past.
+	if strings.Contains(frame, "event:") || strings.Contains(frame, "data:") {
+		t.Errorf("the queue carries %q, which already looks like an SSE frame: the "+
+			"channel holds the CommandEnvelope's DATA and writeSSE is the only place "+
+			"that spells `event:` and `data:`", frame)
 	}
 	for _, want := range []string{
 		`"id":"cmd-wire"`,

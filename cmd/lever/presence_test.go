@@ -306,14 +306,11 @@ func TestRunBackgroundSweepersPresenceJoinTerminates(t *testing.T) {
 	defer cancel()
 
 	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		runBackgroundSweepers(ctx, backgroundSweepers{
-			presence:         presence.New(),
-			presenceInterval: time.Hour,
-			logger:           quietLogger(),
-		})
-	}()
+	startAndJoinSweepers(ctx, backgroundSweepers{
+		presence:         presence.New(),
+		presenceInterval: time.Hour,
+		logger:           quietLogger(),
+	}, returned)
 
 	// The join is given its signal, and the assertion is that it ARRIVES: the presence
 	// sweeper is the one goroutine in the set whose shutdown path runs through TWO joins

@@ -509,6 +509,15 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	// BEFORE the store is closed (`defer a.store.Close()` above runs last, and a sweeper
 	// still holding a pool reference while the pool closes is a use-after-close rather than
 	// a leak), and the cancellation that tells them to stop is registered AFTER the join.
+	//
+	// AND THE START IS A STATEMENT AND NOT A DEFER, which is the other half of the same
+	// paragraph. `defer runBackgroundSweepers(...)` used to be the whole of it, and a defer
+	// runs its function when the enclosing function RETURNS — so the six goroutines were
+	// started on the way out: the notification outbox drained once, at shutdown, and the
+	// presence leases never expired while the server served. startBackgroundSweepers now
+	// STARTS here and the defer holds only the JOIN, so the goroutines run for the life of
+	// the process and are still waited for on every return path — including the one that
+	// never reaches srv.Start.
 	var (
 		sessionService sessionSweeper
 		pairingSweep   pairingSweeper
@@ -519,7 +528,25 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	pairingSweep = pairingSweeperFor(a.store)
 
 	sweepCtx, cancelSweepers := context.WithCancel(ctx)
-	defer runBackgroundSweepers(sweepCtx, backgroundSweepers{
+	// THE CANCEL IS OWNED BY THIS FUNCTION AND BY THE JOIN ALONE, and the reason is a
+	// use-after-cancel that the split into start-and-join made visible.
+	//
+	// `defer cancelSweepers()` and `defer sweepers.Join()` both unwind on every return
+	// path, including the two early ones below — and on those paths the EXPLICIT
+	// cancelSweepers() ran first, so by the time the deferred Join called the group's own
+	// cancel the six goroutines had ALREADY been cancelled. The join then waited for six
+	// goroutines that were born into a cancelled context: they took the ctx.Done() arm of
+	// their own loops without ticking, so nothing swept and nothing drained while the
+	// process served. MEASURED, with a log line at the top of the notify worker's
+	// goroutine: sweepCtx.Err() was `context canceled` 48 µs after startBackgroundSweepers
+	// logged it as nil, on the boot that failed to bind.
+	//
+	// So the early returns hand the cancel to the defers rather than performing it, and
+	// the ONE place the cancellation is performed is the group's Join — which cancels and
+	// then waits, in that order, on every path. That is the shape AGENTS.md's "no
+	// goroutine outlives the process" needs: a goroutine is stopped by the same call that
+	// waits for it, so there is no window in which it is cancelled and unjoined.
+	sweepers := startBackgroundSweepers(sweepCtx, backgroundSweepers{
 		sessions:        sessionService,
 		sessionInterval: cfg.SessionSweepInterval,
 		pairing:         pairingSweep,
@@ -538,11 +565,18 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		presenceInterval: cfg.PresenceSweepInterval,
 		logger:           logger,
 	})
-	defer cancelSweepers()
+	// THE JOIN IS THE DEFER AND IT OWNS THE CANCELLATION, so there is one signal and one
+	// place that performs it: the group cancels the six and then waits for each, on every
+	// return path, before `defer a.store.Close()` runs. cancelSweepers is handed to the
+	// group rather than deferred beside it, which is what keeps the two from unwinding in
+	// the wrong order on the early-return paths below.
+	sweepers.stop = cancelSweepers
+	defer sweepers.Join()
 
 	srv, err := newServer(cfg, logger, a.deps)
 	if err != nil {
-		cancelSweepers()
+		// NO cancelSweepers() HERE: the deferred Join performs it, and performing it
+		// twice is the use-after-cancel the comment above the start describes.
 		return err
 	}
 

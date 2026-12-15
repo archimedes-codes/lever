@@ -255,6 +255,15 @@ type backgroundSweepers struct {
 	presenceInterval time.Duration
 	// logger records what the sweepers did.
 	logger *slog.Logger
+	// started, when non-nil, is closed once every goroutine has been STARTED and before
+	// the joins are handed back. It is the handoff a caller needs when it has to know the
+	// workers are up rather than merely configured: a test asserting on a worker's own log
+	// line waits for it before cancelling, because the line is written before the join
+	// returns and the join is what a test would otherwise wait on.
+	//
+	// Production leaves it nil and the close is nil-guarded, for the reason `joined`'s own
+	// comment gives: an unguarded close of a nil channel panics, and run() does not fill it.
+	started chan struct{}
 	// joined, when non-nil, receives the NAME of every sweeper at the moment its join
 	// BEGINS, in the order the six joinSweeper calls at the bottom of
 	// runBackgroundSweepers make. It exists so the order that comment states is a
@@ -275,8 +284,8 @@ type backgroundSweepers struct {
 	sessionsEntered chan struct{}
 }
 
-// runBackgroundSweepers owns every background goroutine cmd/lever starts, and it
-// JOINS every one of them before returning.
+// startBackgroundSweepers owns every background goroutine cmd/lever starts, and the
+// handle it returns JOINS every one of them.
 //
 // ONE FUNCTION RATHER THAN SIX CALL SITES, and the reason is the join rather
 // than the tidy-up: run() has to stop all six before `defer a.store.Close()`
@@ -289,18 +298,43 @@ type backgroundSweepers struct {
 // Each sweeper gets its own cancellable context derived from ctx, so a shutdown
 // stops all six at once and each join is independent: one sweeper failing to
 // stop cannot keep the others running.
-func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
+//
+// IT STARTS THE GOROUTINES AND IT DOES NOT WAIT FOR THEM, and the split is the
+// difference between a sweeper that runs and a sweeper that runs at shutdown. The
+// work used to be one function called as `defer runBackgroundSweepers(...)`: a defer
+// runs its function when the enclosing function RETURNS, so all six goroutines were
+// started on the way out and none of them swept while the server served — the
+// notification outbox drained only once the process was already going away, and the
+// presence leases this card added never expired at all. Start and join are two
+// operations with two moments, so they are two functions and the handle is what
+// carries the second one.
+//
+// THE JOIN ORDER IS UNCHANGED and it is still pool-capable-first, for the reason the
+// join list states: the goroutines that can still be mid-query are the ones waited
+// for first.
+func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) backgroundSweeperGroup {
 	logger := sweepers.logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	// One context for all six, cancelled by the caller's ctx. runSweeper's own
-	// contract is cancellation-only, and a defer that only cancels does not wait —
-	// so each goroutine announces its own exit through a channel and this function
-	// waits on all of them.
+	// One context for all six, cancelled by the CALLER and by no one here.
+	//
+	// THERE IS NO `defer stopSweep()` IN THIS FUNCTION, and its absence is half of the fix
+	// this file exists for. A defer in a function that STARTS goroutines cancels them the
+	// moment the function RETURNS, which is before any of them has swept: the six goroutines
+	// were born into an already-cancelled context, took the ctx.Done() arm of their own
+	// loops on their first select, and never ticked. MEASURED, with a log line at the top
+	// of the notify worker's goroutine: sweepCtx.Err() was `context canceled` when the
+	// worker began, and it went straight to its shutdown drain.
+	//
+	// The cancel function is HANDED TO THE CALLER THROUGH THE GROUP rather than kept here,
+	// because the caller is the one that knows when the process is going away — and because
+	// a caller that cancels before it joins has cancelled six goroutines that were then
+	// waited for, which is the use-after-cancel run()'s own comment describes. Join stops
+	// and then waits, in that order, so there is no window in which a goroutine is
+	// cancelled and unjoined.
 	sweepCtx, stopSweep := context.WithCancel(ctx)
-	defer stopSweep()
 
 	// Buffered by one apiece so no goroutine can ever block on its send, which
 	// would defeat the join this function exists to perform.
@@ -478,11 +512,29 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 		}()
 	}
 
-	// The six joins, in an order that is NOT the declaration order, and the difference
-	// is measured rather than assumed.
+	// THE SIX JOINS LIVE ON THE RETURNED HANDLE AND NOT HERE, and the handle is the
+	// only thing that can perform them: this function has returned by the time a
+	// shutdown happens, and the joins are what a shutdown performs.
 	//
-	// WHY THE ORDER MATTERS AT ALL. This function returns when every join has returned,
-	// and run() holds `defer a.store.Close()` behind it: a sweeper still holding a pool
+	// THE HANDOFF IS `started`, when non-nil, and it is closed AFTER the goroutines are
+	// started and BEFORE the joins are set up. Two callers need it and for opposite
+	// reasons, which is why it is one seam and not two:
+	//
+	//   - a test that asserts on a worker's OWN log line has to know the worker has run
+	//     before it cancels, because the join is what returns and the line is written
+	//     before the return;
+	//   - run() wants the same handoff for a reason that is not about tests at all: the
+	//     goroutines are started HERE, before the server is built, and the log line that
+	//     follows this call ("lever listening") should be able to say the background
+	//     workers are up rather than merely configured.
+	//
+	// Production leaves it nil and every send is nil-guarded, the same way `joined` is.
+	//
+	// The order is unchanged and it is NOT the declaration order, and the difference is
+	// measured rather than assumed.
+	//
+	// WHY THE ORDER MATTERS AT ALL. The join returns when every join has returned, and
+	// run() holds `defer a.store.Close()` behind it: a sweeper still holding a pool
 	// reference while the pool closes is a use-after-close rather than a leak. So the
 	// order is "whoever can still be holding a connection joins FIRST", which is the
 	// order this list starts in.
@@ -492,12 +544,12 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	// session sweeper's join therefore blocked on a slow session sweep BEFORE the claim
 	// and login budgets were joined, even though those two are the ones whose goroutines
 	// call back into the store. MEASURED with a session sweeper whose Run takes 2 s and
-	// a claim limiter whose Allow takes 2 s: runBackgroundSweepers was still inside
-	// joinSweeper for the claim budget 500 ms after cancellation, i.e. the joins were
-	// serialised behind the slowest one ahead of them rather than waiting for each
-	// independently. AGENTS.md's "no goroutine may outlive the process" is about the
-	// process, and this is the same rule pointed at the pool: the budgets' goroutines
-	// are the ones that can still be mid-query, so they are the first two waited for.
+	// a claim limiter whose Allow takes 2 s: the join was still inside joinSweeper for
+	// the claim budget 500 ms after cancellation, i.e. the joins were serialised behind
+	// the slowest one ahead of them rather than waiting for each independently.
+	// AGENTS.md's "no goroutine may outlive the process" is about the process, and this
+	// is the same rule pointed at the pool: the budgets' goroutines are the ones that
+	// can still be mid-query, so they are the first two waited for.
 	//
 	// The queue keeps its place at the front because it is the one that DRAINS on the way
 	// out and its drain is bounded by its own budget rather than by anything here. The
@@ -512,19 +564,19 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 	// below are the observation point and the test records what it sees. The send is
 	// guarded by a nil check rather than relied on to block, because a send to a nil
 	// channel blocks FOREVER and every production caller leaves the field nil — an
-	// unguarded send would hang run(), not merely go unobserved.
+	// unguarded send would hang the process rather than go unobserved.
 	//
 	// THE NAME IS ARGUMENTS OF ONE CALL AND NOT A LITERAL TWICE, and the shape is the fix
-	// for the hole in the paragraph above it. As that paragraph was written, each sweeper was
-	// an `if joined != nil { joined <- name }` guard followed by its joinSweeper, so the pair
-	// was a PROXY for the join sequence and the proxy held only while the two statements
-	// stayed adjacent: moving a joinSweeper above its announcement, batching the six
-	// announcements ahead of the joins, or factoring the pairs into a helper that took the
-	// name ONCE left the pin GREEN while the documented join no longer happened at that
-	// point. announce+join is one unit now, so the seam sees the name at the only place
-	// the join can happen. It also removes six duplicated literals — each name was
-	// spelled twice and only the first occurrence was pinned — and the mutation check for
-	// the refactor is recorded where the pin is documented.
+	// for the hole the hand-declared-group block above records. As that paragraph was
+	// written, each sweeper was an `if joined != nil { joined <- name }` guard followed
+	// by its joinSweeper, so the pair was a PROXY for the join sequence and the proxy
+	// held only while the two statements stayed adjacent: moving a joinSweeper above its
+	// announcement, batching the six announcements ahead of the joins, or factoring the
+	// pairs into a helper that took the name ONCE left the pin GREEN while the documented
+	// join no longer happened at that point. announce+join is one unit now, so the seam
+	// sees the name at the only place the join can happen. It also removes six duplicated
+	// literals — each name was spelled twice and only the first occurrence was pinned —
+	// and the mutation check for the refactor is recorded where the pin is documented.
 	joined := sweepers.joined
 	join := func(name string, done chan error) {
 		if joined != nil {
@@ -532,12 +584,96 @@ func runBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) {
 		}
 		joinSweeper(done, name, logger)
 	}
-	join("notify queue", queueDone)
-	join("claim budget", claimDone)
-	join("login budget", loginDone)
-	join("session sweeper", sessionDone)
-	join("pairing sweeper", pairingDone)
-	join("presence sweeper", presenceDone)
+	if sweepers.started != nil {
+		close(sweepers.started)
+	}
+	g := backgroundSweeperGroup{
+		// stopSweep rides on the GROUP and not on a defer in this function, for the
+		// reason the WithCancel above states: a defer here would cancel the six before
+		// they had swept. Join cancels FIRST and then waits, which is the order the
+		// hand-declared-group block argues for — the goroutines are told to stop and
+		// then waited for, one after the other rather than both at once.
+		stop: stopSweep,
+		joinFn: func() {
+			join("notify queue", queueDone)
+			join("claim budget", claimDone)
+			join("login budget", loginDone)
+			join("session sweeper", sessionDone)
+			join("pairing sweeper", pairingDone)
+			join("presence sweeper", presenceDone)
+		},
+	}
+	return g
+}
+
+// backgroundSweeperGroup is what startBackgroundSweepers hands back. Calling its Join
+// cancels the six and then waits for every goroutine it started, in the order the group
+// was built.
+//
+// IT IS A STRUCT WITH TWO FIELDS AND NOT A BARE FUNC, so the operation is named at the
+// call site the way it is: `defer group.Join()` reads as "stop and join on the way out"
+// rather than as a function value invoked by parentheses. `stop` is the context's cancel
+// function and it lives HERE rather than in a defer inside startBackgroundSweepers for
+// the reason that function's WithCancel states.
+//
+// THE ZERO VALUE WAITS FOR NOTHING, which is the shape a caller that started nothing
+// keeps: nil fields are the "no goroutine was started" answer rather than a panic, and it
+// is the same nil-is-an-answer habit the six `chan error` declarations take.
+type backgroundSweeperGroup struct {
+	// stop cancels the six. Join performs it unless a caller has REPLACED it — which is
+	// how run() hands its own cancel function to the group rather than deferring one
+	// beside it, and how a test can let the workers tick before the join stops them.
+	// One canceller, one place that performs it: that is what keeps a goroutine from being
+	// cancelled and then waited for, which is the use-after-cancel this split exists to
+	// prevent.
+	stop func()
+	// joinFn waits for each started goroutine, in the order the group was built.
+	joinFn func()
+}
+
+// Join stops every started sweeper and waits for each one, in the order the group was
+// built.
+//
+// IT IS MEANT TO BE CALLED ONCE, and the reason is mechanical rather than a rule for its
+// own sake: each joinSweeper reads its own channel exactly once, so a second Join on the
+// same group blocks on a channel nobody will ever write again. run() defers it once and
+// every test that needs it calls it once; a caller that wants to join twice wants a second
+// group, not a second pass over these channels.
+func (g backgroundSweeperGroup) Join() {
+	if g.stop != nil {
+		g.stop()
+	}
+	if g.joinFn != nil {
+		g.joinFn()
+	}
+}
+
+// startAndJoinSweepers is the test-side pair of the two production calls, and it exists so
+// the call sites in this package perform them in ONE order rather than several.
+//
+// WHAT IT REPLICATES IS run()'s OWN SHAPE: start in a goroutine of its own, and join before
+// that goroutine announces it is done. The join has to be INSIDE the goroutine and ahead of
+// `close(returned)`, because a test that waited on `returned` and then joined would be
+// waiting on a signal that the join has not yet performed — and a test that joined in the
+// parent would race the goroutine that starts them.
+//
+// THE CANCELLATION IS THE TEST'S OWN ctx AND NOT THE GROUP'S, and the reason is the order
+// the two have to happen in. The group's Join stops and then waits, which is right for a
+// process going away; a test that wants a worker to DO something first — a ticker to fire,
+// a claim to be made — cancels through the ctx it was given and lets the join wait. A
+// cancel performed before the join has cancelled six goroutines that were then waited for,
+// and one whose first act is to take the ctx.Done() arm of its loop never ticks at all.
+func startAndJoinSweepers(ctx context.Context, sweepers backgroundSweepers,
+	returned chan<- struct{},
+) {
+	go func() {
+		defer close(returned)
+		group := startBackgroundSweepers(ctx, sweepers)
+		// The group's stop is left NIL on purpose: the test cancels through ctx, so the
+		// join's job here is the WAIT and not the signal.
+		group.stop = nil
+		group.Join()
+	}()
 }
 
 // joinSweeper waits for one sweeper's goroutine and reports anything other than a

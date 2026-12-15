@@ -33,18 +33,11 @@ func TestRunPairingSweeperWithoutAStoreIsANoOp(t *testing.T) {
 	defer cancel()
 
 	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		// pairingInterval is NON-zero here on purpose: a zero interval would take
-		// the wait-on-ctx branch, and this test is about the nil SWEeper, not about
-		// the interval. The nil check is what has to keep the goroutine from being
-		// started at all.
-		runBackgroundSweepers(ctx, backgroundSweepers{
-			pairing:         nil,
-			pairingInterval: time.Hour,
-			logger:          quietLogger(),
-		})
-	}()
+	startAndJoinSweepers(ctx, backgroundSweepers{
+		pairing:         nil,
+		pairingInterval: time.Hour,
+		logger:          quietLogger(),
+	}, returned)
 
 	select {
 	case <-returned:

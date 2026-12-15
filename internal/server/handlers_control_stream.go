@@ -300,6 +300,13 @@ func (s *Server) handleControlStream(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			// THE EVENT NAME IS PASSED HERE AND NOT CARRIED IN THE QUEUE, and that
+			// is what keeps the frame from being written twice. The queue holds the
+			// CommandEnvelope's DATA (controlCommandData), and writeSSE is the ONE
+			// place that spells `event:` and `data:`. It used to be the other way
+			// round — the queue held a whole frame and writeSSE wrapped that frame
+			// in another one — and the client read `event: command` INSIDE the data
+			// line, before the JSON, which is not a decodable CommandEnvelope.
 			if !s.writeSSE(w, r, EventCommand, frame) {
 				// The connection is gone. R2 makes this a deny and there is
 				// nothing to queue for: the frame is dropped and the loop ends,

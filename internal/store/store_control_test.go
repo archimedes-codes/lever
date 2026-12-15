@@ -174,6 +174,119 @@ func TestMarkCommandDeliveredSQLIsOwnerScopedAndFirstWins(t *testing.T) {
 // The projection is asserted as a LIST of column names between SELECT and FROM,
 // not as one whole-string needle, so re-indenting the statement does not fail the
 // test for a reason that is not a leak.
+// projectionColumn splits one top-level projection token into the COLUMN it names
+// and whether the token wraps that column in a COALESCE.
+//
+// THE SPLIT IS BY PREFIX AND SUFFIX RATHER THAN BY REGEX, because the token is
+// either a bare `name` or `COALESCE(name, 'fallback')` and nothing else appears in
+// these projections. A token that is neither — a cast, an alias, an expression —
+// reports the whole token as its name, which fails the position check below with
+// the token itself in the message rather than being silently accepted.
+func projectionColumn(token string) (name string, coalesced bool) {
+	const open, closeParen = "COALESCE(", ")"
+	if !strings.HasPrefix(token, open) || !strings.HasSuffix(token, closeParen) {
+		return token, false
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(token, open), closeParen)
+	if comma := strings.Index(inner, ","); comma >= 0 {
+		return strings.TrimSpace(inner[:comma]), true
+	}
+	return inner, true
+}
+
+// projectionTokens splits a projection list on its TOP-LEVEL commas and returns the
+// tokens with surrounding space trimmed.
+//
+// WHY IT IS NOT strings.Fields(ReplaceAll(list, ",", " ")), which is what this file
+// used to do. That form is fine while every token is a bare column name, and
+// COALESCE(result_code, ”) has a comma of its own: the naive split turns one token
+// into two, so the count check reports a NINTH column for an eight-column read and
+// the eighth token compares as `COALESCE(result_code` against `result_code`. A
+// comma inside parentheses belongs to the expression, and depth is what tells the
+// two apart — the same rule SQL's own tokenizer applies.
+func projectionTokens(projection string) []string {
+	depth := 0
+	start := 0
+	out := []string{}
+	for i, r := range projection {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(projection[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	return append(out, strings.TrimSpace(projection[start:]))
+}
+
+// TestCommandProjectionsCoalesceTheNullableOutcome pins the SAME rule on the three
+// statements the ledger reads a row back through.
+//
+// WHY IT IS A PIN AND NOT A COMMENT, with the defect it stands for. All three
+// statements project result_code, and a fresh row's value there is NULL — the
+// column has no default and nothing writes it until an outcome is recorded.
+// recordCommandSQL's RETURNING is the sharp case: it runs on the INSERT that just
+// wrote the row, so the very first dispatch of every new command read NULL back
+// into a plain Go string, which pgx refuses, so the dispatch answered 500 before it
+// reached the relay. The re-read is the same fact reached by the conflict path.
+//
+// The coalesce decides what a statement HANDS BACK; it does not give the column a
+// default, which is why TestRecordCommandSQLIsKeyedDoNothing's "no defaulted column
+// in the column list" rule still holds — that rule reads the text before VALUES.
+func TestCommandProjectionsCoalesceTheNullableOutcome(t *testing.T) {
+	// The needle is the whole expression rather than the word COALESCE, so a
+	// coalesce over a DIFFERENT column — delivered_at, say — does not satisfy it.
+	const needle = "COALESCE(result_code, '')"
+
+	for name, sql := range map[string]string{
+		"recordCommandSQL":         recordCommandSQL,
+		"existingCommandSQL":       existingCommandSQL,
+		"recentCommandsForUserSQL": recentCommandsForUserSQL,
+	} {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("%s does not project %s, and result_code is NULL on a row whose "+
+				"outcome is unknown: pgx refuses a NULL into CommandRow's scan target and "+
+				"the read fails at runtime:\n%s", name, needle, sql)
+		}
+		if !projectsColumn(sql, "result_code") {
+			t.Errorf("%s does not project result_code at all, so the ledger's one outcome "+
+				"column is never handed back to the caller:\n%s", name, sql)
+		}
+	}
+}
+
+// projectsColumn reports whether a statement's projection — a RETURNING list or a
+// SELECT list, whichever the statement carries — names the column, tolerating the
+// COALESCE wrapper. It answers from the tokens rather than from a substring match,
+// so `result_code_history` does not count as `result_code`.
+func projectsColumn(sql, column string) bool {
+	rest := sql
+	if i := strings.LastIndex(sql, "RETURNING"); i >= 0 {
+		rest = sql[i+len("RETURNING"):]
+	} else if i := strings.Index(sql, "SELECT"); i >= 0 {
+		rest = sql[i+len("SELECT"):]
+	}
+	if end := strings.Index(rest, " FROM "); end >= 0 {
+		rest = rest[:end]
+	}
+	for _, token := range projectionTokens(rest) {
+		name, _ := projectionColumn(token)
+		if name == column {
+			return true
+		}
+	}
+	return false
+}
+
+// TestRecentCommandsForUserSQLSelectsNoPayloadColumn is the audit read's projection
+// pinned column by column, in order.
 func TestRecentCommandsForUserSQLSelectsNoPayloadColumn(t *testing.T) {
 	projection := recentCommandsForUserSQL[strings.Index(recentCommandsForUserSQL, "SELECT")+len("SELECT"):]
 	if end := strings.Index(projection, " FROM "); end >= 0 {
@@ -185,7 +298,7 @@ func TestRecentCommandsForUserSQLSelectsNoPayloadColumn(t *testing.T) {
 
 	want := []string{"command_id", "user_id", "target_id", "controller_id", "verb",
 		"accepted_at", "delivered_at", "result_code"}
-	got := strings.Fields(strings.ReplaceAll(projection, ",", " "))
+	got := projectionTokens(projection)
 	if len(got) != len(want) {
 		t.Fatalf("recentCommandsForUserSQL projects %d columns (%v), want the %d of CommandRow "+
 			"(%v) — a ninth column is schema for a value the row type cannot carry, and the "+
@@ -193,9 +306,22 @@ func TestRecentCommandsForUserSQLSelectsNoPayloadColumn(t *testing.T) {
 			len(got), got, len(want), want, recentCommandsForUserSQL)
 	}
 	for i, name := range want {
-		if got[i] != name {
+		gotName, coalesced := projectionColumn(got[i])
+		if gotName != name {
 			t.Errorf("recentCommandsForUserSQL projects %q at position %d, want %q:\n%s",
 				got[i], i, name, recentCommandsForUserSQL)
+		}
+		// AND THE NULLABLE OUTCOME COLUMN IS COALESCED, which is the second half of
+		// the scan fix and the only half a no-database test can see. result_code is
+		// NULL on a fresh row, pgx refuses a NULL into a plain string, and a
+		// projection that lost the coalesce would answer 500 on every audit read of
+		// an undelivered command. TestCommandProjectionsCoalesceTheNullableOutcome
+		// pins the same thing on the other two statements.
+		if name == "result_code" && !coalesced {
+			t.Errorf("recentCommandsForUserSQL projects result_code WITHOUT "+
+				"COALESCE(result_code, ''): a row whose outcome is unknown reads back as "+
+				"SQL NULL and pgx refuses it into CommandRow's scan target:\n%s",
+				recentCommandsForUserSQL)
 		}
 	}
 
@@ -272,6 +398,22 @@ func TestCommandTypesCarryNoPayloadField(t *testing.T) {
 	} else if delivered.Type.Kind() != reflect.Pointer {
 		t.Errorf("CommandRow.DeliveredAt's kind is %s, want a pointer: nil is \"never "+
 			"delivered\" and pgx refuses a NULL into a non-nullable target", delivered.Type.Kind())
+	}
+
+	// THE POINTER IS THE SECOND HALF OF THE SCAN FIX, asserted beside DeliveredAt's
+	// because the two are the same rule about the same kind of column: a NULLable
+	// column scans into a pointer. result_code is NULL until an outcome is recorded,
+	// and a plain string target turned every fresh row's RETURNING into a scan error —
+	// every new command answering 500 before it could be dispatched. The projections'
+	// COALESCE(result_code, '') is the other half and
+	// TestCommandProjectionsCoalesceTheNullableOutcome pins it.
+	if result, ok := rowType.FieldByName("ResultCode"); !ok {
+		t.Error("CommandRow has no \"ResultCode\" field, so the ledger's one outcome column " +
+			"is never read back")
+	} else if result.Type.Kind() != reflect.Pointer {
+		t.Errorf("CommandRow.ResultCode's kind is %s, want a pointer: result_code is NULL "+
+			"until an outcome is recorded and pgx refuses a NULL into a non-nullable target",
+			result.Type.Kind())
 	}
 }
 

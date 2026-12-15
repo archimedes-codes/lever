@@ -100,8 +100,15 @@ type controlStream struct {
 	// targetID is the device the stream belongs to. It is read by SendCommand to find
 	// the stream a command is addressed to, and it never changes after Open.
 	targetID string
-	// out carries framed SSE bodies, newest first out of the queue's order. A send is
-	// never blocking: a full queue is the refusal SendCommand reports.
+	// out carries the command's DATA — CommandEnvelope's JSON and nothing else —
+	// newest first out of the queue's order. A send is never blocking: a full queue
+	// is the refusal SendCommand reports.
+	//
+	// IT CARRIES DATA AND NOT A WHOLE SSE FRAME, and the difference is the double
+	// framing this field used to have. writeSSE is what puts `event:` and `data:` on
+	// the wire, so a queue that already held a frame made the handler frame it a
+	// SECOND time: the client read `data: event: command\ndata: {"id":…`, which is
+	// not a decodable CommandEnvelope. One framing, one place — the writer.
 	out chan string
 }
 
@@ -234,7 +241,7 @@ func (r *controlStreamRegistry) SendCommand(ctx context.Context, targetID string
 		return false, fmt.Errorf("server: control stream registry: %w", err)
 	}
 
-	frame, err := controlCommandFrame(command)
+	frame, err := controlCommandData(command)
 	if err != nil {
 		return false, fmt.Errorf("server: control stream registry: %w", err)
 	}
@@ -287,7 +294,8 @@ func (r *controlStreamRegistry) SendCommand(ctx context.Context, targetID string
 	return false, nil
 }
 
-// controlCommandFrame renders one ledger row as the `command` event's SSE frame.
+// controlCommandData renders one ledger row as the `command` event's DATA — the
+// CommandEnvelope's JSON, and nothing else.
 //
 // IT IS THE ONLY PLACE A COMMAND BECOMES WIRE, and it goes through control_wire.go's
 // CommandEnvelope rather than interpolating a string: the envelope is the payload a Controller
@@ -295,9 +303,17 @@ func (r *controlStreamRegistry) SendCommand(ctx context.Context, targetID string
 // what keeps a newline in any of them from terminating the data line early — the same
 // discipline closeRevoked applies to its fixed body.
 //
+// IT RENDERS THE DATA AND NOT THE FRAME, and the split is the fix for a frame that was
+// written twice. This function used to return `event: command\ndata: <json>\n\n` and hand it
+// to the stream's queue, and the handler's writeSSE then wrapped that whole string in
+// `event: …\ndata: …` of its own — so the bytes a Target read began `event: command` INSIDE the
+// data line, before the JSON, and no CommandEnvelope decoder could read them. writeSSE is the
+// one place that spells SSE, this is the one place that spells the payload, and the event name
+// reaches the wire from the vocabulary constant at the write site rather than from a formatter.
+//
 // The row carries no payload to leak, which is the never-store rule read from the other side:
 // the ledger has no column that could hold a prompt, so there is nothing here to redact.
-func controlCommandFrame(command store.CommandRow) (string, error) {
+func controlCommandData(command store.CommandRow) (string, error) {
 	body, err := json.Marshal(CommandEnvelope{
 		ID:           command.CommandID,
 		Verb:         command.Verb,
@@ -310,5 +326,5 @@ func controlCommandFrame(command store.CommandRow) (string, error) {
 		// partial line.
 		return "", err
 	}
-	return fmt.Sprintf("event: %s\ndata: %s\n\n", EventCommand, body), nil
+	return string(body), nil
 }

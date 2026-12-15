@@ -153,20 +153,17 @@ func TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		runBackgroundSweepers(ctx, backgroundSweepers{
-			queue:         notify.NewQueue(&blockingStore{entered: make(chan struct{})}, &blockingStore{entered: make(chan struct{})}, notify.Prose{}, notify.NewLog(quietLogger()), quietLogger()),
-			queueInterval: 5 * time.Millisecond,
-			// THE SIXTH, and it is the real registry rather than a double: the goroutine
-			// under test is runBackgroundSweepers' own, and what this pin counts is that
-			// goroutine and the one inside runPresenceSweeper. A fake would prove the
-			// same thing about a type this package does not start.
-			presence:         presence.New(),
-			presenceInterval: 5 * time.Millisecond,
-			logger:           quietLogger(),
-		})
-	}()
+	startAndJoinSweepers(ctx, backgroundSweepers{
+		queue:         notify.NewQueue(&blockingStore{entered: make(chan struct{})}, &blockingStore{entered: make(chan struct{})}, notify.Prose{}, notify.NewLog(quietLogger()), quietLogger()),
+		queueInterval: 5 * time.Millisecond,
+		// THE SIXTH, and it is the real registry rather than a double: the goroutine
+		// under test is runBackgroundSweepers' own, and what this pin counts is that
+		// goroutine and the one inside runPresenceSweeper. A fake would prove the
+		// same thing about a type this package does not start.
+		presence:         presence.New(),
+		presenceInterval: 5 * time.Millisecond,
+		logger:           quietLogger(),
+	}, returned)
 
 	cancel()
 	select {

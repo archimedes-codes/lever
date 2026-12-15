@@ -100,9 +100,17 @@ func TestControlStreamRegistryCloseIsPerStreamAndNotPerTarget(t *testing.T) {
 // arm, asserted on the registry rather than through a handler.
 //
 // THE FRAME IS THE CONTRACT, and the three claims in it are the ones a Controller depends
-// on: the event name is one of the five the vocabulary allows, the body is CommandEnvelope and
-// not a bare id, and the client-issued key is in it so a retry is recognisable rather than a
+// on: the payload is CommandEnvelope and not a bare id, the event name is one of the five the
+// vocabulary allows, and the client-issued key is in it so a retry is recognisable rather than a
 // second execution (R4).
+//
+// THE PAYLOAD IS WHAT THE CHANNEL CARRIES AND NOT WHAT THE WIRE SAYS, and the split is the
+// fix for a frame that was written twice. controlStream.out holds the CommandEnvelope's DATA —
+// writeSSE puts `event:` and `data:` on the wire and it is the only place that spells them — so
+// this case asserts the JSON and the test that proves the FRAMING is
+// TestControlCommandArrivesOnTheWireAsOneFrame, which reads a real SSE socket. Asserting the
+// event name HERE is what let the double framing pass: the frame in the queue used to already
+// carry `event: command`, writeSSE added another, and both pins stayed green.
 func TestControlStreamRegistrySendCommandReachesTheStreamsChannel(t *testing.T) {
 	registry := &controlStreamRegistry{}
 	stream, _ := registry.Open("device-b")
@@ -123,14 +131,17 @@ func TestControlStreamRegistrySendCommandReachesTheStreamsChannel(t *testing.T) 
 	}
 
 	select {
-	case frame := <-stream.out:
-		if !strings.HasPrefix(frame, "event: "+EventCommand+"\n") {
-			t.Errorf("the frame is %q, want the %q event", frame, EventCommand)
+	case data := <-stream.out:
+		if strings.Contains(data, "event:") || strings.Contains(data, "data:") {
+			t.Errorf("the queue carries %q, which already looks like an SSE frame: the "+
+				"channel holds the CommandEnvelope's DATA and writeSSE is the only place "+
+				"that spells `event:` and `data:`, so a pre-framed value here is framed "+
+				"twice on the wire", data)
 		}
 		for _, want := range []string{`"id":"cmd-send"`, `"verb":"prompt"`,
 			`"target_id":"device-b"`, `"controller_id":"device-a"`} {
-			if !strings.Contains(frame, want) {
-				t.Errorf("the frame %q does not carry %s", frame, want)
+			if !strings.Contains(data, want) {
+				t.Errorf("the payload %q does not carry %s", data, want)
 			}
 		}
 	default:

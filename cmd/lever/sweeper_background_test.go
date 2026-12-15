@@ -185,22 +185,19 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	}
 
 	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		runBackgroundSweepers(ctx, backgroundSweepers{
-			sessions:        sessions,
-			sessionInterval: 5 * time.Millisecond,
-			pairing:         pairing,
-			pairingInterval: 5 * time.Millisecond,
-			claim:           claim,
-			login:           login,
-			presence:        presences,
-			// The lease's TTL is 20 ms, so the sweeper's period has to be shorter than
-			// it for the eviction to be observable before the test cancels.
-			presenceInterval: 2 * time.Millisecond,
-			logger:           quietLogger(),
-		})
-	}()
+	startAndJoinSweepers(ctx, backgroundSweepers{
+		sessions:        sessions,
+		sessionInterval: 5 * time.Millisecond,
+		pairing:         pairing,
+		pairingInterval: 5 * time.Millisecond,
+		claim:           claim,
+		login:           login,
+		presence:        presences,
+		// The lease's TTL is 20 ms, so the sweeper's period has to be shorter than
+		// it for the eviction to be observable before the test cancels.
+		presenceInterval: 2 * time.Millisecond,
+		logger:           quietLogger(),
+	}, returned)
 
 	// Every LIMITER goroutine was entered before the cancellation, so none of them
 	// is started-and-forgotten.
@@ -404,24 +401,21 @@ func TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder(t *testing.T
 
 	ctx, cancel := context.WithCancel(t.Context())
 	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		runBackgroundSweepers(ctx, backgroundSweepers{
-			claim:                ratelimit.New(config.AttemptBudget{Burst: 1, Interval: time.Hour}),
-			login:                ratelimit.New(config.AttemptBudget{Burst: 1, Interval: time.Hour}),
-			sessions:             &fakeSessionSweeper{},
-			sessionInterval:      time.Hour,
-			pairing:              &fakePairingSweeper{entered: make(chan struct{})},
-			pairingInterval:      time.Hour,
-			queue:                notify.NewQueue(&blockingStore{entered: make(chan struct{})}, &blockingStore{entered: make(chan struct{})}, notify.Prose{}, notify.NewLog(quietLogger()), quietLogger()),
-			queueInterval:        time.Hour,
-			queueShutdownTimeout: time.Second,
-			presence:             presence.New(),
-			presenceInterval:     time.Hour,
-			joined:               joined,
-			logger:               quietLogger(),
-		})
-	}()
+	startAndJoinSweepers(ctx, backgroundSweepers{
+		claim:                ratelimit.New(config.AttemptBudget{Burst: 1, Interval: time.Hour}),
+		login:                ratelimit.New(config.AttemptBudget{Burst: 1, Interval: time.Hour}),
+		sessions:             &fakeSessionSweeper{},
+		sessionInterval:      time.Hour,
+		pairing:              &fakePairingSweeper{entered: make(chan struct{})},
+		pairingInterval:      time.Hour,
+		queue:                notify.NewQueue(&blockingStore{entered: make(chan struct{})}, &blockingStore{entered: make(chan struct{})}, notify.Prose{}, notify.NewLog(quietLogger()), quietLogger()),
+		queueInterval:        time.Hour,
+		queueShutdownTimeout: time.Second,
+		presence:             presence.New(),
+		presenceInterval:     time.Hour,
+		joined:               joined,
+		logger:               quietLogger(),
+	}, returned)
 
 	// THE CANCELLATION COMES FIRST AND THE NAMES ARE READ AFTER, and the order is forced
 	// by the unbuffered sends: the queue's join does not complete until its goroutine has
@@ -465,31 +459,28 @@ func TestRunBackgroundSweepersToleratesTheNoDatabaseCase(t *testing.T) {
 	defer cancel()
 
 	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		runBackgroundSweepers(ctx, backgroundSweepers{
-			sessions:        nil,
-			sessionInterval: 0,
-			pairing:         nil,
-			pairingInterval: 0,
-			claim:           nil,
-			login:           nil,
-			// THE FIFTH, nil, and it is the one that matters most here: the
-			// no-database boot is the state this test exists for, and a queue field that
-			// blocked on a nil *notify.Queue would hang run() before /healthz ever
-			// answered.
-			queue:         nil,
-			queueInterval: 0,
-			// THE SIXTH, nil too — and a nil registry here is the HAND-BUILT-app case
-			// rather than a deployment one, since buildApp always builds a registry. It
-			// is named because the boot property this test pins is about a field set
-			// that is EMPTY, and a sweeper left out of the literal would pass this test
-			// while the field it stands for blocked.
-			presence:         nil,
-			presenceInterval: 0,
-			logger:           quietLogger(),
-		})
-	}()
+	startAndJoinSweepers(ctx, backgroundSweepers{
+		sessions:        nil,
+		sessionInterval: 0,
+		pairing:         nil,
+		pairingInterval: 0,
+		claim:           nil,
+		login:           nil,
+		// THE FIFTH, nil, and it is the one that matters most here: the
+		// no-database boot is the state this test exists for, and a queue field that
+		// blocked on a nil *notify.Queue would hang run() before /healthz ever
+		// answered.
+		queue:         nil,
+		queueInterval: 0,
+		// THE SIXTH, nil too — and a nil registry here is the HAND-BUILT-app case
+		// rather than a deployment one, since buildApp always builds a registry. It
+		// is named because the boot property this test pins is about a field set
+		// that is EMPTY, and a sweeper left out of the literal would pass this test
+		// while the field it stands for blocked.
+		presence:         nil,
+		presenceInterval: 0,
+		logger:           quietLogger(),
+	}, returned)
 
 	select {
 	case <-returned:

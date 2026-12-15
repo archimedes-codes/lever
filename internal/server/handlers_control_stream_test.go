@@ -218,6 +218,12 @@ func (controlStoreDouble) RecentCommandsForUser(context.Context, string, int) ([
 type controlFixture struct {
 	srv  *Server
 	auth *controlAuthorizer
+	// streams is the registry the fixture wired into Deps.Control, so a case that
+	// opened a stream on the SERVER's side can still send to it. It is the same
+	// pointer newControlFixture handed to ControlDeps.Streams, not a second
+	// registry: a stream opened on one and a send made to the other is a delivery
+	// nobody sees.
+	streams *controlStreamRegistry
 
 	mu    sync.Mutex
 	lines strings.Builder
@@ -310,11 +316,15 @@ func newControlFixture(t *testing.T) *controlFixture {
 	authDouble := newControlAuthorizer()
 	deps := testDeps()
 	deps.Verifier = &controlStreamVerifier{}
+	// THE REGISTRY IS BUILT HERE AND KEPT, because a case that opens a stream on the
+	// server's side and then wants to send to it needs the same registry the handler
+	// registered on. Building it inline left the fixture with no handle on it.
+	streams := &controlStreamRegistry{}
 	deps.Control = ControlDeps{
 		Auth:            authDouble,
 		Store:           controlStoreDouble{},
 		Presence:        presence.New(),
-		Streams:         &controlStreamRegistry{},
+		Streams:         streams,
 		RecheckInterval: controlTestRecheckInterval,
 	}
 
@@ -324,6 +334,7 @@ func newControlFixture(t *testing.T) *controlFixture {
 	}
 	log.srv = srv
 	log.auth = authDouble
+	log.streams = streams
 	return log
 }
 

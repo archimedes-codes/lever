@@ -262,7 +262,9 @@ func (h *controlHarness) requestTo(t *testing.T, srv *Server, method, path, toke
 // IT OPENS A REGISTRY ENTRY AND NOT A CONNECTION, and that is the honest shape of the double:
 // the handler's step (5) writes to the registry, and what the registry does with the frame is
 // handlers_control_stream_test.go's subject. A case that needs the frame to reach a live client
-// opens a real stream there instead.
+// opens a real stream there instead — control_wire_frame_test.go does, and it sends through the
+// fixture's registry rather than this harness's, because the stream it opens registers on the
+// SERVER's registry and a handle from a different registry would never be written to.
 func (h *controlHarness) streamForTarget(t *testing.T, targetID string) *controlStream {
 	t.Helper()
 

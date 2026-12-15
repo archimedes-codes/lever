@@ -147,11 +147,21 @@ type CommandRow struct {
 	// the rule UpsertUser's own comment states, and DeviceRow.LastUsedAt's shape
 	// is the in-repo precedent.
 	DeliveredAt *time.Time
-	// ResultCode is the normalized outcome code, or "" for a command whose
-	// outcome is not yet known. NULL scans to "" through pgx's text encoding of
-	// the code column's vocabulary; a code is never free text — see the file
+	// ResultCode is the normalized outcome code, or nil for a command whose
+	// outcome is not yet known.
+	//
+	// IT IS A POINTER, and the pointer is the defect this field used not to have:
+	// result_code is NULL until an outcome is recorded, and pgx refuses a NULL
+	// into a plain string, so the FIRST insert of a fresh row — whose RETURNING
+	// projects the column as NULL — failed its scan and every new command answered
+	// 500 before it could be dispatched. The three projections coalesce the column
+	// to '' so the common path never arrives as a NULL, and the pointer is the
+	// second half of the fix rather than a duplicate of it: it is correct even if a
+	// projection loses its coalesce. Rendering turns nil back into "" so the wire
+	// keeps spelling "not known yet" as the empty string — see
+	// controlCommandResponsesFor — and a code is never free text, per the file
 	// header's never-store rule.
-	ResultCode string
+	ResultCode *string
 }
 
 // recordCommandSQL inserts the key and returns the row if THIS call wrote it.
@@ -176,6 +186,14 @@ type CommandRow struct {
 // result_code are NULL for a row nobody has delivered or finished, so neither is
 // named.
 //
+// THE PROJECTION'S COALESCE(result_code, ”) IS NOT A DEFAULT AND NOT A NAME, and
+// it is here rather than in the column list: the INSERT still never mentions
+// result_code, so the column keeps its NULL, and the coalesce only decides what
+// this statement HANDS BACK for a row that was just written. A fresh row's
+// result_code is NULL, and pgx refuses a NULL into a plain string — the coalesce
+// is the half of the scan fix that a no-database test can see, and the pointer
+// CommandRow.ResultCode scans into is the other half.
+//
 // THE BIND ORDER IS THE OWNER PREDICATE'S, ($1..$5) = (user_id, command_id,
 // target_id, controller_id, verb): user_id binds FIRST, per the owner-scoping
 // convention store_users.go states and this card's acceptance criterion, and the
@@ -187,7 +205,7 @@ const recordCommandSQL = `INSERT INTO control_commands
      VALUES ($1, $2, $3, $4, $5)
    ON CONFLICT (command_id) DO NOTHING
    RETURNING command_id, user_id, target_id, controller_id, verb,
-             accepted_at, delivered_at, result_code`
+             accepted_at, delivered_at, COALESCE(result_code, '')`
 
 // existingCommandSQL re-reads the row a conflicting insert left behind.
 //
@@ -206,7 +224,7 @@ const recordCommandSQL = `INSERT INTO control_commands
 // statements that READ or WRITE a caller's own rows, and this one exists to prove
 // a key is NOT the caller's.
 const existingCommandSQL = `SELECT command_id, user_id, target_id, controller_id, verb,
-             accepted_at, delivered_at, result_code
+             accepted_at, delivered_at, COALESCE(result_code, '')
         FROM control_commands
        WHERE command_id = $1`
 
@@ -259,7 +277,7 @@ const markCommandDeliveredSQL = `UPDATE control_commands
 // are pinned by 0010_control_commands_test.go. TestRecentCommandsForUserSQLSelectsNoPayloadColumn
 // is the pin on this side of the seam.
 const recentCommandsForUserSQL = `SELECT command_id, user_id, target_id, controller_id, verb,
-             accepted_at, delivered_at, result_code
+             accepted_at, delivered_at, COALESCE(result_code, '')
         FROM control_commands
        WHERE user_id = $1
        ORDER BY accepted_at DESC
@@ -269,6 +287,17 @@ const recentCommandsForUserSQL = `SELECT command_id, user_id, target_id, control
 // statements share: command_id, user_id, target_id, controller_id, verb,
 // accepted_at, delivered_at, result_code, in that order, into a CommandRow.
 //
+// result_code is NULLABLE and IS COALESCED IN THE PROJECTIONS, and the reason is a
+// pgx rule rather than a preference: a SQL NULL cannot be scanned into a plain Go
+// string, so a row that has never been delivered — result_code is NULL until an
+// outcome is recorded — would fail its scan and turn every dispatch into a 500.
+// Two halves fix that and BOTH are load-bearing. The COALESCE(result_code, ”) in
+// the three projections is the half a no-database test can pin; the pointer
+// CommandRow.ResultCode scans into is the half that is correct even if a projection
+// ever loses its coalesce, because a pointer is the shape DeliveredAt already wears
+// for exactly this reason. Scanning a coalesced empty string into a pointer would
+// be fine too (non-NULL text always scans), so the two halves are not in tension.
+//
 // It is a FUNCTION because the two reads project the same eight columns and a
 // duplicated scan target list is a second place the column order has to be right
 // — the same class of mistake the placeholder guard in
@@ -277,8 +306,9 @@ const recentCommandsForUserSQL = `SELECT command_id, user_id, target_id, control
 // time.Time; delivered_at is nullable and scans into *time.Time, a POINTER
 // because "never delivered" is a fact the column has to be able to hold (pgx
 // refuses a NULL into a non-nullable target, the rule UpsertUser's comment
-// states); result_code is nullable and scans into a plain string because "" is
-// the vocabulary's spelling of "not known yet".
+// states); result_code is nullable and scans into *string for the same reason,
+// coalesced to ” in the projection so the common path arrives as a non-NULL
+// empty string rather than as a NULL.
 func scanCommandRows(rows pgx.Rows) ([]CommandRow, error) {
 	out := []CommandRow{}
 	for rows.Next() {
