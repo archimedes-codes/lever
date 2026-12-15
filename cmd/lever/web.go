@@ -531,6 +531,13 @@ func buildWeb(
 		// which is the one cause: a Target list that cannot be read answers 503 from
 		// the page rather than claiming nothing is online.
 		Presence: presenceReader,
+		// ControlOwnership is the website's READ of the SAME *store.PG the authorizer
+		// adapter and the device adapter read, through deviceOwnershipAdapter in
+		// web_decisions.go. It is never nil in this literal: buildWeb has already
+		// type-asserted the store down to *store.PG above, and a nil seam would make
+		// POST /control/decisions answer 503 for EVERY caller rather than only the
+		// unsafe ones.
+		ControlOwnership: deviceOwnershipAdapter{pg: pg},
 		// DecisionRelay is the website's WRITE into the SAME registry Deps.Control.Streams
 		// holds, through decisionRelayAdapter in web_decisions.go. Nil when there is no
 		// registry, which is the one cause: a human's answer then answers 503 rather than

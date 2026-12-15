@@ -1052,3 +1052,75 @@ func TestDeviceOwnershipAdapterIsNotStructural(t *testing.T) {
 			"caught it first")
 	}
 }
+
+// --- buildWeb mounts the ownership seam --------------------------------------
+
+// pinSessionStore is the minimum web.SessionStore a buildWeb pin needs: the gate
+// behind POST /control/decisions is only reachable with a signed-in session, and
+// SessionByID answering a fixed user is all the session service asks of it.
+type pinSessionStore struct{ userID string }
+
+func (f *pinSessionStore) InsertSession(_ context.Context, _, userID string, _ time.Time) error {
+	f.userID = userID
+	return nil
+}
+
+func (f *pinSessionStore) SessionByID(_ context.Context, _ string) (string, bool, error) {
+	if f.userID == "" {
+		return "", false, nil
+	}
+	return f.userID, true, nil
+}
+
+func (f *pinSessionStore) DeleteSession(_ context.Context, _ string) error         { return nil }
+func (f *pinSessionStore) DeleteSessionsForUser(_ context.Context, _ string) error { return nil }
+
+func (f *pinSessionStore) DeleteExpiredSessions(_ context.Context, _ time.Time) (int, error) {
+	return 0, nil
+}
+
+// TestBuildWebMountsTheControlOwnershipSeam is the pin whose absence let a real
+// defect through: the ownership seam was declared, adapted, compile-time pinned and
+// tested — and never MOUNTED, so the gate answered 503 for every caller in
+// production. Every test passed, because each built its own WebsiteConfig and filled
+// the field by hand. The composition root's literal was the one place that would have
+// caught it, and nothing observed it.
+//
+// It pins buildWeb's OUTPUT rather than its source, which is the presence_test.go
+// precedent: over a *store.PG the poolless adapter answers a miss, so a request for a
+// device nobody owns must reach the gate and answer 404. A nil seam answers 503 on the
+// gate's first line, before the relay, so the two cases cannot be confused.
+func TestBuildWebMountsTheControlOwnershipSeam(t *testing.T) {
+	cfg := &config.Config{BaseURL: "http://127.0.0.1:0", Env: config.EnvDev}
+	sessions := web.NewSessionService(&pinSessionStore{}, web.SessionConfig{
+		TTL: time.Hour, BaseURL: cfg.BaseURL, Env: cfg.Env,
+	})
+	minted, err := sessions.SignIn(t.Context(), "user-pin")
+	if err != nil {
+		t.Fatalf("SignIn() = %v, want a session id", err)
+	}
+
+	handler, err := buildWeb(&store.PG{}, sessions, nil, nil, nil, nil,
+		server.NewControlStreams(), nil, cfg, quietLogger())
+	if err != nil {
+		t.Fatalf("buildWeb() = %v, want no error over a *store.PG", err)
+	}
+	if handler == nil {
+		t.Fatal("buildWeb() over a *store.PG = nil, want the website")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/control/decisions",
+		strings.NewReader(`{"target_id":"d-1","request_id":"c-1","decision":"allow"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: "lever_session", Value: minted})
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("POST /control/decisions = %d (body %q), want 404: buildWeb's "+
+			"WebsiteConfig literal must carry a non-nil ControlOwnership. A nil seam "+
+			"answers 503 from the gate's first line, for EVERY caller rather than only "+
+			"the unsafe ones.", rec.Code, rec.Body.String())
+	}
+}
