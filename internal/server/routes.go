@@ -22,7 +22,7 @@ const (
 // block of routes per subject.
 //
 // Adding an endpoint means adding a line to the group it belongs to — see
-// ARCHITECTURE.md, "Adding an endpoint". The groups are declared here in the
+// docs/architecture/procedures.md, "Adding an endpoint". The groups are declared here in the
 // order the features land, and a group whose handlers are still seams is
 // registered anyway so its routes answer 501 rather than 404.
 func (s *Server) buildRouter() http.Handler {
