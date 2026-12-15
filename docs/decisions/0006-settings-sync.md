@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-14
-amended: 2026-12-15
+amended: 0012-control-session-push-channel-and-held-connection-revocation.md
 superseded-by:
 ---
 
@@ -486,3 +486,45 @@ migration, immutable by construction, whose sentence stays true in the sense it 
 `internal/server/handlers_sync.go` and `docs/api-v1.md` use the multiplication sign ("~32×") for
 the same kind of figure. Cosmetic, noted here so the two spellings are not read as two different
 measurements; the corrected text in 0010 and the code comments uses the multiplication sign.
+
+## Addendum — 2026-12-15: Decision 10 is amended by ADR 0012, and nothing else here is
+
+One decision in this record is amended, by
+`docs/decisions/0012-control-session-push-channel-and-held-connection-revocation.md`. **Fourteen of
+the fifteen stand**, which is why this file's `superseded-by:` stays empty: a supersession would
+claim that a second answer replaced this one, and what happened is the opposite — one numbered item
+inside this list moved, and the file is otherwise exactly as accepted.
+
+**Decision 10, quoted as it stands in the body above** (`:137-142`, unedited):
+
+> **10. No push channel, and that is not a gap.** Zero websocket or SSE anywhere in the tree. Every
+> surveyed system that has a push channel ALSO has a poll or relist fallback, because the channel's
+> history is bounded (etcd compaction; Kubernetes' `410 Gone` forces a relist). The conditional GET is
+> the primitive — `If-None-Match` against the version — and push would be additive over it, not a
+> replacement for it. `Cache-Control: no-cache` on every settings response is what keeps a shared cache
+> from holding a document whose validator has moved past.
+
+**What ADR 0012 amends is the first sentence, and it amends it for control sessions only.** lever now
+has a push channel: `/v1/control/stream` answers `text/event-stream` for a control session, so "zero
+websocket or SSE anywhere in the tree" is no longer true of the tree. **The other three sentences
+stand and ADR 0012 carries them forward rather than overriding them** — every surveyed system with a
+push channel *also* has a poll or relist fallback, so `GET /v1/control/targets` is the relist primitive
+and the stream is additive over it; and long-polling survives as the stream's degradation mode rather
+than the primary channel. **No settings response, no sync route and no notification route gains a push
+channel**, and Decisions 11 (no server-side merge) and 12 (no scope split) are untouched.
+
+**One sentence in this file's own body is falsified by the amendment and is deliberately NOT edited.**
+The one-line summary at `:22` reads: *"There is no merge, no push channel, no scope split and no
+viewer, and each absence is decided below rather than left unmentioned."* The "no push channel" clause
+is now false of the tree, and it is left standing because an accepted record's body is history — the
+same rule this addendum's four numbered corrections above follow, and the reason they were written as
+an addendum rather than as edits. A reader who stops at the summary and does not read to the end of
+the file has not been served by an `amended:` key alone, which is why this addendum names the sentence
+rather than only the decision number.
+
+**What this addendum does NOT do:** it does not reverse Decision 10's reasoning, does not touch the
+other fourteen decisions, does not set `superseded-by:` on this file, and does not reopen ADR 0002's
+expiry decision or ADR 0005's scope decision. ADR 0012 separately amends ADR 0002's *wording* of
+"immediate" for held connections — that is ADR 0002's to carry, not this file's — and records that
+ADR 0005's reopening trigger now has a route that fires it on both senses at once. Neither change is
+to anything in this record.
