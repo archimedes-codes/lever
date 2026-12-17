@@ -11,7 +11,7 @@ json-schema'` over the repo finds exactly one hit, a research note that mentions
 generator would be a toolchain for a document no code reads, and the settled four-direct-dependency
 count in `AGENTS.md` would move for nothing. **The executable half of the contract is the tests**, and
 the key-set assertions are the ones to trust when this file and the code disagree:
-`TestCurrentDeviceCarriesExactlyThreeKeys` is the idiom, decoding a response into
+`TestCurrentDeviceCarriesExactlyFourKeys` is the idiom, decoding a response into
 `map[string]json.RawMessage` rather than a struct, because **a struct cannot notice a key it has no
 field for**. Its settings siblings are `TestSettingsGetCarriesExactlyThreeKeys` and
 `TestSettingsPutCarriesExactlyTwoKeys`.
@@ -288,11 +288,11 @@ construction — nothing to authorise, no ownership check, no 403 to emit.
 
 **Request.** No body and no parameters. `Authorization: Bearer <token>` is the whole request.
 
-**Response — exactly three keys**, asserted by `TestCurrentDeviceCarriesExactlyThreeKeys`, which also
+**Response — exactly four keys**, asserted by `TestCurrentDeviceCarriesExactlyFourKeys`, which also
 asserts `revoked_at` and `id` are ABSENT by name:
 
 ```json
-{"name":"my laptop","created_at":"2026-12-14T01:52:00Z","last_used_at":"2026-12-14T02:10:31Z"}
+{"name":"my laptop","created_at":"2026-12-14T01:52:00Z","last_used_at":"2026-12-14T02:10:31Z","owner_id":"usr_9f2c1a"}
 ```
 
 `last_used_at` is `null` when the device has never been seen since lever started recording it, and it
@@ -301,9 +301,18 @@ nothing in lever retires a device for an old value. `revoked_at` is absent by de
 oversight: a device that reached this route is authenticated and therefore not revoked, so the field
 could only ever be `null`, and a field that cannot carry information is worse than no field.
 
+`owner_id` is the `users.id` of the human who owns this device — IDENTITY, never a credential, safe to
+log beside the device's own id and name — and it is the AAD's user half on a sync client, which is why
+a client that cannot read it cannot sync. **An empty `owner_id` means the device is UNOWNED**, and a
+client must refuse to seal records under one: every record an install seals is authenticated under that
+string, so an empty owner is a fail-closed AAD and sealing under anything else (a device name, say)
+would be a fail-silent one. `TestCurrentDeviceAnswersAnUnownedDeviceWithAnEmptyOwnerID` pins that the
+key is still PRESENT with an empty string on an unowned device, through a settable fake verifier, so
+the assertion is non-vacuous.
+
 | Status | Body | When |
 | --- | --- | --- |
-| **200 OK** | the three keys above | The caller's own row. |
+| **200 OK** | the four keys above | The caller's own row. |
 | **401 Unauthorized** | `{"error":"invalid token"}` | The credential is missing, malformed, unknown, or belongs to a revoked device. The message is fixed: a revoked token and a never-minted one are the same answer, and the 401 path's header is pinned unchanged by `TestUnauthorizedHeaderIsUnchangedByScope` (a bare `WWW-Authenticate: Bearer`, no attributes). |
 | **500 Internal Server Error** | `{"error":"the device could not be read"}` | A driver failure or a cancelled context. Never a 401. |
 | **503 Service Unavailable** | `{"error":"device management is unavailable: no database is configured"}` | No database, so `Deps.Devices` is nil. |
@@ -1757,7 +1766,7 @@ control surface's. Read a bullet as covering only the surface it names.
 | --- | --- |
 | The claim status taxonomy and its four store sentinels | `internal/server/handlers_pairing.go`, `internal/server/handlers_pairing_test.go` |
 | The claim attempt budget and its 429 | `internal/server/claim_budget.go`, `internal/server/claim_budget_test.go` |
-| The device routes' three-key body and the absent keys | `internal/server/handlers_devices.go`, `TestCurrentDeviceCarriesExactlyThreeKeys` |
+| The device routes' four-key body and the absent keys | `internal/server/handlers_devices.go`, `TestCurrentDeviceCarriesExactlyFourKeys` |
 | The 204 with no body | `internal/server/respond.go` (the 204 arm), `cmd/lever/devices_test.go` end to end |
 | The settings key sets, headers and the conditional GET | `internal/server/handlers_settings.go`, `internal/server/handlers_settings_test.go` |
 | 428 / 400 / 413 request validation | `internal/server/settings_put_validation_test.go` |

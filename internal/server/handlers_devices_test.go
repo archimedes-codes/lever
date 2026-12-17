@@ -38,7 +38,7 @@ import (
 // TestCurrentDeviceAnswersTheRow pins the success response: 200, and a body
 // carrying the device's own name and creation time.
 func TestCurrentDeviceAnswersTheRow(t *testing.T) {
-	_, _, d := newDevicesServer(t)
+	_, _, d := newDevicesServer(t, testDeviceUserID)
 
 	rec := d.do(t, http.MethodGet, devicesPath)
 
@@ -57,8 +57,8 @@ func TestCurrentDeviceAnswersTheRow(t *testing.T) {
 	}
 }
 
-// TestCurrentDeviceCarriesExactlyThreeKeys is the wire contract's other half:
-// the body carries name, created_at and last_used_at, and NOTHING else.
+// TestCurrentDeviceCarriesExactlyFourKeys is the wire contract's other half:
+// the body carries name, created_at, last_used_at and owner_id, and NOTHING else.
 //
 // revoked_at is asserted absent by name. It is not an oversight and must not be
 // re-added: a device reaching this route is authenticated, therefore not revoked,
@@ -66,11 +66,19 @@ func TestCurrentDeviceAnswersTheRow(t *testing.T) {
 // constant null on every successful response, and a field that cannot carry
 // information is worse than no field.
 //
+// owner_id is the total-sync AAD's user half: it is IDENTITY, never a credential
+// (auth.Device.UserID's own doc says it is safe to log beside ID and Name), and
+// it comes from the AUTHENTICATING device's context value — the same place Name
+// is read from — so there is no new store query behind it. A device with no
+// owner answers the empty string; TestCurrentDeviceAnswersAnUnownedDeviceWithAnEmptyOwnerID
+// pins that arm through a settable fake, so this assertion is about the key SET
+// and that one is about the VALUE.
+//
 // The key-set assertion follows handlers_pairing_test.go's convention of decoding
 // into map[string]json.RawMessage rather than a struct, because a struct cannot
 // notice a key it has no field for.
-func TestCurrentDeviceCarriesExactlyThreeKeys(t *testing.T) {
-	_, _, d := newDevicesServer(t)
+func TestCurrentDeviceCarriesExactlyFourKeys(t *testing.T) {
+	_, _, d := newDevicesServer(t, testDeviceUserID)
 
 	rec := d.do(t, http.MethodGet, devicesPath)
 
@@ -82,13 +90,19 @@ func TestCurrentDeviceCarriesExactlyThreeKeys(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &keys); err != nil {
 		t.Fatalf("body %q is not a JSON object: %v", rec.Body.String(), err)
 	}
-	if len(keys) != 3 {
-		t.Errorf("body %q carries %d keys %v, want exactly 3", rec.Body.String(), len(keys), keys)
+	if len(keys) != 4 {
+		t.Errorf("body %q carries %d keys %v, want exactly 4", rec.Body.String(), len(keys), keys)
 	}
-	for _, want := range []string{"name", "created_at", "last_used_at"} {
+	for _, want := range []string{"name", "created_at", "last_used_at", "owner_id"} {
 		if _, ok := keys[want]; !ok {
 			t.Errorf("body %q is missing the %q key", rec.Body.String(), want)
 		}
+	}
+	if raw, ok := keys["owner_id"]; ok && string(raw) != fmt.Sprintf("%q", testDeviceUserID) {
+		t.Errorf("owner_id = %s, want the owning user's id %q: the value comes from "+
+			"auth.DeviceFrom(r.Context())'s UserID, which the fake verifier stamped "+
+			"with testDeviceUserID — anything else means the handler invented or "+
+			"hardcoded it", raw, testDeviceUserID)
 	}
 	if _, ok := keys["revoked_at"]; ok {
 		t.Errorf("body %q carries a revoked_at key; a device that reached this route is "+
@@ -98,6 +112,41 @@ func TestCurrentDeviceCarriesExactlyThreeKeys(t *testing.T) {
 	if _, ok := keys["id"]; ok {
 		t.Errorf("body %q carries an id key; the device already knows its own id and the "+
 			"response type does not declare one", rec.Body.String())
+	}
+}
+
+// TestCurrentDeviceAnswersAnUnownedDeviceWithAnEmptyOwnerID pins the unowned arm
+// of owner_id: a device whose row carries no owner answers the key PRESENT and
+// EMPTY, never absent and never the device id or name wearing an owner's clothes.
+//
+// The unowned variant is built by passing "" as newDevicesServer's userID, so the
+// fake verifier injects an unowned Device — the same value auth.Device.UserID's
+// doc says an unowned row carries. This test is what makes the arm non-vacuous:
+// fakeDeviceVerifier's userID is a settable field precisely so a handler that
+// hardcoded "" (or, worse, the device id or name) would fail here instead of the
+// whole suite staying green.
+func TestCurrentDeviceAnswersAnUnownedDeviceWithAnEmptyOwnerID(t *testing.T) {
+	_, _, d := newDevicesServer(t, "")
+
+	rec := d.do(t, http.MethodGet, devicesPath)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200 (body %q)", devicesPath, rec.Code, rec.Body.String())
+	}
+
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &keys); err != nil {
+		t.Fatalf("body %q is not a JSON object: %v", rec.Body.String(), err)
+	}
+	raw, ok := keys["owner_id"]
+	if !ok {
+		t.Fatalf("body %q is missing the owner_id key; an unowned device must still "+
+			"answer the key, with an empty string as its value", rec.Body.String())
+	}
+	if string(raw) != `""` {
+		t.Errorf("owner_id = %s for an unowned device, want the empty string: a client "+
+			"sealing records under a non-empty owner here would authenticate them under "+
+			"a user that owns nothing", raw)
 	}
 }
 
@@ -124,7 +173,7 @@ func TestCurrentDeviceRendersLastUsedAtAsNullOrAnRFC3339String(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, d := newDevicesServer(t)
+			_, _, d := newDevicesServer(t, testDeviceUserID)
 			d.reader.lastUsedAt = tc.lastUsed
 
 			rec := d.do(t, http.MethodGet, devicesPath)
@@ -174,7 +223,7 @@ func TestCurrentDeviceRendersLastUsedAtAsNullOrAnRFC3339String(t *testing.T) {
 // injected. A handler that took an id from a path parameter, or that passed the
 // zero Device{}, would ask for something else and fail here.
 func TestCurrentDeviceReadsTheDevicesOwnID(t *testing.T) {
-	_, _, d := newDevicesServer(t)
+	_, _, d := newDevicesServer(t, testDeviceUserID)
 
 	rec := d.do(t, http.MethodGet, devicesPath)
 	if rec.Code != http.StatusOK {
@@ -200,7 +249,7 @@ func TestCurrentDeviceReadsTheDevicesOwnID(t *testing.T) {
 // the assertion below would fail. Two 503s from two different layers are not the
 // same fact, and this test is about the handler's.
 func TestCurrentDeviceWithoutADeviceServiceIsUnavailable(t *testing.T) {
-	_, _, d := newDevicesServer(t)
+	_, _, d := newDevicesServer(t, testDeviceUserID)
 	d.srv.deps.Devices = nil
 
 	rec := d.do(t, http.MethodGet, devicesPath)
@@ -237,7 +286,7 @@ func TestCurrentDeviceWithoutADeviceServiceIsUnavailable(t *testing.T) {
 func TestCurrentDeviceReportsAnInternalFailureWithoutLeaking(t *testing.T) {
 	const driverText = "dial tcp 10.0.0.7:5432: password authentication failed for user lever"
 
-	_, buf, d := newDevicesServer(t)
+	_, buf, d := newDevicesServer(t, testDeviceUserID)
 	d.reader.err = fmt.Errorf("store: read current device: %w", errors.New(driverText))
 
 	rec := d.do(t, http.MethodGet, devicesPath)
@@ -282,7 +331,7 @@ func TestCurrentDeviceReportsAnInternalFailureWithoutLeaking(t *testing.T) {
 // that reappeared carrying a message would fail here rather than pass as
 // "not-null".
 func TestRevokeCurrentDeviceAnswersNoContentWithNoMessage(t *testing.T) {
-	_, _, d := newDevicesServer(t)
+	_, _, d := newDevicesServer(t, testDeviceUserID)
 
 	rec := d.do(t, http.MethodDelete, devicesPath)
 
@@ -316,7 +365,7 @@ func TestRevokeCurrentDeviceAnswersNoContentWithNoMessage(t *testing.T) {
 // the id that reached the store, which is the only observable that distinguishes
 // "the handler revoked me" from "the handler revoked something else".
 func TestRevokeCurrentDeviceRevokesTheContextsDevice(t *testing.T) {
-	_, _, d := newDevicesServer(t)
+	_, _, d := newDevicesServer(t, testDeviceUserID)
 
 	rec := d.do(t, http.MethodDelete, devicesPath)
 
@@ -347,7 +396,7 @@ func TestRevokeCurrentDeviceRevokesTheContextsDevice(t *testing.T) {
 // names the 503-versus-501 distinction that puts it here rather than anywhere
 // else.
 func TestRevokeCurrentDeviceWithoutAPairingServiceIsUnavailable(t *testing.T) {
-	_, _, d := newDevicesServer(t)
+	_, _, d := newDevicesServer(t, testDeviceUserID)
 	d.srv.deps.Pairing = nil
 
 	rec := d.do(t, http.MethodDelete, devicesPath)
@@ -376,7 +425,7 @@ func TestRevokeCurrentDeviceWithoutAPairingServiceIsUnavailable(t *testing.T) {
 func TestRevokeCurrentDeviceReportsAnInternalFailureWithoutLeaking(t *testing.T) {
 	const driverText = "pq: cannot execute UPDATE in a read-only transaction on db-7"
 
-	_, buf, d := newDevicesServer(t)
+	_, buf, d := newDevicesServer(t, testDeviceUserID)
 	d.pairingStore.revokeErr = fmt.Errorf("store: revoke device: %w", errors.New(driverText))
 
 	rec := d.do(t, http.MethodDelete, devicesPath)
@@ -479,7 +528,7 @@ func TestDeviceHandlersLogNeitherTheToken(t *testing.T) {
 // RequestIDFrom returns "" because the middleware that would have attached one
 // never ran. Nothing here asserts a request id, for that reason.
 func TestCurrentDeviceWithoutADeviceInContextIsUnauthenticated(t *testing.T) {
-	_, _, d := newDevicesServer(t)
+	_, _, d := newDevicesServer(t, testDeviceUserID)
 
 	rec := httptest.NewRecorder()
 	d.srv.handleCurrentDevice(rec, httptest.NewRequest(http.MethodGet, devicesPath, nil))
