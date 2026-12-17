@@ -675,8 +675,12 @@ operator-facing document instead (`docs/key-inventory.md`'s statement of the con
 0010 adopts tree-wide). So this correction reaches the three places outside it — `docs/api-v1.md`'s
 "not self-cleaning" bullet, this record's rejected-options row and its #38 item — and the two inside
 the frozen file survive on purpose. This paragraph is the record of which is which; the full argument,
-with the PostgreSQL 16 sources and the two further reports that quote the claim as their target, is
-`docs/research/total-sync-no-gc-reclaim.md`.
+with the PostgreSQL 16 sources, is `docs/research/total-sync-no-gc-reclaim.md`. An earlier revision of
+this sentence promised "two further reports that quote the claim as their target", which named nothing
+and was wrong about the count: `docs/research/total-sync-no-gc-reclaim.md` is one of the two files
+carrying the claim, so it is the report's own target and not a further report, and
+`docs/research/e2ee-server-side-garbage-tombstones.md` — the only other file in the tree that mentions
+this subject — quotes `docs/api-v1.md`'s "not self-cleaning" bullet and never the `VACUUM FULL` one.
 
 **What replaces the claim is a defect that is real and worse than the one it displaced:** dead tuples
 accumulate on every overwrite, plain `VACUUM` converts them into free space INSIDE THE SAME FILE and

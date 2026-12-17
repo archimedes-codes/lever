@@ -111,6 +111,28 @@ conclusion should be able to check the measurement it came from.
 > DB leg's TLS bullet; those two sites now read `:331` and `:433`.
 > Citations into other files are unaffected. Cite the section heading rather than the line.
 
+> **Citation banner, second note (appended 2026-12-18, card #38 review — APPENDED, and nothing above
+> this line is edited, including the two blocks above):** the first banner names three shifted sites
+> and MISSES a fourth, which is this one. `docs/research/total-sync-no-gc-reclaim.md:83` cites
+> "`total-sync-design.md:222`, `:373`" for the two `mail.db` rows; those two sites now read **`:243`**
+> (the excluded-corpus table) and **`:394`** ("`mail.db` in v1 | DEFERRED"), the same 21-line shift the
+> first banner records for its own three. The banner's own two sites were re-checked and are correct as
+> written: `:331` is still the "lever has no push channel" note ADR 0007 Decision 11 implements, cited
+> from `docs/decisions/0012-…:401` and `:431`, and `:433` is still the DB leg's TLS bullet cited from
+> `docs/research/db-leg-tls-sslmode-policy.md:64`. Citations into OTHER files are unaffected, as the
+> first banner says. Cite the section heading rather than the line.
+
+> **One correction to the correction note above (appended, same card, same rule — nothing edited):**
+> that note's sentence "Two facts bound how much the bullet proves, and both cut against reading it as
+> a failure" is wrong about the second half, and it is wrong in a sentence this branch added rather
+> than in a line the design wrote. Neither fact cuts AGAINST the failure reading. A heap-only
+> measurement at its starting size is consistent with a rewrite that SUCCEEDED, and it proves nothing
+> either way: it cannot show excess removed, and it cannot show excess absent, because a heap-only
+> reading is blind to the TOAST relation where this payload lives. The correct statement is the one
+> ADR 0007's Correction six already makes — "Two more facts bound how much the bullet proves"
+> (`docs/decisions/0007-total-sync-e2ee.md`) — with no claim about which direction they cut. The
+> bullet itself is unaffected; it stays as written, per the rule the correction note records.
+
 **lever today:** five routes (`docs/api-v1.md`), one sealed blob per user in `user_settings`
 bounded at 256 KiB, a compare-and-swap with a strong unquoted integer `ETag`, 412 on a lost CAS,
 428 for a missing `If-Match`, and no pagination, chunking, cursor or streaming precedent anywhere

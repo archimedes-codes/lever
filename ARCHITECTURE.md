@@ -274,21 +274,46 @@ presence registry and the storage tripwire took it to seven and left the rule al
 again, so this sentence pattern is the paragraph's history rather than an exception
 to it. What the rule is: every goroutine `cmd/lever` starts is started in `cmd/lever`,
 joined by
-`startBackgroundSweepers` — `runBackgroundSweepers` is that name only in comments, and
-there is no such function in the tree — and `internal/server` starts none: it holds
+`startBackgroundSweepers` (`cmd/lever/sweepers.go`). `runBackgroundSweepers` is not
+that function under an old name — it is not a function at all:
+`grep -rn "^func runBackgroundSweepers" --include=*.go .` returns nothing, and so
+does a search for any call to it. What DOES survive is the NAME, in prose: 49
+comment lines across 20 files, plus 19 more inside test-failure message strings,
+which are the only non-comment occurrences and are text rather than code. An
+earlier revision of this paragraph read the empty `^func` result backwards and
+claimed the name itself was gone from the tree, which the plain
+`grep -rn runBackgroundSweepers --include=*.go .` contradicts on sight.
+`internal/server` starts none: it holds
 nil-able references, and a sweeper started there would outlive the store it sweeps,
 which is a use-after-close rather than a leak and no health check shows it.
 
 THE ORDER IS A RULE AND NOT A COUNT, so it is stated as one here rather than as
-"first of the five" — a count this paragraph no longer carries. Whoever can still be
-holding a connection joins FIRST: the queue's worker is first because it DRAINS on the
-way out and a drain holds a connection across a send. The storage tripwire joins THIRD
-rather than last for the same reason read the other way — a catalog read holds a pool
-reference for as long as its statement runs, so it sits in the pool-capable half of the
-list, and that position is only safe because
-`storageStatTimeout` bounds its own probe at 2 s. The presence registry joins LAST
+"first of the five" — a count this paragraph no longer carries. The seven joins are
+performed SERIALLY, in `joinBackgroundSweepers` (`cmd/lever/sweepers_join.go`), and
+each `joinSweeper` waits on its channel with no timeout: a join is either answered
+or waited for forever. That is the whole of the rule the code implements, and it is
+what makes the ORDER worth writing down. The queue's worker is first because it
+DRAINS on the way out and a drain holds a connection across a send. The storage
+tripwire joins THIRD rather than last because a catalog read holds a pool reference
+for as long as its statement runs, and **that position is safe only because
+`storageStatTimeout` bounds the probe at 2 s** — without the deadline a probe
+blocked behind `ACCESS EXCLUSIVE` would stall every join behind it, and all seven
+are serial. The presence registry joins LAST
 because it holds no pool reference at all — it is a map — so it is the one entry that
 cannot be waiting on a connection, and it joins accordingly.
+
+**The order is NOT "the pool-capable half first", and an earlier revision of this
+paragraph said it was.** That rule does not survive contact with the list: the two
+budget sweepers, which join FIRST and SECOND, are `ratelimit.Limiter` fields that
+touch no pool at all. There is no pool-capable half to sort into; what the order
+actually rests on is which entries can still be blocked on a statement when their
+join begins, and the one entry that can block for an unbounded time — the catalog
+probe — is the one whose statement carries a deadline of its own. (The same
+over-broad rule still appears in seven code comments — four in
+`cmd/lever/sweepers.go`, two in `cmd/lever/sweepers_join.go`, one in
+`cmd/lever/sweeper_background_test.go`; correcting the prose there is a separate
+change, and this document describes the code as it is rather than as those
+comments would have it.)
 
 **NOTHING UNDER `/v1` IS A SEAM ANY MORE, AND THE 501 CONVENTION HAS NO MEMBERS
 LEFT.** `POST /v1/notifications/test` and `POST /v1/notifications` are both
