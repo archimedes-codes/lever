@@ -371,7 +371,7 @@ func TestSyncStorageMeasurementQueries(t *testing.T) {
 		t.Fatalf("the database at LEVER_DATABASE_URL did not answer a Ping: %v", err)
 	}
 
-	logStorageHarnessQuery(t, pool, ctx,
+	logStorageHarnessQuery(ctx, t, pool,
 		"QUERY 1 — is there bloat, and is HOT happening at all?", `
 SELECT n_live_tup, n_dead_tup, n_tup_upd, n_tup_hot_upd, n_tup_newpage_upd,
        last_autovacuum, autovacuum_count
@@ -381,7 +381,7 @@ SELECT n_live_tup, n_dead_tup, n_tup_upd, n_tup_hot_upd, n_tup_newpage_upd,
 	// research report's Gaps section carries a doubled `pg_size_pretty(` there,
 	// which does not parse; the corrected form is what runs, and the correction
 	// is recorded here so nobody copies the broken one back.
-	logStorageHarnessQuery(t, pool, ctx,
+	logStorageHarnessQuery(ctx, t, pool,
 		"QUERY 2 — THE NUMBER THAT MATTERS: physical vs live, TOAST split out", `
 SELECT pg_size_pretty(pg_relation_size(oid))          AS heap,
        pg_size_pretty(pg_relation_size(reltoastrelid)) AS toast,
@@ -420,11 +420,11 @@ SELECT pg_size_pretty(pg_relation_size(oid))          AS heap,
 	// lookup, while 3b answers "extension not present" because its argument is an
 	// oid and no cast is involved. Which absence you are told about depends on
 	// the spelling, and neither is a failure.
-	logStorageHarnessQuery(t, pool, ctx,
+	logStorageHarnessQuery(ctx, t, pool,
 		"QUERY 3 — exact dead bytes, ON DEMAND ONLY (extension absent is the "+
 			"expected result on a stock server)", `
 SELECT * FROM pgstattuple('sync_records'::regclass)`)
-	logStorageHarnessQuery(t, pool, ctx,
+	logStorageHarnessQuery(ctx, t, pool,
 		"QUERY 3b — the same over the TOAST relation, which is where the payload is", `
 SELECT * FROM pgstattuple((SELECT reltoastrelid FROM pg_class
                             WHERE oid = to_regclass('sync_records')))`)
@@ -436,7 +436,7 @@ SELECT * FROM pgstattuple((SELECT reltoastrelid FROM pg_class
 // because the interesting failures here are the expected ones — an absent
 // extension, and a relname matching no row on a database that has not applied
 // 0007.
-func logStorageHarnessQuery(t *testing.T, pool *pgxpool.Pool, ctx context.Context,
+func logStorageHarnessQuery(ctx context.Context, t *testing.T, pool *pgxpool.Pool,
 	label, query string,
 ) {
 	t.Helper()
