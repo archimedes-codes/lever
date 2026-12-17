@@ -11,15 +11,26 @@ package main
 // database, cannot be asserted here without a database, and is proven by the
 // committed end-to-end check instead.
 //
-// Both cases below fail before any code exists, so both must print nothing at
-// all. Neither needs Postgres: one fails in config parsing and the other at the
+// THE INPUTS ARE os.Args[1:] AND NOT ONLY os.Args[1]. This file's package doc used
+// to say the tool's only input was the device-name positional; card #39 gave it
+// two flags, -name and -scope (ADR 0014), and both are read from the args slice
+// runWriters is now handed. The boundary below is what makes that safe to add:
+// the flag set writes to io.Discard, so neither flag's usage nor its error text
+// reaches either writer this test can observe, and a rejected -scope is proved by
+// the error runWriters RETURNS plus zero bytes on stdout.
+//
+// Both failure cases below fail before any code exists, so both must print nothing
+// at all. Neither needs Postgres: one fails in config parsing and the other at the
 // type assertion, so plain `go test ./...` stays green with no database running.
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/archimedes-codes/lever/internal/auth"
 )
 
 // TestRunLeavesStdoutEmptyOnEveryFailurePath is the leak boundary, pinned.
@@ -65,7 +76,7 @@ func TestRunLeavesStdoutEmptyOnEveryFailurePath(t *testing.T) {
 			}
 
 			var stdout, stderr bytes.Buffer
-			err := runWriters(&stdout, &stderr)
+			err := runWriters(&stdout, &stderr, nil)
 			if err == nil {
 				t.Fatal("runWriters() returned nil, want an error: neither case configures a database")
 			}
@@ -155,9 +166,12 @@ func TestRunWritesTheCodeToStdoutAndNothingElse(t *testing.T) {
 	}
 }
 
-// TestDeviceNameDefaults pins the one input the tool reads. os.Args[1] is the
-// device name, and with no argument the default is used; both are names, never
-// secrets, and the default must be something identifiable.
+// TestDeviceNameDefaults pins the device-name input. The positional argument is
+// the device name, and with no argument at all the default is used; both are
+// names, never secrets, and the default must be something identifiable.
+//
+// -name is the second way to say the same thing and it WINS over the positional,
+// which TestNameFlagWinsOverThePositional proves.
 func TestDeviceNameDefaults(t *testing.T) {
 	if defaultDeviceName == "" {
 		t.Error("defaultDeviceName is empty, want a name so `mintpair` with no " +
@@ -165,5 +179,155 @@ func TestDeviceNameDefaults(t *testing.T) {
 	}
 	if strings.Contains(defaultDeviceName, " ") {
 		t.Errorf("defaultDeviceName = %q, want a single token", defaultDeviceName)
+	}
+}
+
+// TestDefaultScopeIsTheEmptyString asserts the CONSTANT rather than the FlagSet's
+// registered default, which is the reason main.go names it at all.
+//
+// "" is not "no scope": it is the sentinel the mint substitutes
+// auth.ScopeDevice for, so a device minted with no -scope is exactly the device it
+// always was. A non-empty default here would silently change what a bare
+// `mintpair` mints, and a nil one would leave nothing to assert on without
+// building a FlagSet to read a string back out of it.
+func TestDefaultScopeIsTheEmptyString(t *testing.T) {
+	if defaultScope != "" {
+		t.Errorf("defaultScope = %q, want %q: \"\" means THE DEFAULT SCOPE, and the "+
+			"mint substitutes %s for it, so a non-empty default would change what a "+
+			"bare `mintpair` mints", defaultScope, "", auth.ScopeDevice)
+	}
+	// The scope vocabulary's default member is what "" resolves to, so pinning
+	// that the default is not accidentally a scope string is half the assertion.
+	if defaultScope == auth.ScopeDevice || defaultScope == auth.ScopeSync {
+		t.Errorf("defaultScope = %q, want the EMPTY STRING rather than a real scope: "+
+			"the mint is what turns \"\" into %s, and doing it twice would hide "+
+			"which half of the contract the tool owns", defaultScope, auth.ScopeDevice)
+	}
+}
+
+// TestScopeFlagIsRejectedWithNoCodeOnStdout applies the leak boundary to the new
+// flag: a rejected -scope puts ZERO bytes on stdout and produces an ERROR.
+//
+// ⚠️ WHAT IS ASSERTED IS THE ERROR runWriters RETURNS, and NOT anything about
+// what lands on stderr. With fs.SetOutput(io.Discard) the flag machinery writes
+// NOWHERE — not to stdout, not to stderr — so nothing about the bad flag appears
+// on the captured stderr and an assertion about stderr naming auth.ErrInvalidScope
+// would be an assertion about text that is never produced. main's single
+// fmt.Fprintln(os.Stderr, err) is the only error writer in the process, and
+// runWriters never sees that writer, so the observable half of "the operator is
+// told" is the returned error.
+//
+// The scope is rejected by checkScope in the flag layer, BEFORE config, store and
+// any connection, so this case needs no Postgres — unlike the mint path it would
+// otherwise share. auth.MintPairingCode refuses the same value through
+// normaliseScope; the two rules are the same rule, and the flag-layer check exists
+// so the operator is told about the flag rather than about a database.
+//
+// ⚠️ THE FLAG MUST COME BEFORE ANY POSITIONAL. Go's flag package stops at the
+// first non-flag argument, so "-scope two words" is the args slice here on
+// purpose: writing {"work-laptop", "-scope", "two words"} would leave the scope
+// unread and this test would assert about a mint that never saw the flag.
+func TestScopeFlagIsRejectedWithNoCodeOnStdout(t *testing.T) {
+	// A URL that cannot work, so the case fails loudly on the SCOPE assertion
+	// rather than on a config complaint if the parse-first ordering ever
+	// regresses — and it can never dial the network, because checkScope runs
+	// before store.Open.
+	t.Setenv("LEVER_DATABASE_URL", "not a database url")
+
+	var stdout, stderr bytes.Buffer
+	err := runWriters(&stdout, &stderr, []string{"-scope", "two words"})
+	if err == nil {
+		t.Fatal("runWriters() returned nil for -scope \"two words\", want an error: " +
+			"a scope with a space is not one token and must not mint a code")
+	}
+
+	// THE LEAK BOUNDARY, applied to the new flag: a rejected scope prints no code.
+	if stdout.Len() != 0 {
+		t.Errorf("stdout = %q on a rejected -scope, want it EMPTY: flag's usage and the "+
+			"error both belong on stderr, and stdout carries the code and nothing else",
+			stdout.String())
+	}
+
+	// The error must name the scope as the thing that was wrong, so the operator
+	// is not sent looking for a database problem after a bad flag.
+	if !strings.Contains(err.Error(), "scope") {
+		t.Errorf("error = %q, want it to name %q: a scope rejection that says only "+
+			"\"invalid\" sends the operator looking at the wrong argument", err, "scope")
+	}
+	if !errors.Is(err, auth.ErrInvalidScope) {
+		t.Errorf("error = %q (%T), want it to wrap auth.ErrInvalidScope through "+
+			"runWriters' wrapping, so a caller can branch on the sentinel rather than "+
+			"on a message", err, err)
+	}
+
+	// And nothing about the flag reached stderr from the FLAG package: discard
+	// means there was nowhere for it to go. main prints the error itself.
+	if strings.Contains(stderr.String(), "flag help requested") ||
+		strings.Contains(stderr.String(), "Usage of mintpair") {
+		t.Errorf("stderr = %q carries flag's own output, and the FlagSet's output is "+
+			"io.Discard: a writer grew where the leak boundary expects none", stderr.String())
+	}
+}
+
+// TestNameFlagWinsOverThePositional proves the precedence the usage string claims,
+// rather than leaving it to be read off the source.
+//
+// Three cases, because the interesting one is the middle: -name alone, the
+// positional alone (the behaviour `mintpair work-laptop` has always had, and the
+// one a flag block could easily break), and both together — where -name must win.
+//
+// The fourth case is the one that pins HOW "given" is detected: passing the
+// default NAME explicitly still counts as given, so the positional must still
+// lose. A value comparison against defaultDeviceName reads that as "not given"
+// and hands the device to the positional, which is why parseFlags uses fs.Visit
+// instead.
+func TestNameFlagWinsOverThePositional(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "-name on its own",
+			args: []string{"-name", "flag-name"},
+			want: "flag-name",
+		},
+		{
+			name: "the positional on its own",
+			args: []string{"work-laptop"},
+			want: "work-laptop",
+		},
+		{
+			name: "both, and -name WINS",
+			args: []string{"-name", "flag-name", "work-laptop"},
+			want: "flag-name",
+		},
+		{
+			name: "-name given AS the default still beats the positional",
+			args: []string{"-name", defaultDeviceName, "work-laptop"},
+			want: defaultDeviceName,
+		},
+		{
+			name: "neither, so the default",
+			args: nil,
+			want: defaultDeviceName,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scope, deviceName, err := parseFlags(tc.args)
+			if err != nil {
+				t.Fatalf("parseFlags(%q) returned an error: %v", tc.args, err)
+			}
+			if deviceName != tc.want {
+				t.Errorf("parseFlags(%q) device name = %q, want %q", tc.args, deviceName, tc.want)
+			}
+			// No case sets -scope, so every one of them takes the default, which is
+			// what makes "the positional still works" mean "nothing else changed".
+			if scope != defaultScope {
+				t.Errorf("parseFlags(%q) scope = %q, want the default %q", tc.args, scope, defaultScope)
+			}
+		})
 	}
 }
