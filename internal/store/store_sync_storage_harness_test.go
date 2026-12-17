@@ -34,6 +34,13 @@ import (
 // through the runner that runs everything else. Adding a scripts/ directory for
 // one measurement would be a convention change and that belongs on the board.
 //
+// ONE EXCEPTION TO THAT PATTERN, AND IT IS THE LAST TEST IN THIS FILE: the on-demand
+// measurement pass, TestSyncStorageMeasurementQueries, is gated on
+// LEVER_STORAGE_MEASURE_URL rather than on LEVER_DATABASE_URL. The harness above is
+// safe to point at whatever the environment holds because it creates a private
+// schema and migrates it; the measurement pass connects to the database as given
+// and reads the DEPLOYMENT's own tables, so it takes a name no make target sets.
+//
 // WHAT IT IS AND WHAT IT IS NOT. It MEASURES; it does not GATE. Nothing here
 // asserts a bloat percentage: the point is to find out what the number is, and a
 // test that asserted 40% dead would be inventing the thing it exists to measure.
@@ -67,10 +74,12 @@ import (
 // land, so every number after that point describes nothing, and the finding is
 // UNTESTED rather than confirmed. But n_tup_hot_upd being NON-zero is a RESULT:
 // it reports that the structural-non-HOT finding is contradicted as stated, which
-// is exactly the kind of output this harness exists to produce. Four runs have
-// now measured 6.9%-15.6% HOT, and the mechanism is recorded at
-// logStorageHarnessHOTVerdict — HOT is a property of free page space on this
-// table, not of the schema's indexed-column condition. See
+// is exactly the kind of output this harness exists to produce. Every run so
+// far has measured a non-zero HOT rate, and logStorageHarnessHOTVerdict is the
+// canonical record of the rates — each one carried with the corpus and the
+// pass count it was measured at, because a bare percentage is not comparable
+// across the two — and of the mechanism: HOT is a property of free page space
+// on this table, not of the schema's indexed-column condition. See
 // docs/runbooks/sync-records-storage.md, "Two findings that the run corrected
 // rather than confirmed".
 //
@@ -109,11 +118,14 @@ const (
 	storageHarnessPayloadBytes = 2_400
 	// storageHarnessRewrites is how many times a fraction of the corpus is
 	// re-pushed. 32 passes over 25% is ~686,000 in-place updates, which is the
-	// churn that produces the dead tuples — and the number is NOT arbitrary: at
-	// 12 passes the run measured 6.8% HOT and at 32 it measures ~2.6%, because
-	// HOT depends on free page space and the free space is a function of how
-	// much churn has already gone through the file. See the HOT verdict's doc
-	// comment for the mechanism.
+	// churn that produces the dead tuples, and the number is NOT arbitrary:
+	// HOT needs free space on the SAME PAGE as the row it updates, a freshly
+	// written heap has none, so the measured rate is a function of how much
+	// churn has already gone through the file and rises as free pages appear.
+	// No rate is restated here on purpose: logStorageHarnessHOTVerdict
+	// computes it from the live SyncStorageStat at run time and logs it, and
+	// that is the canonical record — a figure quoted here goes stale the next
+	// run.
 	storageHarnessRewrites = 32
 	// storageHarnessRewritePercent is the fraction of the corpus re-pushed per
 	// pass.
@@ -365,7 +377,7 @@ func TestSyncStorageHarnessMeasuresBloat(t *testing.T) {
 }
 
 // TestSyncStorageMeasurementQueries is the measurement pass the research named
-// three queries for. It runs against whatever LEVER_DATABASE_URL points at and
+// three queries for. It runs against whatever LEVER_STORAGE_MEASURE_URL points at and
 // ASSERTS NOTHING: it logs what it reads.
 //
 // IT IS SEPARATE FROM THE HARNESS ABOVE ON PURPOSE, and the difference is who it
@@ -373,10 +385,31 @@ func TestSyncStorageHarnessMeasuresBloat(t *testing.T) {
 // this package created. These queries are for an OPERATOR to run against a real
 // deployment and get a real answer — the deployment's own autovacuum state, its
 // own steady state, and its own missing extension.
+//
+// AND THAT IS ALSO WHY IT HAS ITS OWN VARIABLE AND NOT LEVER_DATABASE_URL. Every other
+// integration test in this package is gated on LEVER_DATABASE_URL, which `make
+// verify-integration` sets from the Makefile's DATABASE_URL — a DEV/CI value pointing
+// at the throwaway container — and which an operator's shell may equally well hold
+// pointing at production. Reading that variable here meant `make verify-integration`
+// on a machine whose environment carried a production URL connected to production,
+// with the only other guard being "some database is configured". So the pass is
+// OPT-IN BY A SECOND NAME: it skips unless LEVER_STORAGE_MEASURE_URL is set, which no
+// make target sets, and reads the pool from that variable.
+//
+// THE OPERATOR'S COMMAND IS THEREFORE
+//
+//	LEVER_STORAGE_MEASURE_URL='postgres://…' go test -tags integration -count=1 \
+//	    -run TestSyncStorageMeasurementQueries -v ./internal/store/
+//
+// which is deliberate friction: the pass is read-only, but it is aimed at a live
+// deployment and the name has to be typed by someone who means it. A SKIP IS NOT A
+// PASS — `make verify-integration` counts skips separately, and this test is the one
+// skip that is EXPECTED to appear there.
 func TestSyncStorageMeasurementQueries(t *testing.T) {
-	url := os.Getenv("LEVER_DATABASE_URL")
+	url := os.Getenv("LEVER_STORAGE_MEASURE_URL")
 	if url == "" {
-		t.Skip("LEVER_DATABASE_URL is unset, skipping the storage measurement pass")
+		t.Skip("LEVER_STORAGE_MEASURE_URL is unset: the measurement pass runs only against an " +
+			"explicitly nominated database, never whatever LEVER_DATABASE_URL points at")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
@@ -392,7 +425,7 @@ func TestSyncStorageMeasurementQueries(t *testing.T) {
 	}
 	defer pool.Close()
 	if err := pool.Ping(ctx); err != nil {
-		t.Fatalf("the database at LEVER_DATABASE_URL did not answer a Ping: %v", err)
+		t.Fatalf("the database at LEVER_STORAGE_MEASURE_URL did not answer a Ping: %v", err)
 	}
 
 	logStorageHarnessQuery(ctx, t, pool,
@@ -806,10 +839,19 @@ func whyDeadTupIsNotTheAnswer(stat SyncStorageStat) string {
 //
 // WHAT THE CONTRADICTION MEANT, recorded from four runs of this harness rather
 // than reasoned about, because the mechanism is the finding and it is not
-// obvious from the number. A run at 12 rewrite passes over 25% of an 80,000-row
-// corpus reported 6.9% HOT; runs at 32 passes over the full 85,816 reported
-// 15.0% and 15.4%; and a run at the 20,000-row floor reported 15.6%. The cause is
-// NOT that the schema permits HOT: it is that HOT needs free space ON THE SAME
+// obvious from the number. THIS DOC COMMENT IS THE CANONICAL RECORD, and every
+// figure in it carries the corpus and the pass count it was measured at,
+// because the rates below are not comparable across those two axes: a rate
+// quoted bare is the mistake that left this file stating 6.8% and ~2.6% for a
+// 32-pass run whose measured rate is in the mid-teens. The four historical
+// runs, each with its corpus and pass count: a run at 12 rewrite passes over
+// 25% of an 80,000-row corpus reported 6.9% HOT; runs at 32 passes
+// over the full 85,816 reported 15.0% and 15.4%; and a run at the 20,000-row
+// floor reported 15.6%. Every rate is recomputed from the live SyncStorageStat
+// and logged below, so a later run needs no edit here: the log line is the
+// record, and these figures are the history.
+//
+// The cause is NOT that the schema permits HOT: it is that HOT needs free space ON THE SAME
 // PAGE, and a heap that has just been written is full. On a fresh corpus every
 // insert goes to the end of a growing file, so an update lands on a page with no
 // room for the new version and CANNOT be HOT no matter which columns changed —
@@ -853,7 +895,9 @@ func logStorageHarnessHOTVerdict(t *testing.T, stat SyncStorageStat) {
 			"rather than the indexed-column one; as churn accumulates the rate rises "+
 			"(6.9%% at 12 passes over a quarter of an 80,000-row corpus, 15.0%% and "+
 			"15.4%% at 32 passes over the full 85,816, 15.6%% at the 20,000-row "+
-			"floor). The schema's indexed-column condition is untouched by that — "+
+			"floor — each figure is the rate of a DIFFERENT corpus at a DIFFERENT "+
+			"pass count, which is why none of them may be quoted bare). The schema's "+
+			"indexed-column condition is untouched by that — "+
 			"what it means is that HOT on this table is a property of page space "+
 			"rather than of the schema, and a runbook must not tell an operator it "+
 			"can never happen. See "+
