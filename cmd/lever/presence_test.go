@@ -61,10 +61,19 @@ func TestPresenceRegistryAdapterMapsEveryField(t *testing.T) {
 		will     = "offline"
 		ttl      = 45 * time.Second
 	)
-	// A FIXED INSTANT rather than time.Now(), for the reason every presence method takes
-	// `now` as an argument: the expiry this test asserts on has to be the one the beat
-	// computed, and a wall-clock read would make the assertion a tolerance.
-	beatAt := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	// THE WALL CLOCK, NOT A FIXED INSTANT — and it is not the clock's precision this test
+	// gives up, it is only the right to name the beat. This lease has to still be live when
+	// LiveForUser reads it two lines below, and that read takes no `now`: the adapter calls
+	// time.Now() itself. A fixed instant is a moment the clock passes, so with a 45 s TTL the
+	// lease is expired for every run after that moment — which is the failure this fixes, and
+	// not a tolerance anyone could tune. The beat is therefore derived from the clock it is
+	// read against instead.
+	//
+	// THE ARITHMETIC IS STILL EXACT. Nothing here asserts against a tolerance: the assertion
+	// below compares the value Beat RETURNED against beat + ttl, so every field is still
+	// pinned to the instant this beat used. What a fixed instant bought was a beat a reader
+	// could name in the source, and the expiry it protected was never the part at risk.
+	beatAt := time.Now().Truncate(time.Millisecond)
 
 	expiresAt, err := registry.Beat(context.Background(), deviceID, userID, name, will, beatAt, ttl)
 	if err != nil {
@@ -72,9 +81,10 @@ func TestPresenceRegistryAdapterMapsEveryField(t *testing.T) {
 	}
 
 	adapter := presenceRegistryAdapter{registry: registry}
-	// LiveForUser takes no `now`, so the adapter reads the clock itself. The lease's TTL
-	// is 45 s, which is long enough that the mapping can be asserted without racing the
-	// lease's expiry — and that is the ONE thing this test depends on about the clock.
+	// LiveForUser takes no `now`, so the adapter reads the clock itself — which is the one
+	// thing this test depends on about the clock, and the reason the beat above is derived
+	// from it. The lease's TTL is 45 s against a beat taken an instant earlier, so the
+	// mapping can be asserted without racing the expiry.
 	got, err := adapter.LiveForUser(context.Background(), userID)
 	if err != nil {
 		t.Fatalf("LiveForUser: %v", err)

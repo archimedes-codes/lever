@@ -33,11 +33,12 @@
 // or a collaborator failure rather than the dispatch order.
 //
 // THE CLOCKS, because two of them are in play and the difference is deliberate. The handlers
-// read time.Now(); presence.Registry takes `now` as an argument, and the harness seeds leases
-// against controlTestNow. controlTestSeedTTL is therefore short enough to be unambiguously live
-// or unambiguously expired at the wall clock too — an hour, and one second — so no case turns
-// on the difference. controlTestNow stays a constant because the registry's own arithmetic is
-// driven by value rather than by sleeping.
+// read time.Now(); presence.Registry takes `now` as an argument. A SEEDED lease is therefore
+// beaten against the wall clock rather than against a named instant, and controlTestSeedTTL is
+// what makes its liveness unambiguous at either clock — an hour — so no case turns on the
+// difference. controlTestStaleTTL, a second, does the same job for the relist case's expired
+// lease. Nothing in this package freezes time: a frozen clock would have to be the server's
+// clock too, and the routes read it in three places.
 //
 // Stdlib testing only, no database, and no sleep in any of them.
 package server

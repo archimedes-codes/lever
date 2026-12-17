@@ -84,22 +84,26 @@ const (
 // expired by the time the relist reads it.
 const controlDeviceLiveOwned = "device-stale-tablet"
 
-// controlTestNow is the instant the presence cases' registry arithmetic is measured against. It
-// is a constant rather than time.Now() so a case drives a value instead of sleeping, on
-// presence.Registry's stated ground.
+// The two fixture lease TTLs, and both are chosen against the WALL CLOCK rather than against
+// any named instant.
 //
-// THE CLOCK THE HANDLERS USE IS NOT THIS ONE, and the difference is deliberate rather than an
-// oversight: the HTTP handlers pass time.Now() to presence.Registry, which takes `now` as an
-// argument. The two are made compatible by the fixture TTLs below rather than by freezing time,
-// because a frozen clock would have to be the server's clock too and the routes read it in
-// three places.
-var controlTestNow = time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
-
-// The fixture lease TTLs, and both are chosen against the WALL CLOCK rather than against
-// controlTestNow.
+// THE RULE, stated once here because it is the rule these tests broke on. A lease seeded
+// against a NAMED INSTANT is expired by the time the handlers read it — they all read
+// time.Now(), because presence.Registry takes `now` as an argument and the route has to supply
+// one — so a named instant cannot be the clock a SEEDED LEASE is measured against. The
+// harness's live lease and the relist case's expired one are therefore both beaten against
+// time.Now(), and these two TTLs are what make the liveness true at whichever clock is read:
+// an hour is unambiguously live and a second is unambiguously expired at any instant a test
+// runs, so neither case depends on which of the two a handler read.
 //
-// An hour is unambiguously live and a second is unambiguously expired at any instant a test
-// runs, so the two cases that turn on liveness do not depend on which clock the handler read.
+// WHY THERE IS NO NAMED-INSTANT FIXTURE BESIDE THEM. presence.Registry takes `now` as an
+// argument precisely so a case CAN drive a value instead of sleeping, and a case whose subject
+// is the registry's ARITHMETIC should still do that — a fixed instant drives exact arithmetic
+// with no tolerance. A case whose subject is LIVE OR EXPIRED must not, because the read is a
+// wall clock. This tree has a named-instant knob here and nothing read it, and a knob no case
+// turns on is dead code with a doc comment — deleted_sweeper.go's rule — so the case that
+// wants one should pass time.Now().Add(-ttl) or the instant Beat returned, the way
+// TestControlTargetsReturnsOnlyLiveLeasesOwnedByTheCaller does.
 const (
 	// controlTestSeedTTL is the harness Target's lease: live by construction.
 	controlTestSeedTTL = time.Hour

@@ -7,12 +7,13 @@
 // driving the real chain, and the verifier that does it is controlVerifier.
 //
 // THE TWO CLOCKS. The handlers pass time.Now() to presence.Registry, which takes `now` as an
-// argument; the fixture seeds leases against controlTestNow. controlTestSeedTTL is an hour and
-// controlTestStaleTTL is a second, so "live" and "expired" are true at either clock and no case
-// depends on which one a handler read. The one case that asserted an exact expiry ARITHMETIC
-// against controlTestNow — the harness's own seeded lease minus a TTL — is replaced by an
-// assertion the wire can actually support: the beat's expires_at is the registry's answer, and
-// the registry's answer is read back out of the registry rather than recomputed.
+// argument, so every SEEDED lease is beaten against the wall clock rather than against a named
+// instant. controlTestSeedTTL is an hour and controlTestStaleTTL is a second, so "live" and
+// "expired" are true at either clock and no case depends on which one a handler read. The one
+// case that asserted an exact expiry ARITHMETIC against a named instant — the harness's own
+// seeded lease minus a TTL — is replaced by an assertion the wire can actually support: the
+// beat's expires_at is the registry's answer, and the registry's answer is read back out of the
+// registry rather than recomputed.
 //
 // WHAT IS ASSERTED, in one line each:
 //
