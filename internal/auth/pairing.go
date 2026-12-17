@@ -413,8 +413,14 @@ type PairingStore interface {
 	// an omission: validating a policy value belongs to the layer that receives
 	// it from a trusted caller, not to the layer that stores it. A store that
 	// grew its own allowlist would be a second place to update when a third
-	// scope member lands, which is the argument 0009_notification_queue.sql makes
-	// against a CHECK constraint on a growing enum.
+	// scope member lands, which is 0009_notification_queue.sql's reason for
+	// refusing a CHECK on `kind` rather than on `status` (:161-167) — a scope
+	// is an external vocabulary a later card extends, the same ground as
+	// `kind`, so a CHECK there would ship a schema that rejects the very rows
+	// the new code writes. Note what that reason is NOT: 0009 does not argue
+	// against a CHECK on a growing enum in general, it SHIPS one (:360,
+	// `status`). ADR 0014 carries that correction; this states the narrower
+	// claim.
 	// expiresAt is an absolute instant; the store compares it against now()
 	// on the database's clock, not the application's.
 	InsertPairingCode(ctx context.Context, userID, codeHash, deviceName, scope string, expiresAt time.Time) error

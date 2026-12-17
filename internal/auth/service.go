@@ -132,11 +132,15 @@ func sanitizeDeviceName(name string) (string, error) {
 // # THE RULE IS "ONE NON-BLANK TOKEN", AND IT IS DELIBERATELY NOT A SHAPE CHECK
 //
 // Everything else must contain no whitespace and no control characters. There is no
-// `resource:action` requirement and no allowlist, on the argument
-// 0009_notification_queue.sql makes against a CHECK constraint on a growing enum:
-// a list of known members is "a SECOND place to update when a THIRD KIND LANDS",
-// and ADR 0005 already names six future members of this vocabulary. Enforcing the
-// colon here would be the same mistake in Go.
+// `resource:action` requirement and no allowlist. ADR 0005 names FIVE future
+// members of this vocabulary, and the argument against pinning them in a second
+// place is the one 0009_notification_queue.sql gives for refusing a `CHECK` on
+// `kind` rather than on `status` (:161-167): a list of known members is "a SECOND
+// place to update when a THIRD KIND LANDS". That reason is NOT that 0009 shuns a
+// CHECK on a growing enum in general — it SHIPS one, on `status` (:360) — but a
+// scope is an external vocabulary a later card is expected to extend, the same
+// ground as `kind`. Enforcing the colon here would be the same mistake in Go.
+// ADR 0014 carries the correction this passage used to contradict.
 //
 // A SPACE IS REFUSED RATHER THAN SPLIT, because a scope value is stored whole in
 // one text column and Device.Scope is ONE string that nothing in the tree ever

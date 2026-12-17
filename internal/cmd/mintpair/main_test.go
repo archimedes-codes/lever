@@ -351,10 +351,19 @@ func TestFlagUsageReachesStderrAndNotStdout(t *testing.T) {
 			}
 			// The flag list must actually list the tool's two flags, which is what
 			// makes it documentation rather than a header.
-			if strings.Contains(tc.want, "Usage of mintpair") &&
-				(!strings.Contains(stderr.String(), "-name") ||
-					!strings.Contains(stderr.String(), "-scope")) {
-				t.Errorf("stderr = %q, want the usage block to list -name and -scope", stderr.String())
+			//
+			// ⚠️ ASSERTED FOR EVERY CASE, and deliberately NOT gated on anything.
+			// This condition used to read `strings.Contains(tc.want, "Usage of
+			// mintpair")`, which keyed off the EXPECTATION: the moment a `want`
+			// string stopped carrying that phrase the assertion silently stopped
+			// running, so the one thing that makes `-h` output documentation rather
+			// than a bare header would have gone unverified with a green suite.
+			// The `-nope` case prints the same block, so every case here reaches
+			// this line — no args-keyed condition is needed to keep it alive.
+			if !strings.Contains(stderr.String(), "-name") ||
+				!strings.Contains(stderr.String(), "-scope") {
+				t.Errorf("runWriters(%q) stderr = %q, want the usage block to list "+
+					"-name and -scope", tc.args, stderr.String())
 			}
 		})
 	}
