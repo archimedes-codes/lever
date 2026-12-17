@@ -37,7 +37,16 @@ Five pieces, and the fifth is the one the card is about:
    *produce* a scope: it is a policy input from the trusted caller, and the code row is the only
    trusted-caller channel into a claim. `defaultDeviceScope`'s stated justification
    (`internal/auth/scope.go`'s `ScopeDevice` doc, before this card) was precisely that the code
-   cannot express one; once it can, the constant becomes the fallback rather than the only value.
+   cannot express one; once it can, **the constant stops being load-bearing — it does NOT become the
+   claim's fallback.** The claim COPIES the code's scope and NO fallback is added, because a fallback
+   would be dead code no reachable state reaches: `pairing_codes.scope` is `NOT NULL DEFAULT
+   'lever:device'`, so the value the claim reads is never absent and never blank — the mint
+   substitutes `auth.ScopeDevice` for `""` before the store ever sees it (Decision 1). Both
+   constants' docs in `internal/store/store_pairing.go` state this and agree with it:
+   `defaultDeviceScope`'s is "ITS ONLY JOB IS THE DEFAULT … It is NOT the claim's fallback", and
+   `defaultSyncScope`'s is "NOTHING IN THIS PACKAGE'S NON-TEST FILES READS THIS CONSTANT, and the
+   claim does not consult it" — `deviceSQL`'s `$4` moved from binding `defaultDeviceScope` to
+   binding the copied string.
 4. The vocabulary has a SECOND member: `auth.ScopeSync = "lever:sync"`, and `store`'s
    `defaultSyncScope` as its byte-identical twin. `lever:sync` is the spelling every living comment
    and `docs/api-v1.md` already used in the negative, and it satisfies `CONTEXT.md`'s
@@ -101,10 +110,33 @@ Three more things this record does **not** do, named so they are not read as def
 - **A scope selector on the website mint form.** `internal/web/handlers_mint.go` reads only
   `device_name` and `internal/web/templates/mint.html:10` has one input, so the website keeps
   minting the default. Adding a form field is a UX decision with its own card.
-- **A `CHECK` constraint on `devices.scope` or `pairing_codes.scope`.**
-  `0009_notification_queue.sql` argues against a `CHECK` on a growing enum precisely because it is "a
-  SECOND place to update when a THIRD KIND LANDS", and ADR 0005 already names six future members.
-  Validation lives in Go.
+- **A `CHECK` constraint on `devices.scope` or `pairing_codes.scope`.** Validation lives in Go, and the
+  precedent runs the OTHER WAY from the one this bullet used to cite. ⚠️ **This passage previously
+  claimed `0009_notification_queue.sql` "argues against a `CHECK` on a growing enum" and that ADR
+  0005 "already names six future members". Both halves were false, and they are corrected here rather
+  than left in a record a future reader cannot revise** (`migrations.Down` returns `DownUnsupported`,
+  so nothing below may be edited into these migrations later):
+
+  - **The count is FIVE, not six, and neither figure is what ADR 0005 alone says.** `0005` names
+    THREE — `devices:read`, `devices:revoke`, `notifications:write` (`0005-device-token-scope.md:90`
+    and `:216`) — and `0006` adds TWO more, `settings:read`/`settings:write`
+    (`0006-settings-sync.md:153` and `:259`). `docs/research/device-scope-mint-path.md:293`'s "three
+    future members" is right about ADR 0005 **ALONE**; no source in the tree says six.
+  - **`0009` does not argue against a `CHECK` on a growing enum. It SHIPS one.** Its section 3 is
+    headed "`status` IS A `text` COLUMN WITH A `CHECK`, AND THIS IS THE FIRST `CHECK` IN THE SCHEMA"
+    and the migration emits `CHECK (status IN ('pending','sending','sent','dead'))` at `:360`. The
+    quoted line is real but belongs to the **REJECTED** alternative for `kind` (`0009:161-163`), not
+    to anything 0009 concluded about constraints in general.
+  - **The asymmetry 0009 itself states is the reason that `CHECK` is not a precedent against this
+    decision, and the correct half of its reasoning is what carries this bullet.** `0009:166-167`: "a
+    status is lever's own internal state machine with no external vocabulary, so a CHECK there costs
+    nothing to keep correct; `kind` mirrors a Go type that already validates itself, so a CHECK there
+    is pure duplication." **A scope is an EXTERNAL VOCABULARY, not an internal state machine** — the
+    same kind of externally-quoted string `kind` is — so the `status` `CHECK` says nothing either way
+    about one. What does the work is 0009's reason for refusing the `kind` `CHECK`: a scope is a
+    vocabulary a later card is expected to EXTEND, and a `CHECK` would be "a SECOND place to update
+    when a THIRD KIND LANDS", shipping a schema that rejects the very rows the new code writes —
+    irreversibly, since these migrations cannot be edited after the fact.
 
 ## Contradictions to accepted records, named
 

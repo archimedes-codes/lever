@@ -309,7 +309,8 @@ line carries a code, a hash of one, or a body.
 
 A device reads its own row. **The device id comes from the request context, never from a URL**: there
 is no path parameter and none may ever be added, which is what makes the route self-scoped by
-construction — nothing to authorise, no ownership check, no 403 to emit.
+construction — nothing to authorise, no ownership check, no 403 the HANDLER emits. (The scope gate in
+front of the handler can still answer one; see below this section's status table.)
 
 **Request.** No body and no parameters. `Authorization: Bearer <token>` is the whole request.
 
@@ -333,9 +334,19 @@ could only ever be `null`, and a field that cannot carry information is worse th
 | **500 Internal Server Error** | `{"error":"the device could not be read"}` | A driver failure or a cancelled context. Never a 401. |
 | **503 Service Unavailable** | `{"error":"device management is unavailable: no database is configured"}` | No database, so `Deps.Devices` is nil. |
 
-A 403 is NOT in this table and cannot be reached: the route is self-scoped, and the only 403 a device
-token can get on any route is the middleware's `insufficient_scope`, which has no traffic because
-every device holds `lever:device` and every route requires exactly that.
+**The handler emits no 403 of its own, and the scope gate CAN.** There is nothing to authorise here —
+the route is self-scoped — so no handler-level 403 exists, and this table correctly omits one. But the
+middleware's `insufficient_scope` 403 **is reachable on this exact route, and is reachable now**: a
+caller holding `lever:sync` is refused by `/v1/devices/current`, whose `routeScopes` key is
+`{auth.ScopeDevice}` alone — one of the ELEVEN keys this branch did not widen. The passage this
+replaces called that 403 unreachable and traffic-less, on the grounds that "every device holds
+`lever:device` and every route requires exactly that"; **both halves are false.** A minted pairing
+code can carry a scope, so a device can now be born holding `lever:sync` ALONE, and a device holding
+only that value is admitted by the three `/v1/sync*` keys and refused by this one. See the scope
+section under **Rules that hold across the whole API**, and
+`TestASyncOnlyDeviceIsRefusedByANonSyncRoute`
+(`internal/server/scope_widening_test.go`), which drives this exact path through the router and
+asserts the 403, the `error="insufficient_scope"` challenge and the body.
 
 ## 3. `DELETE /v1/devices/current`
 
@@ -414,7 +425,7 @@ never saw.
 | **200 OK** | the three keys above | The document exists and opened. |
 | **304 Not Modified** | *(empty, no Content-Type)* | `If-None-Match` matched the current version. |
 | **401 Unauthorized** | `{"error":"invalid token"}` | Missing or unknown bearer credential. |
-| **403 Forbidden** | `{"error":"the device has no user, so it cannot sync settings"}` | The device is authenticated and correctly scoped but has NO OWNER, so there is no document to read. This is the first 403 any handler in the tree emits (the middleware's `insufficient_scope` 403 has no traffic), it is constructed deliberately in tests, and the empty user id is never handed to the store — which is what keeps the 404 arm below from meaning two different things. |
+| **403 Forbidden** | `{"error":"the device has no user, so it cannot sync settings"}` | The device is authenticated and correctly scoped but has NO OWNER, so there is no document to read. This is the first 403 any handler in the tree emits (the middleware's `insufficient_scope` 403 has no traffic from a device holding `lever:device` — but it is reachable, by a device minted `lever:sync`, on the eleven keys that were not widened), it is constructed deliberately in tests, and the empty user id is never handed to the store — which is what keeps the 404 arm below from meaning two different things. |
 | **404 Not Found** | `{"error":"no settings document exists for this user yet: push one with a PUT and If-Match \"0\" to create it"}` | The user has never pushed. 404 rather than an empty 200, because a missing document and an empty one are different states and a client that cannot tell them apart cannot tell whether to push. |
 | **500 Internal Server Error** | `{"error":"the settings document could not be read or written"}` | A driver failure, a cancelled context, or `settings.ErrUndecryptable` — a row that cannot be opened is a key change or a corrupt value, never anything the caller did, and it must never be reported as a client error. The log line carries the error's TYPE and not its text, because a pgx error can carry a row value and on this route the row value is the sealed document. |
 | **503 Service Unavailable** | `{"error":"settings sync is unavailable: no database (LEVER_DATABASE_URL) or no LEVER_SETTINGS_MASTER_KEY is configured"}` | The collaborator is nil, which is ONE fact with two causes — no database or no master key — and the message names both because a client that can tell them apart can fix its own deployment. Answered as the handler's first statement. |
