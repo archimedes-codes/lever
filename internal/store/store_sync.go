@@ -21,11 +21,17 @@
 //
 // THE OWNERSHIP PREDICATE IS IN EVERY STATEMENT, on the rule
 // revokeOwnedDeviceSQL states: it lives in the SQL rather than in a Go check the
-// next caller can forget. The count is EIGHT statements across the sync stores —
-// six over the records and the sequence (allocateSyncVersionsSQL,
-// upsertSyncRecordSQL, pullSyncRecordsSQL, syncRecordsRemainSQL,
-// selectSyncRecordsForIDsSQL, selectSyncManifestSQL) and two over the vault key
-// (selectVaultKeySQL, upsertVaultKeySQL) — and a statement without it would read
+// next caller can forget. THE EIGHT ARE EIGHT AND THE CATALOG PROBE IS A
+// SEPARATE SUBJECT, counted apart on purpose rather than folded into a bigger
+// integer beside a smaller one: EIGHT statements over sync_records,
+// sync_record_versions and sync_vault_keys — six over the records and the
+// sequence (allocateSyncVersionsSQL, upsertSyncRecordSQL, pullSyncRecordsSQL,
+// syncRecordsRemainSQL, selectSyncRecordsForIDsSQL, selectSyncManifestSQL) and
+// two over the vault key (selectVaultKeySQL, upsertVaultKeySQL) — PLUS ONE
+// catalog probe, selectSyncStorageStatSQL in store_sync_storage.go, that is
+// deliberately not one of the eight and carries NO tenant predicate because the
+// question it answers is "how big is the table" rather than "how much of it is
+// this user's". A statement among the EIGHT without the predicate would read
 // or write another tenant's corpus. THREE OF THE SIX ARE UPSERTS AND CARRY NO
 // `WHERE` CLAUSE AT ALL, which is not an omission: in an upsert the owner is the
 // WRITE KEY and the conflict target, bound as $1 in the column list and named in

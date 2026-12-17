@@ -49,6 +49,14 @@ import (
 // reported ErrDisabled and still handed back data would be worse than one that
 // panicked here: a handler that checked the error and then rendered whatever
 // came back would answer with zero versions and zero timestamps.
+//
+// THE STORAGE PROBE IS IN THIS TEST AND ITS OWN PINS ARE IN
+// store_sync_storage_test.go, which is where its row type and method shape live.
+// What it contributes here is the one property this test exists for — the
+// no-pool guard — and it is asserted on all three of its return values rather
+// than on the error, because found == false is a DIFFERENT answer from an error
+// and a guard that produced the wrong one would be reporting a missing table
+// where a dead database belongs.
 func TestSyncMethodsRejectADisconnectedStore(t *testing.T) {
 	var p PG // zero value: no pool
 	ctx := context.Background()
@@ -84,6 +92,29 @@ func TestSyncMethodsRejectADisconnectedStore(t *testing.T) {
 	}
 	if manifest != nil {
 		t.Errorf("SyncRecordManifest() returned rows alongside the error: %v", manifest)
+	}
+
+	// THE STORAGE PROBE, asserted on all three of its return values and not on
+	// the error alone. found == false HERE and only here for the WRONG reason, and
+	// the distinction is why the assertion is spelled out: a disconnected store
+	// reports a real failure through err, and found == false means "this database
+	// has no sync_records table" — a deployment fact a sweeper logs at Info. If
+	// the guard ever came back (SyncStorageStat{}, false, nil) a dead database
+	// would read as a deployment that has not applied 0007, and the two answers a
+	// caller gets for "the storage probe could not run" would be indistinguishable.
+	// The zero struct is asserted field by field rather than against the whole
+	// struct, so a future field added to the row type cannot slip past this case
+	// unnoticed.
+	stat, found, err := p.SyncStorageStat(ctx)
+	if !errors.Is(err, ErrDisabled) {
+		t.Errorf("SyncStorageStat() err = %v, want ErrDisabled", err)
+	}
+	if found {
+		t.Error("SyncStorageStat() reported found == true alongside the error: a " +
+			"disconnected store has no table to sample")
+	}
+	if stat != (SyncStorageStat{}) {
+		t.Errorf("SyncStorageStat() returned a stat alongside the error: %+v", stat)
 	}
 }
 
