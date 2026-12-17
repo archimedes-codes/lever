@@ -8,8 +8,8 @@
 // AGENTS.md's 600-line tripwire — see
 // docs/decisions/0005-device-token-scope.md, which records the split that landed
 // with device-token scope as only partial — and the MintPairingCode signature
-// change lands in it. A third subject bolted onto it would cost whoever reads it
-// next.
+// changes that took the seam landed there. A third subject bolted onto it would
+// cost whoever reads it next.
 //
 // WHY UserService TAKES (issuerLabel, subject string) AND NEVER AN oidc.Identity.
 // ARCHITECTURE.md's dependency rule states that internal/auth imports no package

@@ -73,6 +73,20 @@ func TestScopeSetCoversIsExactAndCaseSensitive(t *testing.T) {
 		{"empty set covers nothing", ScopeSet{}, ScopeDevice, false},
 		{"empty set covers the empty string", ScopeSet{}, "", false},
 		{"nil set covers nothing", nil, ScopeDevice, false},
+		// THE TWO ROWS THE SYNC ROUTE WIDENING RESTS ON. A route that accepts both
+		// members must cover a device holding EITHER one — that is what makes the
+		// widening additive rather than a lockout of every device that exists.
+		{"a widened set covers its first member", ScopeSet{ScopeDevice, ScopeSync}, ScopeDevice, true},
+		{"a widened set covers its second member", ScopeSet{ScopeDevice, ScopeSync}, ScopeSync, true},
+		// AND THE NEGATIVE THAT CLOSES THE OUT-OF-SCOPE ITEM: a device cannot hold
+		// two scopes, so a space-delimited PAIR as the CANDIDATE is covered by
+		// NOTHING. Covers compares the whole string, which is the exact single-string
+		// case the research probed and the reason a list-valued devices.scope is a
+		// separate decision rather than something a widened route set can deliver.
+		{"a space-delimited pair is covered by nothing",
+			ScopeSet{ScopeDevice, ScopeSync}, ScopeDevice + " " + ScopeSync, false},
+		{"a space-delimited pair is not a member of a widened set either",
+			ScopeSet{ScopeDevice + " " + ScopeSync}, ScopeDevice, false},
 	}
 
 	for _, tc := range tests {

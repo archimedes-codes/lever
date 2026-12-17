@@ -36,7 +36,7 @@ func TestMintPairingCodeStoresOnlyTheHashAndATenMinuteTTL(t *testing.T) {
 	svc, fake := newTestService()
 
 	before := time.Now()
-	code, err := svc.MintPairingCode(t.Context(), "", "laptop")
+	code, err := svc.MintPairingCode(t.Context(), "", "laptop", "")
 	if err != nil {
 		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestMintPairingCodeStoresOnlyTheHashAndATenMinuteTTL(t *testing.T) {
 func TestMintPairingCodeStoresTheOwnerItWasGiven(t *testing.T) {
 	svc, fake := newTestService()
 
-	code, err := svc.MintPairingCode(t.Context(), "user-1", "laptop")
+	code, err := svc.MintPairingCode(t.Context(), "user-1", "laptop", "")
 	if err != nil {
 		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestMintPairingCodeStoresTheOwnerItWasGiven(t *testing.T) {
 
 	// And "" is still a legal owner, for the operator path: an ownerless mint
 	// must keep working, because that is what internal/cmd/mintpair passes.
-	if _, err := svc.MintPairingCode(t.Context(), "", "mintpair-device"); err != nil {
+	if _, err := svc.MintPairingCode(t.Context(), "", "mintpair-device", ""); err != nil {
 		t.Fatalf("MintPairingCode() with an empty owner returned an error: %v — \"\" means no "+
 			"owner and the operator path depends on it", err)
 	}
@@ -119,7 +119,7 @@ func TestMintPairingCodeRejectsAnEmptyName(t *testing.T) {
 	svc, fake := newTestService()
 
 	for _, name := range []string{"", "   \t\n"} {
-		code, err := svc.MintPairingCode(t.Context(), "", name)
+		code, err := svc.MintPairingCode(t.Context(), "", name, "")
 		if err == nil || code != "" {
 			t.Errorf("MintPairingCode(%q) = (%q, %v), want the empty string and an error", name, code, err)
 		}
@@ -135,7 +135,7 @@ func TestMintPairingCodeRejectsANameOverTheBound(t *testing.T) {
 	svc, fake := newTestService()
 
 	name := strings.Repeat("a", MaxDeviceNameLength+1)
-	code, err := svc.MintPairingCode(t.Context(), "", name)
+	code, err := svc.MintPairingCode(t.Context(), "", name, "")
 	if err == nil {
 		t.Fatalf("MintPairingCode() with a %d-char name returned no error, want a rejection", len(name))
 	}
@@ -155,7 +155,7 @@ func TestMintPairingCodeRejectsANameOverTheBound(t *testing.T) {
 func TestMintPairingCodeStripsControlCharacters(t *testing.T) {
 	svc, fake := newTestService()
 
-	if _, err := svc.MintPairingCode(t.Context(), "", "wo\trk\n\u007flaptop"); err != nil {
+	if _, err := svc.MintPairingCode(t.Context(), "", "wo\trk\n\u007flaptop", ""); err != nil {
 		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 	}
 	if len(fake.inserts) != 1 {
@@ -173,7 +173,7 @@ func TestMintPairingCodeSurfacesAStoreFailure(t *testing.T) {
 	svc, fake := newTestService()
 	fake.insertErr = errors.New("db down")
 
-	code, err := svc.MintPairingCode(t.Context(), "", "laptop")
+	code, err := svc.MintPairingCode(t.Context(), "", "laptop", "")
 	if err == nil {
 		t.Fatal("MintPairingCode() returned no error, want the store failure")
 	}
@@ -188,5 +188,155 @@ func TestMintPairingCodeSurfacesAStoreFailure(t *testing.T) {
 	}
 	if errors.Is(err, ErrNotImplemented) {
 		t.Error("a store failure must not be reported as an unimplemented seam")
+	}
+}
+
+// TestMintPairingCodeDefaultsAnEmptyScope is the assertion that proves no existing
+// device breaks: every caller that predates the scope parameter passes "" for it,
+// and the store must receive ScopeDevice rather than the empty string.
+//
+// "" is NOT a legal thing for this column to hold. ScopeSet.Covers is exact and an
+// empty candidate covers nothing, so a device born with "" authenticates and is
+// 403'd on every protected route — and every test in the tree still passes on the
+// way there. The substitution is the whole defence, so it is pinned at the store's
+// door rather than reasoned about.
+func TestMintPairingCodeDefaultsAnEmptyScope(t *testing.T) {
+	svc, fake := newTestService()
+
+	code, err := svc.MintPairingCode(t.Context(), "", "laptop", "")
+	if err != nil {
+		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
+	}
+	if len(fake.inserts) != 1 {
+		t.Fatalf("store received %d inserts, want 1", len(fake.inserts))
+	}
+	if got := fake.inserts[0].scope; got != ScopeDevice {
+		t.Errorf("store received scope %q, want %q: \"\" means THE DEFAULT and the mint "+
+			"substitutes it before the value reaches the store, so an empty one here is a "+
+			"device that will authenticate and be 403'd on every protected route", got, ScopeDevice)
+	}
+	if code == "" {
+		t.Error("MintPairingCode returned an empty code for a default-scope mint")
+	}
+}
+
+// TestMintPairingCodeCarriesAScopeToTheStore is the other half: a NON-default scope
+// reaches the store VERBATIM, untrimmed and unsubstituted, because the claim copies
+// whatever it reads back and has no other way to receive the value.
+//
+// It is deliberately not a `resource:action` shape check: the mint validates that
+// a scope is one non-blank token and nothing more, so a value with no colon at all
+// is legal here and the assertion would be wrong to refuse one.
+func TestMintPairingCodeCarriesAScopeToTheStore(t *testing.T) {
+	svc, fake := newTestService()
+
+	const minted = ScopeSync
+	if _, err := svc.MintPairingCode(t.Context(), "", "laptop", minted); err != nil {
+		t.Fatalf("MintPairingCode() with a %q scope returned an unexpected error: %v", minted, err)
+	}
+	if len(fake.inserts) != 1 {
+		t.Fatalf("store received %d inserts, want 1", len(fake.inserts))
+	}
+	if got := fake.inserts[0].scope; got != minted {
+		t.Errorf("store received scope %q, want %q verbatim: the claim copies this value onto "+
+			"the device it creates, so substituting or trimming it here loses the caller's policy",
+			got, minted)
+	}
+	// A scope is a policy INPUT, not a value the mint derives: an empty name and a
+	// different mint produce a different scope on the row, which is the property
+	// fakeCode's per-row field exists to preserve.
+	if _, err := svc.MintPairingCode(t.Context(), "", "tablet", ""); err != nil {
+		t.Fatalf("second MintPairingCode() returned an unexpected error: %v", err)
+	}
+	if len(fake.inserts) != 2 {
+		t.Fatalf("store received %d inserts, want 2", len(fake.inserts))
+	}
+	if got := fake.inserts[1].scope; got != ScopeDevice {
+		t.Errorf("the second insert's scope = %q, want %q: two mints with different scopes must "+
+			"not cross", got, ScopeDevice)
+	}
+}
+
+// TestMintPairingCodeRejectsABlankScope pins the four rejections normaliseScope
+// makes, and the three properties they must share: a sentinel a caller can branch
+// on with errors.Is, no code and no store round trip, and an error that never
+// echoes the rejected value back — the same rule TestMintPairingCodeRejectsANameOverTheBound
+// applies to a name, for the same reason.
+//
+// A scope is a policy value the caller chose rather than free text, so there is no
+// cleaning half here the way sanitizeDeviceName has one: a value that is not one
+// non-blank token is refused rather than repaired.
+func TestMintPairingCodeRejectsABlankScope(t *testing.T) {
+	svc, fake := newTestService()
+
+	for _, scope := range []string{" ", "\t", "\u007f", "two words"} {
+		code, err := svc.MintPairingCode(t.Context(), "", "laptop", scope)
+		if !errors.Is(err, ErrInvalidScope) {
+			t.Errorf("MintPairingCode(%q) error = %v, want it to wrap ErrInvalidScope", scope, err)
+		}
+		if code != "" {
+			t.Errorf("MintPairingCode(%q) returned code %q, want the empty string", scope, code)
+		}
+	}
+	if fake.calls["insert"] != 0 {
+		t.Errorf("store received %d inserts, want 0: a rejected scope must cost no database "+
+			"round trip and no generated randomness", fake.calls["insert"])
+	}
+}
+
+// TestNormaliseScopeErrorsNeverInterpolateAValue is the no-echo rule stated as a
+// property of the MESSAGES rather than of one call.
+//
+// It is a separate test from the loop above on purpose, and for a measured reason:
+// " " is rejected by the whitespace arm, and a whitespace character appears inside
+// the prose of every message this function could write. A per-value
+// `strings.Contains(err.Error(), scope)` check therefore fails against a correctly
+// behaving implementation — not because the value leaked, but because the rejected
+// value is a substring of the explanation. Asking whether the message changed with
+// the input is the assertion that actually means "no value is interpolated".
+func TestNormaliseScopeErrorsNeverInterpolateAValue(t *testing.T) {
+	rejected := []string{" ", "  ", "\t", "\n", "\u007f", "two words", "lever:device lever:sync"}
+
+	for _, scope := range rejected {
+		got, err := normaliseScope(scope)
+		if err == nil {
+			t.Errorf("normaliseScope(%q) = (%q, nil), want a rejection wrapping ErrInvalidScope", scope, got)
+			continue
+		}
+		if got != "" {
+			t.Errorf("normaliseScope(%q) returned scope %q alongside the error, want \"\"", scope, got)
+		}
+		if !errors.Is(err, ErrInvalidScope) {
+			t.Errorf("normaliseScope(%q) error = %v, want it to wrap ErrInvalidScope", scope, err)
+		}
+		if !strings.Contains(err.Error(), "auth: invalid scope") {
+			t.Errorf("normaliseScope(%q) error = %q, want it to name the sentinel", scope, err)
+		}
+	}
+
+	// No message depends on WHAT was refused, which is the property that matters:
+	// three inputs that fail for three different reasons produce three messages that
+	// share only the fixed prose and the sentinel. Nothing in any of them is derived
+	// from the input.
+	//
+	// The messages are NOT all identical and must not be made so: the whitespace arm
+	// and the control-character arm name different failure modes, and a caller
+	// debugging a 400 is better served by "must be one token" than by one string
+	// covering both. What is pinned is the fixed set, so a future edit that starts
+	// interpolating a value reddens here.
+	want := map[string]string{
+		" ":         "auth: scope must be one token: auth: invalid scope",
+		"\u007f":    "auth: scope must not contain control characters: auth: invalid scope",
+		"two words": "auth: scope must be one token: auth: invalid scope",
+	}
+	for scope, message := range want {
+		_, err := normaliseScope(scope)
+		if err == nil {
+			t.Fatalf("normaliseScope(%q) returned no error, so this test cannot check its message", scope)
+		}
+		if err.Error() != message {
+			t.Errorf("normaliseScope(%q) = %q, want exactly %q: no part of the message may be "+
+				"derived from the rejected value", scope, err, message)
+		}
 	}
 }

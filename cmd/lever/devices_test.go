@@ -300,11 +300,11 @@ func buildLiveAppOverWithConfig(t *testing.T, pg *store.PG, cfg *config.Config) 
 // minter test asserts the adapter against a fake too. A users.id from
 // UpsertUser becoming a pairing_codes.user_id and then a devices.user_id is
 // crossed only here. That matters concretely: MintPairingCode(ctx, userID,
-// deviceName) takes three strings the compiler cannot tell apart — this exact
-// hazard the tree documents twice — so a swapped pair (userID, deviceName)
-// compiles, inserts the device name into the user_id column, and fails ONLY
-// against a real database, at the user_id foreign key, inside the mint. This
-// test is what makes that failure visible.
+// deviceName, scope) takes four strings the compiler cannot tell apart — this
+// exact hazard the tree documents three times — so a swapped pair (userID,
+// deviceName) compiles, inserts the device name into the user_id column, and
+// fails ONLY against a real database, at the user_id foreign key, inside the
+// mint. This test is what makes that failure visible.
 //
 // The NEGATIVE half runs the identical chain with "" as the owner, because the
 // owned assertion alone would pass for an implementation that simply dropped

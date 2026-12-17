@@ -61,6 +61,24 @@ const ScopeDevice = "lever:device"
 // a route declares through ScopeSet.Covers.
 const ScopeSync = "lever:sync"
 
+// ErrInvalidScope is the sentinel a caller branches on when a minted scope is
+// refused. Every rejection wraps it with %w, per AGENTS.md's rule that a sentinel
+// is how a caller branches — so the check is errors.Is rather than a message
+// comparison.
+//
+// IT LIVES HERE RATHER THAN BESIDE THE PACKAGE'S OTHER SENTINELS IN pairing.go,
+// because this file's own header already states the reason scope has a file of
+// its own: "Scope is one subject with its own tests (scope_test.go), so it gets
+// its own file rather than more lines in a file already over the line." A scope
+// sentinel is that subject. user.go owns the USERS seam and would be the wrong
+// home for it.
+//
+// WHAT IT COVERS IS "NOT ONE NON-BLANK TOKEN" — blank, whitespace-bearing, or
+// carrying control characters. It does NOT cover an unknown member of the
+// vocabulary: there is no allowlist to be invalid against, on the reasoning
+// normaliseScope gives. The error message never echoes the rejected value.
+var ErrInvalidScope = errors.New("auth: invalid scope")
+
 // ScopeSet is the set of scopes a route accepts. It is a slice rather than a
 // map because the only operations on it are membership and rendering, and an
 // ordered list keeps String() deterministic for a header a test can pin.

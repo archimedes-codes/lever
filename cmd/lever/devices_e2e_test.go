@@ -67,8 +67,10 @@ func TestDeviceSelfManagementEndToEnd(t *testing.T) {
 	// The "" owner is the operator path's shape: this end-to-end test drives a
 	// device token, and there is no signed-in human behind it. MintPairingCode
 	// takes the owner explicitly for exactly that reason — a human session passes
-	// the id UserService.Provision returned.
-	code, err := pairing.MintPairingCode(ctx, "", deviceName)
+	// the id UserService.Provision returned. The scope is "" too, which means THE
+	// DEFAULT SCOPE rather than "no scope": the mint substitutes ScopeDevice, so
+	// the device this test claims is born holding the value every route accepts.
+	code, err := pairing.MintPairingCode(ctx, "", deviceName, "")
 	if err != nil {
 		t.Fatalf("MintPairingCode() returned an error: %v", err)
 	}
