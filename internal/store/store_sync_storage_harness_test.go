@@ -37,8 +37,20 @@ import (
 // WHAT IT IS AND WHAT IT IS NOT. It MEASURES; it does not GATE. Nothing here
 // asserts a bloat percentage: the point is to find out what the number is, and a
 // test that asserted 40% dead would be inventing the thing it exists to measure.
-// Two assertions are about the CORPUS'S SHAPE and about the HOT finding, because
-// both are premises the run depends on rather than results it is looking for:
+// Nothing here fails on a MEASUREMENT OUTCOME either — not a ratio, not a verdict
+// band, and not a HOT rate that disagrees with a prior finding. A result that
+// contradicts what the design believed is the most valuable line this harness
+// prints, and reddening CI over it would train readers to ignore red.
+//
+// THE RULE, so the next reader does not have to re-derive it: VALIDITY GUARDS
+// FAIL; RESULTS REPORT. A guard fires only when the run itself is invalid — a
+// corpus of the wrong shape, rewrites that did not land, a statistic the rule
+// cannot be computed from — because past that point every number describes
+// nothing. A result reports, in every direction, including when it contradicts
+// the design.
+//
+// So the assertion this file is most often read for — the corpus's SHAPE — is a
+// guard, not a result:
 //
 //   - ToastBytes > 0 on the seeded corpus. Below the 2,032-byte crossover
 //     (heaptoast.h at 8 kB pages; the tree's own figure is
@@ -49,13 +61,22 @@ import (
 //     would flag it: the harness would read ToastBytes = 0, conclude "no TOAST,
 //     therefore no bloat", and print a FALSE NEGATIVE that looks like a clean
 //     result. That is the failure this assertion exists to prevent.
-//   - n_tup_hot_upd is 0 while n_tup_upd is large. The structural-non-HOT finding
-//     is asserted in the direction that matters, so a NON-zero value is a FAILURE
-//     labelled a contradiction rather than a line logged past. A test that can
-//     only ever confirm its premise is not a measurement.
 //
-// Nothing else here fails on a result. A corpus with no bloat prints a verdict
-// saying the card's premise is unproven and the run is green.
+// The HOT finding is the other thing a reader expects to be an assertion, and it
+// is not one. n_tup_upd == 0 after the rewrites IS a guard — the rewrites did not
+// land, so every number after that point describes nothing, and the finding is
+// UNTESTED rather than confirmed. But n_tup_hot_upd being NON-zero is a RESULT:
+// it reports that the structural-non-HOT finding is contradicted as stated, which
+// is exactly the kind of output this harness exists to produce. Four runs have
+// now measured 6.9%-15.6% HOT, and the mechanism is recorded at
+// logStorageHarnessHOTVerdict — HOT is a property of free page space on this
+// table, not of the schema's indexed-column condition. See
+// docs/runbooks/sync-records-storage.md, "Two findings that the run corrected
+// rather than confirmed".
+//
+// Nothing else here fails on a result either. A corpus with no bloat prints a
+// verdict saying the card's premise is unproven and the run is green; a HOT rate
+// that disagrees with the design prints a contradiction and the run is green.
 //
 // THE RUNBOOK THIS MEASUREMENT FEEDS is
 // docs/runbooks/sync-records-storage.md, which is the operator-facing half: what
@@ -159,8 +180,11 @@ const storageHarnessRowsOverride = "LEVER_SYNC_STORAGE_HARNESS_ROWS"
 // it, vacuums, and prints the sizes before and after along with the decision
 // rule's verdict.
 //
-// IT NEVER FAILS ON A RESULT. The only ways it fails are a corpus of the wrong
-// shape, rewrites that did not land, HOT that is not zero, or an error on the way.
+// IT NEVER FAILS ON A RESULT. Its few failures are all VALIDITY GUARDS — a corpus
+// of the wrong shape, rewrites that did not land, or an error on the way — and a
+// measurement that contradicts a prior belief is logged loudly and the run stays
+// green. The rule is stated in full in the file header and at the one place a
+// future reader is most likely to "restore" it: logStorageHarnessHOTVerdict.
 func TestSyncStorageHarnessMeasuresBloat(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
@@ -697,10 +721,19 @@ func logSyncStorageHarnessSample(t *testing.T, label string, stat SyncStorageSta
 // logStorageHarnessVerdict runs the research's decision rule and prints the
 // verdict in words, because the rule's own wording is what a reader has to check
 // it against.
+//
+// VALIDITY GUARDS FAIL; RESULTS REPORT — the rule stated in the file header and in
+// logStorageHarnessHOTVerdict. Which puts the two exits here on opposite sides of
+// it: a denominator that cannot be divided by is the run being invalid, so it
+// fails; a ratio landing in "NO BLOAT" is a RESULT, so it reports and the run is
+// green.
 func logStorageHarnessVerdict(t *testing.T, livePayload, physical int64, stat SyncStorageStat) {
 	t.Helper()
 
 	if livePayload <= 0 {
+		// A VALIDITY GUARD, deliberately fatal: with no live-payload bytes there
+		// is no denominator, the rule cannot be computed, and every verdict below
+		// would be arithmetic on nothing.
 		t.Errorf("the live-payload denominator is %d, so the decision rule cannot run",
 			livePayload)
 		return
@@ -749,7 +782,8 @@ func whyDeadTupIsNotTheAnswer(stat SyncStorageStat) string {
 }
 
 // logStorageHarnessHOTVerdict reports whether n_tup_hot_upd CONFIRMED or
-// CONTRADICTED the structural-non-HOT finding, and FAILS on the contradiction.
+// CONTRADICTED the structural-non-HOT finding. IT REPORTS EITHER WAY AND NEVER
+// FAILS ON EITHER.
 //
 // THE FINDING: HOT is 0% for narrow indexed rows in every configuration the design
 // tried, including fillfactor=70
@@ -757,11 +791,15 @@ func whyDeadTupIsNotTheAnswer(stat SyncStorageStat) string {
 // (user_id, record_id) fails HOT's indexed-column condition structurally — a HOT
 // update may not change any indexed column, and record_id is one.
 //
-// AND IT IS ASSERTED IN THE DIRECTION THAT MATTERS: HOT must be 0 while
-// n_tup_upd is large. A harness that only ever confirms its premise is not a
-// measurement, so a NON-zero n_tup_hot_upd is a FAILURE labelled a contradiction —
-// that is the case where the finding is wrong, and the tree has to hear it rather
-// than read a green run as confirmation.
+// THE RULE THIS FUNCTION IS BOUND BY: VALIDITY GUARDS FAIL; RESULTS REPORT.
+// n_tup_upd == 0 is a GUARD — the rewrites did not land, so every number after
+// that point describes nothing and the finding is untested, which is a broken run
+// and not a measurement. n_tup_hot_upd != 0 is a RESULT — the finding is
+// contradicted as stated, which is worth saying loudly and in every log line, but
+// a measurement that contradicts a prior belief is precisely the output this
+// harness exists to produce. It does not redden CI. If you are reading this
+// because a non-zero HOT rate turned the suite red: that is a bug in the harness,
+// not a finding to be restored, and the contradiction belongs in the log.
 //
 // WHAT THE CONTRADICTION MEANT, recorded from four runs of this harness rather
 // than reasoned about, because the mechanism is the finding and it is not
@@ -788,25 +826,36 @@ func logStorageHarnessHOTVerdict(t *testing.T, stat SyncStorageStat) {
 	t.Helper()
 
 	if stat.NTupUpd == 0 {
+		// A VALIDITY GUARD, deliberately still fatal: with no updates counted,
+		// every number below describes nothing and the finding is UNTESTED rather
+		// than confirmed.
 		t.Fatalf("n_tup_upd = %d after %d rewrite passes: the rewrites did not land, so "+
 			"the HOT finding is UNTESTED rather than confirmed",
 			stat.NTupUpd, storageHarnessRewrites)
 	}
 	if stat.NTupHotUpd != 0 {
-		t.Errorf("n_tup_hot_upd = %d against n_tup_upd = %d (%.1f%% HOT): the "+
-			"STRUCTURAL-NON-HOT FINDING IS CONTRADICTED as stated. The finding is that "+
-			"an upsert on PRIMARY KEY (user_id, record_id) can never be HOT, because a "+
-			"HOT update may not change an indexed column and record_id is one, so HOT "+
-			"should be 0 in every configuration including fillfactor=70. It is not 0 "+
-			"here. The mechanism, which the doc comment above records from three runs "+
-			"of this harness: HOT ALSO needs free space on the same page, and a freshly "+
-			"written heap is full, so on a fresh corpus every update misses on page "+
-			"space and HOT is 0 for the page-space reason rather than the "+
-			"indexed-column one; as churn accumulates the rate rises (6.9%% at 12 passes "+
-			"over a quarter of an 80,000-row corpus, 15.4%% at 32 passes over the full "+
-			"85,816). The schema's indexed-column condition is untouched by that — what "+
-			"it means is that HOT on this table is a property of page space rather than "+
-			"of the schema, and a runbook must not tell an operator it can never happen.",
+		// A RESULT, deliberately NOT fatal: see the rule at the top of this
+		// function's doc comment.
+		t.Logf("HOT FINDING CONTRADICTED AS STATED — n_tup_hot_upd = %d against "+
+			"n_tup_upd = %d (%.1f%% HOT, not 0%%). This is the finding being "+
+			"corrected by the measurement, which is what the harness is for, so the "+
+			"run is GREEN and this line is the deliverable. The finding as stated is "+
+			"that an upsert on PRIMARY KEY (user_id, record_id) can never be HOT, "+
+			"because a HOT update may not change an indexed column and record_id is "+
+			"one, so HOT should be 0 in every configuration including fillfactor=70. "+
+			"It is not 0 here. The mechanism, which the doc comment above records "+
+			"from four runs of this harness: HOT ALSO needs free space on the same "+
+			"page, and a freshly written heap is full, so on a fresh corpus every "+
+			"update misses on page space and HOT is 0 for the page-space reason "+
+			"rather than the indexed-column one; as churn accumulates the rate rises "+
+			"(6.9%% at 12 passes over a quarter of an 80,000-row corpus, 15.0%% and "+
+			"15.4%% at 32 passes over the full 85,816, 15.6%% at the 20,000-row "+
+			"floor). The schema's indexed-column condition is untouched by that — "+
+			"what it means is that HOT on this table is a property of page space "+
+			"rather than of the schema, and a runbook must not tell an operator it "+
+			"can never happen. See "+
+			"docs/runbooks/sync-records-storage.md, 'Two findings that the run "+
+			"corrected rather than confirmed'.",
 			stat.NTupHotUpd, stat.NTupUpd,
 			100*float64(stat.NTupHotUpd)/float64(stat.NTupUpd))
 		return
