@@ -44,19 +44,31 @@ import (
 // through one router, which is what the tenant assertion needs and what a
 // one-device double cannot express.
 const (
-	// The three credentials. All three carry the "lever_dev_" prefix so none
+	// The four credentials. All of them carry the "lever_dev_" prefix so none
 	// can be mistaken for a pairing code, and none is a real credential: they
 	// are accepted by a double that lives only in this package's tests.
 	syncTestTokenA       = "lever_dev_sync-test-device-a"
 	syncTestTokenB       = "lever_dev_sync-test-device-b"
 	syncTestTokenUnowned = "lever_dev_sync-test-device-unowned"
+	// syncTestTokenSyncOnly is the credential that makes the widened /v1/sync*
+	// entries OBSERVABLE. Every other fixture token carries auth.ScopeDevice, so
+	// without this one a routeScopes entry could name only {auth.ScopeDevice} and
+	// all 25 router-driven sync tests would still pass — the widening would be
+	// invisible in both directions. It is the only fixture whose Scope is
+	// auth.ScopeSync, and it exists so scope_widening_test.go can prove a device
+	// holding the SECOND member is admitted by these five leaves.
+	syncTestTokenSyncOnly = "lever_dev_sync-test-device-sync-only"
 
-	// The three device rows, deliberately DIFFERENT VALUES from the owner ids
+	// The four device rows, deliberately DIFFERENT VALUES from the owner ids
 	// below: a handler that passed the device id where the owner id belongs
 	// would still be a non-empty string and would still look plausible.
 	syncTestDeviceA       = "sync-test-device-a"
 	syncTestDeviceB       = "sync-test-device-b"
 	syncTestDeviceUnowned = "sync-test-device-unowned"
+	// syncTestDeviceSyncOnly is the row syncTestTokenSyncOnly resolves to. Its
+	// owner is syncTestUserA, so the tenant assertions the other fixtures drive
+	// still have a real owner to check.
+	syncTestDeviceSyncOnly = "sync-test-device-sync-only"
 
 	// The two OWNERS. They are the values the store must receive.
 	syncTestUserA = "user-sync-test-a"
@@ -208,7 +220,7 @@ func (f *syncFakeStore) PutVaultKey(ctx context.Context, userID, params string, 
 	return nil
 }
 
-// syncVerifier is the injected auth.TokenVerifier, and IT ANSWERS THREE DEVICES
+// syncVerifier is the injected auth.TokenVerifier, and IT ANSWERS FOUR DEVICES
 // AND NOT ONE, on settingsVerifier's reasoning: devices_fake_store_test.go's
 // one-device double cannot express "two devices of different users".
 //
@@ -216,6 +228,18 @@ func (f *syncFakeStore) PutVaultKey(ctx context.Context, userID, params string, 
 // decorative: RequireDeviceToken compares the route's requirement against
 // Device.Scope, so a Device with an empty Scope answers 403 and no handler in
 // this file would ever run.
+//
+// ⚠️ IT IS A SWITCH AND NOT A MAP, and the fourth case does not change that.
+// devices_fake_store_test.go records the prohibition: "a map of tokens would be a
+// second source of truth about which credentials exist". A switch keeps the
+// credential list in one readable place next to the Device each one resolves to.
+//
+// The FOURTH case is the one that carries auth.ScopeSync, and it is here rather
+// than in a dedicated verifier because it is the same credential surface: the
+// first three answer devices holding lever:device and this one answers a device
+// holding the vocabulary's second member, which is what makes the widened
+// /v1/sync* entries observable from a router. scope_widening_test.go is the only
+// reader of it.
 func (*syncVerifier) VerifyDeviceToken(_ context.Context, token string) (auth.Device, error) {
 	switch token {
 	case syncTestTokenA:
@@ -224,6 +248,12 @@ func (*syncVerifier) VerifyDeviceToken(_ context.Context, token string) (auth.De
 		return auth.Device{ID: syncTestDeviceB, Name: "sync-test-b", Scope: auth.ScopeDevice, UserID: syncTestUserB}, nil
 	case syncTestTokenUnowned:
 		return auth.Device{ID: syncTestDeviceUnowned, Name: "sync-test-unowned", Scope: auth.ScopeDevice}, nil
+	case syncTestTokenSyncOnly:
+		// The ONLY fixture credential whose Scope is not auth.ScopeDevice. A
+		// device minted lever:sync ALONE: it passes the three /v1/sync* keys,
+		// which name both members, and is refused on every other protected key,
+		// which name one.
+		return auth.Device{ID: syncTestDeviceSyncOnly, Name: "sync-test-sync-only", Scope: auth.ScopeSync, UserID: syncTestUserA}, nil
 	default:
 		return auth.Device{}, auth.ErrInvalidToken
 	}
