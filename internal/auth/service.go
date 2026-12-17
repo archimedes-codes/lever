@@ -132,15 +132,20 @@ func sanitizeDeviceName(name string) (string, error) {
 // # THE RULE IS "ONE NON-BLANK TOKEN", AND IT IS DELIBERATELY NOT A SHAPE CHECK
 //
 // Everything else must contain no whitespace and no control characters. There is no
-// `resource:action` requirement and no allowlist. ADR 0005 names FIVE future
-// members of this vocabulary, and the argument against pinning them in a second
-// place is the one 0009_notification_queue.sql gives for refusing a `CHECK` on
-// `kind` rather than on `status` (:161-167): a list of known members is "a SECOND
-// place to update when a THIRD KIND LANDS". That reason is NOT that 0009 shuns a
-// CHECK on a growing enum in general — it SHIPS one, on `status` (:360) — but a
-// scope is an external vocabulary a later card is expected to extend, the same
-// ground as `kind`. Enforcing the colon here would be the same mistake in Go.
-// ADR 0014 carries the correction this passage used to contradict.
+// `resource:action` requirement and no allowlist. FIVE future members of this
+// vocabulary are named across two ADRs — 0005 names THREE, `devices:read`,
+// `devices:revoke` and `notifications:write` (0005-device-token-scope.md:90 and
+// :216), and 0006 adds TWO, `settings:read` and `settings:write`
+// (0006-settings-sync.md:153 and :259) — and the argument against pinning them in
+// a second place is the one 0009_notification_queue.sql gives for refusing a
+// `CHECK` on `kind` rather than on `status` (:161-167): a list of known members is
+// "a SECOND place to update when a THIRD KIND LANDS". That reason is NOT that
+// 0009 shuns a CHECK on a growing enum in general — it SHIPS one, on `status`
+// (:360) — but a scope is an external vocabulary a later card is expected to
+// extend, the same ground as `kind`. Enforcing the colon here would be the same
+// mistake in Go. ADR 0014 carries the correction this passage used to contradict:
+// it records that no source in the tree says SIX, and that neither the three nor
+// the five is what 0005 alone says (0014:120-124).
 //
 // A SPACE IS REFUSED RATHER THAN SPLIT, because a scope value is stored whole in
 // one text column and Device.Scope is ONE string that nothing in the tree ever

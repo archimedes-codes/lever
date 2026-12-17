@@ -313,22 +313,31 @@ func TestNormaliseScopePinsItsOwnTable(t *testing.T) {
 		//
 		// ⚠️ WHAT THIS GUARD CAN AND CANNOT CATCH, measured rather than assumed.
 		// The check is `strings.Contains(err.Error(), tc.scope)` — the raw bytes of
-		// the rejected value inside the message. That only bites for a value the
-		// message would have to quote VERBATIM: a printable one, interpolated with
-		// %s or %v. For DEL it cannot fire at all, because %q ESCAPES the byte:
-		// interpolating it with %q yields the four characters \x7f, so
-		// Contains(msg, "\u007f") is false even when the value plainly leaked.
-		// Verified against a deliberately leaking control-character arm — this
-		// guard stayed green while the value was in the message.
+		// the rejected value inside the message. It only bites when a leak would
+		// leave those bytes VERBATIM in the message: a printable value, or a
+		// control byte, interpolated with %s or %v. Interpolated with %q instead,
+		// `fmt` escapes the control byte to the four characters \x7f, so the raw
+		// byte is no longer there to be found. That part is a fact about `fmt`,
+		// and it was checked directly: formatting "\u007f" with %q gives a message
+		// that contains no "\u007f", so this guard stays green against a value that
+		// leaked in plain sight.
+		//
+		// The escape is NOT what keeps the whitespace rows off this field, though —
+		// a first account of them here credited %q and a reviewer refuted it, and
+		// the refutation reproduces. The whitespace rows carry no noEcho AT ALL, so
+		// nothing runs on them: make the whitespace arm leak the value with %s and
+		// the table is GREEN, and leak it with %q and it is GREEN again, the two
+		// indistinguishable. The verb was never the variable; the missing row is.
+		// What reddens under all four mutations — control or whitespace arm, %s or
+		// %q — is the exact-equality assertion on the message in
+		// TestNormaliseScopeErrorsNeverInterpolateAValue, and that is the check the
+		// no-echo property actually rests on.
 		//
 		// So the row below sets noEcho for the honest reason: DEL is not a
 		// substring of the control-character message, the guard therefore runs and
 		// can fail, and the property is asserted here rather than left to a field
-		// no row sets. The stronger check that DOES kill a leak in that arm —
-		// exact-equality on the message, in
-		// TestNormaliseScopeErrorsNeverInterpolateAValue — is the one that caught
-		// the %q probe. The whitespace rows stay off it: a space IS a substring of
-		// "must be one token", so the check would fail against correct behaviour.
+		// no row sets. It earns its place for the VERBATIM leak alone — %s on that
+		// arm reddens it — and is blind to the %q leak the paragraph above describes.
 		noEcho bool
 	}{
 		// "" is THE DEFAULT, not a rejected value: it is substituted with the
@@ -343,16 +352,17 @@ func TestNormaliseScopePinsItsOwnTable(t *testing.T) {
 		// The two rejection arms, one each: whitespace first, control characters
 		// second. The rejected VALUE is never in the message, and the no-echo
 		// guard is set on the DEL case alone rather than on a row per arm — see the
-		// field comment for why the whitespace rows cannot carry it usefully.
+		// field comment for why the whitespace rows are not on it.
 		{name: "a space", scope: " ", wantErr: "must be one token"},
 		{name: "a tab", scope: "\t", wantErr: "must be one token"},
 		{name: "two tokens", scope: "two words", wantErr: "must be one token"},
 		// noEcho: true, and the guard DOES run here — DEL is not a substring of the
 		// control-character message, so this is the case that makes the check an
 		// assertion rather than a field no row can set. What it proves, and what it
-		// cannot: see the field comment. The check that kills a real leak in THIS
-		// arm is the exact-equality in
-		// TestNormaliseScopeErrorsNeverInterpolateAValue, not this one.
+		// cannot: see the field comment. It catches the verbatim leak (%s on this
+		// arm) and is blind to the %q one; the exact-equality in
+		// TestNormaliseScopeErrorsNeverInterpolateAValue kills a real leak in THIS
+		// arm under either verb.
 		{name: "DEL", scope: "\u007f", wantErr: "control characters", noEcho: true},
 		{name: "a newline", scope: "\n", wantErr: "must be one token"},
 	}
@@ -378,12 +388,16 @@ func TestNormaliseScopePinsItsOwnTable(t *testing.T) {
 				// The no-echo property, asserted in the ONE case where it is a real
 				// assertion: the DEL row sets noEcho, and DEL is not a substring of
 				// the control-character message, so this line runs and can fail.
-				// For the whitespace rows the rejected value is (in the space
-				// case) a substring of the prose that explains it, so a substring
-				// check would fail against correct behaviour;
-				// TestNormaliseScopeErrorsNeverInterpolateAValue asks the stronger
-				// question for that whole arm — whether the message depends on the
-				// input at all — rather than repeating a weaker one here.
+				// Of the three whitespace rows only the SPACE has the collision — " "
+				// is a substring of the prose that rejects it, so the check would
+				// fail against correct behaviour — and it is the only one that needs
+				// to be; the tab and the newline are not substrings of that prose and
+				// could carry noEcho today. They are left off to keep this field to
+				// the one row where it is unambiguous, not because the other two
+				// cannot have it. TestNormaliseScopeErrorsNeverInterpolateAValue
+				// asks the stronger question for that whole arm — whether the message
+				// depends on the input at all — rather than repeating a weaker one
+				// here.
 				if tc.noEcho && strings.Contains(err.Error(), tc.scope) {
 					t.Errorf("NormaliseScope(%q) error = %q echoes the rejected value", tc.scope, err)
 				}
