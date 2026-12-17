@@ -257,11 +257,19 @@ func TestMintPairingCodeCarriesAScopeToTheStore(t *testing.T) {
 	}
 }
 
-// TestMintPairingCodeRejectsABlankScope pins the four rejections normaliseScope
-// makes, and the three properties they must share: a sentinel a caller can branch
+// TestMintPairingCodeRejectsABlankScope pins the rejections the mint makes of a
+// scope, and the three properties they must share: a sentinel a caller can branch
 // on with errors.Is, no code and no store round trip, and an error that never
 // echoes the rejected value back — the same rule TestMintPairingCodeRejectsANameOverTheBound
 // applies to a name, for the same reason.
+//
+// THE FOUR CASES BELOW ARE REFUSED BY TWO ARMS OF NormaliseScope, NOT THREE: a
+// scope carrying whitespace (the space, the tab and the two-word value) trips the
+// whitespace arm, and "\u007f" trips the control-character arm. There is no
+// third, "blank", arm — see the note on NormaliseScope for why a
+// strings.TrimSpace(scope) == "" one is unreachable and was deleted.
+// TestNormaliseScopeErrorsNeverInterpolateAValue pins those two messages and
+// nothing else, which is the same count stated from the other side.
 //
 // A scope is a policy value the caller chose rather than free text, so there is no
 // cleaning half here the way sanitizeDeviceName has one: a value that is not one
@@ -284,10 +292,88 @@ func TestMintPairingCodeRejectsABlankScope(t *testing.T) {
 	}
 }
 
+// TestNormaliseScopePinsItsOwnTable is the validator's contract stated once, at
+// its own layer: the one substitution, the pass-through, and the two rejections.
+//
+// It exists because internal/cmd/mintpair now calls NormaliseScope directly from
+// its flag layer rather than restating the rule, and a second caller of an
+// exported function is a caller whose expectations are worth pinning in the
+// package that owns it. Every case here is also asserted through
+// MintPairingCode above, at the store's door; this is the same contract one level
+// down, where a change to an arm shows up as a named case rather than as a
+// message diff.
+func TestNormaliseScopePinsItsOwnTable(t *testing.T) {
+	cases := []struct {
+		name    string
+		scope   string
+		want    string
+		wantErr string
+		// noEcho asks for the rejected value to be checked against the message.
+		// It is opt-in per case because a whitespace value is a substring of the
+		// prose that explains it, which makes the check meaningless there.
+		noEcho bool
+	}{
+		// "" is THE DEFAULT, not a rejected value: it is substituted with the
+		// scope vocabulary's default member, which is what every caller that
+		// predates the parameter relies on.
+		{name: "the empty string is the default", scope: "", want: ScopeDevice},
+		// Everything else that is one non-blank token passes through VERBATIM:
+		// no colon is required, no allowlist is applied, and nothing is trimmed.
+		{name: "the default member", scope: ScopeDevice, want: ScopeDevice},
+		{name: "the sync member", scope: ScopeSync, want: ScopeSync},
+		{name: "a value with no colon", scope: "laptop", want: "laptop"},
+		// The two rejection arms, one each: whitespace first, control characters
+		// second. The rejected VALUE is never in the message — except that a
+		// whitespace character IS the message's subject, so the no-echo half is
+		// not asserted for those cases here; see the flag below.
+		{name: "a space", scope: " ", wantErr: "must be one token", noEcho: false},
+		{name: "a tab", scope: "\t", wantErr: "must be one token", noEcho: false},
+		{name: "two tokens", scope: "two words", wantErr: "must be one token"},
+		{name: "DEL", scope: "\u007f", wantErr: "control characters"},
+		{name: "a newline", scope: "\n", wantErr: "must be one token", noEcho: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormaliseScope(tc.scope)
+			switch {
+			case tc.wantErr != "":
+				if err == nil {
+					t.Fatalf("NormaliseScope(%q) = (%q, nil), want a rejection naming %q",
+						tc.scope, got, tc.wantErr)
+				}
+				if got != "" {
+					t.Errorf("NormaliseScope(%q) returned scope %q alongside the error, want \"\"", tc.scope, got)
+				}
+				if !errors.Is(err, ErrInvalidScope) {
+					t.Errorf("NormaliseScope(%q) error = %v, want it to wrap ErrInvalidScope", tc.scope, err)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("NormaliseScope(%q) error = %q, want it to name %q", tc.scope, err, tc.wantErr)
+				}
+				// The no-echo property, asserted only where it is a real
+				// assertion: for a whitespace value the rejected value is a
+				// substring of the prose that explains it, so a substring check
+				// fails against correct behaviour. TestNormaliseScopeErrorsNeverInterpolateAValue
+				// asks the stronger question for those — whether the message
+				// depends on the input at all — rather than repeating a weaker
+				// one here.
+				if tc.noEcho && strings.Contains(err.Error(), tc.scope) {
+					t.Errorf("NormaliseScope(%q) error = %q echoes the rejected value", tc.scope, err)
+				}
+			case err != nil:
+				t.Errorf("NormaliseScope(%q) returned an unexpected error: %v", tc.scope, err)
+			case got != tc.want:
+				t.Errorf("NormaliseScope(%q) = %q, want %q", tc.scope, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestNormaliseScopeErrorsNeverInterpolateAValue is the no-echo rule stated as a
 // property of the MESSAGES rather than of one call.
 //
-// It is a separate test from the loop above on purpose, and for a measured reason:
+// It is a separate test from the loops above on purpose, and for a measured reason:
 // " " is rejected by the whitespace arm, and a whitespace character appears inside
 // the prose of every message this function could write. A per-value
 // `strings.Contains(err.Error(), scope)` check therefore fails against a correctly
@@ -298,44 +384,46 @@ func TestNormaliseScopeErrorsNeverInterpolateAValue(t *testing.T) {
 	rejected := []string{" ", "  ", "\t", "\n", "\u007f", "two words", "lever:device lever:sync"}
 
 	for _, scope := range rejected {
-		got, err := normaliseScope(scope)
+		got, err := NormaliseScope(scope)
 		if err == nil {
-			t.Errorf("normaliseScope(%q) = (%q, nil), want a rejection wrapping ErrInvalidScope", scope, got)
+			t.Errorf("NormaliseScope(%q) = (%q, nil), want a rejection wrapping ErrInvalidScope", scope, got)
 			continue
 		}
 		if got != "" {
-			t.Errorf("normaliseScope(%q) returned scope %q alongside the error, want \"\"", scope, got)
+			t.Errorf("NormaliseScope(%q) returned scope %q alongside the error, want \"\"", scope, got)
 		}
 		if !errors.Is(err, ErrInvalidScope) {
-			t.Errorf("normaliseScope(%q) error = %v, want it to wrap ErrInvalidScope", scope, err)
+			t.Errorf("NormaliseScope(%q) error = %v, want it to wrap ErrInvalidScope", scope, err)
 		}
 		if !strings.Contains(err.Error(), "auth: invalid scope") {
-			t.Errorf("normaliseScope(%q) error = %q, want it to name the sentinel", scope, err)
+			t.Errorf("NormaliseScope(%q) error = %q, want it to name the sentinel", scope, err)
 		}
 	}
 
 	// No message depends on WHAT was refused, which is the property that matters:
-	// three inputs that fail for three different reasons produce three messages that
-	// share only the fixed prose and the sentinel. Nothing in any of them is derived
-	// from the input.
+	// the inputs below fail for two different reasons and produce messages that
+	// share only the fixed prose and the sentinel. Nothing in any of them is
+	// derived from the input.
 	//
 	// The messages are NOT all identical and must not be made so: the whitespace arm
 	// and the control-character arm name different failure modes, and a caller
 	// debugging a 400 is better served by "must be one token" than by one string
-	// covering both. What is pinned is the fixed set, so a future edit that starts
-	// interpolating a value reddens here.
+	// covering both. TWO messages is the whole fixed set — the deleted blank arm
+	// used to make a third, and nothing in this table could ever have produced it.
+	// What is pinned is the fixed set, so a future edit that starts interpolating a
+	// value, or that grows an arm, reddens here.
 	want := map[string]string{
 		" ":         "auth: scope must be one token: auth: invalid scope",
 		"\u007f":    "auth: scope must not contain control characters: auth: invalid scope",
 		"two words": "auth: scope must be one token: auth: invalid scope",
 	}
 	for scope, message := range want {
-		_, err := normaliseScope(scope)
+		_, err := NormaliseScope(scope)
 		if err == nil {
-			t.Fatalf("normaliseScope(%q) returned no error, so this test cannot check its message", scope)
+			t.Fatalf("NormaliseScope(%q) returned no error, so this test cannot check its message", scope)
 		}
 		if err.Error() != message {
-			t.Errorf("normaliseScope(%q) = %q, want exactly %q: no part of the message may be "+
+			t.Errorf("NormaliseScope(%q) = %q, want exactly %q: no part of the message may be "+
 				"derived from the rejected value", scope, err, message)
 		}
 	}

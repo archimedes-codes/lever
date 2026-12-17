@@ -20,6 +20,13 @@
 // The device name is the first argument, or defaultDeviceName when it is absent;
 // -name overrides the positional when both are given.
 //
+// ⚠️ THE FLAGS MUST COME BEFORE THE DEVICE NAME, and the two usage lines above
+// follow that rule: Go's flag package stops at the first non-flag argument, so
+// `mintpair work-laptop -scope lever:sync` parses the device and leaves
+// "-scope lever:sync" as trailing positionals this tool ignores WITHOUT an error.
+// The full flag list is `-h`, whose output goes to stderr — stdout carries the
+// code and nothing else.
+//
 // ⚠️ THIS PACKAGE'S HEADLINE RULE IS STILL "no flags", AND THE `-scope` FLAG IS
 // A REOPENING OF IT BY A CARD RATHER THAN AN ACCIDENT. An earlier version of
 // this comment read "There are no flags on purpose: flag.Parse() here would make
@@ -38,14 +45,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
-	"strings"
 	"time"
-	"unicode"
 
 	"github.com/archimedes-codes/lever/internal/auth"
 	"github.com/archimedes-codes/lever/internal/config"
@@ -103,30 +109,65 @@ func run() error {
 	return runWriters(os.Stdout, os.Stderr, os.Args[1:])
 }
 
-// parseFlags reads the tool's two flags out of args and returns the scope and the
-// device name to mint for, with the positional argument still working.
+// parseFlags reads the tool's flags out of args, reporting flag failures on stderr,
+// and returns the scope and the device name to mint for, with the positional
+// argument still working.
 //
-// THE FLAGSET IS CONTINUEONERROR WITH ITS OUTPUT DISCARDED, and both halves come
-// from cmd/lever/rewrap_keys.go:83-85, which is the precedent this follows
-// exactly. rewrap_keys.go:81-82 gives the reason verbatim: "fs.SetOutput(io.Discard)
-// so flag's usage cannot reach STDOUT, which carries the summary and nothing
-// else."
+// stderr is a PARAMETER for the same reason runWriters' two writers are: a test
+// that had to reach for the process's own stderr could not assert where flag's
+// output goes, and "goes to stderr and not to the code's line" is exactly the
+// property worth asserting. In production it is os.Stderr, handed down from run.
 //
-// ⚠️ THE OUTPUT IS io.Discard AND NOT os.Stderr, AND THE TEMPTATION TO "fix" it
-// is the bug. With ContinueOnError AND a real output, fs.Parse prints flag's own
-// usage to that output AND returns the error, so main's single
-// fmt.Fprintln(os.Stderr, err) would print the same failure a SECOND time — once
-// as usage, once as the error. Discarding means the flag machinery writes NOWHERE
-// AT ALL, so main's one stderr write is the only failure output in the process and
-// the leak boundary main_test.go asserts is untouched: no second writer exists to
-// reason about, and no byte of flag's output can land on stdout.
+// THE FLAGSET IS CONTINUEONERROR, which cmd/lever/rewrap_keys.go:74-79 argues for
+// at length: ExitOnError would os.Exit(2) from inside fs.Parse and so bypass the
+// "return the error" contract runWriters exists to honour.
 //
-// fs.PrintDefaults() is available for a -h run but is deliberately never wired to
-// anything visible, because any output this package prints about its own arguments
-// is one more writer for the census test to count.
-func parseFlags(args []string) (scope, deviceName string, err error) {
+// ⚠️ THE FLAGSET'S OUTPUT IS THAT STDERR WRITER, AND IT IS NOT STDOUT. That is the
+// one thing the precedent does not settle: rewrap_keys.go discards flag's output
+// outright, because that tool prints a summary table on stdout and wants no
+// competition with it. This tool's stdout is a SINGLE SECRET LINE, so discarding
+// would be answering a smaller problem than it looks like — `-h`, `-help` and an
+// undefined flag would print NOTHING anywhere, while the tool is an
+// operator-facing CLI whose flag list is the only documentation a developer has at
+// a terminal. Wiring flag's output to stderr keeps both properties: usage is
+// reachable, and stdout still carries the code and nothing else. fs.PrintDefaults()
+// is reachable through that same output, which is the whole reason it is wired at
+// all rather than left for a `-h` run to find nothing.
+//
+// ⚠️ THE TRADE THIS BUYS IS THE ONE TO KNOW ABOUT, because on a parse failure it
+// means the failure is REPORTED TWICE — once by flag, which prints its message and
+// the usage block to this writer and then returns the error, and once by main,
+// whose single error write is the only output a process has when runWriters' own
+// writers were never reached. runWriters does not add a THIRD report: it returns a
+// flag failure unwrapped rather than re-labelling it "mintpair: …", so the
+// operator reads flag's message and the usage under it and not the same sentence
+// again in this package's voice. What is returned is unchanged either way, so a
+// caller that is NOT main — a test, or a future embedder — still receives the
+// error and still decides what to do with it.
+//
+// THE DUPLICATION IS ACCEPTED RATHER THAN SUPPRESSED, and the alternative was
+// weighed: overriding the FlagSet's Usage would leave usage reachable only for
+// `-h` while flag's own messages still reached stderr exactly once, but it would
+// also make `-nope` print an error line with no usage under it — an undefined flag
+// is the case where a reader most needs to be shown the right spelling — and it
+// would mean overriding the very output this comment is about. A repeated line is
+// the cheaper of the two wrongs, and stdout, the only writer the leak boundary is
+// about, is untouched by construction: nothing here is wired to it.
+//
+// WHAT THE CENSUS TEST COUNTS IS UNAFFECTED, with one note worth recording: the
+// census reads this file's TEXT, and a comment that quotes one of the shapes it
+// counts would trip it — TestRunWritesTheCodeToStdoutAndNothingElse counts the
+// writes to its stdout writer and rejects the three fmt shapes that bypass the
+// writer seam, so the forbidden shapes are not spelled out in this file's prose
+// either. That is the census doing its job on a reader rather than on a writer.
+// What this file WRITES is unchanged: one write to the stdout writer, and flag's
+// output goes through the writer it is given rather than through fmt's default
+// destination.
+func parseFlags(args []string, stderr io.Writer) (scope, deviceName string, err error) {
 	fs := flag.NewFlagSet("mintpair", flag.ContinueOnError)
-	fs.SetOutput(io.Discard) // so flag's usage cannot reach STDOUT, per rewrap_keys.go:81-82
+	// ⚠️ stderr, NEVER stdout: stdout carries the code and nothing else, and flag
+	// writes its usage and its error messages here.
+	fs.SetOutput(stderr)
 
 	var scopeFlag string
 	name := fs.String("name", defaultDeviceName,
@@ -167,14 +208,15 @@ func parseFlags(args []string) (scope, deviceName string, err error) {
 	// THE SCOPE IS CHECKED HERE AS WELL AS BY THE MINT, and this is the one place
 	// in the tool where a value is validated before anything is opened.
 	//
-	// The mint already refuses a bad scope — auth.normaliseScope rejects anything
+	// The mint already refuses a bad scope — auth.NormaliseScope rejects anything
 	// containing whitespace or a control character, wrapping auth.ErrInvalidScope —
-	// and that check is NOT duplicated or weakened by this one. But it lives
-	// behind config.Load, store.Open and a connection, so from OUTSIDE the tool a
-	// rejected -scope is indistinguishable from a database that is down: the
-	// operator gets a ping failure and no hint that the flag was the problem. An
-	// operator-facing tool that rejects a bad argument should say so before it
-	// dials anything.
+	// and this call is that SAME validator, not a second opinion about what a
+	// scope may be: checkScope is a three-line wrapper over it that only adds the
+	// flag's name to the message. But the mint's check lives behind config.Load,
+	// store.Open and a connection, so from OUTSIDE the tool a rejected -scope is
+	// indistinguishable from a database that is down: the operator gets a ping
+	// failure and no hint that the flag was the problem. An operator-facing tool
+	// that rejects a bad argument should say so before it dials anything.
 	//
 	// It is also what makes the boundary testable at all. TestScopeFlagIsRejected
 	// WithNoCodeOnStdout asserts zero bytes on stdout AND an error for a bad
@@ -187,28 +229,25 @@ func parseFlags(args []string) (scope, deviceName string, err error) {
 	return scopeFlag, *name, nil
 }
 
-// checkScope refuses a -scope the mint would refuse anyway, so the operator is
-// told about the flag rather than about a connection.
+// checkScope refuses a -scope the mint would refuse, by asking the mint's own
+// validator, so the operator is told about the FLAG rather than about a
+// connection.
 //
-// The rule is the mint's own, restated rather than reimplemented loosely: one
-// non-blank token, no whitespace and no control character. defaultScope ("") is
-// accepted and means THE DEFAULT SCOPE, exactly as the mint treats it.
+// IT IS A WRAPPER AND NOTHING ELSE. The rule used to be restated here line for
+// line — the whitespace test, the control-character test, and a blank test whose
+// message nothing in the tree could ever produce, because auth.NormaliseScope's
+// own blank arm was unreachable and has been deleted (see the note on it). One
+// implementation, one place to change, and a second caller that cannot drift.
 //
-// ⚠️ THE ERROR CARRIES auth.ErrInvalidScope, so a caller can branch on the same
-// sentinel the mint returns rather than on a message, and the message NAMES the
-// flag: it must not read like a store failure. The rejected VALUE is deliberately
-// not echoed — a scope is not a secret, but there is no reason to teach a reader
-// that this tool echoes what it was given, and auth's own scope errors make the
-// same choice.
+// ⚠️ THE TWO PROPERTIES THE TESTS DEPEND ON SURVIVE THE WRAPPER: the returned
+// error still carries auth.ErrInvalidScope, because %w chains through it, and the
+// message still NAMES the flag, so "-scope: …" never reads like a store failure.
+// The rejected VALUE is still not echoed, for the same reason auth's own scope
+// errors give: there is no reason to teach a reader that this tool echoes what it
+// was given.
 func checkScope(scope string) error {
-	if scope == defaultScope {
-		return nil
-	}
-	if strings.ContainsFunc(scope, unicode.IsSpace) || strings.ContainsFunc(scope, unicode.IsControl) {
-		return fmt.Errorf("-scope: must be one token with no whitespace: %w", auth.ErrInvalidScope)
-	}
-	if strings.TrimSpace(scope) == "" {
-		return fmt.Errorf("-scope: must not be blank: %w", auth.ErrInvalidScope)
+	if _, err := auth.NormaliseScope(scope); err != nil {
+		return fmt.Errorf("-scope: %w", err)
 	}
 	return nil
 }
@@ -234,13 +273,31 @@ func runWriters(stdout, stderr io.Writer, args []string) error {
 	// ⚠️ A FLAG AFTER A POSITIONAL IS NOT A FLAG. Go's flag package stops at the
 	// first non-flag argument, so `mintpair work-laptop -scope lever:sync`
 	// parses "work-laptop" as the device and leaves "-scope lever:sync" as
-	// trailing positionals — which this tool ignores. That is flag's rule and not
-	// a bug to fix here; it is why the usage line and the package doc both put
-	// the flags FIRST, and why a test that appends a flag after a name would be
-	// testing a scope that was never read.
-	scope, deviceName, err := parseFlags(args)
+	// trailing positionals — which this tool ignores, silently, and without an
+	// error: "-scope lever:sync" is not a flag to flag.Parse at that point, it is
+	// two positional arguments and this tool reads only the first. That is flag's
+	// rule and not a bug to fix here; it is why the PACKAGE DOC'S TWO USAGE LINES
+	// both put the flags BEFORE the device name (there is no separate usage line —
+	// `-h` prints flag's own usage block, not a line of prose), and why a test that
+	// appends a flag after a name would be testing a scope that was never read.
+	//
+	// ⚠️ A FLAG FAILURE IS RETURNED UNWRAPPED, WHICH IS ALSO WHAT KEEPS IT FROM BEING
+	// REPORTED A THIRD TIME. parseFlags hands flag's writer this stderr, so flag's
+	// message and the usage block have ALREADY been printed by the time it returns,
+	// and main prints whatever runWriters returns — so re-labelling the failure
+	// here with "mintpair: %w" would put the same sentence on screen a third time.
+	// The error is returned unchanged either way: a caller that is not main still
+	// receives it, and checkScope's own rejections (this package's prose, never
+	// printed by flag) are still reported exactly once, by main.
+	scope, deviceName, err := parseFlags(args, stderr)
 	if err != nil {
-		return fmt.Errorf("mintpair: %w", err)
+		if errors.Is(err, flag.ErrHelp) {
+			// `-h` / `-help` already printed the flag list, and "help requested"
+			// is a request being answered rather than a failure, so nothing is
+			// added to stderr and the run ends clean.
+			return nil
+		}
+		return err
 	}
 
 	// The logger writes to stderr, never to the code's own line. It is passed to

@@ -108,10 +108,17 @@ func sanitizeDeviceName(name string) (string, error) {
 	return clean, nil
 }
 
-// normaliseScope substitutes the default scope for "" and validates everything
-// else. It is the mint's job rather than the store's: the mint is the layer that
-// receives a scope from a trusted caller, and the persistence layer that merely
-// stores it must not grow a second opinion about what a scope may be.
+// NormaliseScope substitutes the default scope for "" and validates everything
+// else.
+//
+// IT IS EXPORTED FOR THE MINT TOOL'S FLAG LAYER — internal/cmd/mintpair passes a
+// -scope value through it so the operator is told about a bad flag before the tool
+// dials a database — and it is otherwise the mint's job rather than the store's:
+// the mint is the layer that receives a scope from a trusted caller, and the
+// persistence layer that merely stores it must not grow a second opinion about
+// what a scope may be. THE MINT IS THE LAYER THAT VALIDATES AND THE STORE IS NOT:
+// InsertPairingCode stores whatever it is handed, and a flag layer that had to
+// restate this rule would be a second implementation to keep in step.
 //
 // "" MEANS "THE DEFAULT" AND IS A SUBSTITUTION, NOT A REJECTION. That is the whole
 // reason no existing caller breaks and no existing device is affected: every
@@ -124,12 +131,12 @@ func sanitizeDeviceName(name string) (string, error) {
 //
 // # THE RULE IS "ONE NON-BLANK TOKEN", AND IT IS DELIBERATELY NOT A SHAPE CHECK
 //
-// Everything else must be non-empty after trimming, contain no whitespace, and
-// contain no control characters. There is no `resource:action` requirement and no
-// allowlist, on the argument 0009_notification_queue.sql makes against a CHECK
-// constraint on a growing enum: a list of known members is "a SECOND place to
-// update when a THIRD KIND LANDS", and ADR 0005 already names six future members
-// of this vocabulary. Enforcing the colon here would be the same mistake in Go.
+// Everything else must contain no whitespace and no control characters. There is no
+// `resource:action` requirement and no allowlist, on the argument
+// 0009_notification_queue.sql makes against a CHECK constraint on a growing enum:
+// a list of known members is "a SECOND place to update when a THIRD KIND LANDS",
+// and ADR 0005 already names six future members of this vocabulary. Enforcing the
+// colon here would be the same mistake in Go.
 //
 // A SPACE IS REFUSED RATHER THAN SPLIT, because a scope value is stored whole in
 // one text column and Device.Scope is ONE string that nothing in the tree ever
@@ -141,11 +148,18 @@ func sanitizeDeviceName(name string) (string, error) {
 // because a scope is a policy value the caller chose rather than free text.
 //
 // THE ERROR NEVER ECHOES THE REJECTED VALUE, in the same voice
-// sanitizeDeviceName's uses: a caller that sends a hostile scope should not be
-// able to smuggle its own text back through a log line. Callers branch on
-// ErrInvalidScope with errors.Is, which is why it is a sentinel rather than a
-// formatted message.
-func normaliseScope(scope string) (string, error) {
+// sanitizeDeviceName's uses: a caller that sends a hostile scope should not be able
+// to smuggle its own text back through a log line. Callers branch on ErrInvalidScope
+// with errors.Is, which is why it is a sentinel rather than a formatted message.
+//
+// THERE ARE TWO REJECTION ARMS AND NO THIRD "BLANK" ONE, on purpose. A fourth arm
+// reading strings.TrimSpace(scope) == "" — which this function carried and which
+// refused with "auth: scope is empty" — was unreachable: strings.TrimSpace is
+// defined in terms of unicode.IsSpace, so every character it would strip has
+// already been refused by the whitespace arm above, and a non-empty string that
+// passes both arms cannot trim to empty. An exhaustive probe over every rune in
+// U+0000–U+2FFF found no input that reached it. Do not add it back.
+func NormaliseScope(scope string) (string, error) {
 	if scope == "" {
 		return ScopeDevice, nil
 	}
@@ -154,9 +168,6 @@ func normaliseScope(scope string) (string, error) {
 	}
 	if strings.ContainsFunc(scope, unicode.IsControl) {
 		return "", fmt.Errorf("auth: scope must not contain control characters: %w", ErrInvalidScope)
-	}
-	if strings.TrimSpace(scope) == "" {
-		return "", fmt.Errorf("auth: scope is empty: %w", ErrInvalidScope)
 	}
 	return scope, nil
 }
@@ -189,7 +200,7 @@ func normaliseScope(scope string) (string, error) {
 // from the trusted caller, and the claim has no other way to receive it — nothing
 // inside the claim transaction could produce one. The claim copies it verbatim
 // onto the device row it creates. "" is THE DEFAULT rather than "no scope":
-// normaliseScope substitutes ScopeDevice for it, because a device must never be
+// NormaliseScope substitutes ScopeDevice for it, because a device must never be
 // born scope-less and an empty scope covers nothing. That substitution is the
 // reason every caller that predates the parameter keeps working unchanged.
 //
@@ -209,9 +220,9 @@ func (s *PairingService) MintPairingCode(ctx context.Context, userID, deviceName
 	}
 
 	// Before the code exists, so a rejected scope costs no randomness and no
-	// round trip. normaliseScope substitutes ScopeDevice for "" and refuses
+	// round trip. NormaliseScope substitutes ScopeDevice for "" and refuses
 	// anything else that is not one non-blank token.
-	scope, err = normaliseScope(scope)
+	scope, err = NormaliseScope(scope)
 	if err != nil {
 		return "", fmt.Errorf("auth: scope: %w", err)
 	}

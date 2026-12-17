@@ -14,10 +14,11 @@ package main
 // THE INPUTS ARE os.Args[1:] AND NOT ONLY os.Args[1]. This file's package doc used
 // to say the tool's only input was the device-name positional; card #39 gave it
 // two flags, -name and -scope (ADR 0014), and both are read from the args slice
-// runWriters is now handed. The boundary below is what makes that safe to add:
-// the flag set writes to io.Discard, so neither flag's usage nor its error text
-// reaches either writer this test can observe, and a rejected -scope is proved by
-// the error runWriters RETURNS plus zero bytes on stdout.
+// runWriters is now handed. The boundary below is what makes that safe to add: the
+// flag set writes to the STDERR writer runWriters is handed — never to stdout — so
+// neither flag's usage nor its error text can reach the writer the code is printed
+// to, and a rejected -scope is proved by the error runWriters RETURNS plus zero
+// bytes on stdout.
 //
 // Both failure cases below fail before any code exists, so both must print nothing
 // at all. Neither needs Postgres: one fails in config parsing and the other at the
@@ -206,22 +207,21 @@ func TestDefaultScopeIsTheEmptyString(t *testing.T) {
 }
 
 // TestScopeFlagIsRejectedWithNoCodeOnStdout applies the leak boundary to the new
-// flag: a rejected -scope puts ZERO bytes on stdout and produces an ERROR.
+// flag: a rejected -scope puts ZERO bytes on stdout, produces an ERROR that names
+// the flag, and leaves flag's own writer silent.
 //
-// ⚠️ WHAT IS ASSERTED IS THE ERROR runWriters RETURNS, and NOT anything about
-// what lands on stderr. With fs.SetOutput(io.Discard) the flag machinery writes
-// NOWHERE — not to stdout, not to stderr — so nothing about the bad flag appears
-// on the captured stderr and an assertion about stderr naming auth.ErrInvalidScope
-// would be an assertion about text that is never produced. main's single
-// fmt.Fprintln(os.Stderr, err) is the only error writer in the process, and
-// runWriters never sees that writer, so the observable half of "the operator is
-// told" is the returned error.
+// ⚠️ WHAT IS ASSERTED IS THE ERROR runWriters RETURNS, and NOT anything about the
+// rejection text on stderr: runWriters RETURNS this error and does not print it,
+// because printing is main's job and main's writer is not one runWriters can see.
+// What the flag layer DOES write is flag's own output — usage and parse errors —
+// and that goes to the stderr writer runWriters is handed, which is why the
+// silence assertion below is about flag's text and not about the rejection.
 //
 // The scope is rejected by checkScope in the flag layer, BEFORE config, store and
 // any connection, so this case needs no Postgres — unlike the mint path it would
-// otherwise share. auth.MintPairingCode refuses the same value through
-// normaliseScope; the two rules are the same rule, and the flag-layer check exists
-// so the operator is told about the flag rather than about a database.
+// otherwise share. checkScope is a wrapper over auth.NormaliseScope, the mint's own
+// validator, so there is one rule and not two: the flag-layer check exists only so
+// the operator is told about the flag rather than about a database.
 //
 // ⚠️ THE FLAG MUST COME BEFORE ANY POSITIONAL. Go's flag package stops at the
 // first non-flag argument, so "-scope two words" is the args slice here on
@@ -256,16 +256,107 @@ func TestScopeFlagIsRejectedWithNoCodeOnStdout(t *testing.T) {
 	}
 	if !errors.Is(err, auth.ErrInvalidScope) {
 		t.Errorf("error = %q (%T), want it to wrap auth.ErrInvalidScope through "+
-			"runWriters' wrapping, so a caller can branch on the sentinel rather than "+
-			"on a message", err, err)
+			"checkScope's wrapping, so a caller can branch on the sentinel rather "+
+			"than on a message", err, err)
+	}
+	// The message must NAME THE FLAG, which is the whole reason the check sits in
+	// the flag layer: "-scope: …" reads as a bad argument, while auth's own prose
+	// does not know a flag exists.
+	if !strings.Contains(err.Error(), "-scope:") {
+		t.Errorf("error = %q, want it to name %q: the operator must be able to tell "+
+			"which argument was wrong", err, "-scope:")
 	}
 
-	// And nothing about the flag reached stderr from the FLAG package: discard
-	// means there was nowhere for it to go. main prints the error itself.
-	if strings.Contains(stderr.String(), "flag help requested") ||
-		strings.Contains(stderr.String(), "Usage of mintpair") {
-		t.Errorf("stderr = %q carries flag's own output, and the FlagSet's output is "+
-			"io.Discard: a writer grew where the leak boundary expects none", stderr.String())
+	// ⚠️ WHAT MUST NOT APPEAR IS flag's OWN ERROR LINE, and NOT the rejection
+	// message: runWriters RETURNS this error rather than printing it, because
+	// printing is main's job and main's writer is not one runWriters can see.
+	// Asserting the rejection text on the captured stderr would be asserting about
+	// output this function never produces — which is what the pre-existing version
+	// of this test got right, for the opposite reason (the FlagSet used to discard).
+	//
+	// What flag CAN say here is an undefined flag or a missing flag value, and a
+	// scope this tool parsed successfully is neither, so flag's writer must stay
+	// silent for this run.
+	if strings.Contains(stderr.String(), "flag provided but not defined") ||
+		strings.Contains(stderr.String(), "flag needs an argument") ||
+		strings.Contains(stderr.String(), "flag help requested") {
+		t.Errorf("stderr = %q carries flag's own error line for a scope this tool "+
+			"parsed successfully: checkScope runs AFTER fs.Parse, so flag never sees "+
+			"the rejection and there is nothing for it to print", stderr.String())
+	}
+}
+
+// TestFlagUsageReachesStderrAndNotStdout pins the other half of the flag layer's
+// writer: the flags a developer can ask about at a terminal.
+//
+// -h prints the flag list, an undefined flag prints flag's message and the list
+// under it, and in BOTH cases stdout stays empty — which is the property the
+// precedent at cmd/lever/rewrap_keys.go was protecting, and the reason the FlagSet
+// is wired to the stderr writer runWriters is handed rather than to io.Discard.
+// Discarding would have made `-h` print NOTHING anywhere, which is what this tool
+// did before this test existed.
+//
+// The exit-code half is main's, not runWriters': a help request is not a failure,
+// so runWriters returns nil for it, while an undefined flag returns the error for
+// main to report.
+func TestFlagUsageReachesStderrAndNotStdout(t *testing.T) {
+	t.Setenv("LEVER_DATABASE_URL", "not a database url")
+
+	cases := []struct {
+		name string
+		args []string
+		// wantErr says whether runWriters must return an error for these args.
+		wantErr bool
+		// want names what stderr must carry.
+		want string
+	}{
+		{
+			name:    "-h prints the flag list and is not a failure",
+			args:    []string{"-h"},
+			wantErr: false,
+			want:    "Usage of mintpair",
+		},
+		{
+			name:    "-help prints the flag list and is not a failure",
+			args:    []string{"-help"},
+			wantErr: false,
+			want:    "Usage of mintpair",
+		},
+		{
+			name:    "an undefined flag is an error, reported with the list",
+			args:    []string{"-nope"},
+			wantErr: true,
+			want:    "flag provided but not defined: -nope",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			err := runWriters(&stdout, &stderr, tc.args)
+
+			// STDOUT IS THE CODE AND NOTHING ELSE, on every path including the
+			// ones that print usage. This is the assertion the writer choice is
+			// for.
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want it EMPTY: flag's usage belongs on stderr, "+
+					"and stdout carries the code and nothing else", stdout.String())
+			}
+			if !strings.Contains(stderr.String(), tc.want) {
+				t.Errorf("stderr = %q, want it to carry %q: usage a developer cannot "+
+					"reach is the bug the FlagSet's writer exists to avoid", stderr.String(), tc.want)
+			}
+			if got := err != nil; got != tc.wantErr {
+				t.Errorf("runWriters(%q) error = %v, want an error: %v", tc.args, err, tc.wantErr)
+			}
+			// The flag list must actually list the tool's two flags, which is what
+			// makes it documentation rather than a header.
+			if strings.Contains(tc.want, "Usage of mintpair") &&
+				(!strings.Contains(stderr.String(), "-name") ||
+					!strings.Contains(stderr.String(), "-scope")) {
+				t.Errorf("stderr = %q, want the usage block to list -name and -scope", stderr.String())
+			}
+		})
 	}
 }
 
@@ -316,7 +407,11 @@ func TestNameFlagWinsOverThePositional(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			scope, deviceName, err := parseFlags(tc.args)
+			// flag's writer is a parameter, and this case never makes flag write
+			// anything: every case here parses cleanly, so the buffer stays empty
+			// and the assertion below is about the values, not the output.
+			var flagOutput bytes.Buffer
+			scope, deviceName, err := parseFlags(tc.args, &flagOutput)
 			if err != nil {
 				t.Fatalf("parseFlags(%q) returned an error: %v", tc.args, err)
 			}
