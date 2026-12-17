@@ -325,6 +325,14 @@ cmd/lever/              main: config → store → notifier → router → serve
                         and sweepers.go (the session sweeper, the
                         pairing-code sweeper, and the one function
                         that owns and joins every background goroutine).
+cmd/lever/sweeper_storage.go  ONE member of that set, and the one that reads
+                        the catalog rather than a table: the storage tripwire.
+                        One INFO line per LEVER_STORAGE_STAT_INTERVAL over
+                        sync_records' three sizes split so TOAST is visible,
+                        its dead-tuple count and a `tripwire` flag. It
+                        MEASURES and reclaims nothing, and when the flag is
+                        true the operator's next step is
+                        docs/runbooks/sync-records-storage.md.
 internal/config/        LEVER_* environment parsing and validation. A leaf: it
                         imports nothing of ours, everything may import it.
 internal/server/        The HTTP edge. server.go (Server, Deps, New, Start,

@@ -1642,7 +1642,8 @@ control surface's. Read a bullet as covering only the surface it names.
   a metric**: one line per `LEVER_STORAGE_STAT_INTERVAL` over the three sizes split so TOAST is
   visible, with a `tripwire` flag against autovacuum's OWN trigger (`50 + 0.2 × reltuples`) labelled
   **local policy** rather than a community standard. It is not a bloat detector, it gates nothing, and
-  nothing in lever reads its output.
+  nothing in lever reads its output; an operator who reads one and finds `tripwire: true` goes to
+  `docs/runbooks/sync-records-storage.md`.
 - **The scope these five routes require is the one every device already holds, and a narrower one
   does not exist.** Every `/v1/sync` leaf requires exactly `{auth.ScopeDevice}` (`lever:device`), for
   the reason the scope rule above gives: the mint path cannot express any other value —

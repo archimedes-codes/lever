@@ -101,7 +101,7 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 
 | Package | Owns | Deliberately does not own |
 | --- | --- | --- |
-| `cmd/lever` | Composition root; `-migrate`; signal handling; process exit; the website's adapters, the login budget's middleware and the **five** background sweepers (the claim budget, the login budget, expired SESSION rows, lapsed pairing codes and the notification queue's worker). | Any handler or SQL statement. |
+| `cmd/lever` | Composition root; `-migrate`; signal handling; process exit; the website's adapters, the login budget's middleware and the **seven** background sweepers (the claim budget, the login budget, expired SESSION rows, lapsed pairing codes, the notification queue's worker, the presence registry's expired leases and the storage tripwire's catalog probe). | Any handler or SQL statement. |
 | `internal/config` | `LEVER_*` parsing, validation, `Safe()` masking. | Defaults for other packages. |
 | `internal/server` | The chi router, middleware, handlers (including the two device self-management routes), JSON responses. | Business rules; persistence. |
 | `internal/web` | The website: HTML views, the human session, CSRF, and the human routes — login, the per-provider start, the callback, logout, the devices page, the mint form (`POST /mint`, the mint route's home), the settings view and reset, and the total-sync browser surface (`GET /sync`, `GET /sync/export`, the one same-origin `.js` asset). Imports `config` and `oidc` only. | `/v1`: every JSON route stays in `internal/server`, and the website never names `store` or `auth` — its seams are declared here and adapted in `cmd/lever`. |
@@ -263,18 +263,32 @@ building one is a feature and a card.
 
 Nothing here claims to be implemented that is not. **ONE seam is left open, and it
 is not an HTTP route**: the device-token expiry sweep, which nothing runs — the
-**five** background sweepers `cmd/lever` owns and joins are the claim budget, the
-login budget, expired SESSION rows, lapsed pairing codes and the notification
-queue's worker, and no sweeper touches `devices`.
+**seven** background sweepers `cmd/lever` owns and joins are the claim budget, the
+login budget, expired SESSION rows, lapsed pairing codes, the notification queue's
+worker, the presence registry's expired leases and the storage tripwire's catalog
+probe, and no sweeper touches `devices`.
 
 The queue's worker joined that set on the card that landed it (ADR 0009), so the count
-in this paragraph moved from four to five and the rule it illustrates did not: every
-goroutine `cmd/lever` starts is started in `cmd/lever` and joined by
-`runBackgroundSweepers`, and `internal/server` starts none — it holds nil-able
-references, and a sweeper started there would outlive the store it sweeps, which is a
-use-after-close rather than a leak and no health check shows it. What the queue's
-worker adds is a goroutine that HOLDS POOL REFERENCES across a send, which is why it is
-joined FIRST of the five rather than last.
+in this paragraph moved from four to five and the rule it illustrates did not; the
+presence registry and the storage tripwire took it to seven and left the rule alone
+again, so this sentence pattern is the paragraph's history rather than an exception
+to it. What the rule is: every goroutine `cmd/lever` starts is started in `cmd/lever`,
+joined by
+`startBackgroundSweepers` — `runBackgroundSweepers` is that name only in comments, and
+there is no such function in the tree — and `internal/server` starts none: it holds
+nil-able references, and a sweeper started there would outlive the store it sweeps,
+which is a use-after-close rather than a leak and no health check shows it.
+
+THE ORDER IS A RULE AND NOT A COUNT, so it is stated as one here rather than as
+"first of the five" — a count this paragraph no longer carries. Whoever can still be
+holding a connection joins FIRST: the queue's worker is first because it DRAINS on the
+way out and a drain holds a connection across a send. The storage tripwire joins THIRD
+rather than last for the same reason read the other way — a catalog read holds a pool
+reference for as long as its statement runs, so it sits in the pool-capable half of the
+list, and that position is only safe because
+`storageStatTimeout` bounds its own probe at 2 s. The presence registry joins LAST
+because it holds no pool reference at all — it is a map — so it is the one entry that
+cannot be waiting on a connection, and it joins accordingly.
 
 **NOTHING UNDER `/v1` IS A SEAM ANY MORE, AND THE 501 CONVENTION HAS NO MEMBERS
 LEFT.** `POST /v1/notifications/test` and `POST /v1/notifications` are both
@@ -452,6 +466,18 @@ below as open or closed rather than removed, because this list is a record:
   answer was that the topology is the operator's — and it is recorded beside the
   at-rest guarantee because "TLS in transit" is half of what that guarantee
   claims.
+- **Storage and capacity — a MEASUREMENT that landed, and the seam it leaves open.**
+  Nothing under `/v1` and nothing in the schema is owed here; what is owed is a
+  decision, and it is not lever's to make. Half of card #38 shipped: a storage
+  tripwire sweeper writes one INFO line per `LEVER_STORAGE_STAT_INTERVAL`
+  (`cmd/lever/sweeper_storage.go`, subject `"sync storage: sync_records"`) over the
+  three sizes split so TOAST is visible and a `tripwire` flag against autovacuum's own
+  trigger, labelled LOCAL POLICY. What ships is a log line and not a reclaim: no mechanism
+  in the tree returns bytes to the operating system, no per-user quota
+  exists, and nothing in lever reads the line's output. What an operator does when
+  the tripwire fires is
+  `docs/runbooks/sync-records-storage.md` — the confirm-then-decide steps, the
+  measured numbers, and the mechanisms that were considered and rejected.
 - **Key rotation — CLOSED as a seam, closed-with-a-filed-limit and not on the section's count.** What the code owed
   this entry has landed and the seam is CLOSED: `cmd/lever rewrap` is the offline re-wrap (open each
   `user_settings` row under the old master key, seal the plaintext under the new one, CAS it back at

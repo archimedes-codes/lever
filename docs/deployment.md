@@ -7,8 +7,15 @@ does not buy. The decision behind every sentence here is
 `internal/config/config_dbtls.go`. This page is the operator's half of that record: ADR 0013 says
 *why*, this file says *what you do about it*.
 
+This page is scoped to that one env var and carries no capacity or disk section, so
+it links two documents that are a separate class from it rather than summarising
+either.
+
 For the settings master key's own story — where it lives, what rotating it costs — see
 `docs/runbooks/settings-key-compromise.md`. This page does not repeat it.
+For the storage tripwire's log line and what to do when it fires, see
+`docs/runbooks/sync-records-storage.md`, which is the one document in `docs/` about
+disk.
 
 ---
 
@@ -317,3 +324,4 @@ there does not satisfy §3's rule, because the rule reads the URL only (limit 1)
 - **The env file** — `/etc/lever/lever.env`, mode `0640 root:lever`; `lever.service:13-30` argues
   the mode and `.env.example` documents every variable.
 - **The settings master key** — `docs/runbooks/settings-key-compromise.md`.
+- **The storage tripwire** — `docs/runbooks/sync-records-storage.md`.
