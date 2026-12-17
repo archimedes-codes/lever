@@ -319,7 +319,14 @@ func TestRunBackgroundSweepersPresenceJoinTerminates(t *testing.T) {
 	startAndJoinSweepers(ctx, backgroundSweepers{
 		presence:         presence.New(),
 		presenceInterval: time.Hour,
-		logger:           quietLogger(),
+		// THE SEVENTH IS OFFERED HERE TOO, and not for coverage: this test is about a join
+		// TERMINATING, and the storage goroutine is the other member of the set whose join
+		// this run of joinSweeper calls performs. A literal that omitted it would leave the
+		// seventh join waiting on a nil channel — which returns immediately — and the
+		// property under test would be asserted over six joins rather than seven.
+		storage:         &fakeStorageSweeper{},
+		storageInterval: time.Hour,
+		logger:          quietLogger(),
 	}, returned)
 
 	// The join is given its signal, and the assertion is that it ARRIVES: the presence

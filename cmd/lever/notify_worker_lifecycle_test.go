@@ -133,7 +133,7 @@ func TestRunNotifyQueueWithAZeroIntervalDoesNotPanicAndStillDrains(t *testing.T)
 // struct does not already spell out, and it is therefore the only version that survives
 // the next card.
 //
-// "...AND IT SURVIVES ONLY IF THE SIXTH SWEEPER IS PASSED TO IT", which is the fact the
+// "...AND IT SURVIVES ONLY IF EVERY SWEEPER IS PASSED TO IT", which is the fact the
 // remote-control card had to act on rather than read. A count can only see a goroutine
 // that was STARTED, and a literal that omits a collaborator starts none — so this pin
 // was green while the presence sweeper shipped unjoined, and it stays green while the
@@ -141,6 +141,8 @@ func TestRunNotifyQueueWithAZeroIntervalDoesNotPanicAndStillDrains(t *testing.T)
 // what the `presence` field below is: not coverage of the presence sweeper (that is
 // sweeper_background_test.go's per-sweeper pin and presence_test.go's own tests), but
 // the sixth goroutine in the count, so a missing joinSweeper line for IT reddens this.
+// The `storage` field is the same addition for the seventh, and the storage card's own
+// note on it is what the paragraph above predicted.
 //
 // The interval is short for the same reason the queue's is: the property under test is
 // that the goroutine is started AND reaped, and a 15 s sweep period would leave this
@@ -162,7 +164,14 @@ func TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline(t *testing.T) {
 		// same thing about a type this package does not start.
 		presence:         presence.New(),
 		presenceInterval: 5 * time.Millisecond,
-		logger:           quietLogger(),
+		// THE SEVENTH, and for the reason the sixth is here rather than for coverage of
+		// the sweeper (that is sweeper_background_test.go's per-sweeper pin and
+		// sweeper_storage_test.go's own tests): a COUNT can only see a goroutine that was
+		// STARTED, so a literal that omits a collaborator starts none and this pin stays
+		// green while the next sweeper ships unjoined unless it is added HERE by hand.
+		storage:         &fakeStorageSweeper{},
+		storageInterval: 5 * time.Millisecond,
+		logger:          quietLogger(),
 	}, returned)
 
 	cancel()

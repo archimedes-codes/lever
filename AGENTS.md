@@ -11,7 +11,10 @@ cmd/lever/              main: config → store → router → serve → graceful
                         builders), login_budget.go (the second attempt budget),
                         sweepers.go (the background sweeper SET and the joins),
                         sweeper_claim.go (ONE limiter's eviction — the `sweeper`
-                        capability interface and runSweeper, the claim budget's).
+                        capability interface and runSweeper, the claim budget's),
+                        sweeper_pairing.go and sweeper_storage.go (ONE member of
+                        the SET each: the pairing-code sweep and the storage
+                        tripwire's catalog probe).
 internal/config/        env parsing only; a leaf package everything may import
 internal/server/        chi router, middleware, HTTP handlers
 internal/web/           the website: HTML views, human sessions, the front door,
