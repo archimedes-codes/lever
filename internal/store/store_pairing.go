@@ -253,8 +253,8 @@ const deleteExpiredPairingCodesSQL = `DELETE FROM pairing_codes
 // is the only thing that makes it fatal.
 //
 // The store does not validate the scope either, and that is not an omission:
-// substituting a default for "" and refusing a malformed one are both the mint's
-// job (auth.PairingService.MintPairingCode's normaliseScope), because the mint is
+// substituting a default for "" and refusing a malformed one are both auth's
+// job (auth.NormaliseScope, called by MintPairingCode), because the mint is
 // the layer that receives a scope from a trusted caller. An allowlist here would
 // be a second place to update when a third scope member lands.
 //

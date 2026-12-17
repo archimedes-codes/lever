@@ -76,7 +76,7 @@ const ScopeSync = "lever:sync"
 // WHAT IT COVERS IS "NOT ONE NON-BLANK TOKEN" — blank, whitespace-bearing, or
 // carrying control characters. It does NOT cover an unknown member of the
 // vocabulary: there is no allowlist to be invalid against, on the reasoning
-// normaliseScope gives. The error message never echoes the rejected value.
+// NormaliseScope gives. The error message never echoes the rejected value.
 var ErrInvalidScope = errors.New("auth: invalid scope")
 
 // ScopeSet is the set of scopes a route accepts. It is a slice rather than a
