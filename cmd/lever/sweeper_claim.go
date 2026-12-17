@@ -78,11 +78,19 @@
 // was printed beside it. The first grep is FIXED HERE as well: it published
 // `grep -c '^	joinSweeper(' cmd/lever/sweepers.go`, which prints 0 on this tree because
 // the joins are not bare joinSweeper calls at one tab any more — they are `join(…)`
-// closure calls at THREE tabs, the shape the announce+join refactor produced. A published
-// grep that returns 0 is worse than no grep, because a reader running it concludes the
-// tree changed rather than the sentence rotting.
+// closure calls, the shape the announce+join refactor produced. A published grep that
+// returns 0 is worse than no grep, because a reader running it concludes the tree changed
+// rather than the sentence rotting.
 //
-//	grep -c '^			join("' cmd/lever/sweepers.go                        # 7
+// AND THE FIRST GREP HAS MOVED FILE AND INDENT SINCE, which is the same lesson arriving a
+// second time: the seven join lines are inside the closure joinBackgroundSweepers in
+// cmd/lever/sweepers_join.go now, at TWO tabs rather than the three they had as statements
+// inside a nested func literal. That is why the command below is a PCRE and not a literal
+// run of tabs — a literal one would have kept printing 0 across the move. The struct did
+// not move, so the second grep still names sweepers.go: the two point at different files,
+// and that is the split rather than a mistake in either command.
+//
+//	grep -cP '^\t\tjoin\("' cmd/lever/sweepers_join.go                   # 7
 //	grep -cE '^	(sessions|pairing|claim|login|queue|presence|storage) [a-zA-Z*]' \
 //	    cmd/lever/sweepers.go                                              # 7
 //

@@ -50,7 +50,8 @@ import (
 // sweeper of production shape would have.
 //
 // IT CARRIES NO LATCH AND NO "RESET". A sweeper that remembered whether it had already
-// complained would need mutable per-sweeper state, and sweeper_pairing.go:135-141 is the
+// complained would need mutable per-sweeper state, and sweepPairingCodes' "Logged PER SWEEP
+// rather than once per process" paragraph is the
 // record of why that is the worse failure: a latched record goes stale on a restart, so
 // the one time an operator looks at a freshly booted process the line is missing.
 type fakeStorageSweeper struct {
@@ -340,6 +341,7 @@ func TestSweepStorageStatReportsAFailedProbeAtError(t *testing.T) {
 var storageSizeAttributes = []string{
 	"heap_bytes", "toast_bytes", "total_bytes", "live_est", "dead_tup",
 	"hot_upd_ratio", "autovacuum_age_s", "autovacuum_count", "tripwire",
+	"tripwire_reason",
 }
 
 // TestSweepStorageStatLogsTheDerivedTripwireAndNothingElse is the happy path, and it
@@ -439,14 +441,30 @@ func TestSweepStorageStatLogsTheDerivedTripwireAndNothingElse(t *testing.T) {
 	// THE TRIPWIRE IS DERIVED FROM AUTOVACUUM'S OWN TRIGGER, and the sample sits below
 	// it: 50 + 0.2*1000 = 250 dead tuples, and the table has 120. A percentage would
 	// have called 12% of a small table an emergency.
-	if tripwire, ok := rec.Attrs["tripwire"].(bool); !ok {
-		t.Errorf("tripwire = %v (%T), want a bool: a ratio of a dead estimate that excludes TOAST "+
-			"would imply a precision the metric does not have", rec.Attrs["tripwire"],
-			rec.Attrs["tripwire"])
-	} else if tripwire {
-		t.Errorf("tripwire = true at 120 dead tuples against a threshold of %.0f (50 + 0.2*1000), "+
-			"which is the absolute-percentage mistake this card refuses",
+	//
+	// IT IS A NUMBER AND NOT A BOOL, so the type assertion is the first half of this: 0 =
+	// below the trigger, 1 = above it, -1 = no denominator to compare against (the sentinel
+	// case, pinned in
+	// TestSweepStorageStatReportsTheSentinelTripwireAsUnknownRatherThanAsTrue). A bool
+	// would have carried the first two and silently turned the third into a verdict.
+	if tripwire, ok := rec.Attrs["tripwire"].(float64); !ok {
+		t.Errorf("tripwire = %v (%T), want a number: a ratio of a dead estimate that excludes "+
+			"TOAST would imply a precision the metric does not have, and a bool cannot say "+
+			"'unknown' on a table whose reltuples is the -1 sentinel",
+			rec.Attrs["tripwire"], rec.Attrs["tripwire"])
+	} else if tripwire != 0 {
+		t.Errorf("tripwire = %v at 120 dead tuples against a threshold of %.0f (50 + 0.2*1000), "+
+			"want 0: that is the absolute-percentage mistake this card refuses",
+			tripwire,
 			float64(autovacuumVacuumThreshold)+autovacuumVacuumScaleFactor*float64(stat.LiveEst))
+	}
+	// AND THE DERIVATION IS ON THE LINE rather than only in the comment, so a reader can
+	// tell a measured threshold from an unavailable one.
+	if got, _ := rec.Attrs["tripwire_reason"].(string); got !=
+		"autovacuum_vacuum_threshold + scale_factor x reltuples" {
+		t.Errorf("tripwire_reason = %q, want the derivation spelled out: an operator reading the "+
+			"line cannot otherwise tell what the number was compared against",
+			rec.Attrs["tripwire_reason"])
 	}
 
 	// AND NOTHING RESEMBLING A PAYLOAD. There is no payload column in the projection and
@@ -463,7 +481,7 @@ func TestSweepStorageStatLogsTheDerivedTripwireAndNothingElse(t *testing.T) {
 
 // TestSweepStorageStatTripsWhenTheTableIsAboveAutovacuumOwnTrigger is the same
 // arithmetic read from the other side: the same table, dead tuples past the threshold, and
-// the bool is true.
+// the tripwire reads 1.
 //
 // THE THRESHOLD SCALES WITH TABLE SIZE AND THAT IS THE POINT OF DERIVING IT. A 4,000-row
 // table at 43% dead is fine — autovacuum has not reached it yet — and a 50M-row table at
@@ -482,10 +500,16 @@ func TestSweepStorageStatTripsWhenTheTableIsAboveAutovacuumOwnTrigger(t *testing
 	if len(records) != 1 {
 		t.Fatalf("the sweep wrote %d record(s), want 1: %s", len(records), buf.String())
 	}
-	if tripwire, _ := records[0].Attrs["tripwire"].(bool); !tripwire {
-		t.Errorf("tripwire = false at 400 dead tuples against a threshold of %.0f: autovacuum "+
+	if tripwire, _ := records[0].Attrs["tripwire"].(float64); tripwire != 1 {
+		t.Errorf("tripwire = %v at 400 dead tuples against a threshold of %.0f, want 1: autovacuum "+
 			"would have fired long ago and the table is above its own trigger",
+			records[0].Attrs["tripwire"],
 			float64(autovacuumVacuumThreshold)+autovacuumVacuumScaleFactor*float64(stat.LiveEst))
+	}
+	if got, _ := records[0].Attrs["tripwire_reason"].(string); got !=
+		"autovacuum_vacuum_threshold + scale_factor x reltuples" {
+		t.Errorf("tripwire_reason = %q on a measured threshold, want the derivation named",
+			records[0].Attrs["tripwire_reason"])
 	}
 	// A NON-ZERO UPDATE COUNT produces a real ratio, and 0 of 8 updates landing HOT is
 	// the structural answer for this schema rather than a measurement: an upsert on
@@ -517,6 +541,59 @@ func TestSweepStorageStatReportsNeverVacuumedAsMinusOne(t *testing.T) {
 		t.Errorf("autovacuum_age_s = %v for a table autovacuum has never run on, want -1: a zero "+
 			"here reads as \"vacuumed moments ago\"", got)
 	}
+	// AND THE SENTINEL'S NEIGHBOUR, pinned here rather than in a test of its own because it
+	// is the same fact read from the other field: a table autovacuum has never touched has
+	// almost certainly never been ANALYZEd either, and this sample carries reltuples 10 — a
+	// measured denominator — so the tripwire is a real verdict (0, two dead tuples against
+	// 50 + 0.2*10 = 52). The never-ANALYZEd sample is one test below.
+	if got, _ := records[0].attrFloat("tripwire"); got != 0 {
+		t.Errorf("tripwire = %v on a measured denominator, want 0: an unvacuumed table is not the "+
+			"same case as an unmeasured one, and the two sentinels must not be confused", got)
+	}
+}
+
+// TestSweepStorageStatReportsTheSentinelTripwireAsUnknownRatherThanAsTrue is the case the
+// tri-state exists for, and it is not hypothetical: reltuples is -1 until the first
+// ANALYZE, and this tree's own harness observed it —
+// internal/store/store_sync_storage_harness_test.go names live_est = -1 as THE SENTINEL and
+// records reading it on a freshly seeded corpus, so a fresh deployment lands here.
+//
+// WHAT A BOOL WOULD HAVE DONE WITH IT. deadTupleTripwire's threshold is
+// 50 + 0.2*reltuples, so a -1 denominator yields 49.8 and the comparison becomes
+// "dead_tup > 49.8" on a table of ANY size. On a 50M-row table with 60 dead tuples that
+// reads as "above autovacuum's trigger", and on a 40-row table it reads as "clean" — both
+// wrong, and neither distinguishable from a real verdict on the line. A bool also has no
+// third value to say it in.
+//
+// So the assertion is on BOTH halves of the answer: the number says -1, and the reason says
+// in words why there is no verdict. A reader of the record has neither the runbook nor this
+// comment.
+func TestSweepStorageStatReportsTheSentinelTripwireAsUnknownRatherThanAsTrue(t *testing.T) {
+	// THE DEAD COUNT IS DELIBERATELY ABOVE THE SENTINEL-ARITHMETIC THRESHOLD (60 > 49.8),
+	// because that is the sample a bool would have reported as `true`.
+	stat := store.SyncStorageStat{LiveEst: -1, StatDeadTup: 60, NTupUpd: 3, NTupHotUpd: 0}
+
+	var buf bytes.Buffer
+	sweepStorageStat(t.Context(), recordingLogger(&buf), &fakeStorageSweeper{stat: stat, found: true},
+		time.Now())
+
+	records := decodeStatRecords(t, buf.String())
+	if len(records) != 1 {
+		t.Fatalf("the sweep wrote %d record(s), want 1: %s", len(records), buf.String())
+	}
+	if tripwire, ok := records[0].Attrs["tripwire"].(float64); !ok {
+		t.Errorf("tripwire = %v (%T), want a number: a bool cannot express \"no denominator\", and "+
+			"the alternative to -1 is a verdict the arithmetic cannot support",
+			records[0].Attrs["tripwire"], records[0].Attrs["tripwire"])
+	} else if tripwire != -1 {
+		t.Errorf("tripwire = %v on a reltuples of -1, want -1: 50 + 0.2*(-1) is a 49.8-tuple "+
+			"trigger on a table of any size, so the honest answer is \"unknown\" and not %v",
+			tripwire, tripwire)
+	}
+	if got, _ := records[0].Attrs["tripwire_reason"].(string); !strings.Contains(got, "reltuples is -1") {
+		t.Errorf("tripwire_reason = %q, want it to name the sentinel: the number -1 on its own does "+
+			"not say why the derivation was not performed", records[0].Attrs["tripwire_reason"])
+	}
 }
 
 // TestSweepStorageStatDoesNotOutliveItsDeadline is what makes storageStatTimeout a bound
@@ -534,8 +611,24 @@ func TestSweepStorageStatReportsNeverVacuumedAsMinusOne(t *testing.T) {
 // THE DOUBLE BLOCKS UNTIL ITS CONTEXT IS DONE, which is what a lock-blocked statement
 // does, so the only way this returns inside the bound is the deadline the code sets. A
 // sweeper without one parks here forever and this test times out instead.
+//
+// THE BOUND IS storageStatTimeout PLUS 250 MS AND NOT A MULTIPLE OF IT. The earlier
+// revision failed at 5x (10 s) and warned at 3x (6 s) against a 2 s constant, and neither
+// number was the property: the mutation this test exists for — storageStatTimeout not
+// reaching the query context — is caught INSTANTLY by the done/time.After select below,
+// because a sweeper with no deadline never returns at all. What a multiple of the constant
+// would additionally catch is scheduling noise, which is not this sweeper's behaviour, and
+// a bound three times the thing being bounded is not a bound. 250 ms is the slack a
+// context deadline needs to actually fire under a loaded scheduler, and above it the
+// assertion is the constant itself.
 func TestSweepStorageStatDoesNotOutliveItsDeadline(t *testing.T) {
 	blocked := &fakeStorageSweeper{block: true}
+
+	// THE SELECT'S OWN WINDOW IS THE BOUND PLUS THE SAME SLACK, and it is not a second,
+	// looser assertion: it is the mechanism that catches "no deadline at all", and giving
+	// it the same figure as the measurement below keeps one number in this test rather
+	// than two that can disagree.
+	const slack = 250 * time.Millisecond
 
 	done := make(chan struct{})
 	started := time.Now()
@@ -546,17 +639,18 @@ func TestSweepStorageStatDoesNotOutliveItsDeadline(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(5 * storageStatTimeout):
+	case <-time.After(storageStatTimeout + slack):
 		t.Fatalf("sweepStorageStat did not return within %v of a probe that never answers: "+
 			"storageStatTimeout is not reaching the query context, and a probe blocked behind "+
 			"ACCESS EXCLUSIVE hangs the whole background set at shutdown because every join is "+
-			"serial and joinSweeper waits with no timeout", 5*storageStatTimeout)
+			"serial and joinSweeper waits with no timeout", storageStatTimeout+slack)
 	}
 
 	elapsed := time.Since(started)
-	if elapsed > 3*storageStatTimeout {
-		t.Errorf("sweepStorageStat took %v, want about %v (storageStatTimeout): the bound is the "+
-			"property under test, not merely \"it came back eventually\"", elapsed, storageStatTimeout)
+	if elapsed > storageStatTimeout+slack {
+		t.Errorf("sweepStorageStat took %v, want inside %v (storageStatTimeout + %v of slack): "+
+			"the bound IS the property under test, not merely \"it came back eventually\"",
+			elapsed, storageStatTimeout+slack, slack)
 	}
 	if blocked.sweptCount() != 1 {
 		t.Errorf("the double served %d probe(s), want 1", blocked.sweptCount())
@@ -569,7 +663,8 @@ func TestSweepStorageStatDoesNotOutliveItsDeadline(t *testing.T) {
 // timeout is what makes a blocked probe finish at all.
 //
 // A probe cancelled by the same signal that stops the sweeper never answers, so the
-// shutdown arm would log an Error for a probe that was working — the sweeper_pairing.go:117-118
+// shutdown arm would log an Error for a probe that was working — sweepPairingCodes'
+// "Without cancel, deliberately" comment
 // reasoning, which holds for a probe exactly as it holds for a DELETE.
 func TestSweepStorageStatIgnoresTheCancellingContextForTheProbe(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())

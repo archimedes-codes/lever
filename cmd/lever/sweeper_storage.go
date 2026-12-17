@@ -4,9 +4,11 @@
 //
 // SPLIT OUT FOR THE SEAM sweeper_pairing.go IS ALREADY NAMED FOR, which is the same one:
 // that file is ONE sweeper of the SET in a file named for it, and so is this. What stays
-// in sweepers.go is the SET and the JOINS (backgroundSweepers, runBackgroundSweepers,
-// joinSweeper) plus the session sweeper, whose shape this file's loop copies line for
-// line. The store's own statement and row type are in internal/store/
+// in sweepers.go is the SET (backgroundSweepers), the function that starts it
+// (startBackgroundSweepers) and the session sweeper, whose shape this file's loop copies
+// line for line; the JOINS moved out with the group they belong to, into sweepers_join.go,
+// which is the half of the seam that owns backgroundSweeperGroup, joinSweeper and
+// startAndJoinSweepers. The store's own statement and row type are in internal/store/
 // store_sync_storage.go, and the split there is the statement-audit one rather than this
 // one: this file owns what cmd/lever DOES with a sample, that file owns where it comes from.
 //
@@ -29,8 +31,9 @@
 // WHAT IT DELIBERATELY DOES NOT DO. No pgstattuple: it always full-scans and it does not
 // walk TOAST, and it is not in postgres:16-alpine anyway, so a probe that called one would
 // fail on every deployment it was meant to measure. No /metrics endpoint and no registry:
-// prometheus/client_golang would be a fifth direct dependency and AGENTS.md routes a
-// dependency of that size to the board. No mutable per-sweeper state, for the reason
+// prometheus/client_golang would be a FIFTH direct dependency against the settled four, and
+// AGENTS.md routes a fifth direct dependency to the board. No mutable per-sweeper state,
+// for the reason
 // sweeper_pairing.go records against a latch: a latched record goes stale on a restart, so
 // the one time an operator looks at a freshly booted process the line is missing.
 package main
@@ -100,9 +103,9 @@ func syncStorageSweeperFor(st store.Store) syncStorageSweeper {
 // because its work is a bounded statement; a probe blocked on a lock is not.
 //
 // Both halves are needed. WithoutCancel keeps the in-flight probe from being
-// aborted by the cancellation that ends the loop (sweeper_pairing.go:117-118's
-// reasoning, which holds for a probe exactly as it holds for a DELETE); the
-// timeout is what makes a blocked probe finish at all.
+// aborted by the cancellation that ends the loop (sweepPairingCodes' "Without cancel,
+// deliberately" comment is the reasoning, which holds for a probe exactly as it holds for
+// a DELETE); the timeout is what makes a blocked probe finish at all.
 //
 // TWO SECONDS, WHICH IS /readyz's readyTimeout (internal/server/
 // handlers_readiness.go) AND NOT A ROUND NUMBER PICKED HERE: the same reasoning applies
@@ -129,8 +132,10 @@ const storageStatTimeout = 2 * time.Second
 // they disagree because they use different denominators — three of which can differ by
 // 2-3x on one table (reltuples against n_live_tup against a heap-only dead count that
 // cannot see TOAST). What makes the expression worth printing is that it is the trigger
-// the DATABASE already acts on, so an operator reading `true` knows autovacuum has not
-// kept up rather than that some vendor drew a line at 20%.
+// the DATABASE already acts on, so an operator reading a tripwire of 1 knows autovacuum has
+// not kept up rather than that some vendor drew a line at 20%. The constants themselves are
+// NOT a local choice and are not to be tuned here: they are autovacuum's documented
+// defaults, and the only local decision is to stop evaluating them against a sentinel.
 const (
 	autovacuumVacuumScaleFactor = 0.2
 	autovacuumVacuumThreshold   = 50
@@ -219,11 +224,20 @@ func sweepStorageStat(ctx context.Context, logger *slog.Logger, sweeper syncStor
 		"autovacuum_age_s", autovacuumAgeSeconds(stat.LastAutovacuum, now),
 		"autovacuum_count", stat.AutovacuumCount,
 		// THE TRIPWIRE, DERIVED RATHER THAN PICKED: autovacuum's own trigger at its
-		// default scale factor, evaluated against the observed estimate. A BOOL and not a
-		// ratio, and the reason is precision: n_dead_tup excludes TOAST, so a dead/total
-		// fraction of this table would carry two or three decimal places of a number whose
-		// denominator is missing the bytes that actually grew.
+		// default scale factor, evaluated against the observed estimate. A NUMBER AND NOT
+		// A BOOL, and not a ratio either: 1 = above the trigger, 0 = below it, -1 = UNKNOWN
+		// because reltuples is the sentinel. deadTupleTripwire carries the argument for the
+		// third value, and the short of it is that a bool printed beside a -1 denominator
+		// reads as a verdict rather than as arithmetic on something that is not a row count.
+		// A ratio is refused for a second reason: n_dead_tup excludes TOAST, so a
+		// dead/total fraction of this table would carry two or three decimal places of a
+		// number whose denominator is missing the bytes that actually grew.
 		"tripwire", deadTupleTripwire(stat),
+		// THE DERIVATION ON THE LINE AND NOT ONLY IN THE COMMENT, so the reader can tell a
+		// measured threshold from an unavailable one. On the sentinel path it says so in
+		// words, which is the whole point of the tri-state: the number alone cannot carry
+		// "there is no denominator".
+		"tripwire_reason", tripwireReason(stat),
 	)
 }
 
@@ -271,10 +285,42 @@ func autovacuumAgeSeconds(last *time.Time, now time.Time) int64 {
 // the comparison is against the same estimate autovacuum itself would use rather than
 // against a count: the question is "has the system kept up", and the system's own answer
 // to that question is this expression.
-func deadTupleTripwire(stat store.SyncStorageStat) bool {
+//
+// IT IS AN INT AND NOT A BOOL, and the third value is the reason: 1 = above the trigger,
+// 0 = below it, -1 = UNKNOWN. A bool cannot express the third case, and the third case is
+// the one a fresh deployment lands in: pg_class.reltuples is -1 until the first ANALYZE,
+// so the threshold below evaluates to 49.8 and the comparison becomes "dead_tup > 49.8" on
+// a table of ANY size. This tree has measured that state rather than imagined it —
+// internal/store/store_sync_storage_harness_test.go labels live_est = -1 as the sentinel
+// and records observing it post-seed — so a bool printed beside those numbers would be
+// arithmetic on a value that is not a row count, wearing the shape of a verdict.
+//
+// -1 IS THE SAME SENTINEL autovacuumAgeSeconds already reports for a NULL last_autovacuum,
+// which is what makes the pair readable on one line: both fields answer "never measured".
+// The reason travels with the value in the record's tripwire_reason rather than only in
+// this comment, because a reader of the log line has neither this comment nor the runbook.
+func deadTupleTripwire(stat store.SyncStorageStat) int {
+	if stat.LiveEst < 0 {
+		return -1
+	}
 	threshold := float64(autovacuumVacuumThreshold) +
 		autovacuumVacuumScaleFactor*float64(stat.LiveEst)
-	return float64(stat.StatDeadTup) > threshold
+	if float64(stat.StatDeadTup) > threshold {
+		return 1
+	}
+	return 0
+}
+
+// tripwireReason is the derivation the tripwire number was computed from, spelled out on
+// the record rather than left in a comment: the two arms are not the same question, and one
+// of them is not an answer at all. It is what keeps a reader of the line from reading
+// "tripwire": -1 as a verdict about a table rather than as arithmetic on a denominator that
+// does not exist.
+func tripwireReason(stat store.SyncStorageStat) string {
+	if stat.LiveEst < 0 {
+		return "reltuples is -1: no ANALYZE has run, so there is no denominator"
+	}
+	return "autovacuum_vacuum_threshold + scale_factor x reltuples"
 }
 
 // runStorageStatLoop is the ticker runBackgroundSweepers' storage goroutine runs. It is

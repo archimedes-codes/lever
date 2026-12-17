@@ -338,9 +338,11 @@ type Config struct {
 	//
 	// ITS READ SITE IS A LOG LINE AND NOTHING SCRAPES IT, which a reader who expects a
 	// metric deserves to be told BEFORE they go looking for one. There is no /metrics
-	// endpoint and no registry in this tree -- adding prometheus/client_golang would be a
-	// fifth direct dependency, and AGENTS.md routes a dependency of that size to the board
-	// -- so the value configures how often one Info line is written per interval. The line
+	// endpoint and no registry in this tree — adding prometheus/client_golang would be a
+	// FIFTH direct dependency against the settled four (go.mod's own comment: "a fifth
+	// direct dependency is a board decision, not an implementation one"), and AGENTS.md
+	// routes a fifth direct dependency to the board — so the value configures how often one
+	// Info line is written per interval. The line
 	// IS the metric's read site and not a second thing beside it, and
 	// TestRunStorageStatLoopTicksAtTheIntervalItIsHanded is the pin that the interval a loop
 	// is handed is the interval it ticks at: the defect this key must not reproduce is named

@@ -157,32 +157,86 @@ func TestSyncStorageStatementSplitsTheThreeSizes(t *testing.T) {
 // one rule in one file, so a reader adding a seventh tenant-scoped statement and
 // a reader adding a second catalog probe meet the same sentence.
 //
-// WHAT IT PINS, and the shape of it is the point: a map whose KEYS are the six
-// tenant-scoped statements, checked for the absence of this one. The registry it
-// mirrors is written out in full rather than derived from the test it mirrors,
-// because a registry built by copying that test's map would be red one way and
-// green the other depending on whether the copy happened to include the probe —
-// and the sentence this exists to keep ("the probe is not one of the eight") has
-// to fail if the eight become nine.
+// WHAT IT PINS IS A COUNT AND AN ENUMERATION, and the first version of this test
+// was neither: it looped over the six tenant-scoped statements and asked, inside
+// the loop, whether the KEY equalled "selectSyncStorageStatSQL" — a string that
+// cannot be in a literal written out with those six keys, so the branch was
+// unreachable and the loop was decoration. The rule it was reaching for is real
+// and it is store_sync.go's header, which counts "THE EIGHT … PLUS ONE catalog
+// probe", so what is pinned here is that count: the sync statements are exactly
+// these eight and this ninth, and a NINTH tenant-scoped statement or a SECOND
+// probe reddens it. The eight are enumerated in full rather than derived from the
+// two tests that own them, because a set built by copying those tests' maps would
+// be red one way and green the other depending on whether the copy happened to
+// include the probe — and the sentence this exists to keep has to fail if the
+// eight become nine.
+//
+// HOW THE SET IS ENUMERATED, since it cannot be a map literal: the sync stores are
+// FOUR FILES and the statements are unexported constants, so there is no runtime
+// registry to walk. Each file's source is read through the source readers
+// store_sync_test.go and store_sync_vault_test.go already share, and the constant
+// NAMES are scraped out of the declarations. That is a stronger claim than the map
+// made and it is the only one that reaches a statement in a file neither of those
+// tests enumerates: a new `…SQL` constant added to any of the four is caught
+// whether or not anyone remembers to add it here.
 //
 // THE SECOND HALF says the statement is not tenant-scoped in fact, which
 // TestSyncStorageStatementSplitsTheThreeSizes pins against the constant as well.
 // Together the two leave no edit that can make this statement look scoped
 // without reddening something.
 func TestSyncStorageStatIsTheStatementWithoutTheTenantPredicate(t *testing.T) {
-	for name := range map[string]string{
-		"allocateSyncVersionsSQL":    allocateSyncVersionsSQL,
-		"upsertSyncRecordSQL":        upsertSyncRecordSQL,
-		"pullSyncRecordsSQL":         pullSyncRecordsSQL,
-		"syncRecordsRemainSQL":       syncRecordsRemainSQL,
-		"selectSyncRecordsForIDsSQL": selectSyncRecordsForIDsSQL,
-		"selectSyncManifestSQL":      selectSyncManifestSQL,
+	// THE EIGHT, spelled as store_sync.go's header spells them: six over the records
+	// and the sequence, two over the vault key.
+	wantSyncStatements := map[string]bool{
+		"allocateSyncVersionsSQL":    true, // store_sync.go
+		"selectSyncManifestSQL":      true, // store_sync_manifest.go
+		"upsertSyncRecordSQL":        true, // store_sync_records_sql.go
+		"pullSyncRecordsSQL":         true,
+		"syncRecordsRemainSQL":       true,
+		"selectSyncRecordsForIDsSQL": true,
+		"selectVaultKeySQL":          true, // store_sync_vault.go
+		"upsertVaultKeySQL":          true,
+	}
+
+	// AND THE NINTH, which is this file's subject and is counted apart rather than
+	// folded into the eight.
+	const probe = "selectSyncStorageStatSQL"
+
+	found := map[string]bool{}
+	for _, read := range []func(*testing.T) string{
+		storeSyncSourceText,
+		storeSyncRecordsSourceText,
+		storeSyncManifestSourceText,
+		storeVaultSourceText,
 	} {
-		if name == "selectSyncStorageStatSQL" {
-			t.Error("selectSyncStorageStatSQL joined the statements the ownership " +
-				"predicate is a rule for: it is a whole-table catalog read and a " +
-				"tenant predicate cannot be written over it")
+		for _, name := range syncSQLConstantNames(t, read) {
+			found[name] = true
 		}
+	}
+
+	// A statement the eight do not name is a NINTH tenant-scoped statement, and the
+	// probe is the one exception the header allows. Both halves of that sentence are
+	// the rule, so both are asserted.
+	for name := range found {
+		if !wantSyncStatements[name] && name != probe {
+			t.Errorf("%s is a sync statement that is neither one of the eight nor the "+
+				"catalog probe: store_sync.go's header counts \"the eight plus one\", and a "+
+				"ninth member of either set has to be counted in that sentence rather "+
+				"than discovered by a reader auditing the tenant boundary", name)
+		}
+	}
+	for name := range wantSyncStatements {
+		if !found[name] {
+			t.Errorf("%s is one of the eight in store_sync.go's header but no longer exists "+
+				"as a constant in the four sync files: the header's count is now wrong, and "+
+				"so is TestSyncStatementsOwnTheirUser's map, which is where its ownership "+
+				"predicate is pinned", name)
+		}
+	}
+	if !found[probe] {
+		t.Errorf("%s is gone from store_sync_records_sql.go: the catalog probe is the "+
+			"ninth statement this test exists to keep apart from the eight, and its "+
+			"absence is a different fact from its presence in the wrong set", probe)
 	}
 
 	if strings.Contains(strings.ToLower(selectSyncStorageStatSQL), "user_id") {
@@ -190,6 +244,50 @@ func TestSyncStorageStatIsTheStatementWithoutTheTenantPredicate(t *testing.T) {
 			"deliberately whole-table, because the question is how big the TABLE is " +
 			"and not how big one tenant's corpus is")
 	}
+}
+
+// syncSQLConstantNames returns the NAMES of the unexported `…SQL` statement
+// constants a sync store file declares. It reads the source rather than reflecting
+// over a package, because the constants are unexported and Go has no runtime
+// registry of them: the declaration is the only place the set is written down.
+//
+// The pattern is anchored at the start of a line and takes the first identifier
+// after `const` or a comma, which is how every statement in the four files is
+// declared — one per `const` block, at one tab inside a parenthesised group or at
+// column zero on its own. It matches no other kind of declaration: `maxSync-
+// ManifestRows` is a const in store_sync_manifest.go and does not end in `SQL`, and
+// the `var _ = …` assertions elsewhere in the package are not `const` lines at all.
+//
+// The four files are named by the readers passed in rather than by string here, so a
+// reader that moves to another file takes its name with it and this function cannot end
+// up asserting about a file nobody listed.
+func syncSQLConstantNames(t *testing.T, read func(*testing.T) string) []string {
+	t.Helper()
+
+	var names []string
+	for _, line := range strings.Split(read(t), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		var rest string
+		switch {
+		case strings.HasPrefix(trimmed, "const "):
+			rest = strings.TrimPrefix(trimmed, "const ")
+		case strings.HasPrefix(trimmed, "const\t"):
+			rest = strings.TrimPrefix(trimmed, "const\t")
+		case strings.HasPrefix(trimmed, ",") || strings.HasPrefix(trimmed, ", "):
+			rest = strings.TrimSpace(strings.TrimLeft(trimmed, ", "))
+		default:
+			continue
+		}
+		name, _, ok := strings.Cut(rest, " ")
+		if !ok || !strings.HasSuffix(name, "SQL") {
+			continue
+		}
+		names = append(names, name)
+	}
+	return names
 }
 
 // TestSyncStorageStatShapeIsPinned asserts the row type's field set and the

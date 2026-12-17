@@ -95,8 +95,8 @@ func TestRunNotifyQueueWithNoQueueIsANoOpAndLogsOnce(t *testing.T) {
 }
 
 // Rule 3, second half: a ZERO interval does not panic and STILL DRAINS ONCE on the way
-// out — runSessionSweepLoop's contract (sweepers.go:71-76), because time.NewTicker(0)
-// panics and a hand-built Config can carry a zero.
+// out — runSessionSweepLoop's contract (sweepers.go, its `if interval <= 0` branch),
+// because time.NewTicker(0) panics and a hand-built Config can carry a zero.
 func TestRunNotifyQueueWithAZeroIntervalDoesNotPanicAndStillDrains(t *testing.T) {
 	st := &blockingStore{entered: make(chan struct{})}
 	queue := notify.NewQueue(st, st, notify.Prose{}, notify.NewLog(quietLogger()), quietLogger())

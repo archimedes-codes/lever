@@ -40,11 +40,19 @@ import (
 // THE FIRST GREP BELOW WAS BROKEN AND IS FIXED HERE, which is the argument for publishing a
 // grep rather than a count: `grep -c '^	joinSweeper(' cmd/lever/sweepers.go` prints 0 on
 // this tree, because the joins are not bare joinSweeper calls at one tab any more — they
-// are `join(…)` closure calls at THREE tabs, the shape the announce+join refactor produced.
-// A published grep that returns 0 is worse than no grep, because a reader running it
-// concludes the tree changed rather than the sentence rotting.
+// are `join(…)` closure calls, the shape the announce+join refactor produced. A published
+// grep that returns 0 is worse than no grep, because a reader running it concludes the
+// tree changed rather than the sentence rotting.
 //
-//	grep -c '^			join("' cmd/lever/sweepers.go                      # 7  join lines
+// AND THE INDENT MOVED WITH THE FILE, which is the same lesson a third time and the reason
+// the command is a PCRE rather than a literal run of tabs: the seven joins were at THREE
+// tabs as statements inside a nested func literal in sweepers.go, and they are at TWO now,
+// inside the closure joinBackgroundSweepers in cmd/lever/sweepers_join.go returns. A
+// literal-tab grep would have gone on printing 0 after the move, which is exactly the
+// failure the paragraph above is about. The struct did not move — the collaborator fields
+// are still sweepers.go's, and that is why the two greps name different files.
+//
+//	grep -cP '^\t\tjoin\("' cmd/lever/sweepers_join.go                   # 7  join lines
 //	grep -cE '^	(sessions|pairing|claim|login|queue|presence|storage) [a-zA-Z*]' \
 //	    cmd/lever/sweepers.go                                        # 7  collaborator fields
 //

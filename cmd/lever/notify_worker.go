@@ -64,7 +64,7 @@ import (
 // nil when there is no database.
 //
 // WHY A FUNCTION AND NOT AN INLINED ASSERTION is pairingSweeperFor's argument verbatim
-// (sweepers.go:163-176), and both halves of it apply unchanged:
+// (sweeper_pairing.go), and both halves of it apply unchanged:
 //
 //   - It is TESTABLE. The assertion this replaces was unreachable by every test in
 //     cmd/lever, and neutralising it left the suite green. As a named function with a
