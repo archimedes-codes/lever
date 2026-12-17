@@ -132,11 +132,15 @@ func newControlHarnessLogged(t *testing.T, overrides controlOverrides) (*control
 	h.ledger.recentErr = overrides.recentErr
 
 	// controlDeviceB is controlUserA's live Target, and its lease is what step (2)
-	// reads. The TTL is controlTestSeedTTL — an hour, so it is live at the wall clock
-	// the handlers read too — and the will is controlWillOffline, one of the three the
-	// beat handler's vocabulary accepts.
+	// reads. The beat is against THE WALL CLOCK and not against a named instant, because this
+	// is the one lease a case must find live at the instant the handlers read it, and the
+	// handlers all read time.Now() — a lease seeded against a fixed instant had expired before
+	// any request ran and every control-command case answered 409. The TTL is
+	// controlTestSeedTTL, an hour, so it is live at either clock: "live by construction"
+	// holds for whichever of the two is read. The will is controlWillOffline, one of the
+	// three the beat handler's vocabulary accepts.
 	if _, err := h.presence.Beat(t.Context(), controlDeviceB, controlUserA, "studio-desktop",
-		controlWillOffline, controlTestNow, controlTestSeedTTL); err != nil {
+		controlWillOffline, time.Now(), controlTestSeedTTL); err != nil {
 		t.Fatalf("seeding the live lease: %v", err)
 	}
 

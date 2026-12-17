@@ -6,9 +6,11 @@
 // you are about to grow past ~600 lines is split in the same commit that grows it" —
 // and for the seam the tree already uses: sweeper_claim.go is ONE limiter's eviction in
 // a file named for it, and this is ONE sweeper of the SET in a file named for it. What
-// stays in sweepers.go is the SET and the JOINS (backgroundSweepers,
-// runBackgroundSweepers, joinSweeper) plus the session sweeper, whose shape this file's
-// loop copies line for line.
+// stays in sweepers.go is the SET (backgroundSweepers), the function that starts it
+// (startBackgroundSweepers) and the session sweeper, whose shape this file's
+// loop copies line for line. The JOINS are no longer there either: they moved into
+// sweepers_join.go together with the group they perform, which is the second half of the
+// same seam.
 //
 // WHY THE PAIRING HALF AND NOT THE SESSION HALF. The two are the same shape seen from two
 // tables and the comment on sweepPairingCodes says so rather than pretending otherwise, so

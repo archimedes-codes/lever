@@ -36,7 +36,14 @@ func TestRunPairingSweeperWithoutAStoreIsANoOp(t *testing.T) {
 	startAndJoinSweepers(ctx, backgroundSweepers{
 		pairing:         nil,
 		pairingInterval: time.Hour,
-		logger:          quietLogger(),
+		// AND THE SEVENTH IS DELIBERATELY ABSENT, which is the one omission in this
+		// package's literals that is a decision rather than an oversight: this test is
+		// about the ABSENT-PAIRING-COLLABORATOR path and says so in its own doc, and a
+		// collaborator this test has no opinion about would only make the literal longer.
+		// A nil field starts nothing and reddens nothing, which is exactly why the pins in
+		// sweeper_background_test.go and notify_worker_lifecycle_test.go have to carry the
+		// new field by hand — a partial literal like this one is covered by none of them.
+		logger: quietLogger(),
 	}, returned)
 
 	select {

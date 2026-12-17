@@ -485,11 +485,11 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	}
 	defer a.store.Close()
 
-	// THE SIX BACKGROUND GOROUTINES' CANCELLATION AND THEIR JOIN, REGISTERED TOGETHER, and
+	// THE BACKGROUND GOROUTINES' CANCELLATION AND THEIR JOIN, REGISTERED TOGETHER, and
 	// the pairing is the fix rather than the tidy-up. TWO MEASURED FACTS forced it.
 	//
 	//   - The join used to be deferred a hundred lines BELOW the point the goroutines were
-	//     started, behind six goroutines' worth of configuration, so a boot that failed
+	//     started, behind every goroutine's worth of configuration, so a boot that failed
 	//     anywhere in between started them and registered no join at all. MEASURED:
 	//     TestRunReportsABusyAddress hung in joinSweeper for its whole test timeout, and
 	//     the reason was not a slow join but that nothing was waiting for the goroutines at
@@ -501,7 +501,7 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	//
 	// THE CANCELLATION IS THIS FUNCTION'S AND NOT THE CALLER'S: sweepCtx is derived from
 	// ctx because the sweepers stop when run() stops, and a caller's context that outlives
-	// run() would leave six goroutines waiting on a signal meant for the process. It is NOT
+	// run() would leave every background goroutine waiting on a signal meant for the process. It is NOT
 	// what the server serves on — srv.Start watches ctx, and the two are different facts.
 	//
 	// THE ORDER OF THE TWO DEFERS IS JOIN-THEN-CANCEL, the reverse of the usual reading
@@ -512,7 +512,7 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	//
 	// AND THE START IS A STATEMENT AND NOT A DEFER, which is the other half of the same
 	// paragraph. `defer runBackgroundSweepers(...)` used to be the whole of it, and a defer
-	// runs its function when the enclosing function RETURNS — so the six goroutines were
+	// runs its function when the enclosing function RETURNS — so every goroutine was
 	// started on the way out: the notification outbox drained once, at shutdown, and the
 	// presence leases never expired while the server served. startBackgroundSweepers now
 	// STARTS here and the defer holds only the JOIN, so the goroutines run for the life of
@@ -521,11 +521,17 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	var (
 		sessionService sessionSweeper
 		pairingSweep   pairingSweeper
+		storageSweep   syncStorageSweeper
 	)
 	if a.sessions != nil {
 		sessionService = a.sessions
 	}
 	pairingSweep = pairingSweeperFor(a.store)
+	// THE SEVENTH's CAPABILITY, AND IT IS THE SAME CONVERSION pairingSweeperFor makes one
+	// line above: a *store.Disabled and a nil Store both yield nil, so the no-database boot
+	// starts no probe goroutine and AGENTS.md's "the server must run with no Postgres" holds
+	// by construction rather than by an ErrDisabled return someone could forget to write.
+	storageSweep = syncStorageSweeperFor(a.store)
 
 	sweepCtx, cancelSweepers := context.WithCancel(ctx)
 	// THE CANCEL IS OWNED BY THIS FUNCTION AND BY THE JOIN ALONE, and the reason is a
@@ -534,8 +540,8 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	// `defer cancelSweepers()` and `defer sweepers.Join()` both unwind on every return
 	// path, including the two early ones below — and on those paths the EXPLICIT
 	// cancelSweepers() ran first, so by the time the deferred Join called the group's own
-	// cancel the six goroutines had ALREADY been cancelled. The join then waited for six
-	// goroutines that were born into a cancelled context: they took the ctx.Done() arm of
+	// cancel the sweepers had ALREADY been cancelled. The join then waited for goroutines
+	// that were born into a cancelled context: they took the ctx.Done() arm of
 	// their own loops without ticking, so nothing swept and nothing drained while the
 	// process served. MEASURED, with a log line at the top of the notify worker's
 	// goroutine: sweepCtx.Err() was `context canceled` 48 µs after startBackgroundSweepers
@@ -563,13 +569,19 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		// LEVER_PRESENCE_SWEEP_INTERVAL parsed, validated and read by nothing.
 		presence:         a.presence,
 		presenceInterval: cfg.PresenceSweepInterval,
-		logger:           logger,
+		// THE SEVENTH, and the configured value is the period the tripwire probes at. Its
+		// read site is a LOG LINE and not a metric — nothing scrapes it, and
+		// Config.StorageStatInterval's own doc says so before a reader goes looking for a
+		// scrape endpoint that does not exist.
+		storage:         storageSweep,
+		storageInterval: cfg.StorageStatInterval,
+		logger:          logger,
 	})
 	// THE JOIN IS THE DEFER AND IT OWNS THE CANCELLATION, so there is one signal and one
-	// place that performs it: the group cancels the six and then waits for each, on every
-	// return path, before `defer a.store.Close()` runs. cancelSweepers is handed to the
-	// group rather than deferred beside it, which is what keeps the two from unwinding in
-	// the wrong order on the early-return paths below.
+	// place that performs it: the group cancels every sweeper and then waits for each, on
+	// every return path, before `defer a.store.Close()` runs. cancelSweepers is handed to
+	// the group rather than deferred beside it, which is what keeps the two from unwinding
+	// in the wrong order on the early-return paths below.
 	sweepers.stop = cancelSweepers
 	defer sweepers.Join()
 
@@ -596,7 +608,7 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	// ahead of `defer a.store.Close()`.)
 	logDeadLetters(ctx, logger, notifyQueueFor(a.store))
 
-	// WHAT THE SIX GOROUTINES ARE, and the paragraph that used to live here moved up to
+	// WHAT THE SEVEN GOROUTINES ARE, and the paragraph that used to live here moved up to
 	// the defers beside sweepCtx, because the defers are where a reader looks for them:
 	//
 	//   - the claim budget's and the login budget's, both ratelimit.Limiters whose Run
@@ -604,11 +616,14 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	//   - the session sweeper's and the pairing-code sweeper's, both table sweeps;
 	//   - the notification queue's, which CLAIMS ROWS OUT OF THE VERY STORE
 	//     `defer a.store.Close()` IS ABOUT TO CLOSE — the sharpest reason the join is
-	//     ordered before it; and
+	//     ordered before it;
+	//   - the storage tripwire's, which reads the catalog rather than a row and holds a
+	//     pool reference for as long as its statement runs — which is why it joins THIRD
+	//     rather than last, and why its probe carries the deadline that makes that safe; and
 	//   - the presence registry's, which sweeps memory rather than a table, holds no pool
-	//     reference, and joins LAST of the six.
+	//     reference, and joins LAST of the seven.
 	//
-	// cmd/lever owns all six and internal/server never starts one: it holds a nil-able
+	// cmd/lever owns all seven and internal/server never starts one: it holds a nil-able
 	// reference to each, and "whoever opened it owns it" is the rule that put the
 	// limiter's sweeper in this package. The session service is reached through the
 	// sessionSweeper capability interface rather than through *web.SessionService, and the

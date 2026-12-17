@@ -101,7 +101,7 @@ why every later card is cheap to test, and AGENTS.md asks each card to keep it.
 
 | Package | Owns | Deliberately does not own |
 | --- | --- | --- |
-| `cmd/lever` | Composition root; `-migrate`; signal handling; process exit; the website's adapters, the login budget's middleware and the **five** background sweepers (the claim budget, the login budget, expired SESSION rows, lapsed pairing codes and the notification queue's worker). | Any handler or SQL statement. |
+| `cmd/lever` | Composition root; `-migrate`; signal handling; process exit; the website's adapters, the login budget's middleware and the **seven** background sweepers (the claim budget, the login budget, expired SESSION rows, lapsed pairing codes, the notification queue's worker, the presence registry's expired leases and the storage tripwire's catalog probe). | Any handler or SQL statement. |
 | `internal/config` | `LEVER_*` parsing, validation, `Safe()` masking. | Defaults for other packages. |
 | `internal/server` | The chi router, middleware, handlers (including the two device self-management routes), JSON responses. | Business rules; persistence. |
 | `internal/web` | The website: HTML views, the human session, CSRF, and the human routes — login, the per-provider start, the callback, logout, the devices page, the mint form (`POST /mint`, the mint route's home), the settings view and reset, and the total-sync browser surface (`GET /sync`, `GET /sync/export`, the one same-origin `.js` asset). Imports `config` and `oidc` only. | `/v1`: every JSON route stays in `internal/server`, and the website never names `store` or `auth` — its seams are declared here and adapted in `cmd/lever`. |
@@ -263,18 +263,67 @@ building one is a feature and a card.
 
 Nothing here claims to be implemented that is not. **ONE seam is left open, and it
 is not an HTTP route**: the device-token expiry sweep, which nothing runs — the
-**five** background sweepers `cmd/lever` owns and joins are the claim budget, the
-login budget, expired SESSION rows, lapsed pairing codes and the notification
-queue's worker, and no sweeper touches `devices`.
+**seven** background sweepers `cmd/lever` owns and joins are the claim budget, the
+login budget, expired SESSION rows, lapsed pairing codes, the notification queue's
+worker, the presence registry's expired leases and the storage tripwire's catalog
+probe, and no sweeper touches `devices`.
 
 The queue's worker joined that set on the card that landed it (ADR 0009), so the count
-in this paragraph moved from four to five and the rule it illustrates did not: every
-goroutine `cmd/lever` starts is started in `cmd/lever` and joined by
-`runBackgroundSweepers`, and `internal/server` starts none — it holds nil-able
-references, and a sweeper started there would outlive the store it sweeps, which is a
-use-after-close rather than a leak and no health check shows it. What the queue's
-worker adds is a goroutine that HOLDS POOL REFERENCES across a send, which is why it is
-joined FIRST of the five rather than last.
+in this paragraph moved from four to five and the rule it illustrates did not; the
+presence registry and the storage tripwire took it to seven and left the rule alone
+again, so this sentence pattern is the paragraph's history rather than an exception
+to it. What the rule is: every goroutine `cmd/lever` starts is started in `cmd/lever`,
+joined by
+`startBackgroundSweepers` (`cmd/lever/sweepers.go`). `runBackgroundSweepers` is not
+that function under an old name — it is not a function at all:
+`grep -rn "^func runBackgroundSweepers" --include=*.go .` returns nothing, and so
+does a search for any call to it. What DOES survive is the NAME, in prose: 49
+comment lines across 20 files, plus 19 more inside test-failure message strings,
+which are the only non-comment occurrences and are text rather than code. An
+earlier revision of this paragraph read the empty `^func` result backwards and
+claimed the name itself was gone from the tree, which the plain
+`grep -rn runBackgroundSweepers --include=*.go .` contradicts on sight.
+`internal/server` starts none: it holds
+nil-able references, and a sweeper started there would outlive the store it sweeps,
+which is a use-after-close rather than a leak and no health check shows it.
+
+THE ORDER IS A RULE AND NOT A COUNT, so it is stated as one here rather than as
+"first of the five" — a count this paragraph no longer carries. The seven joins are
+performed SERIALLY, in `joinBackgroundSweepers` (`cmd/lever/sweepers_join.go`), and
+each `joinSweeper` waits on its channel with no timeout: a join is either answered
+or waited for forever. That seriality is the whole of what makes the ORDER worth
+writing down, and the rule the order implements is the one the next paragraph
+names: **whoever can still be blocked on something outside this process or on a
+lock joins FIRST, and the entry that cannot block joins LAST.** The queue's worker is
+first because it DRAINS on the way out and a drain holds a connection across a
+send. The two budget sweepers join SECOND and THIRD because their goroutines are
+still sweeping when the join begins — `ratelimit.Memory.Run` joins its own
+eviction goroutine and sweeps once more on the way out. The storage
+tripwire joins THIRD rather than last because a catalog read holds a pool reference
+for as long as its statement runs, and **that position is safe only because
+`storageStatTimeout` bounds the probe at 2 s** — without the deadline a probe
+blocked behind `ACCESS EXCLUSIVE` would stall every join behind it, and all seven
+are serial. The presence registry joins LAST
+because it holds no pool reference at all — it is a map — so it is the one entry that
+cannot be waiting on a connection, and it joins accordingly.
+
+**The order is NOT "the pool-capable half first", and an earlier revision of this
+paragraph said it was — as did seven code comments: four in `cmd/lever/sweepers.go`,
+two in `cmd/lever/sweepers_join.go` and one in
+`cmd/lever/sweeper_background_test.go`.** That rule does not survive contact with
+the list: the two budget sweepers, which join SECOND and THIRD, are
+`ratelimit.Limiter` fields — `ratelimit.Memory` holds a map behind a mutex — that
+touch no pool at all. There is no pool-capable half to sort into; what the order
+actually rests on is which entries can still be blocked on a statement when their
+join begins, and the one entry that can block for an unbounded time — the catalog
+probe — is the one whose statement carries a deadline of its own. All seven of
+those comments now state the same rule this paragraph states; `grep -rn
+"pool-capable" cmd/lever/ ARCHITECTURE.md` prints FIVE lines — two in
+`cmd/lever/sweepers.go`, three in this paragraph — and NOT ONE OF THEM ASSERTS THE
+RULE: the first sweepers.go line is the sentence that retracts it at
+`startBackgroundSweepers`, the second is the paragraph that explains why it could
+not stand, and the three here name it in order to retire it. The word survives
+only as the record of a retraction, which is the same shape this paragraph is in.
 
 **NOTHING UNDER `/v1` IS A SEAM ANY MORE, AND THE 501 CONVENTION HAS NO MEMBERS
 LEFT.** `POST /v1/notifications/test` and `POST /v1/notifications` are both
@@ -452,6 +501,18 @@ below as open or closed rather than removed, because this list is a record:
   answer was that the topology is the operator's — and it is recorded beside the
   at-rest guarantee because "TLS in transit" is half of what that guarantee
   claims.
+- **Storage and capacity — a MEASUREMENT that landed, and the seam it leaves open.**
+  Nothing under `/v1` and nothing in the schema is owed here; what is owed is a
+  decision, and it is not lever's to make. Half of card #38 shipped: a storage
+  tripwire sweeper writes one INFO line per `LEVER_STORAGE_STAT_INTERVAL`
+  (`cmd/lever/sweeper_storage.go`, subject `"sync storage: sync_records"`) over the
+  three sizes split so TOAST is visible and a `tripwire` flag against autovacuum's own
+  trigger, labelled LOCAL POLICY. What ships is a log line and not a reclaim: no mechanism
+  in the tree returns bytes to the operating system, no per-user quota
+  exists, and nothing in lever reads the line's output. What an operator does when
+  the tripwire fires is
+  `docs/runbooks/sync-records-storage.md` — the confirm-then-decide steps, the
+  measured numbers, and the mechanisms that were considered and rejected.
 - **Key rotation — CLOSED as a seam, closed-with-a-filed-limit and not on the section's count.** What the code owed
   this entry has landed and the seam is CLOSED: `cmd/lever rewrap` is the offline re-wrap (open each
   `user_settings` row under the old master key, seal the plaintext under the new one, CAS it back at

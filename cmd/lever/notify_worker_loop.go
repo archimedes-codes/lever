@@ -64,14 +64,15 @@ const defaultShutdownDrainTimeout = 10 * time.Second
 //     contract and it is what joinSweeper tolerates: joinSweeper accepts
 //     context.Canceled and reports anything else, so a store failure that ended every
 //     pass is a line in the journal rather than a silent goroutine.
-//  2. IT IS STARTED AND JOINED BY runBackgroundSweepers — a fifth `chan error` and a
+//  2. IT IS STARTED AND JOINED BY startBackgroundSweepers — a fifth `chan error` and a
 //     fifth joinSweeper, with the queue joined FIRST because it holds pool references.
-//     sweepers.go:16-20 is the rule it obeys: internal/server must never start one of
-//     these, because a sweeper started there would outlive the store it sweeps.
+//     sweepers.go's "WHY internal/server MUST NEVER START ONE OF THESE" paragraph is the
+//     rule it obeys: internal/server must never start one of these, because a sweeper
+//     started there would outlive the store it sweeps.
 //  3. IT IS NIL-ABLE WITH A LOGGED NO-OP AND DOES NOT PANIC ON A ZERO INTERVAL.
 //     time.NewTicker(0) PANICS, and runSessionSweepLoop's zero-interval branch
-//     (sweepers.go:71-76) is the shape copied here line for line: wait on ctx, drain
-//     once on the way out, return ctx.Err().
+//     (`if interval <= 0` in sweepers.go) is the shape copied here line for line: wait on
+//     ctx, drain once on the way out, return ctx.Err().
 //  4. IT IS REACHED THROUGH notifyQueueFor, the named conversion above, so a nil
 //     *store.PG can never become a non-nil interface holding a nil pointer.
 //  5. IT DRAINS RATHER THAN DROPS, AND THE FINAL DRAIN IS BOUNDED BY
@@ -109,7 +110,7 @@ const defaultShutdownDrainTimeout = 10 * time.Second
 // TestRunNotifyQueueTreatsAMissingTableAsDisabled pins the goroutine's own NIL return,
 // which is the value that keeps joinSweeper quiet.
 //
-// sweepPairingCodes' store.ErrDisabled-at-Info arm (sweepers.go:262-265) is the
+// sweepPairingCodes' store.ErrDisabled-at-Info arm (sweeper_pairing.go) is the
 // precedent for the LEVEL, and its argument for logging PER PASS rather than once per
 // process is the one that decides the shape here too — except that this worker does
 // not re-log per tick, because the sentinel STOPS the worker rather than returning it

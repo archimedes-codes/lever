@@ -136,6 +136,15 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		// drives one Target, not a fleet. Zero disables the control command limiter,
 		// matching a zero ClaimBurst or LoginBurst.
 		ControlCommandBurst: 10,
+		// AN HOUR, AND IT IS THE TABLE SWEEPER'S CADENCE AND NOT THE IN-MEMORY ONE'S. The
+		// two subjects in this file are 15s (a presence lease, which goes stale in seconds)
+		// and 5s (an outbox tick, which is a latency floor), while the two TABLE sweeps are
+		// 1h and 24h. A table's byte count moves over hours, so the tripwire that reports it
+		// probes on the hour: the difference is the SUBJECT and not a preference for a
+		// round number. One probe is capped at storageStatTimeout (2s) in cmd/lever whatever
+		// this is, so a slow catalog cannot stretch this period into a hang -- see
+		// Config.StorageStatInterval.
+		StorageStatInterval: 1 * time.Hour,
 	}
 
 	l := &loader{lookup: lookup}
@@ -535,6 +544,31 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 			return fmt.Errorf("must not be negative, or 0 to disable the control command budget")
 		}
 		cfg.ControlCommandBurst = n
+		return nil
+	})
+
+	// LEVER_STORAGE_STAT_INTERVAL — the storage tripwire's probe period. THE
+	// keyPairingSweepInterval SHAPE, `d <= 0` and NOT the claim-interval shape's `d < 0`,
+	// and the reason is the sweep key's: zero here means the table is never measured, which
+	// is the one thing an operator who set this key did not want. The in-memory knobs refuse
+	// zero for their own reasons (a registry that never sweeps fails STALE) and the budgets
+	// accept it because zero DISABLES a budget; this key is neither, because there is no
+	// limit to turn off -- the probe changes nothing and gates nothing.
+	//
+	// A HAND-BUILT Config MAY STILL CARRY THE ZERO, and its consumer answers it rather than
+	// panicking: runStorageStatLoop's zero-interval branch waits on ctx instead of building
+	// a ticker (time.NewTicker(0) PANICS) and probes once on the way out. That is a
+	// different case from a value an operator typed, which is why the loader refuses it here
+	// and the fallback lives in the consumer.
+	l.field(keyStorageStatInterval, func(v string) error {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("must be a Go duration such as 1h or 15m")
+		}
+		if d <= 0 {
+			return fmt.Errorf("must be greater than zero")
+		}
+		cfg.StorageStatInterval = d
 		return nil
 	})
 

@@ -29,6 +29,15 @@
 // (eight statements across the two sync stores, three of them upserts) and why
 // the upserts need no WHERE.
 //
+// THE FOURTH STATEMENT IN THIS FILE IS NOT A FOURTH MEMBER OF THAT SET, and the
+// sentence above does not reach it: selectSyncStorageStatSQL is a CATALOG PROBE
+// over pg_class and pg_stat_user_tables, so the question it answers is "how big
+// is sync_records" rather than "how much of it is this user's", and there is no
+// row for a tenant predicate to narrow. It is named here because a reader who
+// opens this file to audit the tenant boundary should meet it while auditing
+// rather than discover it later and read its absence as an oversight — the
+// reason it is deliberate is on the statement itself.
+//
 // NO STATEMENT HERE LOCKS OR NAMES AN ISOLATION LEVEL, on store_settings.go's
 // forbidden-clause list: the one transaction in this subject is pgx's
 // Begin/Commit inside UpsertSyncRecords, never hand-written BEGIN text, and a
@@ -183,3 +192,43 @@ const selectSyncRecordsForIDsSQL = `SELECT record_id, payload
      FROM sync_records
      WHERE user_id = $1
        AND record_id = ANY($2)`
+
+// selectSyncStorageStatSQL is the STORAGE PROBE, and the three sizes are three
+// separate columns on purpose. pg_relation_size is the MAIN FORK only;
+// pg_total_relation_size already includes TOAST (and the indexes), so the
+// difference between them IS the TOAST signal and is the only cheap one
+// available: pg_stat_user_tables filters `schemaname !~ '^pg_toast'`, so the
+// TOAST relation is never its own row there and n_dead_tup cannot see the
+// payload at all. reltoastrelid is selected so a caller can name the TOAST
+// relation for an on-demand pgstattuple run, which does not walk TOAST itself.
+//
+// NO `user_id` PREDICATE, AND THAT IS NOT AN EXCEPTION TO THE RULE THE HEADER
+// STATES: this is the ONE statement in the sync stores that is deliberately
+// whole-table, because the question is "how big is the table", not "how big is
+// this user's corpus". It reads no row and returns no payload — the projection
+// is catalog columns and size functions, and `payload` appears nowhere in it.
+//
+// TWO MORE SHAPES HERE ARE LOAD-BEARING AND ARE NOT SLACK. `c.oid =
+// to_regclass('sync_records')` returns ZERO ROWS when the table is absent rather
+// than raising SQLSTATE 42P01, which is what makes a deployment that has not
+// applied 0007 an empty scan instead of a 500 — a sweeper would otherwise log an
+// Error per tick against a legal configuration. And the table name is
+// UNQUALIFIED, matching migrations/runner.go:163-178's reasoning: an unqualified
+// name resolves against the search path, which asks the same question the next
+// statement answers, whereas a hardcoded `public.sync_records` looks in the wrong
+// place — and this package's integration tests run every case in the private
+// schema lever_pairing_test, never in public.
+const selectSyncStorageStatSQL = `SELECT c.reltuples::bigint            AS live_est,
+       c.relpages::bigint             AS pages,
+       pg_relation_size(c.oid)        AS heap_bytes,
+       pg_relation_size(c.reltoastrelid) AS toast_bytes,
+       pg_total_relation_size(c.oid)  AS total_bytes,
+       s.n_live_tup                   AS stat_live_tup,
+       s.n_dead_tup                   AS stat_dead_tup,
+       s.n_tup_upd                    AS n_tup_upd,
+       s.n_tup_hot_upd                AS n_tup_hot_upd,
+       s.last_autovacuum              AS last_autovacuum,
+       s.autovacuum_count             AS autovacuum_count
+  FROM pg_class c
+  JOIN pg_stat_user_tables s ON s.relid = c.oid
+ WHERE c.oid = to_regclass('sync_records')`

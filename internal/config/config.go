@@ -322,6 +322,39 @@ type Config struct {
 	// tests pin the independence. TestRunPresenceSweepLoopSweepsAtTheConfiguredInterval
 	// is the pin.
 	PresenceSweepInterval time.Duration
+	// StorageStatInterval is how often cmd/lever probes sync_records' storage and
+	// autovacuum state, from LEVER_STORAGE_STAT_INTERVAL. It must be greater than zero, and
+	// the reason is the sweep keys' rather than the budgets': a probe that never runs
+	// reports nothing, and an operator who set this to zero meant "measure it never" rather
+	// than "off" — the loops that consume it fall back to "probe at shutdown" for a
+	// hand-built Config, which is a different case from a value an operator typed.
+	//
+	// THE DEFAULT IS AN HOUR, AND THE REASON IS THE TREE'S OWN DEFAULTS RATHER THAN A
+	// GUESSED RANGE. The two TABLE sweeps are SessionSweepInterval (1h) and
+	// PairingSweepInterval (24h), and this knob is much closer to the former than to the two
+	// in-memory ones (PresenceSweepInterval 15s, NotifyQueueInterval 5s). The difference is
+	// the SUBJECT and not the taste: a registry or an outbox holds state that goes STALE in
+	// seconds, while a table's byte count moves over hours.
+	//
+	// ITS READ SITE IS A LOG LINE AND NOTHING SCRAPES IT, which a reader who expects a
+	// metric deserves to be told BEFORE they go looking for one. There is no /metrics
+	// endpoint and no registry in this tree — adding prometheus/client_golang would be a
+	// FIFTH direct dependency against the settled four (go.mod's own comment: "a fifth
+	// direct dependency is a board decision, not an implementation one"), and AGENTS.md
+	// routes a fifth direct dependency to the board — so the value configures how often one
+	// Info line is written per interval. The line
+	// IS the metric's read site and not a second thing beside it, and
+	// TestRunStorageStatLoopTicksAtTheIntervalItIsHanded is the pin that the interval a loop
+	// is handed is the interval it ticks at: the defect this key must not reproduce is named
+	// beside PresenceSweepInterval above, where a key was parsed, validated and rendered by
+	// Safe() and read by nothing.
+	//
+	// WHAT THIS VALUE DOES NOT DO: bound a single probe. One probe is capped at
+	// storageStatTimeout (2s) in cmd/lever regardless of this number, because the two answer
+	// different questions -- this one is how OFTEN the table is read, that one is how long a
+	// read may take before it is abandoned -- and the cap is what lets the sweeper join third
+	// in a serial join chain rather than last.
+	StorageStatInterval time.Duration
 	// ControlRecheckInterval bounds how long a REVOKED device token keeps a held
 	// control stream open. A re-check is a fresh server-side read of devices by
 	// device id every this long, on a timer, for the life of each stream: it is a
@@ -454,6 +487,12 @@ func (c Config) Safe() map[string]string {
 		"LEVER_PRESENCE_SWEEP_INTERVAL":  c.PresenceSweepInterval.String(),
 		"LEVER_CONTROL_RECHECK_INTERVAL": c.ControlRecheckInterval.String(),
 		"LEVER_CONTROL_COMMAND_BURST":    strconv.Itoa(c.ControlCommandBurst),
+
+		// The storage tripwire's period. It renders at its real value for the same reason
+		// the four above do -- it is not a secret and not a topology detail -- and it is the
+		// only line an operator has that says how often the storage record is written,
+		// because nothing scrapes the record itself.
+		"LEVER_STORAGE_STAT_INTERVAL": c.StorageStatInterval.String(),
 	}
 }
 
@@ -550,4 +589,12 @@ const (
 	keyPresenceSweepInterval  = "LEVER_PRESENCE_SWEEP_INTERVAL"
 	keyControlRecheckInterval = "LEVER_CONTROL_RECHECK_INTERVAL"
 	keyControlCommandBurst    = "LEVER_CONTROL_COMMAND_BURST"
+
+	// keyStorageStatInterval is the storage tripwire's probe period, and it sits with the
+	// sweep keys for the same reason those do: it is a TABLE sweep, and its subject is
+	// sync_records rather than anything in the control session. It is parsed, validated and
+	// rendered here and READ BY cmd/lever's runStorageStatLoop, which is the property
+	// LEVER_PRESENCE_SWEEP_INTERVAL used to lack -- Config.StorageStatInterval's doc names
+	// the pin that holds it.
+	keyStorageStatInterval = "LEVER_STORAGE_STAT_INTERVAL"
 )

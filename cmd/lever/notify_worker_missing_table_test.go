@@ -82,7 +82,17 @@ func TestRunBackgroundSweepersTreatsAMissingTableAsDisabled(t *testing.T) {
 		queue:                queue,
 		queueInterval:        5 * time.Millisecond,
 		queueShutdownTimeout: time.Minute,
-		logger:               logger,
+		// THE SEVENTH, and it is here for the reason this file's own subject argues: a
+		// collaborator left out of a backgroundSweepers literal PASSES SILENTLY, which is
+		// the same hole sweepers.go's hand-declared-group block names for the whole set.
+		// This test asserts on the JOURNAL — zero ERROR lines and exactly one INFO line —
+		// so a sweeper absent from the literal would leave those counts untouched and the
+		// test green while the field it stands for did something else entirely. The
+		// interval is the production hour rather than a tick period on purpose: this test
+		// counts lines, and a probe that fired every 5 ms would write one.
+		storage:         &fakeStorageSweeper{},
+		storageInterval: time.Hour,
+		logger:          logger,
 	}, returned)
 
 	select {

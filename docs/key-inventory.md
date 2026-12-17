@@ -66,6 +66,13 @@ but reversible **to a client holding the user's password**, and not by lever. Th
 secret to rotate**; "rotating" these columns means "N online unlocked clients re-wrapping", which is
 ADR 0007's stated rule (`docs/decisions/0007-total-sync-e2ee.md:483-488`), not a lever operation.
 
+**The storage side of the same table is not a secrets concern and has no row here.** `sync_records`
+is the only TOAST-heavy column in the schema, and the runbook that governs its growth is
+`docs/runbooks/sync-records-storage.md`. It is linked from this section because a reader who came
+here about `sync_records`' bytes should leave with the right document; it is NOT linked because this
+file's subject reaches it — nothing a sweeper logs touches a payload byte, and no rotation in this
+inventory depends on the table's size.
+
 `sync_vault_keys.kdf_salt` is **not a secret — public by design — and must never be rotated**:
 `0007_total_sync.sql:252-255` says a value treated as a secret gets rotated, and rotating a salt
 "ORPHANS every wrapped key derived with the old one — which under this schema is the corpus".
