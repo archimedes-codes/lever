@@ -770,15 +770,18 @@ func logStorageHarnessVerdict(t *testing.T, livePayload, physical int64, stat Sy
 }
 
 // whyDeadTupIsNotTheAnswer names the specific reason this sample's n_dead_tup is
-// not the number the verdict used. The three independent ways it can read ~0 on a
-// bloated table are in docs/runbooks/sync-records-storage.md.
+// not the number the verdict used, as the CONTINUATION of the caller's
+// "n_dead_tup reads %d in this same sample, which is …" frame — so it carries no
+// figure and no leading "which is", because the frame has already said both, and
+// repeating either here printed the count twice and the clause twice. The three
+// independent ways it can read ~0 on a bloated table are in
+// docs/runbooks/sync-records-storage.md.
 func whyDeadTupIsNotTheAnswer(stat SyncStorageStat) string {
 	if stat.StatDeadTup == 0 {
-		return "0, which is EXPECTED immediately after a VACUUM while the file sits at " +
-			"its bloated steady-state size, and is a heap-only count that excludes TOAST"
+		return "EXPECTED immediately after a VACUUM while the file sits at " +
+			"its bloated steady-state size, and it is a heap-only count that excludes TOAST"
 	}
-	return fmt.Sprintf("%d, which is a heap-only tuple count and not a byte count",
-		stat.StatDeadTup)
+	return "a heap-only tuple count and not a byte count, so it is not the number the verdict used"
 }
 
 // logStorageHarnessHOTVerdict reports whether n_tup_hot_upd CONFIRMED or
