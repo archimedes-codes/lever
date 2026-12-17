@@ -108,6 +108,30 @@ func TestDefaultDeviceScope(t *testing.T) {
 	}
 }
 
+// TestDefaultSyncScope pins the second member of the vocabulary, mirroring
+// TestDefaultDeviceScope above for the same reason: internal/store may not import
+// internal/auth, so the string is duplicated by necessity and the value itself is
+// the assertion. If either side changes and this one does not, a device holding the
+// sync scope is unmatchable against the constant the verifier compares it to, and no
+// build fails.
+//
+// ⚠️ THE CONSTANT IS A SPELLING TO KEEP IN STEP WITH, NOT A VALUE THE CLAIM READS.
+// Nothing in this package's non-test files consults it and the claim does not either:
+// the claim COPIES the scope the pairing code itself carries, because a scope is a
+// policy input from the trusted caller and the code row is the only trusted-caller
+// channel into a claim. A reader who assumes otherwise will hunt for a use site that
+// does not exist. What makes the constant worth pinning is that it must stay
+// byte-identical with auth.ScopeSync and with whatever a migration defaults the
+// pairing-code column to, and that a drift between them fails no build.
+func TestDefaultSyncScope(t *testing.T) {
+	if defaultSyncScope != "lever:sync" {
+		t.Errorf("defaultSyncScope = %q, want %q: it must stay byte-identical to "+
+			"auth.ScopeSync, or a device minted with the sync scope holds a value the "+
+			"verifier's constant cannot match and no build fails",
+			defaultSyncScope, "lever:sync")
+	}
+}
+
 // TestTouchSQLShape pins the properties the throttled last_used_at stamp rests
 // on. It is a sibling of TestClaimSQLShape rather than an extension of it: the
 // statement has a different subject and a different failure mode. claimSQL's

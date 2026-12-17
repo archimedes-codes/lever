@@ -78,6 +78,24 @@ const tokenRandomBytes = 32
 // so. Changing one without the other makes every device's scope unmatchable.
 const defaultDeviceScope = "lever:device"
 
+// defaultSyncScope is the SECOND member of the scope vocabulary, spelled here
+// because internal/store may not import internal/auth (see this file's header and
+// ARCHITECTURE.md's dependency rule), exactly as defaultDeviceScope above is.
+// 0005_devices_scope.sql's header is where a reader is told the duplication is
+// deliberate, and the three-way duplication rule it states now covers four
+// spellings of two values: auth.ScopeDevice and auth.ScopeSync on the verification
+// side, defaultDeviceScope above and this one on the write side, plus the SQL
+// DEFAULT in 0005_devices_scope.sql and the one in 0011_pairing_code_scope.sql.
+//
+// ⚠️ NOTHING IN THIS PACKAGE'S NON-TEST FILES READS THIS CONSTANT, and the claim does
+// not consult it: it COPIES the scope the pairing code itself carries, because a
+// scope is a policy input from the trusted caller and the code row is the only
+// trusted-caller channel into a claim. The constant exists so the spelling lives
+// beside defaultDeviceScope it must match, and TestDefaultSyncScope is its reader —
+// which is why an unused package-level constant is the correct state here rather
+// than a finding to silence.
+const defaultSyncScope = "lever:sync"
+
 // claimSQL is the conditional stamp that IS the claim. Zero rows affected is the
 // loss signal, not an error: PostgreSQL re-evaluates this WHERE clause against
 // the newest committed tuple version (EvalPlanQual), so two concurrent claims of

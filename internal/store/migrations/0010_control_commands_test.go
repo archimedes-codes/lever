@@ -158,13 +158,13 @@ func TestControlCommandsMigrationIsDiscovered(t *testing.T) {
 			names, controlCommandsMigration, migrationName)
 	}
 
-	if len(names) != 10 {
-		t.Errorf("Names() has %d migrations (%v), want 10 — the schema is 0001..0010, and a "+
+	if len(names) != 11 {
+		t.Errorf("Names() has %d migrations (%v), want 11 — the schema is 0001..0011, and a "+
 			"file that is not in that run means a card landed out of order", len(names), names)
 	}
-	if names[len(names)-1] != controlCommandsMigration {
+	if names[len(names)-1] != pairingCodeScopeMigration {
 		t.Errorf("Names() ends with %q, want %q last: the newest migration applies last",
-			names[len(names)-1], controlCommandsMigration)
+			names[len(names)-1], pairingCodeScopeMigration)
 	}
 }
 

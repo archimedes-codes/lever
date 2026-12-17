@@ -25,6 +25,29 @@ func TestScopeDeviceIsTheDefault(t *testing.T) {
 	}
 }
 
+func TestScopeSyncIsTheSecondMember(t *testing.T) {
+	// Pinned for the same reason ScopeDevice is, and because internal/store spells
+	// the same string a second time as defaultSyncScope — a package that may not
+	// import this one — so a drift between the two fails no build and hands a
+	// device minted with the sync scope a value the verifier's constant cannot
+	// match. TestDefaultSyncScope in internal/store is the other half of the pin.
+	if ScopeSync != "lever:sync" {
+		t.Errorf("ScopeSync = %q, want %q: it must stay byte-identical to store's "+
+			"defaultSyncScope, or a device holding the sync scope is unmatchable against "+
+			"the constant the verifier compares it to", ScopeSync, "lever:sync")
+	}
+
+	// AND IT IS A DIFFERENT STRING, which is the whole reason it is a second constant
+	// rather than an alias: ScopeSet.Covers is exact case-sensitive equality, so an
+	// alias would make a {ScopeDevice, ScopeSync} requirement cover one value twice
+	// and a route that names both would admit nothing it did not already admit.
+	if ScopeSync == ScopeDevice {
+		t.Errorf("ScopeSync = ScopeDevice = %q: the vocabulary would have one member "+
+			"under two names, and a route requiring both would be a route requiring one",
+			ScopeDevice)
+	}
+}
+
 func TestScopeSetCoversIsExactAndCaseSensitive(t *testing.T) {
 	// RFC 6749 §3.3: a scope is "a list of space-delimited, case-sensitive
 	// strings". Exact equality is the whole rule — no prefix match, no

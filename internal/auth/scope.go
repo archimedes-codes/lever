@@ -26,16 +26,40 @@ import (
 
 // ScopeDevice is the default scope every device carries, granted at claim time.
 //
-// It is a fixed default because the mint path has a principal but no scope
-// parameter: MintPairingCode takes (ctx, userID, deviceName) and no field asks
-// for a scope, so a minted code cannot express one. Widening it is an API
-// decision with its own card — it means adding a parameter to the mint and a
-// column to the codes table, and it is named here as follow-up work rather than
-// improvised silently.
+// It is the DEFAULT rather than the only value because the mint path takes a scope:
+// MintPairingCode's last parameter is one, "" means "the default", and the mint
+// substitutes ScopeDevice for "" before the value reaches the store, so a device is
+// never born scope-less. ScopeSync is the member that shipped alongside it.
+//
+// A device holds ONE scope string and not a set, so widening what a route accepts is
+// not the same as giving a device two scopes — see ScopeSync's own doc for the
+// consequence, and docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md
+// for the decision.
 //
 // It is a plain string and not a typed constant so it composes with whatever a
 // route declares through ScopeSet.Covers.
 const ScopeDevice = "lever:device"
+
+// ScopeSync is the SECOND member of the device-token scope vocabulary, and the one
+// total sync mints.
+//
+// It is issuable because the mint path can now express one: pairing_codes carries a
+// scope column (0011_pairing_code_scope.sql), the claim copies the code's own value
+// onto the device row it creates, and a route that wants it names it in
+// internal/server's routeScopes.
+//
+// ⚠️ A DEVICE HOLDING ScopeSync ALSO NEEDS ScopeDevice for any non-sync route.
+// Device.Scope is ONE string (pairing.go's Device struct) and nothing in the tree
+// ever splits it, while ScopeSet.Covers below is exact set membership — so a device
+// minted with lever:sync ALONE passes the three /v1/sync* requirements and is 403'd
+// on every other protected route. A route that accepts it therefore lists
+// {ScopeDevice, ScopeSync}, never {ScopeSync} alone, and making the cumulative
+// state real needs a list-valued devices.scope plus a splitting Covers, which is a
+// separate decision ADR 0014 names under "What this decision does NOT close".
+//
+// It is a plain string for the same reason ScopeDevice is: it composes with whatever
+// a route declares through ScopeSet.Covers.
+const ScopeSync = "lever:sync"
 
 // ScopeSet is the set of scopes a route accepts. It is a slice rather than a
 // map because the only operations on it are membership and rendering, and an
