@@ -427,7 +427,7 @@ func claimNotificationDevice(ctx context.Context, t *testing.T,
 	pairing *auth.PairingService, user auth.User, name string) string {
 	t.Helper()
 
-	code, err := pairing.MintPairingCode(ctx, user.ID, name)
+	code, err := pairing.MintPairingCode(ctx, user.ID, name, "")
 	if err != nil {
 		t.Fatalf("MintPairingCode(%q) returned an error: %v", name, err)
 	}

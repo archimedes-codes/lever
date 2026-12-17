@@ -41,7 +41,7 @@ func newTestService() (*PairingService, *fakePairingStore) {
 func TestClaimPairingCodeReturnsTheTokenAndConsumesTheCode(t *testing.T) {
 	svc, fake := newTestService()
 
-	code, err := svc.MintPairingCode(t.Context(), "", "laptop")
+	code, err := svc.MintPairingCode(t.Context(), "", "laptop", "")
 	if err != nil {
 		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestClaimPairingCodeSurfacesEachSentinel(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, fake := newTestService()
-			code, err := svc.MintPairingCode(t.Context(), "", "laptop")
+			code, err := svc.MintPairingCode(t.Context(), "", "laptop", "")
 			if err != nil {
 				t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 			}
@@ -246,7 +246,7 @@ func TestPairingServiceNeverLogsACodeOrAToken(t *testing.T) {
 	fake := newFakePairingStore()
 	svc := NewPairingService(fake, logger)
 
-	code, err := svc.MintPairingCode(t.Context(), "", "work laptop")
+	code, err := svc.MintPairingCode(t.Context(), "", "work laptop", "")
 	if err != nil {
 		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 	}
@@ -279,7 +279,7 @@ func TestPairingServiceNeverLogsACodeOrAToken(t *testing.T) {
 func TestVerifyDeviceTokenResolvesAMintedToken(t *testing.T) {
 	svc, _ := newTestService()
 
-	code, err := svc.MintPairingCode(t.Context(), "", "laptop")
+	code, err := svc.MintPairingCode(t.Context(), "", "laptop", "")
 	if err != nil {
 		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 	}
@@ -411,7 +411,7 @@ func TestPairingServiceWithNoStoreFailsLoudlyWithoutPanicking(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"MintPairingCode", func() error { _, err := svc.MintPairingCode(t.Context(), "", "laptop"); return err }()},
+		{"MintPairingCode", func() error { _, err := svc.MintPairingCode(t.Context(), "", "laptop", ""); return err }()},
 		{"ClaimPairingCode", func() error { _, err := svc.ClaimPairingCode(t.Context(), "lever_pair_abc"); return err }()},
 		{"RevokeDevice", svc.RevokeDevice(t.Context(), "dev-1")},
 		{"VerifyDeviceToken", func() error { _, err := svc.VerifyDeviceToken(t.Context(), "lever_dev_any"); return err }()},
@@ -441,7 +441,7 @@ func TestPairingServiceWithNoStoreFailsLoudlyWithoutPanicking(t *testing.T) {
 func TestPairingServiceDrivesTheRealMiddleware(t *testing.T) {
 	svc, _ := newTestService()
 
-	code, err := svc.MintPairingCode(t.Context(), "", "laptop")
+	code, err := svc.MintPairingCode(t.Context(), "", "laptop", "")
 	if err != nil {
 		t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 	}
@@ -533,7 +533,7 @@ func TestDeviceCarriesTheOwnerIDFromTheScopedLookup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, fake := newTestService()
 
-			code, err := svc.MintPairingCode(t.Context(), tc.userID, "laptop")
+			code, err := svc.MintPairingCode(t.Context(), tc.userID, "laptop", "")
 			if err != nil {
 				t.Fatalf("MintPairingCode() returned an unexpected error: %v", err)
 			}

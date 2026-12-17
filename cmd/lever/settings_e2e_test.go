@@ -113,7 +113,7 @@ type settingsTestDeviceSet struct {
 
 // provisionSettingsDevices mints and claims the three devices the done-when needs,
 // through the REAL chain: auth.UserService.Provision → userStoreAdapter → store →
-// users.id, then PairingService.MintPairingCode(ctx, userID, deviceName) →
+// users.id, then PairingService.MintPairingCode(ctx, userID, deviceName, scope) →
 // pairing_codes.user_id, then ClaimPairingCode → devices.user_id.
 //
 // devices_e2e_test.go mints with "" as the owner, which is the OPERATOR path: a
@@ -122,8 +122,8 @@ type settingsTestDeviceSet struct {
 // authenticating device's own row and an unowned device has none — the handler
 // answers 403 for that case before the store is reached.
 //
-// The three-string hazard is the reason this goes through the services rather than
-// an INSERT: MintPairingCode(ctx, userID, deviceName) takes three strings the
+// The four-string hazard is the reason this goes through the services rather than
+// an INSERT: MintPairingCode(ctx, userID, deviceName, scope) takes four strings the
 // compiler cannot tell apart, so a swapped pair (userID, deviceName) compiles,
 // inserts the device name into the user_id column, and fails ONLY against a real
 // database. TestUserIDRoundTripsThroughEverySeamToTheDeviceRow is the precedent for
@@ -163,7 +163,7 @@ func claimSettingsDevice(ctx context.Context, t *testing.T, pairing *auth.Pairin
 	pg *store.PG, user auth.User, name string) settingsTestDevice {
 	t.Helper()
 
-	code, err := pairing.MintPairingCode(ctx, user.ID, name)
+	code, err := pairing.MintPairingCode(ctx, user.ID, name, "")
 	if err != nil {
 		t.Fatalf("MintPairingCode(%q) returned an error: %v", name, err)
 	}

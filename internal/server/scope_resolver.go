@@ -77,7 +77,8 @@ import (
 // worse, it invites the next reader to invent a device scope for a browser. Do
 // not add one.
 //
-// # Every entry is {auth.ScopeDevice}, and that is the honest state
+// # Thirteen of fourteen entries are {auth.ScopeDevice}, and the sync three also
+// accept ScopeSync
 //
 // The protected routes are self-scoped by construction — the device id comes
 // from the request context, never from a path, the settings document is addressed
@@ -88,21 +89,21 @@ import (
 // 501 seam" — stopped being true when the notifications card built it; the
 // argument is unchanged, because a built route is exactly when the temptation to
 // narrow its scope arrives.) Do NOT "finish the job" by splitting them into
-// devices:read, devices:revoke or a dedicated notifications scope yet — or by
-// inventing a sync scope for the /v1/sync leaves. ADR 0005 names
-// that enum as the vocabulary, but every device in existence holds only
-// lever:device, so declaring a narrower scope on a route would make
-// DELETE /v1/devices/current answer 403 for every real caller — a live
-// lockout, invisible to the middleware's own tests because those hand back a
-// scope. A lever:sync scope would be the same lockout on the sync surface:
-// the scope CANNOT BE ISSUED (see the /v1/sync* entries below), so the route
-// would 403 every device in existence.
+// devices:read, devices:revoke or a dedicated notifications scope: every device
+// in existence holds lever:device, so declaring a narrower scope on one of those
+// routes would make DELETE /v1/devices/current answer 403 for every real caller —
+// a live lockout, invisible to the middleware's own tests because those hand
+// back a scope.
 //
-// The follow-up that makes a second scope value reachable is widening the CLAIM:
-// minting a code that carries a scope (a parameter on MintPairingCode and a
-// column on the pairing codes table) is what puts anything but lever:device into
-// a Device.Scope for the table to name. Until that lands, the table has exactly
-// one value to offer.
+// The ONE exception is the three /v1/sync* keys at the bottom of this table, and
+// they WIDENED rather than narrowed. The claim can now carry a scope — card #39
+// gave the mint path a scope parameter, 0011_pairing_code_scope.sql a
+// pairing_codes.scope column and auth.ScopeSync the second member of the
+// vocabulary — so those three have a second value to offer and the other eleven
+// have one. What stops the widening becoming a per-route scope is the CREDENTIAL
+// side: Device.Scope is ONE string, nothing in the tree splits it, and no device
+// holds two values, so a route demanding {auth.ScopeSync} alone would 403 the
+// device it was minted for. See the /v1/sync* entries below and ADR 0014.
 var routeScopes = map[string]auth.ScopeSet{
 	"/v1/devices/current": {auth.ScopeDevice},
 	// THE TWO NOTIFICATION KEYS, and they are two because they are two patterns:
@@ -114,13 +115,15 @@ var routeScopes = map[string]auth.ScopeSet{
 	//
 	// NEITHER MAY BE NARROWED, and this is the one entry in this table where a
 	// future card will be tempted hardest, because ADR 0005 NAMES a
-	// notifications-write member of the scope vocabulary. It is a FUTURE member: it
-	// cannot be issued today. PairingService.MintPairingCode takes
-	// (ctx, userID, deviceName) and no scope parameter, store_pairing.go hard-codes
-	// defaultDeviceScope into the INSERT, and 0005 pins the column
-	// DEFAULT 'lever:device' — so declaring a dedicated notifications scope here
-	// would 403 every device in existence, invisibly, because the middleware's own
-	// tests hand back whatever scope they like.
+	// notifications-write member of the scope vocabulary. That member would now be
+	// MINTABLE — a pairing code carries a scope, so nothing prevents a notifications
+	// member being minted onto a device — and the DECISION IS UNCHANGED: the member
+	// is deliberately not DECLARED on these two keys. The routes are self-scoped
+	// (this file's header says why), no device in existence holds the member, and
+	// narrowing either key would 403 every device in existence, invisibly, because
+	// the middleware's own tests hand back whatever scope they like. Declaring it is
+	// a decision for whoever owns that vocabulary member, and it is not a
+	// consequence of the member becoming issuable.
 	//
 	// ADR 0005's scope STRING is deliberately not spelled out in Go source anywhere,
 	// including in this comment: the acceptance criterion is a grep for it over
@@ -147,19 +150,20 @@ var routeScopes = map[string]auth.ScopeSet{
 	// registers them is routes.go's routeControl — the fifth group behind
 	// RequireDeviceToken.
 	//
-	// NO CONTROL SCOPE EXISTS, and this is the same fork the two entries above
-	// arrive at rather than a new one. A distinct control scope could not be
-	// ISSUED: PairingService.MintPairingCode takes (ctx, userID, deviceName) and no
-	// scope parameter, store_pairing.go hard-codes defaultDeviceScope into the
-	// INSERT, and 0005 pins the column DEFAULT — so declaring a lever:control entry
-	// here would 403 every device in existence. That is a LIVE LOCKOUT INVISIBLE TO
+	// A CONTROL SCOPE IS NOT DECLARED, and this is the same fork the two entries
+	// above arrive at rather than a new one. A distinct control scope is MINTABLE
+	// now — a pairing code carries a scope, so nothing prevents a lever:control
+	// member being minted onto a device — and the DECISION IS UNCHANGED: it is
+	// deliberately not DECLARED here, because no device in existence holds it and
+	// declaring it would 403 every one. That would be a LIVE LOCKOUT INVISIBLE TO
 	// CI, not an oversight to be tidied: the middleware's own tests hand back
 	// whatever scope they like, so no test in the tree would notice. ADR 0012
 	// Decision 3 records the fork being taken for the third time (ADR 0005's
-	// reopening trigger fired on this route, and ADR 0006 had already read it), and
-	// the widening is board card #39 — a scope parameter on the mint path. Until
-	// that lands, the table has exactly one value to offer, and what carries the
-	// isolation instead is the SQL owner check on ControlAuthorizer.OwnsTarget:
+	// reopening trigger fired on this route, and ADR 0006 had already read it),
+	// and card #39 delivered the widening this fork was waiting on — the mint path
+	// takes a scope, and the three /v1/sync* keys below took theirs. These seven
+	// did not, and what carries their isolation is the SQL owner check on
+	// ControlAuthorizer.OwnsTarget, which is a different axis from the vocabulary:
 	// "not yours" and "not found" are ONE answer, so a Target that is not the
 	// caller's is indistinguishable from one that does not exist.
 	//
@@ -192,23 +196,33 @@ var routeScopes = map[string]auth.ScopeSet{
 	// "The key is a PATTERN, not a pattern plus a method" section states, and
 	// the GET/PUT /v1/settings pair above is the precedent. POST and GET
 	// /v1/sync/records share one key and GET and PUT /v1/sync/vault share one,
-	// because chi's Find returns the same pattern for both verbs of each and
-	// the requirement is the same {auth.ScopeDevice} either way.
+	// because chi's Find returns the same pattern for both verbs of each.
 	//
-	// NO FOURTH SCOPE EXISTS OR MAY BE INVENTED: a distinct sync scope cannot be
-	// ISSUED — PairingService.MintPairingCode takes no scope parameter and
-	// store_pairing.go hard-codes defaultDeviceScope — so a lever:sync entry
-	// here would 403 every device in existence. A distinct scope is follow-up
-	// work — board card #39, a scope parameter on the mint path — and until the
-	// claim widens, the table has exactly one value to offer, as this file's
-	// "Every entry is {auth.ScopeDevice}" section states.
+	// THESE THREE WIDEN, AND THEY ARE THE ONLY THREE THAT DO. A minted pairing
+	// code can carry a scope of its own since card #39 — 0011_pairing_code_scope.sql
+	// gives pairing_codes a scope column and auth.ScopeSync gives the vocabulary a
+	// second member — so the claim can copy something other than lever:device onto
+	// the device row it creates, and each of these three keys names a TWO-MEMBER set
+	// of auth.ScopeDevice and auth.ScopeSync rather than the one. A device holding
+	// EITHER value passes, which is all ScopeSet.Covers needs: it is exact set
+	// membership over the requirement, compared against the ONE string a Device
+	// carries.
+	//
+	// ⚠️ THEY ARE NOT NARROWED, AND NARROWING IS NOT THE OBVIOUS "CLEANUP".
+	// Device.Scope holds ONE string and nothing in the tree ever splits it, so a
+	// device cannot hold two values and an {auth.ScopeSync}-only entry here would
+	// 403 every device minted today — the live lockout this file's header and
+	// ADRs 0005, 0006 and 0012 all warn against. A device that IS minted
+	// lever:sync-only passes these five leaves and is refused everywhere else,
+	// which is ADR 0014's "What this decision does NOT close" and is why the
+	// widening stopped here rather than at a per-route scope.
 	//
 	// The keys are the FLAT patterns, for routeSettings' stated reason: a
 	// nested r.Route("/v1/sync") would make chi.Walk report trailing-slash
 	// patterns that are not these keys.
-	"/v1/sync/records":  {auth.ScopeDevice},
-	"/v1/sync/manifest": {auth.ScopeDevice},
-	"/v1/sync/vault":    {auth.ScopeDevice},
+	"/v1/sync/records":  {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/manifest": {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/vault":    {auth.ScopeDevice, auth.ScopeSync},
 }
 
 // resolveRouteScopes is the auth.ScopeResolver RequireDeviceToken is handed: it

@@ -235,7 +235,7 @@ func TestInsertThenClaimYieldsAToken(t *testing.T) {
 	ctx := t.Context()
 
 	codeHash := freshCodeHash(t, "claim")
-	if err := p.InsertPairingCode(ctx, "", codeHash, "work-laptop", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "work-laptop", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 
@@ -290,7 +290,7 @@ func TestStoredTokenHashIsSHA256HexOfTheReturnedToken(t *testing.T) {
 	ctx := t.Context()
 
 	codeHash := freshCodeHash(t, "shape")
-	if err := p.InsertPairingCode(ctx, "", codeHash, "shape-check", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "shape-check", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 	deviceID, token, err := p.ClaimPairingCode(ctx, codeHash)
@@ -357,7 +357,7 @@ func TestClaimTwiceFails(t *testing.T) {
 	ctx := t.Context()
 
 	codeHash := freshCodeHash(t, "twice")
-	if err := p.InsertPairingCode(ctx, "", codeHash, "replay", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "replay", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 	if _, _, err := p.ClaimPairingCode(ctx, codeHash); err != nil {
@@ -379,7 +379,7 @@ func TestClaimOfAnExpiredCodeFails(t *testing.T) {
 	codeHash := freshCodeHash(t, "expired")
 	// A minute in the past is comfortably outside any clock skew between the app
 	// and the database in a test container.
-	if err := p.InsertPairingCode(ctx, "", codeHash, "stale", time.Now().Add(-time.Minute)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "stale", "lever:device", time.Now().Add(-time.Minute)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 
@@ -431,7 +431,7 @@ func TestConcurrentClaimHasExactlyOneWinner(t *testing.T) {
 	p := openLivePG(t)
 
 	codeHash := freshCodeHash(t, "concurrent")
-	if err := p.InsertPairingCode(t.Context(), "", codeHash, "race", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(t.Context(), "", codeHash, "race", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 

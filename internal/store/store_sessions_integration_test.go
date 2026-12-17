@@ -255,7 +255,7 @@ func TestDeletingAUserCascadesToTheirSessions(t *testing.T) {
 	// owner copy is proved by store_pairing_device_integration_test.go and
 	// re-proving it here would only slow this test down.
 	codeHash := freshCodeHash(t, "cascade")
-	if err := p.InsertPairingCode(ctx, userID, codeHash, "cascade-device", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, userID, codeHash, "cascade-device", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 	deviceID, _, err := p.ClaimPairingCode(ctx, codeHash)

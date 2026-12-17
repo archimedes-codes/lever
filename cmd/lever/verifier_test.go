@@ -182,7 +182,7 @@ func (s *revokedStore) DeviceScopeByTokenHash(_ context.Context, tokenHash strin
 }
 
 // InsertPairingCode fails loudly: nothing here mints.
-func (*revokedStore) InsertPairingCode(context.Context, string, string, string, time.Time) error {
+func (*revokedStore) InsertPairingCode(context.Context, string, string, string, string, time.Time) error {
 	panic("revokedStore.InsertPairingCode must not be called by a revoked-device test")
 }
 

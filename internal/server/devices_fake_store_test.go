@@ -133,7 +133,7 @@ func (f *fakeDevicePairingStore) RevokeDevice(_ context.Context, deviceID string
 }
 
 // InsertPairingCode implements auth.PairingStore. The revoke route never mints.
-func (*fakeDevicePairingStore) InsertPairingCode(context.Context, string, string, string, time.Time) error {
+func (*fakeDevicePairingStore) InsertPairingCode(context.Context, string, string, string, string, time.Time) error {
 	return errors.New("fake: InsertPairingCode must not be called by the device routes")
 }
 

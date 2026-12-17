@@ -108,17 +108,92 @@ func sanitizeDeviceName(name string) (string, error) {
 	return clean, nil
 }
 
-// MintPairingCode creates a one-time pairing code for a new device named
-// deviceName, owned by userID, and returns the plaintext code to display in
-// Archimedes. Only its HashToken form is ever stored; the code is claimable for
-// PairingCodeTTL and yields exactly one device.
+// NormaliseScope substitutes the default scope for "" and validates everything
+// else.
 //
-// ARGUMENT ORDER IS BINDING: (ctx, userID, deviceName string). userID goes
+// IT IS EXPORTED FOR THE MINT TOOL'S FLAG LAYER — internal/cmd/mintpair passes a
+// -scope value through it so the operator is told about a bad flag before the tool
+// dials a database — and it is otherwise the mint's job rather than the store's:
+// the mint is the layer that receives a scope from a trusted caller, and the
+// persistence layer that merely stores it must not grow a second opinion about
+// what a scope may be. THE MINT IS THE LAYER THAT VALIDATES AND THE STORE IS NOT:
+// InsertPairingCode stores whatever it is handed, and a flag layer that had to
+// restate this rule would be a second implementation to keep in step.
+//
+// "" MEANS "THE DEFAULT" AND IS A SUBSTITUTION, NOT A REJECTION. That is the whole
+// reason no existing caller breaks and no existing device is affected: every
+// MintPairingCode call that predates the parameter passes nothing for it, and
+// ScopeDevice is what the claim would have written anyway. It cannot be left as
+// "": a device must never be born scope-less, because ScopeSet.Covers is exact
+// and an empty candidate covers nothing — so a device holding "" authenticates
+// and is 403'd on every protected route, while passing the entire test suite on
+// the way there.
+//
+// # THE RULE IS "ONE NON-BLANK TOKEN", AND IT IS DELIBERATELY NOT A SHAPE CHECK
+//
+// Everything else must contain no whitespace and no control characters. There is no
+// `resource:action` requirement and no allowlist. FIVE future members of this
+// vocabulary are named across two ADRs — 0005 names THREE, `devices:read`,
+// `devices:revoke` and `notifications:write` (0005-device-token-scope.md:90 and
+// :216), and 0006 adds TWO, `settings:read` and `settings:write`
+// (0006-settings-sync.md:153 and :259) — and the argument against pinning them in
+// a second place is the one 0009_notification_queue.sql gives for refusing a
+// `CHECK` on `kind` rather than on `status` (:161-167): a list of known members is
+// "a SECOND place to update when a THIRD KIND LANDS". That reason is NOT that
+// 0009 shuns a CHECK on a growing enum in general — it SHIPS one, on `status`
+// (:360) — but a scope is an external vocabulary a later card is expected to
+// extend, the same ground as `kind`. Enforcing the colon here would be the same
+// mistake in Go. ADR 0014 carries the correction this passage used to contradict:
+// it records that no source in the tree says SIX, and that neither the three nor
+// the five is what 0005 alone says (0014:120-124).
+//
+// A SPACE IS REFUSED RATHER THAN SPLIT, because a scope value is stored whole in
+// one text column and Device.Scope is ONE string that nothing in the tree ever
+// splits: "lever:device lever:sync" would be two RFC 6749 §3.3 members in one
+// column, unrepresentable, and — the finding the research probe measured — covered
+// by nothing at all, since Covers compares the whole string. Control characters
+// are refused for the same reason sanitizeDeviceName strips them: a CR or a DEL
+// must not reach a log record, and unlike a name there is no cleaning to do here
+// because a scope is a policy value the caller chose rather than free text.
+//
+// THE ERROR NEVER ECHOES THE REJECTED VALUE, in the same voice
+// sanitizeDeviceName's uses: a caller that sends a hostile scope should not be able
+// to smuggle its own text back through a log line. Callers branch on ErrInvalidScope
+// with errors.Is, which is why it is a sentinel rather than a formatted message.
+//
+// THERE ARE TWO REJECTION ARMS AND NO THIRD "BLANK" ONE, on purpose. A fourth arm
+// reading strings.TrimSpace(scope) == "" — which this function carried and which
+// refused with "auth: scope is empty" — was unreachable: strings.TrimSpace is
+// defined in terms of unicode.IsSpace, so every character it would strip has
+// already been refused by the whitespace arm above, and a non-empty string that
+// passes both arms cannot trim to empty. An exhaustive probe over every rune in
+// U+0000–U+2FFF found no input that reached it. Do not add it back.
+func NormaliseScope(scope string) (string, error) {
+	if scope == "" {
+		return ScopeDevice, nil
+	}
+	if strings.ContainsFunc(scope, unicode.IsSpace) {
+		return "", fmt.Errorf("auth: scope must be one token: %w", ErrInvalidScope)
+	}
+	if strings.ContainsFunc(scope, unicode.IsControl) {
+		return "", fmt.Errorf("auth: scope must not contain control characters: %w", ErrInvalidScope)
+	}
+	return scope, nil
+}
+
+// MintPairingCode creates a one-time pairing code for a new device named
+// deviceName, owned by userID, carrying scope, and returns the plaintext code to
+// display in Archimedes. Only its HashToken form is ever stored; the code is
+// claimable for PairingCodeTTL and yields exactly one device.
+//
+// ARGUMENT ORDER IS BINDING: (ctx, userID, deviceName, scope string). userID goes
 // second, immediately after ctx, to match PairingStore.InsertPairingCode's
-// binding order — every parameter after ctx is a string, so a reordering here
-// would NOT fail to compile: the store would receive the device name where the
-// owner belongs and "" where the code hash belongs. Do not "tidy" this into
-// alphabetical or by-importance order; the order is an interface fact.
+// binding order, and scope is LAST so appending it reorders nothing that was
+// already in place. FOUR parameters after ctx are strings now rather than three,
+// so a reordering here would NOT fail to compile: the store would receive the
+// device name where the owner belongs and "" where the code hash belongs. Do not
+// "tidy" this into alphabetical or by-importance order; the order is an interface
+// fact.
 //
 // userID is "" for "no owner", which is a supported state and what an
 // operator-run mintpair passes: the claim copies "" onto the device it creates
@@ -130,9 +205,20 @@ func sanitizeDeviceName(name string) (string, error) {
 // MaxDeviceNameLength runes and stripped of control characters before it reaches
 // the store or a log record, and the error paths never echo it back.
 //
+// scope is supplied here for the same reason deviceName is: it is a POLICY INPUT
+// from the trusted caller, and the claim has no other way to receive it — nothing
+// inside the claim transaction could produce one. The claim copies it verbatim
+// onto the device row it creates. "" is THE DEFAULT rather than "no scope":
+// NormaliseScope substitutes ScopeDevice for it, because a device must never be
+// born scope-less and an empty scope covers nothing. That substitution is the
+// reason every caller that predates the parameter keeps working unchanged.
+//
+// A scope is validated BEFORE the code is generated, so a rejected one costs no
+// randomness and no database round trip, and the store is never told about it.
+//
 // The returned code is the only copy that exists. It is shown once, is never
 // logged, and cannot be recovered from the database.
-func (s *PairingService) MintPairingCode(ctx context.Context, userID, deviceName string) (string, error) {
+func (s *PairingService) MintPairingCode(ctx context.Context, userID, deviceName, scope string) (string, error) {
 	if s.store == nil {
 		return "", fmt.Errorf("auth: mint pairing code: %w", ErrStoreUnavailable)
 	}
@@ -140,6 +226,14 @@ func (s *PairingService) MintPairingCode(ctx context.Context, userID, deviceName
 	name, err := sanitizeDeviceName(deviceName)
 	if err != nil {
 		return "", fmt.Errorf("auth: device name: %w", err)
+	}
+
+	// Before the code exists, so a rejected scope costs no randomness and no
+	// round trip. NormaliseScope substitutes ScopeDevice for "" and refuses
+	// anything else that is not one non-blank token.
+	scope, err = NormaliseScope(scope)
+	if err != nil {
+		return "", fmt.Errorf("auth: scope: %w", err)
 	}
 
 	code, err := NewPairingCode()
@@ -153,12 +247,12 @@ func (s *PairingService) MintPairingCode(ctx context.Context, userID, deviceName
 	// unowned device, which is why both owner columns stay nullable.
 	// Passing the plaintext nowhere but the hasher is the point.
 	if err := s.store.InsertPairingCode(
-		ctx, userID, HashToken(code), name, time.Now().Add(PairingCodeTTL),
+		ctx, userID, HashToken(code), name, scope, time.Now().Add(PairingCodeTTL),
 	); err != nil {
 		return "", fmt.Errorf("auth: store pairing code: %w", err)
 	}
 
-	s.logger.Debug("minted pairing code", "device_name", name, "ttl", PairingCodeTTL.String())
+	s.logger.Debug("minted pairing code", "device_name", name, "scope", scope, "ttl", PairingCodeTTL.String())
 	return code, nil
 }
 
