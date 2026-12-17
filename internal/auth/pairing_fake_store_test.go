@@ -95,21 +95,28 @@ type fakeInsert struct {
 	userID     string
 	codeHash   string
 	deviceName string
+	scope      string
 	expiresAt  time.Time
 }
 
-func (f *fakePairingStore) InsertPairingCode(_ context.Context, userID, codeHash, deviceName string, expiresAt time.Time) error {
+func (f *fakePairingStore) InsertPairingCode(_ context.Context, userID, codeHash, deviceName, scope string, expiresAt time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.record("insert")
-	f.inserts = append(f.inserts, fakeInsert{userID: userID, codeHash: codeHash, deviceName: deviceName, expiresAt: expiresAt})
+	f.inserts = append(f.inserts, fakeInsert{
+		userID: userID, codeHash: codeHash, deviceName: deviceName,
+		scope: scope, expiresAt: expiresAt,
+	})
 	if f.insertErr != nil {
 		return f.insertErr
 	}
 	// The fake stores the key it was handed and never re-hashes it: the
 	// service is the layer that hashes, so the key is already a hash.
-	f.codes[codeHash] = fakeCode{userID: userID, deviceName: deviceName, expiresAt: expiresAt}
+	f.codes[codeHash] = fakeCode{
+		userID: userID, deviceName: deviceName,
+		scope: scope, expiresAt: expiresAt,
+	}
 	return nil
 }
 

@@ -387,7 +387,8 @@ func bearerToken(r *http.Request) (token string, reason string) {
 // crypto/*, net/http and encoding/*; do not "clean it up".
 type PairingStore interface {
 	// InsertPairingCode stores the SHA-256 hash of a pairing code together
-	// with the device name it will create, its owner, and its expiry.
+	// with the device name it will create, its owner, the scope it will hand to
+	// the device, and its expiry.
 	//
 	// codeHash must already be HashToken(code): plaintext never crosses this
 	// boundary. userID is the owning user's id, or "" for no owner. Codes minted
@@ -397,9 +398,26 @@ type PairingStore interface {
 	// device. Both owner columns are nullable (0002_users_and_owner.sql), so the
 	// "" contract is still true — what changed is that a non-empty id can now
 	// reach here, because `users` has a writer.
+	//
+	// scope is the scope the claim copies onto the device row it creates, and ""
+	// means "the default" rather than "no scope": MintPairingCode substitutes
+	// ScopeDevice for "" before the value ever gets here, so an empty string only
+	// arrives from a caller that bypassed the service. The claim copies whatever
+	// it reads back WITHOUT substituting anything, which is why the substitution
+	// has to happen upstream — pairing_codes.scope is NOT NULL DEFAULT
+	// 'lever:device' (0011_pairing_code_scope.sql), so a row no migration writes
+	// carries the default, and an empty value in that column would produce a
+	// device that authenticates and is 403'd on every protected route.
+	//
+	// THE STORE MUST NOT REJECT A SCOPE, and that is the mint's job rather than
+	// an omission: validating a policy value belongs to the layer that receives
+	// it from a trusted caller, not to the layer that stores it. A store that
+	// grew its own allowlist would be a second place to update when a third
+	// scope member lands, which is the argument 0009_notification_queue.sql makes
+	// against a CHECK constraint on a growing enum.
 	// expiresAt is an absolute instant; the store compares it against now()
 	// on the database's clock, not the application's.
-	InsertPairingCode(ctx context.Context, userID, codeHash, deviceName string, expiresAt time.Time) error
+	InsertPairingCode(ctx context.Context, userID, codeHash, deviceName, scope string, expiresAt time.Time) error
 
 	// ClaimPairingCode atomically consumes the pairing code whose hash is
 	// codeHash, creates the device it names, and returns the new device id and

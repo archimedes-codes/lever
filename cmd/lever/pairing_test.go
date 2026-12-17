@@ -547,7 +547,7 @@ func TestPairingStoreAdapterForwardsTheOtherThree(t *testing.T) {
 	ctx := t.Context()
 	adapter := productionSetPairingStore(&store.PG{})
 
-	err := adapter.InsertPairingCode(ctx, "user-1", "hash", "work-laptop", time.Now())
+	err := adapter.InsertPairingCode(ctx, "user-1", "hash", "work-laptop", "lever:device", time.Now())
 	if !errors.Is(err, store.ErrDisabled) {
 		t.Errorf("InsertPairingCode() = %v, want it to wrap store.ErrDisabled from the wrapped store", err)
 	}
@@ -637,8 +637,10 @@ func (m *missStore) DeviceScopeByTokenHash(context.Context, string) (string, str
 	return "", "", "", "", m.err
 }
 
-// InsertPairingCode fails loudly: nothing in these tests mints.
-func (m *missStore) InsertPairingCode(context.Context, string, string, string, time.Time) error {
+// InsertPairingCode fails loudly: nothing in these tests mints. The scope
+// argument is taken and ignored, because the panic below fires before it could
+// matter.
+func (m *missStore) InsertPairingCode(context.Context, string, string, string, string, time.Time) error {
 	panic("missStore.InsertPairingCode must not be called by a verify test")
 }
 

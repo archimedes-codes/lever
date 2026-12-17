@@ -81,12 +81,13 @@ import (
 
 // minterAdapter is auth.PairingService seen as web.Minter.
 //
-// It is the one adapter whose mapping is a pure rename: the website's method is
-// MintForUser and the service's is MintPairingCode, and the arguments are the
-// same two strings in the same order. It exists anyway, because a rename that
-// drops the owner would mint an OWNERLESS code — a supported store state, so
-// nothing downstream would notice — and because web.Minter is the seam that lets
-// internal/web avoid importing internal/auth at all.
+// It is the one adapter whose mapping is a rename PLUS a value: the website's
+// method is MintForUser and the service's is MintPairingCode, the arguments are
+// the same two strings in the same order, and the scope the service now takes is
+// supplied here as "" rather than by the caller. It exists anyway, because a
+// rename that drops the owner would mint an OWNERLESS code — a supported store
+// state, so nothing downstream would notice — and because web.Minter is the seam
+// that lets internal/web avoid importing internal/auth at all.
 type minterAdapter struct {
 	// pairing is the service that mints. It is a concrete pointer rather than an
 	// interface for the reason Deps.Pairing is: auth.NewPairingService is the sole
@@ -100,8 +101,15 @@ type minterAdapter struct {
 // The plaintext code is returned exactly once and never logged: AGENTS.md names
 // pairing codes as secrets, and the mint handler renders it into a page the
 // human is looking at rather than into a log line.
+//
+// The scope is passed as "", which means THE DEFAULT SCOPE and not "no scope":
+// MintPairingCode substitutes auth.ScopeDevice for an empty one before the value
+// reaches the store, so a code minted from the website produces a device holding
+// the value every route accepts. Widening web.Minter.MintForUser instead would be
+// a signature carrying a scope its only caller cannot supply — the website's mint
+// form has one input — which is the shape 0005_devices_scope.sql refuses.
 func (a minterAdapter) MintForUser(ctx context.Context, userID, deviceName string) (string, error) {
-	return a.pairing.MintPairingCode(ctx, userID, deviceName)
+	return a.pairing.MintPairingCode(ctx, userID, deviceName, "")
 }
 
 // deviceListAdapter MOVED TO web_devices.go, and the move is a file-size split

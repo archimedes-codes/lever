@@ -158,8 +158,15 @@ func deviceMissError(err error) error {
 // should decide whether it needs translating. (The scope card added
 // DeviceScopeByTokenHash and decided it DOES need translating; that is the rule
 // working, not the rule being worked around.)
-func (a *pairingStoreAdapter) InsertPairingCode(ctx context.Context, userID, codeHash, deviceName string, expiresAt time.Time) error {
-	return a.lookup.InsertPairingCode(ctx, userID, codeHash, deviceName, expiresAt)
+//
+// InsertPairingCode gained a scope argument, which is the same rule arriving from
+// the argument side rather than the method side: a changed argument list is
+// reviewed here too, and the decision it reached is that a scope needs no
+// translating — it is a policy value the trusted caller supplies and the store
+// binds, so labelling it in this layer would put a second derivation of a policy
+// in front of the one the caller already made.
+func (a *pairingStoreAdapter) InsertPairingCode(ctx context.Context, userID, codeHash, deviceName, scope string, expiresAt time.Time) error {
+	return a.lookup.InsertPairingCode(ctx, userID, codeHash, deviceName, scope, expiresAt)
 }
 
 // ClaimPairingCode forwards the claim untouched. The store's own claim sentinels

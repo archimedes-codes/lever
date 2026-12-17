@@ -114,7 +114,12 @@ func runWriters(stdout, stderr io.Writer) error {
 	// so there is no user to attribute the code to. The claim copies "" onto the
 	// device it creates, and both owner columns are nullable (0002) precisely so
 	// this path keeps working.
-	code, err := auth.NewPairingService(pg, logger).MintPairingCode(ctx, "", deviceName)
+	//
+	// The scope is "" too, and "" means THE DEFAULT SCOPE rather than "no scope":
+	// the mint substitutes auth.ScopeDevice for it, which is what every device
+	// minted by this tool has always carried. mintpair has no --scope flag yet,
+	// so there is no second value for an operator to ask for.
+	code, err := auth.NewPairingService(pg, logger).MintPairingCode(ctx, "", deviceName, "")
 	if err != nil {
 		// The service never puts the code in an error, and store's insert error
 		// never sees one either — it fails before the row exists.

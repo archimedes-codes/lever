@@ -53,8 +53,9 @@ type fakePairingStore struct {
 }
 
 // InsertPairingCode implements auth.PairingStore. The claim route never mints,
-// so nothing is stored and nothing is asserted about it.
-func (*fakePairingStore) InsertPairingCode(_ context.Context, _, _, _ string, _ time.Time) error {
+// so nothing is stored and nothing is asserted about it. The scope is taken and
+// ignored for the same reason.
+func (*fakePairingStore) InsertPairingCode(_ context.Context, _, _, _, _ string, _ time.Time) error {
 	return nil
 }
 

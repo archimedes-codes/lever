@@ -45,10 +45,12 @@ func TestDeviceSQLBindsFourParameters(t *testing.T) {
 	// The first BOUND parameter must stay $1. deviceSQL's placeholder comment
 	// records why: PostgreSQL renumbers a statement's parameters, and a statement
 	// whose lowest placeholder is not $1 leaves an untyped parameter behind, which
-	// fails with SQLSTATE 42P18 only against a real database. scope is a CONSTANT
-	// (defaultDeviceScope), so it is bound as $4 rather than inlined: appending a
-	// parameter at the end renumbers nothing, and an inlined literal would put a
-	// policy value in the statement text where a reader cannot see it is a policy.
+	// fails with SQLSTATE 42P18 only against a real database. scope is bound as $4
+	// rather than inlined: appending a parameter at the end renumbers nothing, and
+	// an inlined literal would put a policy value in the statement text where a
+	// reader cannot see it is a policy. (It is the CLAIMED CODE's scope the claim
+	// binds there now rather than the defaultDeviceScope constant — the statement
+	// TEXT is the same either way, so this test is untouched by that change.)
 	if !strings.HasPrefix(strings.SplitN(deviceSQL, "$", 2)[1], "1,") {
 		t.Errorf("deviceSQL's first bound parameter is not $1, which the placeholder comment "+
 			"in store_pairing.go says is the only shape PostgreSQL types correctly:\n%s", deviceSQL)
@@ -99,6 +101,11 @@ func TestDeviceScopeSQLShape(t *testing.T) {
 // assertion: if either side changes and this one does not, every device's scope
 // becomes unmatchable, and no build fails. 0005_devices_scope.sql's header is
 // where a reader is told the duplication is deliberate.
+// It is NOT the claim's fallback: the claim COPIES the pairing code's own scope (see
+// claimPairingCode), so nothing in this package's non-test files reads this constant
+// any more. What makes it worth pinning is that it must stay byte-identical with
+// auth.ScopeDevice and with 0005_devices_scope.sql's DEFAULT, and that a drift between
+// them fails no build.
 func TestDefaultDeviceScope(t *testing.T) {
 	if defaultDeviceScope != "lever:device" {
 		t.Errorf("defaultDeviceScope = %q, want %q: it must stay byte-identical to "+

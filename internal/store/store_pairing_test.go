@@ -48,7 +48,7 @@ func TestPairingMethodsRejectADisconnectedStore(t *testing.T) {
 	var p PG // zero value: no pool
 	ctx := context.Background()
 
-	if err := p.InsertPairingCode(ctx, "", "hash", "device", time.Now()); !errors.Is(err, ErrDisabled) {
+	if err := p.InsertPairingCode(ctx, "", "hash", "device", defaultDeviceScope, time.Now()); !errors.Is(err, ErrDisabled) {
 		t.Errorf("InsertPairingCode() err = %v, want ErrDisabled", err)
 	}
 	if _, _, err := p.ClaimPairingCode(ctx, "hash"); !errors.Is(err, ErrDisabled) {
@@ -100,14 +100,19 @@ func TestPairingMethodsRejectADisconnectedStore(t *testing.T) {
 // drift only. The ORDER proof is data-level and lives in the integration file
 // as TestInsertPairingCodeBindsUserIDFirst, where a swapped pair violates the
 // user_id foreign key and the claim fails loudly.
+//
+// It is now FOUR strings deep rather than three, since the scope card appended
+// scope to InsertPairingCode, which makes the blind spot above wider and not
+// narrower: four strings means four more pairings reflect cannot tell apart.
 func TestPairingStoreMethodShapesArePinned(t *testing.T) {
 	var p PG
 	got := reflect.TypeOf(p.InsertPairingCode)
-	want := reflect.TypeOf(func(context.Context, string, string, string, time.Time) error {
+	want := reflect.TypeOf(func(context.Context, string, string, string, string, time.Time) error {
 		return nil
 	})
 	if got != want {
-		t.Fatalf("InsertPairingCode has type %v, want func(context.Context, string, string, string, time.Time) error", got)
+		t.Fatalf("InsertPairingCode has type %v, want "+
+			"func(context.Context, string, string, string, string, time.Time) error", got)
 	}
 
 	// The other four, for the same reason: DeviceByTokenHash's two-string
