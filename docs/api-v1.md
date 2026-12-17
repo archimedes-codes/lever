@@ -1629,12 +1629,20 @@ control surface's. Read a bullet as covering only the surface it names.
   of the choice (PBKDF2 was chosen inside a dependency constraint, not on its merits) are in ADR
   0007's measurement subsection.
 - **Storage is bounded by CURRENT state and is not self-cleaning.** A re-push overwrites the row, so
-  what the table holds is the corpus as it is now rather than every version ever pushed — but the
-  overwrite leaves dead tuples behind and **`VACUUM FULL` reclaims nothing** (measured on PG 16.16:
-  the heap returned to exactly its starting size after 20 rewrites of 1,000 rows). There is no GC, no
-  retention sweep and no per-user quota anywhere in this contract, so a long-lived corpus grows a
-  hole no status code in this file reports. It is a filed follow-up card (**#38**) and not an
-  oversight of these five routes.
+  what the table holds is the corpus as it is now rather than every version ever pushed — but that bound
+  is not a reclaim. The overwrite leaves dead tuples behind; plain `VACUUM` turns them into free space
+  INSIDE THE SAME FILE and returns nothing to the operating system except a conditional truncation of
+  the tail, and only a rewrite shrinks the file — which nothing in this contract schedules. **So the
+  file grows to a steady state above the live-data floor and nothing in lever measures or reclaims it**,
+  and the bytes are overwhelmingly in the TOAST table — the sealed `payload` crosses the 2,032-byte
+  TOAST crossover — which `pg_stat_user_tables` cannot see at all, because it excludes `^pg_toast`.
+  There is no GC, no retention sweep and no per-user quota anywhere in this contract, so a long-lived
+  corpus grows a hole no status code in this file reports. It is a filed follow-up card (**#38**) and
+  not an oversight of these five routes; what that card's first half has shipped is **a log line, not
+  a metric**: one line per `LEVER_STORAGE_STAT_INTERVAL` over the three sizes split so TOAST is
+  visible, with a `tripwire` flag against autovacuum's OWN trigger (`50 + 0.2 × reltuples`) labelled
+  **local policy** rather than a community standard. It is not a bloat detector, it gates nothing, and
+  nothing in lever reads its output.
 - **The scope these five routes require is the one every device already holds, and a narrower one
   does not exist.** Every `/v1/sync` leaf requires exactly `{auth.ScopeDevice}` (`lever:device`), for
   the reason the scope rule above gives: the mint path cannot express any other value —

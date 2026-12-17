@@ -90,6 +90,27 @@ conclusion should be able to check the measurement it came from.
 - 145 MB of blobs → **224 MB base64** (exactly 4/3); gzip recovers only **24%** of that expansion;
   an md5 manifest of 200 blobs is **6,600 bytes** — 34,000× smaller.
 
+> **Correction note (added 2026-12-17, card #38 — APPENDED, and nothing above this line is edited).**
+> The `VACUUM FULL` bullet is correct and was later MISREAD: `VACUUM FULL` *is* `CLUSTER`
+> (`cluster.c`: `swap_toast_by_content`), and it rebuilds the TOAST table by content-swap, so its
+> output size is a function of the LIVE ROWS ONLY — "returned the heap to exactly its starting size"
+> can therefore mean only that there was no excess to remove, which is a rewrite that worked and not
+> one that failed. Two facts bound how much the bullet proves, and both cut against reading it as a
+> failure: it reads the **heap**, and `payload` is TOAST'd above the 2,032-byte crossover, so a
+> heap-only reading is structurally blind to where the bytes are; and 20 rewrites of 1,000 rows is a
+> workload autovacuum keeps clean at its default trigger (`50 + 0.2 × 1000 = 250`). The argument is
+> recorded in ADR 0007's Correction six (`docs/decisions/0007-total-sync-e2ee.md`) and in
+> `docs/research/total-sync-no-gc-reclaim.md`, which carries the sources; this file stays as written,
+> which is the rule it is itself a record of.
+
+> **Citation banner (added 2026-12-17, card #38):** the `file.md:NNN` citations INTO this file in
+> later documents are to the tree as at each of their own research dates, and this card appended the
+> block above — nothing was edited — so everything from the former `:92` down sits 13 lines lower
+> than they say. `docs/decisions/0012-…:401` and `:431` cite `total-sync-design.md:310` for the design
+> note Decision 11 implements, and `docs/research/db-leg-tls-sslmode-policy.md:64` cites `:412` for the
+> DB leg's TLS bullet; those two sites now read `:331` and `:433`.
+> Citations into other files are unaffected. Cite the section heading rather than the line.
+
 **lever today:** five routes (`docs/api-v1.md`), one sealed blob per user in `user_settings`
 bounded at 256 KiB, a compare-and-swap with a strong unquoted integer `ETag`, 412 on a lost CAS,
 428 for a missing `If-Match`, and no pagination, chunking, cursor or streaming precedent anywhere

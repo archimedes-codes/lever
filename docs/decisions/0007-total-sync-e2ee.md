@@ -459,7 +459,7 @@ One row per option from the design, each with its verdict as it shipped.
 | --- | --- | --- |
 | **One blob per session** | REJECTED | The largest session is 11.56 MB → ~20 MB base64; out on arithmetic, and ~5,900 hidden TOAST rows per large session (Decision 6). |
 | **Per-record versions instead of one sequence** | REJECTED | A record at version 3 is invisible to a client whose cursor is at 100. One monotonic per-user sequence makes the pull keyset-correct (Decision 5). |
-| **Append-only history of every record version** | REJECTED | "Agreement only" does not need it; the measured cost is unbounded growth plus dead tuples that `VACUUM FULL` does not reclaim. |
+| **Append-only history of every record version** | REJECTED | "Agreement only" does not need it; the measured cost is unbounded growth plus dead tuples that accumulate — plain `VACUUM` does not return them to the operating system, only a rewrite does, and nothing here schedules one (see Correction six). |
 | **`OFFSET` pagination** | REJECTED | Degraded 4.4× across 86,000 rows where keyset was flat, and on an append-only corpus every append shifts the window (Decision 9). |
 | **Client-assigned sort indices** | REJECTED | Mozilla built `sortindex`, found it wrong for ordering and is deleting it. A server-assigned monotonic sequence is the settled answer. |
 | **Server-side merge / write lease / CRDT / OT** | REJECTED | ADR 0006 already rejected CRDT on a dependency ground; "agreement only" (LWW/CAS) is the settled convergence rule, and lever has no scheduler, no epoch column and no lease table. |
@@ -516,8 +516,9 @@ named and this feature made worse.
 1. **#37** (`tsk_6759c37a-06d5-4319-aec6-49f7841246d5`) — **`mail.db` is characterised but
    unanalysed**: 44 MB, 19 tables, an FTS5 index. A card of its own; total sync v1 excludes it by
    DECISION, not by oversight, and the design's own verdict on it is `DEFERRED`.
-2. **#38** (`tsk_fa96b52b-d434-44b3-a4c9-c304fc8d37b7`) — **the GC / dead-tuple card**. In-place
-   updates accumulate dead tuples and `VACUUM FULL` reclaims nothing (measured). Storage is bounded
+2. **#38** (`tsk_fa96b52b-d434-44b3-a4c9-c304fc8d37b7`) — **the GC / dead-tuple card**. In-place updates
+   accumulate dead tuples, and nothing in this contract measures them or returns them: plain `VACUUM`
+   makes the space reusable inside the same file and only a rewrite shrinks it. Storage is bounded
    by *current* state but is **not self-cleaning**; retention, GC and per-user size quotas are this
    card's, not Decision 6's.
 3. **#39** (`tsk_5a56a60a-13c6-4e6a-b96d-965891bc8bb9`) — **a distinct device scope for total sync:
@@ -621,9 +622,13 @@ until someone reads the section that argues it.
 **Correction four — the design's "Next step" files TWO cards and the run filed THREE.** The design
 names `mail.db` and "the DB leg's TLS" as the two cards to file rather than fold in, and both were
 filed (**#37** and **#36**). It does not name the GC work as a card of its own — it lists it as step 4
-of the plan's order, "the GC card", with the measurement attached — and the run filed it as **#38**
-rather than leaving it as a step. The design also does not anticipate a third card at all: a distinct
-device scope for total sync (**#39**) is not in its rejected-options table or its next-step list,
+of the plan's order, "the GC card", and the run filed it as **#38** rather than leaving it as a step.
+**The card was filed NAMING that claim, not ATTACHING a measurement, and no measurement exists in this
+tree**: there is no `.sql`, `_test.go`, fixture or script anywhere in it that measures bloat, no
+`scripts/` or `hack/` directory and zero `.sh` files. What the design attached to step 4 is its own
+`:88` bullet, and this record has since read that bullet backwards (Correction six). The design also
+does not anticipate a third card at all: a distinct device scope for total sync (**#39**) is not in
+its rejected-options table or its next-step list,
 because the design never considered a narrower scope for these routes. It arrived from ADR 0005's
 side — the mint path cannot express one — and the five routes carry `{auth.ScopeDevice}` as a result
 of that, not of a decision the design made. All four are named with their ids in the section above.
@@ -645,6 +650,40 @@ path, so the tie-break costs a comparison and no new scan.
 the pull's — so the agreement cannot go back to being true of one read alone.
 `0007_total_sync.sql` section 2 quotes the design's clause and says so at the quote, which is where a
 reader comparing the migration against this record lands first.
+
+**Correction six — the design's `VACUUM FULL` measurement was READ BACKWARDS, and it was quoted in FIVE
+PLACES ACROSS FOUR DOCUMENTS as evidence the rewrite FAILED, of which this record corrects THREE.** The
+design's measurement bullet, at `docs/research/total-sync-design.md:88-89`, says:
+
+> **`VACUUM FULL` returned the heap to exactly its starting size** after 20 rewrites of 1,000 rows.
+> Rewrite-in-place versioning does not shrink the database.
+
+**That bullet is correct, and it is what the four quotes say the OPPOSITE of.** `VACUUM FULL` *is*
+`CLUSTER`: it rewrites the heap, rebuilds the indexes and rebuilds the TOAST table by content-swap
+(`cluster.c`'s `swap_toast_by_content`, and `vacuum.c` correspondingly skips the TOAST recursion under
+`FULL`), so its output size is a function of the LIVE ROWS ONLY. "The heap came back to exactly its
+starting size" can therefore mean one thing only — there was no excess in it to remove — and the
+sentence records a rewrite that SUCCEEDED, read as one that failed. Two more facts bound how much the
+bullet proves: it reads the **heap**, and `payload` is TOAST'd above the 2,032-byte crossover, so a
+heap-only reading is structurally blind to where the bytes are; and 20 rewrites of 1,000 rows is a
+workload autovacuum keeps clean at its default trigger (`50 + 0.2 × 1000 = 250`).
+
+**What the design itself says STAYS AS WRITTEN** is that bullet and the two downstream quotes in the
+same file — `:362`'s rejected-options row and `:406`'s "the GC card" step. Research files are a record
+of what was measured and are not edited by later cards; a defect found in one is recorded in an
+operator-facing document instead (`docs/key-inventory.md`'s statement of the convention, which ADR
+0010 adopts tree-wide). So this correction reaches the three places outside it — `docs/api-v1.md`'s
+"not self-cleaning" bullet, this record's rejected-options row and its #38 item — and the two inside
+the frozen file survive on purpose. This paragraph is the record of which is which; the full argument,
+with the PostgreSQL 16 sources and the two further reports that quote the claim as their target, is
+`docs/research/total-sync-no-gc-reclaim.md`.
+
+**What replaces the claim is a defect that is real and worse than the one it displaced:** dead tuples
+accumulate on every overwrite, plain `VACUUM` converts them into free space INSIDE THE SAME FILE and
+returns nothing to the operating system except a conditional tail truncation, only a rewrite shrinks
+the file and nothing here schedules one, and nothing in lever measures any of it. Card **#38**'s first
+half has shipped that much and no more — a log line per `LEVER_STORAGE_STAT_INTERVAL`, not a metric
+and not a detector, its tripwire labelled LOCAL POLICY.
 
 **A note on this section's own title.** It is `## Two corrections to the design` because that is what
 it was called when it opened with the two it had, and it has carried four and now five under that
