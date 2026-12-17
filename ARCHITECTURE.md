@@ -291,9 +291,14 @@ THE ORDER IS A RULE AND NOT A COUNT, so it is stated as one here rather than as
 "first of the five" — a count this paragraph no longer carries. The seven joins are
 performed SERIALLY, in `joinBackgroundSweepers` (`cmd/lever/sweepers_join.go`), and
 each `joinSweeper` waits on its channel with no timeout: a join is either answered
-or waited for forever. That is the whole of the rule the code implements, and it is
-what makes the ORDER worth writing down. The queue's worker is first because it
-DRAINS on the way out and a drain holds a connection across a send. The storage
+or waited for forever. That seriality is the whole of what makes the ORDER worth
+writing down, and the rule the order implements is the one the next paragraph
+names: **whoever can still be blocked on something outside this process or on a
+lock joins FIRST, and the entry that cannot block joins LAST.** The queue's worker is
+first because it DRAINS on the way out and a drain holds a connection across a
+send. The two budget sweepers join SECOND and THIRD because their goroutines are
+still sweeping when the join begins — `ratelimit.Memory.Run` joins its own
+eviction goroutine and sweeps once more on the way out. The storage
 tripwire joins THIRD rather than last because a catalog read holds a pool reference
 for as long as its statement runs, and **that position is safe only because
 `storageStatTimeout` bounds the probe at 2 s** — without the deadline a probe
@@ -303,17 +308,22 @@ because it holds no pool reference at all — it is a map — so it is the one e
 cannot be waiting on a connection, and it joins accordingly.
 
 **The order is NOT "the pool-capable half first", and an earlier revision of this
-paragraph said it was.** That rule does not survive contact with the list: the two
-budget sweepers, which join FIRST and SECOND, are `ratelimit.Limiter` fields that
+paragraph said it was — as did seven code comments: four in `cmd/lever/sweepers.go`,
+two in `cmd/lever/sweepers_join.go` and one in
+`cmd/lever/sweeper_background_test.go`.** That rule does not survive contact with
+the list: the two budget sweepers, which join SECOND and THIRD, are
+`ratelimit.Limiter` fields — `ratelimit.Memory` holds a map behind a mutex — that
 touch no pool at all. There is no pool-capable half to sort into; what the order
 actually rests on is which entries can still be blocked on a statement when their
 join begins, and the one entry that can block for an unbounded time — the catalog
-probe — is the one whose statement carries a deadline of its own. (The same
-over-broad rule still appears in seven code comments — four in
-`cmd/lever/sweepers.go`, two in `cmd/lever/sweepers_join.go`, one in
-`cmd/lever/sweeper_background_test.go`; correcting the prose there is a separate
-change, and this document describes the code as it is rather than as those
-comments would have it.)
+probe — is the one whose statement carries a deadline of its own. All seven of
+those comments now state the same rule this paragraph states; `grep -rn
+"pool-capable" cmd/lever/ ARCHITECTURE.md` prints FIVE lines — two in
+`cmd/lever/sweepers.go`, three in this paragraph — and NOT ONE OF THEM ASSERTS THE
+RULE: the first sweepers.go line is the sentence that retracts it at
+`startBackgroundSweepers`, the second is the paragraph that explains why it could
+not stand, and the three here name it in order to retire it. The word survives
+only as the record of a retraction, which is the same shape this paragraph is in.
 
 **NOTHING UNDER `/v1` IS A SEAM ANY MORE, AND THE 501 CONVENTION HAS NO MEMBERS
 LEFT.** `POST /v1/notifications/test` and `POST /v1/notifications` are both

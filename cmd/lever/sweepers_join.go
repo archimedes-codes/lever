@@ -166,9 +166,10 @@ func joinSweeper(done <-chan error, what string, logger *slog.Logger) {
 // hang the process rather than go unobserved.
 //
 // THE ORDER IS queue, claim, login, SYNC STORAGE, session, pairing, presence, and the
-// argument for it — pool-capable first, the registry last, the probe third because it
-// carries a deadline — is in startBackgroundSweepers' comment in sweepers.go, cited there
-// by paragraph name rather than by line for the reason this file's header gives.
+// argument for it — whoever can still be blocked on something outside this process or on
+// a lock joins first, the registry last, the probe third because it carries a deadline —
+// is in startBackgroundSweepers' comment in sweepers.go, cited there by paragraph name
+// rather than by line for the reason this file's header gives.
 func joinBackgroundSweepers(logger *slog.Logger,
 	claimDone, loginDone, sessionDone, pairingDone, queueDone, presenceDone, storageDone chan error,
 	joined chan<- string,
@@ -184,8 +185,9 @@ func joinBackgroundSweepers(logger *slog.Logger,
 		join("claim budget", claimDone)
 		join("login budget", loginDone)
 		// THIRD, AND NOT LAST, which is the position sweepers.go's join-order argument
-		// argues for: a catalog read holds a pool reference, so this sweeper is on the
-		// pool-capable half of the list. It is safe there only because sweepStorageStat
+		// argues for: this entry's statement can still be waiting on a lock when the join
+		// begins, so it joins with the entries whose work is still in flight rather than
+		// with the registry that is a map read. It is safe there only because sweepStorageStat
 		// bounds its own query at storageStatTimeout — without that deadline a probe
 		// blocked behind ACCESS EXCLUSIVE would stall every join behind it, and the joins
 		// are serial.

@@ -415,8 +415,9 @@ func waitUntilClosed(t *testing.T, ch <-chan struct{}, bound time.Duration) bool
 // recording the order the function actually makes them in.
 //
 // WHY AN ORDER AND NOT A COUNT. The order is the property the code claims and the one a
-// later card can break by accident: the comment says the budgets are joined first because
-// their goroutines are the ones that can still be mid-query, and a join moved down the
+// later card can break by accident: the comment says the budgets are joined ahead of the
+// session, pairing and presence joins because their work is not done when the join begins
+// and the joins are serial, and a join moved down the
 // list silently turns that sentence into a lie while every existing pin stays green. A
 // count cannot say it; a sequence can.
 //
@@ -442,8 +443,9 @@ func waitUntilClosed(t *testing.T, ch <-chan struct{}, bound time.Duration) bool
 // that returns at once does not.
 func TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder(t *testing.T) {
 	// THE SEQUENCE IS THE CLAIM, AND THE SEVENTH SITS THIRD. That position is argued for in
-	// sweepers.go's join-list paragraph: a catalog read holds a pool reference, so the
-	// storage tripwire is on the pool-capable half of the list, and it is safe there only
+	// sweepers.go's join-list paragraph: this entry's statement can still be waiting on a
+	// lock when the join begins, so it joins with the entries whose work is still in flight
+	// and away from the registry that is a map read, and it is safe there only
 	// because sweepStorageStat bounds its own query at storageStatTimeout. Moving it after
 	// the presence join reddens this test with a sequence mismatch, which is the property
 	// that keeps that sentence true.

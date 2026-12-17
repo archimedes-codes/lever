@@ -328,8 +328,9 @@ type backgroundSweepers struct {
 //
 // ONE FUNCTION RATHER THAN SEVEN CALL SITES, and the reason is the join rather
 // than the tidy-up: run() has to stop all seven before `defer a.store.Close()`
-// runs, pool-capable sweepers first (the join list inside this function's joinFn — and the
-// argument for that order, which lives in the comments above it — is where the order is
+// runs, and the joins are SERIAL, so whoever is joined FIRST is the one whose wait
+// cannot hold up the joins behind it (the join list inside this function's joinFn — and
+// the argument for that order, which lives in the comments above it — is where the order is
 // written out, and why it is written out rather than derived from the starts), and a
 // sweeper still holding a pool reference while the pool closes is a use-after-close rather
 // than a leak. Seven goroutines started from seven places is seven places to get that order
@@ -349,9 +350,14 @@ type backgroundSweepers struct {
 // operations with two moments, so they are two functions and the handle is what
 // carries the second one.
 //
-// THE JOIN ORDER IS UNCHANGED and it is still pool-capable-first, for the reason the
-// join list states: the goroutines that can still be mid-query are the ones waited
-// for first.
+// THE JOIN ORDER IS UNCHANGED and the rule behind it is NOT "pool-capable sweepers
+// first": that is what an earlier revision of this paragraph said, and it names a
+// property two of the seven joins do not have — the claim and login budgets join
+// SECOND and THIRD and are `ratelimit.Limiter` fields that hold no pool reference. The
+// rule the list actually implements is the one the join-order block below states by
+// name: whoever can still be blocked on something outside this process or on a lock
+// joins FIRST, and the one entry that cannot block — the presence registry — joins
+// LAST.
 func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) backgroundSweeperGroup {
 	logger := sweepers.logger
 	if logger == nil {
@@ -566,9 +572,11 @@ func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) b
 	if sweepers.storage != nil {
 		// THE SEVENTH, STARTED LAST AND JOINED THIRD, and the two orders are not the same
 		// fact: the start order is append-at-the-end because nothing depends on it, and the
-		// join order is the pool-capable half because that is the one with a reason behind
-		// it (the join list inside this function's joinFn, and the paragraphs above it,
-		// state the rule).
+		// join order puts this entry third because its statement can still be WAITING ON A
+		// LOCK when the join begins, which puts it with the entries whose work is still in
+		// flight and away from the presence registry, whose work is a map read.
+		// The paragraphs above it state that rule, and the join list inside this function's
+		// joinFn names the sequence.
 		//
 		// THE SENT VALUE IS runStorageStatLoop's OWN RETURN, for the reason the presence
 		// block above records: the loop returns ctx.Err() on every path, cancelled or not,
@@ -634,11 +642,11 @@ func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) b
 	//
 	// WHY THE ORDER MATTERS AT ALL. The join returns when every join has returned, and
 	// run() holds `defer a.store.Close()` behind it: a sweeper still holding a pool
-	// reference while the pool closes is a use-after-close rather than a leak. So the
-	// order is the rule named in the paragraph BELOW IT — "whoever can still be holding a
-	// connection joins FIRST" — and the paragraph after that one is a DIFFERENT subject
-	// (why the order is written out rather than derived from the starts), which is the
-	// order joinBackgroundSweepers' list starts in.
+	// reference while the pool closes is a use-after-close rather than a leak. The order
+	// is then the rule named in the paragraph BELOW IT — "whoever can still be blocked on
+	// something outside this process or on a lock joins FIRST" — and the paragraph after
+	// that one is a DIFFERENT subject (why the order is written out rather than derived
+	// from the starts), which is the order joinBackgroundSweepers' list starts in.
 	//
 	// THIS RULE IS CITED BY NAME AND NOT BY LINE NUMBER, and the change is the fix for four
 	// stale anchors a reader met in this block: inserting 91 lines above moved every span
@@ -659,28 +667,51 @@ func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) b
 	// WHY IT IS WRITTEN OUT AND NOT DERIVED FROM THE STARTS. THE JOINS WERE THE
 	// DECLARATION ORDER — queue, claim, login, session, pairing, presence — and the
 	// session sweeper's join therefore blocked on a slow session sweep BEFORE the claim
-	// and login budgets were joined, even though those two are the ones whose goroutines
-	// call back into the store. MEASURED with a session sweeper whose Run takes 2 s and
-	// a claim limiter whose Allow takes 2 s: the join was still inside joinSweeper for
+	// and login budgets were joined, even though the budgets' goroutines are still
+	// sweeping when their join begins and the session join sits ahead of them. MEASURED
+	// with a session sweeper whose Run takes 2 s and a claim limiter whose Allow takes 2 s:
+	// the join was still inside joinSweeper for
 	// the claim budget 500 ms after cancellation, i.e. the joins were serialised behind
 	// the slowest one ahead of them rather than waiting for each independently.
 	// AGENTS.md's "no goroutine may outlive the process" is about the process, and this
-	// is the same rule pointed at the pool: the budgets' goroutines are the ones that
-	// can still be mid-query, so they are the first two waited for.
+	// is the same rule pointed at the shutdown: whoever is joined first is the one whose
+	// wait cannot hold up the six behind it, and the entries that can still be mid-sweep
+	// or mid-wait are the ones that go first. The budgets are joined SECOND and THIRD —
+	// not first — so "the front of the list" is not a rule a reader can derive from the
+	// starts, and that is the whole reason the order is written out.
+	//
+	// WHAT THE RULE IS, AND WHY THE EARLIER FORM OF THIS PARAGRAPH DID NOT STATE IT:
+	// whoever can still be blocked on something OUTSIDE this process or on a LOCK joins
+	// FIRST, and the entry that cannot block joins LAST. That is the rule the seven joins
+	// below perform, and it is the one the storage tripwire's position rests on too. It is
+	// not "the pool-capable sweepers first", which is what this paragraph and its
+	// neighbours used to say and which does not survive contact with the list: the claim
+	// and login budgets join SECOND and THIRD and are `ratelimit.Limiter` fields —
+	// ratelimit.Memory holds a map behind a mutex, so neither touches a pool. What the two
+	// budgets DO have in common with the queue, the session sweeper and the storage probe
+	// is that their goroutine is still WORKING when the join begins: a limiter's Run joins
+	// its own eviction goroutine and sweeps once more on the way out, a queue drain sends
+	// rows, a session sweep reads and writes rows. "Does it hold a pool reference" sorts
+	// the same five entries first and says nothing about the two budgets, which is how the
+	// wrong rule stayed writeable for four paragraphs.
 	//
 	// The queue keeps its place at the front because it is the one that DRAINS on the way
-	// out and its drain is bounded by its own budget rather than by anything here. The
-	// presence registry holds NO pool reference — it is a map — so it joins LAST, after
-	// every sweeper that can still be holding a connection open. Each join waits for its
-	// own goroutine, so a sweeper that stopped early is reported rather than left running
-	// behind a silent process.
+	// out, and a drain is work that reaches outside the process and is bounded by its own
+	// budget rather than by anything here. The presence registry holds NO pool reference
+	// and, further, nothing at all it can wait on — it is a MAP — so it joins LAST, after
+	// every entry that can still be mid-sweep or holding a connection open. Each join waits
+	// for its own goroutine, so a sweeper that stopped early is reported rather than left
+	// running behind a silent process.
 	//
 	// WHERE THE STORAGE TRIPWIRE GOES AND WHY THIRD RATHER THAN LAST, which is the one
 	// position in joinBackgroundSweepers' list that had to be argued for. The rule it is
 	// placed under is the one the paragraph above states by name — "whoever can still be
-	// holding a connection joins FIRST" — and a catalog read HOLDS A POOL REFERENCE for as
-	// long as its statement runs, so it is on the pool-capable half of the list, not the
-	// memory half the presence registry is on. The citation for the rule is that paragraph
+	// blocked on something outside this process or on a lock joins FIRST" — and a catalog
+	// read is the sharpest case of that: it waits on a LOCK, and it HOLDS A POOL REFERENCE
+	// for as long as its statement runs. It is not third because it is the only entry with
+	// those two properties — the budgets are joined ahead of it and hold no pool reference
+	// — but because it belongs with the entries that can still be waiting when the join
+	// begins, not with the one that cannot. The citation for the rule is that paragraph
 	// and not the wider span around it: what follows it is a different subject (why the
 	// order is written out rather than derived from the starts).
 	//
