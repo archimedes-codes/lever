@@ -1642,17 +1642,31 @@ control surface's. Read a bullet as covering only the surface it names.
   is not a reclaim. The overwrite leaves dead tuples behind; plain `VACUUM` turns them into free space
   INSIDE THE SAME FILE and returns nothing to the operating system except a conditional truncation of
   the tail, and only a rewrite shrinks the file — which nothing in this contract schedules. **So the
-  file grows to a steady state above the live-data floor and nothing in lever measures or reclaims it**,
+  file grows to a steady state above the live-data floor and nothing in lever reclaims it**,
   and the bytes are overwhelmingly in the TOAST table — the sealed `payload` crosses the 2,032-byte
   TOAST crossover — which `pg_stat_user_tables` cannot see at all, because it excludes `^pg_toast`.
   There is no GC, no retention sweep and no per-user quota anywhere in this contract, so a long-lived
   corpus grows a hole no status code in this file reports. It is a filed follow-up card (**#38**) and
   not an oversight of these five routes; what that card's first half has shipped is **a log line, not
   a metric**: one line per `LEVER_STORAGE_STAT_INTERVAL` over the three sizes split so TOAST is
-  visible, with a `tripwire` flag against autovacuum's OWN trigger (`50 + 0.2 × reltuples`) labelled
+  visible, with a `tripwire` key against autovacuum's OWN trigger (`50 + 0.2 × reltuples`) labelled
   **local policy** rather than a community standard. It is not a bloat detector, it gates nothing, and
-  nothing in lever reads its output; an operator who reads one and finds `tripwire: true` goes to
+  nothing in lever reads its output; an operator who reads one goes to
   `docs/runbooks/sync-records-storage.md`.
+
+  ⚠ **The record's `tripwire` key is an INT WITH THREE STATES, and it is not a flag.** `1` means
+  `dead_tup` is ABOVE the trigger, `0` means it is BELOW, and **`-1` means UNKNOWN** — because
+  `pg_class.reltuples` is the sentinel `-1` until the first ANALYZE, so on a table nobody has
+  analyzed there is no denominator and the arithmetic was never run (`deadTupleTripwire`,
+  `cmd/lever/sweeper_storage.go:302-312`; emitted on the line at `:235`). **`tripwire_reason`**
+  (`:240`) carries the same fact in words, on the same line: the derivation when one was available,
+  and on the sentinel path `reltuples is -1: no ANALYZE has run, so there is no denominator`.
+  `-1` is neither "fine" nor "bad"; it is "not computable". The failure a bool spelling hides is
+  concrete: searching a JSON log for a boolean `tripwire` value finds NOTHING on **any** table —
+  including a badly bloated one, whose value is the number `1` — so the search that looks for the
+  alarm is the one search that cannot find it. A reader who greps for the boolean form gets an empty
+  result and reads it as "no table is over the trigger", which on a bloated table is the opposite of
+  the truth.
 - **The scope these five routes require is the one every device already holds, and a narrower one
   does not exist.** Every `/v1/sync` leaf requires exactly `{auth.ScopeDevice}` (`lever:device`), for
   the reason the scope rule above gives: the mint path cannot express any other value —
