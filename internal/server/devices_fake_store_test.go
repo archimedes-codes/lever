@@ -33,6 +33,12 @@ const (
 	testDeviceToken = "lever_dev_device-under-test-token"
 	testDeviceID    = "device-under-test"
 	testDeviceName  = "test-laptop"
+	// testDeviceUserID is the owning human's users.id the fake verifier stamps
+	// on the device it injects. It is IDENTITY, not a credential (see
+	// auth.Device.UserID's own doc), so a literal in a test is fine — and it is
+	// what lets the owner_id assertions discriminate a handler that reads the
+	// context's device from one that hardcodes a value.
+	testDeviceUserID = "user-under-test"
 )
 
 // devicesPath is the route both handlers serve.
@@ -89,14 +95,22 @@ func (f *fakeDeviceReader) CurrentDevice(_ context.Context, deviceID string) (st
 //
 // The Device it returns CARRIES A SCOPE, and that field is load-bearing rather
 // than decorative: RequireDeviceToken compares the route's requirement against
-// Device.Scope, so a Device with an empty Scope covers nothing and the ten d.do()
-// calls in handlers_devices_test.go would all answer 403 instead of reaching a
+// Device.Scope, and a Device with an empty Scope covers nothing — every d.do()
+// call in handlers_devices_test.go would answer 403 instead of reaching a
 // handler.
 type fakeDeviceVerifier struct {
 	// tokens records the raw tokens the middleware presented. It is how the log
 	// hygiene test knows which secret to scan the buffer for, and how it proves
 	// the request really carried a credential rather than passing vacuously.
 	tokens []string
+	// userID is the owning human's users.id stamped on the Device. The zero
+	// value therefore answers the UNOWNED device ("", per auth.Device.UserID's
+	// doc), which is the arm the owner_id tests need to reach; an owned device
+	// is built by passing testDeviceUserID through newDevicesServer. It is a
+	// FIELD rather than a constant precisely so the unowned arm is reachable:
+	// without a settable value here the arm is unreachable and its assertion
+	// would pass against a handler hardcoding "".
+	userID string
 }
 
 // VerifyDeviceToken implements auth.TokenVerifier.
@@ -105,7 +119,7 @@ func (f *fakeDeviceVerifier) VerifyDeviceToken(_ context.Context, token string) 
 	if token != testDeviceToken {
 		return auth.Device{}, fmt.Errorf("auth: no device for token: %w", auth.ErrInvalidToken)
 	}
-	return auth.Device{ID: testDeviceID, Name: testDeviceName, Scope: auth.ScopeDevice}, nil
+	return auth.Device{ID: testDeviceID, Name: testDeviceName, Scope: auth.ScopeDevice, UserID: f.userID}, nil
 }
 
 // fakeDevicePairingStore is the injected auth.PairingStore the REVOKE route is
@@ -185,6 +199,13 @@ type devicesServer struct {
 // wired: a Verifier that authenticates testDeviceToken, a real DeviceService over
 // a recording reader, and a real PairingService over a recording store.
 //
+// The userID argument is stamped on the Device the Verifier injects, so a caller
+// controls whether the authenticated device is OWNED (pass testDeviceUserID) or
+// UNOWNED (pass ""). It is a parameter rather than a constant because the
+// unowned arm of owner_id is only testable through a settable value: a fake
+// hardcoding the owned id makes the arm unreachable, and a test asserting ""
+// there would pass against a handler hardcoding "".
+//
 // It is a NEW constructor rather than a widened newPairingServer, whose signature
 // is shared by nineteen call sites and must not change. It builds over testDeps()
 // and testConfig() rather than widening either: testDeps() must stay limiter-free
@@ -192,7 +213,7 @@ type devicesServer struct {
 // existing server test would turn the nil-collaborator cases into untestable ones.
 //
 // The log buffer is returned alongside the server for the reason on devicesServer.
-func newDevicesServer(t *testing.T) (*Server, *bytes.Buffer, *devicesServer) {
+func newDevicesServer(t *testing.T, userID string) (*Server, *bytes.Buffer, *devicesServer) {
 	t.Helper()
 
 	logger, buf := newTestLogger()
@@ -200,7 +221,7 @@ func newDevicesServer(t *testing.T) (*Server, *bytes.Buffer, *devicesServer) {
 	fakes := &devicesServer{
 		reader:       &fakeDeviceReader{name: testDeviceName, createdAt: time.Date(2026, 1, 15, 11, 0, 0, 0, time.UTC)},
 		pairingStore: &fakeDevicePairingStore{},
-		verifier:     &fakeDeviceVerifier{},
+		verifier:     &fakeDeviceVerifier{userID: userID},
 	}
 
 	deps := testDeps()
