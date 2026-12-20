@@ -74,8 +74,8 @@ const (
 // revoked_at IS NULL — so the field would be a constant null on every successful
 // response. A field that cannot carry information is worse than no field.
 //
-// The three fields below are the ones the research found every precedent has and
-// lever can actually supply. Adding a fourth means a precedent that has something
+// The fields below are the ones the research found every precedent has and
+// lever can actually supply. Adding a fifth means a precedent that has something
 // lever does not, not a tidier response.
 type currentDeviceResponse struct {
 	// Name is the device's human-supplied label.
@@ -89,6 +89,16 @@ type currentDeviceResponse struct {
 	// old value, and a client must not read this field as an enforcement
 	// deadline.
 	LastUsedAt *time.Time `json:"last_used_at"`
+	// OwnerID is the users.id of the human who owns this device, or "" when the
+	// device is unowned. It is IDENTITY, never a credential — auth.Device.UserID's
+	// own doc says it is safe to log beside ID and Name — and it is the AAD's user
+	// half on the client, which is why a client that cannot read it cannot sync.
+	//
+	// It is read from the AUTHENTICATING device's context value, in the same place
+	// Name is read from, not from a second store query: the value is already on
+	// the device the middleware injected, so Devices::Current's signature stays
+	// untouched and there is no second source of truth for who owns a device.
+	OwnerID string `json:"owner_id"`
 }
 
 // handleCurrentDevice answers GET /v1/devices/current with the caller's own row.
@@ -128,6 +138,12 @@ func (s *Server) handleCurrentDevice(w http.ResponseWriter, r *http.Request) {
 			Name:       current.Name,
 			CreatedAt:  current.CreatedAt,
 			LastUsedAt: current.LastUsedAt,
+			// The owner comes from the context's device, NOT from the store row:
+			// auth.Device.UserID is devices.user_id of the authenticating
+			// device's own row, read in SQL by the verifier. Reading it here
+			// keeps Devices::Current's four-value signature untouched — one
+			// source of truth for ownership. An unowned device answers "".
+			OwnerID: device.UserID,
 		})
 	default:
 		// Driver failures, context cancellation, and anything a future store
