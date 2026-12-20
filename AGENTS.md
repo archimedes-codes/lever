@@ -219,6 +219,8 @@ not legal there is ignored, not guessed.
 approval: auto-approve
 after-tasks: review-loop
 tracker-mirror: skip
+delivery: open-pr
+merge-mode: pr-then-merge
 ```
 
 `tracker-mirror: skip` was recorded 2026-12-16, during the remote-control research run, and it
@@ -238,6 +240,23 @@ unavailable until one did. That was true when it was written and is false now: `
 be opened and merged. **This paragraph deliberately does not say which of the two the repo does**,
 because the registry already has keys for exactly that fork — `delivery` (`open-pr` | `merge`) and
 `merge-mode` (`pr-then-merge` | `direct`) — and hand-writing the answer here is how the last one
-went stale. **Neither key is present, and adding one is an owner decision, not a doc correction**:
-it changes what every future session does without asking. ADR 0011 records why the omission is
-deliberate. Until one of them is written, ask — do not infer the answer from a remote's existence.
+went stale. Neither key was present until 2026-12-17, and adding one is an owner decision rather than a doc
+correction, because it changes what every future session does without asking. ADR 0011 records why
+the omission was deliberate in the first place.
+
+**Both keys were then written by the owner on 2026-12-17**, at the close of the settings-sync run
+(card `tsk_935a89c0`), which is the run that surfaced the staleness: it resolved `after-tasks`
+against the pre-remote sentence, planned a local merge, and only discovered at the end of an
+eight-task implementation that `origin/main` had already shipped the card. The two lines it wrote:
+
+- **`delivery: open-pr`** — after the review loop exits, open a pull request rather than merging
+  locally. `CI` is a required status check on `main` enforced by the `require-ci` ruleset
+  (ADR 0011), so a branch with no PR has no gate and cannot land.
+- **`merge-mode: pr-then-merge`** — the no-open-PR branch still ends in a PR that is then merged,
+  rather than a direct push to `main`. `direct` is not chosen: it would bypass the required check
+  that ADR 0011 exists to make meaningful.
+
+Neither is an umbrella and neither implies the other. In particular **`pending-reviewers` is
+deliberately still absent** — `finish` Step 2's "wait for review" gate stays live, because merging
+over a pending human review bypasses a person's process and `approval: auto-approve` does not reach
+it. A session that wants that fork answered must be told to write it.

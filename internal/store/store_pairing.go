@@ -222,21 +222,22 @@ const deleteExpiredPairingCodesSQL = `DELETE FROM pairing_codes
 //
 // ARGUMENT ORDER IS BINDING: (ctx, userID, codeHash, deviceName, scope string,
 // expiresAt time.Time). userID is FIRST, per the contract auth's PairingStore
-// interface publishes, and scope is LAST so appending it reorders nothing that
-// was already in place. Every parameter after ctx is a string — FIVE of them now
-// rather than three — so a reordering here would NOT fail to compile: the mint
-// caller (auth.PairingService.MintPairingCode) passes positionally, and userID
-// would silently receive the code hash while codeHash received "". Do not "tidy"
+// interface publishes. scope precedes expiresAt in the signature, and the Exec
+// arguments separately follow insertCodeSQL's column order. The four string
+// parameters after ctx would NOT fail to compile if reordered: the mint caller
+// (auth.PairingService.MintPairingCode) passes positionally, and userID would
+// silently receive the code hash while codeHash received "". Do not "tidy"
 // this into alphabetical or by-importance order; the order is an interface fact,
 // not a style choice. TestInsertPairingCodeBindsUserIDFirst is the test that
 // fails if it changes, and it now asserts the scope column too.
 //
 // THE PARAMETER ORDER IS NOT THE BINDING ORDER, AND CONFLATING THEM IS THE BUG THIS
 // FUNCTION CARRIED. These parameters end scope-then-expiresAt because scope was
-// appended last, but insertCodeSQL's COLUMN list ends expires_at-then-scope, and pgx
-// binds to the columns. The Exec call therefore passes expiresAt BEFORE scope even
-// though the signature takes scope before expiresAt. Reordering the SIGNATURE to
-// make the two agree would break auth's PairingStore; reordering the ARGUMENTS to
+// inserted before the pre-existing expiresAt parameter, but insertCodeSQL's
+// COLUMN list ends expires_at-then-scope, and pgx binds to the columns. The
+// Exec call therefore passes expiresAt BEFORE scope even though the signature
+// takes scope before expiresAt. Reordering the SIGNATURE to make the two agree
+// would break auth's PairingStore; reordering the ARGUMENTS to
 // match the columns is the fix, and it is what the call site does.
 //
 // TestInsertStatementsBindArgumentsToTheirOwnColumns is the no-database guard on that
@@ -289,10 +290,9 @@ func (p *PG) InsertPairingCode(ctx context.Context, userID, codeHash, deviceName
 // expires_at and the scope 0011_pairing_code_scope.sql added.
 //
 // THE COLUMN LIST AND THE EXEC ARGUMENT LIST ARE TWO ORDERS, AND ONLY ONE OF THEM IS
-// THE FUNCTION'S SIGNATURE. The signature ends (…, scope string, expiresAt time.Time)
-// and scope stays LAST there, so appending it reorders nothing that was already in
-// place. But pgx binds $1..$5 to the COLUMNS in the order they are listed, so the
-// arguments at the call site must follow the COLUMN list — expires_at fourth, scope
+// THE FUNCTION'S SIGNATURE. The signature ends (…, scope string, expiresAt time.Time),
+// not with scope. But pgx binds $1..$5 to the COLUMNS in the order they are
+// listed, so the arguments at the call site must follow the COLUMN list — expires_at fourth, scope
 // fifth — and not the parameter list. Those two orders differ by exactly one
 // transposition, and this call site had it backwards: `scope` was bound into the
 // `expires_at` slot and `expiresAt` into `scope`'s, so every mint handed PostgreSQL the

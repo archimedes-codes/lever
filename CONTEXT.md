@@ -114,9 +114,9 @@ as VS Code's model, is not VS Code's scope set: `ConfigurationScope` has seven m
 
 **Scope** (`devices.scope`):
 The permission dimension a device token carries, checked against what the route it names
-requires. It is a closed `resource:action` string, not a list a client picks from, and every
-device lever mints today holds the one default: `lever:device`, which `NOT NULL DEFAULT` in
-0005_devices_scope.sql pins. A route with no declared requirement answers 503 rather than
+requires. It is a closed `resource:action` string, not a list a client picks from, and a device
+lever mints with an omitted scope holds the one default: `lever:device`, which `NOT NULL DEFAULT`
+in 0005_devices_scope.sql pins. A route with no declared requirement answers 503 rather than
 granting anything. The vocabulary has a SECOND issuable value, `lever:sync` (`auth.ScopeSync`),
 which a minted pairing code can carry when its minter asks for one —
 `docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md` (**ADR 0014**) records it —

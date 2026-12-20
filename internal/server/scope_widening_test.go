@@ -38,21 +38,24 @@ import (
 
 // TestASyncOnlyDeviceIsAdmittedByEverySyncRoute drives all five /v1/sync leaves
 // with a credential whose Device.Scope is auth.ScopeSync ALONE and asserts that
-// none of them answers 403.
+// the middleware admits it.
 //
-// ⚠️ THE ASSERTION IS ONLY "NOT 403", AND THAT IS DELIBERATE. The middleware's
-// gate is what is under test here — auth.RequireDeviceToken's Covers check
-// against the widened requirement — and NOT the handlers' arms behind it. Four of
-// the five leaves will answer 400 or 500 on this call: an empty push body, a pull
-// with no cursor, a vault GET against a fake whose vault lookup was never armed.
-// Those statuses are the HANDLERS' business and handlers_sync_test.go and
-// handlers_sync_vault_test.go already pin them with real fixtures; restating them
-// here would couple a scope test to a body-shape test and would make this file
-// fail for a reason that has nothing to do with scope.
+// ⚠️ THE ASSERTION REJECTS MIDDLEWARE AND ROUTING FAILURES, NOT HANDLER STATUSES.
+// The middleware's gate is what is under test here — auth.RequireDeviceToken's
+// Covers check against the widened requirement — and NOT the handlers' arms
+// behind it. The current leaves answer 400 or 200 with these fixtures: an empty
+// push body and a vault PUT are malformed, while the reads succeed. Those exact
+// statuses are the HANDLERS' business and handlers_sync_test.go and
+// handlers_sync_vault_test.go already pin them with real fixtures; restating
+// them here would couple a scope test to a body-shape test and would make this
+// file fail for a reason that has nothing to do with scope.
 //
-// A 403 means the widening did not work. Anything else means the middleware let
-// the credential through and the request went as far as a handler, which is the
-// whole claim.
+// A 401 means the credential did not authenticate, a 403 means the widening did
+// not work, a 503 means token lookup or scope resolution failed, and a 404/405
+// means the route was not dispatched. Any of those fails the test. The absence
+// of a WWW-Authenticate challenge also excludes the middleware's authentication
+// and scope responses. Other statuses are logged rather than asserted because
+// they came from a handler, which is the whole claim.
 //
 // THE FIVE ARE ONE VERB-SET OVER THREE PATTERNS, which is why the list is five
 // rows and routeScopes carries three keys: POST and GET /v1/sync/records share a
@@ -72,17 +75,23 @@ func TestASyncOnlyDeviceIsAdmittedByEverySyncRoute(t *testing.T) {
 	} {
 		t.Run(leaf.method+" "+leaf.path, func(t *testing.T) {
 			rec := d.do(t, leaf.method, leaf.path, syncTestTokenSyncOnly, leaf.body)
-			if rec.Code == http.StatusForbidden {
-				t.Errorf("%s %s as a device holding lever:sync alone = 403 (body %q): "+
-					"the /v1/sync* keys did not admit it. A device minted the second "+
-					"member of the vocabulary must pass these five leaves, which is "+
-					"the whole of card #39's route change", leaf.method, leaf.path,
+			switch rec.Code {
+			case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
+				http.StatusMethodNotAllowed, http.StatusServiceUnavailable:
+				t.Errorf("%s %s as a device holding lever:sync alone = %d (body %q): "+
+					"authentication, scope resolution, or routing refused the request before "+
+					"handler admission. A device minted the second member of the vocabulary "+
+					"must pass the widened /v1/sync* keys", leaf.method, leaf.path, rec.Code,
 					rec.Body.String())
 			}
-			// The status is logged rather than asserted on, because a reader
-			// debugging a 403 regression wants to see what the leaf actually
-			// answered. The t.Errorf above is the assertion; this line is
-			// only the evidence trail.
+			if challenge := rec.Header().Get("WWW-Authenticate"); challenge != "" {
+				t.Errorf("%s %s carried WWW-Authenticate %q: the auth middleware refused "+
+					"the credential instead of admitting it to the handler", leaf.method,
+					leaf.path, challenge)
+			}
+			// The handler's status is logged rather than asserted on: the current
+			// fixtures answer 400 for the two empty-body writes and 200 for the
+			// reads, but those shapes belong to the handlers' own tests.
 			t.Logf("%s %s answered %d (body %q)", leaf.method, leaf.path, rec.Code, rec.Body.String())
 		})
 	}

@@ -187,13 +187,12 @@ func NormaliseScope(scope string) (string, error) {
 // claimable for PairingCodeTTL and yields exactly one device.
 //
 // ARGUMENT ORDER IS BINDING: (ctx, userID, deviceName, scope string). userID goes
-// second, immediately after ctx, to match PairingStore.InsertPairingCode's
-// binding order, and scope is LAST so appending it reorders nothing that was
-// already in place. FOUR parameters after ctx are strings now rather than three,
-// so a reordering here would NOT fail to compile: the store would receive the
-// device name where the owner belongs and "" where the code hash belongs. Do not
-// "tidy" this into alphabetical or by-importance order; the order is an interface
-// fact.
+// second, immediately after ctx, and scope follows deviceName before this method
+// supplies expiresAt to PairingStore.InsertPairingCode. The three parameters
+// after ctx are strings, so a reordering here would NOT fail to compile: the
+// store would receive the device name where the owner belongs and "" where the
+// code hash belongs. Do not "tidy" this into alphabetical or by-importance
+// order; the order is an interface fact.
 //
 // userID is "" for "no owner", which is a supported state and what an
 // operator-run mintpair passes: the claim copies "" onto the device it creates

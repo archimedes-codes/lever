@@ -191,9 +191,9 @@ func TestInsertPairingCodeBindsUserIDFirst(t *testing.T) {
 	const plaintext = "lever_pair_orderProofCodeWithEnoughLengthToBeReal00"
 	codeHash := hashToken(plaintext)
 
-	// userID FIRST, exactly as the signature reads, and the scope LAST. The scope
-	// is the second vocabulary member rather than the default so that landing in
-	// the wrong column — or in no column at all — is visible.
+	// userID FIRST, exactly as the signature reads, and scope before expiresAt. The
+	// scope is the second vocabulary member rather than the default so that landing
+	// in the wrong column — or in no column at all — is visible.
 	if err := p.InsertPairingCode(ctx, userID, codeHash, "order-proof", "lever:sync",
 		time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode(ctx, userID, codeHash, ..., \"lever:sync\", ...) returned an error: %v", err)
@@ -222,8 +222,8 @@ func TestInsertPairingCodeBindsUserIDFirst(t *testing.T) {
 		t.Errorf("pairing_codes.user_id = %v, want %q; userID is not in the slot it claims", gotOwner, userID)
 	}
 	if gotScope != "lever:sync" {
-		t.Errorf("pairing_codes.scope = %q, want %q; scope is the LAST argument and a reorder "+
-			"would move it into device_name or out to the migration's DEFAULT", gotScope, "lever:sync")
+		t.Errorf("pairing_codes.scope = %q, want %q; scope precedes expiresAt in the signature and "+
+			"follows expires_at in the SQL columns, so a reorder would move it into another column", gotScope, "lever:sync")
 	}
 
 	// And the claim carries that owner onto the device.

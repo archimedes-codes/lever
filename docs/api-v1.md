@@ -11,7 +11,7 @@ json-schema'` over the repo finds exactly one hit, a research note that mentions
 generator would be a toolchain for a document no code reads, and the settled four-direct-dependency
 count in `AGENTS.md` would move for nothing. **The executable half of the contract is the tests**, and
 the key-set assertions are the ones to trust when this file and the code disagree:
-`TestCurrentDeviceCarriesExactlyThreeKeys` is the idiom, decoding a response into
+`TestCurrentDeviceCarriesExactlyFourKeys` is the idiom, decoding a response into
 `map[string]json.RawMessage` rather than a struct, because **a struct cannot notice a key it has no
 field for**. Its settings siblings are `TestSettingsGetCarriesExactlyThreeKeys` and
 `TestSettingsPutCarriesExactlyTwoKeys`.
@@ -314,11 +314,11 @@ front of the handler can still answer one; see below this section's status table
 
 **Request.** No body and no parameters. `Authorization: Bearer <token>` is the whole request.
 
-**Response — exactly three keys**, asserted by `TestCurrentDeviceCarriesExactlyThreeKeys`, which also
+**Response — exactly four keys**, asserted by `TestCurrentDeviceCarriesExactlyFourKeys`, which also
 asserts `revoked_at` and `id` are ABSENT by name:
 
 ```json
-{"name":"my laptop","created_at":"2026-12-14T01:52:00Z","last_used_at":"2026-12-14T02:10:31Z"}
+{"name":"my laptop","created_at":"2026-12-14T01:52:00Z","last_used_at":"2026-12-14T02:10:31Z","owner_id":"usr_9f2c1a"}
 ```
 
 `last_used_at` is `null` when the device has never been seen since lever started recording it, and it
@@ -327,9 +327,18 @@ nothing in lever retires a device for an old value. `revoked_at` is absent by de
 oversight: a device that reached this route is authenticated and therefore not revoked, so the field
 could only ever be `null`, and a field that cannot carry information is worse than no field.
 
+`owner_id` is the `users.id` of the human who owns this device — IDENTITY, never a credential, safe to
+log beside the device's own id and name — and it is the AAD's user half on a sync client, which is why
+a client that cannot read it cannot sync. **An empty `owner_id` means the device is UNOWNED**, and a
+client must refuse to seal records under one: every record an install seals is authenticated under that
+string, so an empty owner is a fail-closed AAD and sealing under anything else (a device name, say)
+would be a fail-silent one. `TestCurrentDeviceAnswersAnUnownedDeviceWithAnEmptyOwnerID` pins that the
+key is still PRESENT with an empty string on an unowned device, through a settable fake verifier, so
+the assertion is non-vacuous.
+
 | Status | Body | When |
 | --- | --- | --- |
-| **200 OK** | the three keys above | The caller's own row. |
+| **200 OK** | the four keys above | The caller's own row. |
 | **401 Unauthorized** | `{"error":"invalid token"}` | The credential is missing, malformed, unknown, or belongs to a revoked device. The message is fixed: a revoked token and a never-minted one are the same answer, and the 401 path's header is pinned unchanged by `TestUnauthorizedHeaderIsUnchangedByScope` (a bare `WWW-Authenticate: Bearer`, no attributes). |
 | **500 Internal Server Error** | `{"error":"the device could not be read"}` | A driver failure or a cancelled context. Never a 401. |
 | **503 Service Unavailable** | `{"error":"device management is unavailable: no database is configured"}` | No database, so `Deps.Devices` is nil. |
@@ -1672,30 +1681,49 @@ control surface's. Read a bullet as covering only the surface it names.
   is not a reclaim. The overwrite leaves dead tuples behind; plain `VACUUM` turns them into free space
   INSIDE THE SAME FILE and returns nothing to the operating system except a conditional truncation of
   the tail, and only a rewrite shrinks the file — which nothing in this contract schedules. **So the
-  file grows to a steady state above the live-data floor and nothing in lever measures or reclaims it**,
+  file grows to a steady state above the live-data floor and nothing in lever reclaims it**,
   and the bytes are overwhelmingly in the TOAST table — the sealed `payload` crosses the 2,032-byte
   TOAST crossover — which `pg_stat_user_tables` cannot see at all, because it excludes `^pg_toast`.
   There is no GC, no retention sweep and no per-user quota anywhere in this contract, so a long-lived
   corpus grows a hole no status code in this file reports. It is a filed follow-up card (**#38**) and
   not an oversight of these five routes; what that card's first half has shipped is **a log line, not
   a metric**: one line per `LEVER_STORAGE_STAT_INTERVAL` over the three sizes split so TOAST is
-  visible, with a `tripwire` flag against autovacuum's OWN trigger (`50 + 0.2 × reltuples`) labelled
+  visible, with a `tripwire` key against autovacuum's OWN trigger (`50 + 0.2 × reltuples`) labelled
   **local policy** rather than a community standard. It is not a bloat detector, it gates nothing, and
-  nothing in lever reads its output; an operator who reads one and finds `tripwire: true` goes to
+  nothing in lever reads its output; an operator who reads one goes to
   `docs/runbooks/sync-records-storage.md`.
+
+  ⚠ **The record's `tripwire` key is an INT WITH THREE STATES, and it is not a flag.** `1` means
+  `dead_tup` is ABOVE the trigger, `0` means it is BELOW, and **`-1` means UNKNOWN** — because
+  `pg_class.reltuples` is the sentinel `-1` until the first ANALYZE, so on a table nobody has
+  analyzed there is no denominator and the arithmetic was never run (`deadTupleTripwire`,
+  `cmd/lever/sweeper_storage.go:302-312`; emitted on the line at `:235`). **`tripwire_reason`**
+  (`:240`) carries the same fact in words, on the same line: the derivation when one was available,
+  and on the sentinel path `reltuples is -1: no ANALYZE has run, so there is no denominator`.
+  `-1` is neither "fine" nor "bad"; it is "not computable". The failure a bool spelling hides is
+  concrete: searching a JSON log for a boolean `tripwire` value finds NOTHING on **any** table —
+  including a badly bloated one, whose value is the number `1` — so the search that looks for the
+  alarm is the one search that cannot find it. A reader who greps for the boolean form gets an empty
+  result and reads it as "no table is over the trigger", which on a bloated table is the opposite of
+  the truth.
 - **The scope these five routes require accepts a device holding `lever:device` OR `lever:sync`.**
   Every `/v1/sync` leaf requires `{auth.ScopeDevice, auth.ScopeSync}` (`internal/server/scope_resolver.go`'s
   three keys, one per pattern, because the table is keyed on the chi pattern and one key covers every
   verb on it), and `ScopeSet.Covers` is exact set membership over the requirement compared against the
-  **one** scope string a `Device` carries — so either value passes all five handlers. The second value
-  is real: `auth.ScopeSync` is the vocabulary's second member and a minted pairing code can carry it,
-  which is what card #39 shipped (`docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md`,
+  **one** scope string a `Device` carries — so either value passes the scope gate on all five handlers.
+  The second value is real: `auth.ScopeSync` is the vocabulary's second member and a minted pairing code
+  can carry it, which is what card #39 shipped (`docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md`,
   **ADR 0014**). **No route was narrowed**, and the reason is that `Device.Scope` holds one string: a
-  `{auth.ScopeSync}`-only requirement would 403 every device minted today. So a device minted
-  `lever:sync` — `go run ./internal/cmd/mintpair -scope lever:sync` is the only way outside a Go test
-  to produce one — passes these five leaves and is refused by the other eleven `routeScopes` keys,
-  which ADR 0014 records under "What this decision does NOT close" alongside the two-change follow-up
-  (a list-valued `devices.scope` plus a splitting `Covers`) that would make the cumulative state real.
+  `{auth.ScopeSync}`-only requirement would 403 every device minted today.
+
+  `go run ./internal/cmd/mintpair -scope lever:sync` is the only way outside a Go test to produce that
+  scope, and the resulting device is intentionally OWNERLESS: after a claim, the sync handlers answer
+  403 for a missing owner. The flag therefore proves route-scope admission only; it does not provision
+  an owned sync identity. Assigning an owner to non-default CLI mints, and providing a supported
+  retirement path for ownerless credentials, require a product decision and are not changed here.
+  ADR 0014 records the remaining single-value limitation under "What this decision does NOT close"
+  alongside the two-change follow-up (a list-valued `devices.scope` plus a splitting `Covers`) that
+  would make the cumulative state real.
 - **`GET`/`PUT /v1/settings` is UNCHANGED, and total sync did not migrate it.** Sections 4 and 5
   describe exactly what they described before this feature landed: same two routes, same three-key GET,
   same two-key PUT, same `ETag`/`If-Match` CAS, same 256 KiB bound. Total sync adds tables BESIDE
@@ -1801,7 +1829,7 @@ control surface's. Read a bullet as covering only the surface it names.
 | --- | --- |
 | The claim status taxonomy and its four store sentinels | `internal/server/handlers_pairing.go`, `internal/server/handlers_pairing_test.go` |
 | The claim attempt budget and its 429 | `internal/server/claim_budget.go`, `internal/server/claim_budget_test.go` |
-| The device routes' three-key body and the absent keys | `internal/server/handlers_devices.go`, `TestCurrentDeviceCarriesExactlyThreeKeys` |
+| The device routes' four-key body and the absent keys | `internal/server/handlers_devices.go`, `TestCurrentDeviceCarriesExactlyFourKeys` |
 | The 204 with no body | `internal/server/respond.go` (the 204 arm), `cmd/lever/devices_test.go` end to end |
 | The settings key sets, headers and the conditional GET | `internal/server/handlers_settings.go`, `internal/server/handlers_settings_test.go` |
 | 428 / 400 / 413 request validation | `internal/server/settings_put_validation_test.go` |
@@ -1909,7 +1937,7 @@ this file's contract (section 19). `TestControlCommandOverRateIsA429CarryingRetr
 root does not, so it proves the handler's arm and not the deployment's (see the "not a guarantee"
 bullet above).
 
-| The seven control routes' registrations and their flat patterns — this half is sound and unchanged — and the seven scope keys, whose VALUES are pinned by `TestResolverResolvesEachProtectedRoute` rather than by the presence-only list: the seven control keys stay `{auth.ScopeDevice}` and are NOT widened by ADR 0014 | `internal/server/routes.go` (`routeControl`), `internal/server/scope_resolver.go` (`routeScopes`), `internal/server/scope_resolver_test.go` (`TestResolverResolvesEachProtectedRoute` for the seven control rows' VALUES, `TestEveryProtectedRouteHasADeclaredScope`'s pinned list — **eighteen** method+path rows, the claim route being unauthenticated — for PRESENCE, and `TestUndeclaredRouteScopeTableHasNoWebEntries`), `internal/server/scope_widening_test.go` (`TestASyncOnlyDeviceIsRefusedByANonSyncRoute`, which is the control surface's half of "widened rather than narrowed"), `docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md` |
+| The seven control routes' registrations and their flat patterns, and the seven current scope values | `internal/server/routes.go` (`routeControl`), `internal/server/scope_resolver.go` (`routeScopes` — the source for the current values, which remain `{auth.ScopeDevice}` and are NOT widened by ADR 0014), `internal/server/scope_resolver_test.go` (`TestEveryProtectedRouteHasADeclaredScope`'s pinned list — **eighteen** method+path rows, the claim route being unauthenticated — for PRESENCE, and `TestUndeclaredRouteScopeTableHasNoWebEntries`) |
 | **The closed event vocabulary (five names) and that only `command` and `revoked` are written** | `internal/server/control_wire.go`, `TestControlEventNamesAreTheClosedSet`, and the two `writeSSE` call sites in `internal/server/handlers_control_stream.go` |
 | **The command verbs (five) and the decision enum (two, with no `option_id`)** | `internal/server/control_wire.go` (`validCommandVerbs`, `Decision`, `DecisionAllow`, `DecisionReject`), `TestDecisionEnumHasExactlyTwoMembers`, `TestCommandVerbVocabularyIsTheFiveTheLedgerNames`, and `TestControlVocabularyHasNoPolicyWriteField` — R1 as an executable rule |
 | The stream's four headers, its flush, and that it is never gzipped | `TestControlStreamSetsTheSSEHeadersAndFlushes`, `TestControlStreamIsNotGzippedForAClientThatAsksForIt`, `writeStreamHeaders` |
