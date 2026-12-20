@@ -66,6 +66,24 @@ func TestResolverResolvesEachProtectedRoute(t *testing.T) {
 		// row while the nested form still passed chi's own Find.
 		{http.MethodGet, "/v1/settings", auth.ScopeSet{auth.ScopeDevice}},
 		{http.MethodPut, "/v1/settings", auth.ScopeSet{auth.ScopeDevice}},
+		// THE FIVE SYNC LEAVES, and these are the first rows in this table that
+		// assert a scope VALUE other than auth.ScopeDevice. The five are one
+		// verb-set over three PATTERNS — POST and GET /v1/sync/records share a
+		// key, GET and PUT /v1/sync/vault do, /v1/sync/manifest has one verb — so
+		// five method+path rows land on three keys, which is what the widened
+		// entries below name.
+		//
+		// ⚠️ THE EXPECTED SET IS WRITTEN IN THE ORDER routeScopes HOLDS IT. The
+		// assertion compares got.String() against rt.want.String() and
+		// ScopeSet.String() joins the slice AS STORED rather than a sorted copy:
+		// the widened keys are declared device-then-sync, so writing the same two
+		// members sync-first would render them the other way round and fail on
+		// the ORDER of a set whose MEMBERSHIP is correct.
+		{http.MethodPost, "/v1/sync/records", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
+		{http.MethodGet, "/v1/sync/records", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
+		{http.MethodGet, "/v1/sync/manifest", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
+		{http.MethodGet, "/v1/sync/vault", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
+		{http.MethodPut, "/v1/sync/vault", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
 	} {
 		t.Run(rt.method+" "+rt.path, func(t *testing.T) {
 			got, ok := resolveOn(t, srv, rt.method, rt.path)
@@ -606,6 +624,27 @@ func resolveOn(t *testing.T, srv *Server, method, path string) (auth.ScopeSet, b
 		// rather than as a missing fixture.
 		r.Get("/v1/settings", scratchHandler)
 		r.Put("/v1/settings", scratchHandler)
+		// THE FIVE SYNC LEAVES, FLAT AND METHOD-BY-METHOD, matching routes.go's
+		// routeSync registration exactly. A table row alone is not sufficient:
+		// the scratch router has to REGISTER the path or chi's Find answers no
+		// route and the 404/405 guard below fires.
+		//
+		// ⚠️ NESTING THESE WOULD BREAK A DIFFERENT TEST, which is why they are
+		// flat rather than inside an r.Route("/v1/sync"). This function never
+		// calls chi.Walk, so routeSettings' trailing-slash story does not apply
+		// here: resolveOn resolves through chi.Find, and a nested
+		// r.Route("/v1/sync") + r.Post("/records") makes resolveRouteScopes
+		// miss the key so ok comes back false and the CALLER's guard in
+		// TestResolverResolvesEachProtectedRoute fires with "reported no
+		// requirement" — not a 404, which is what the guard at the bottom of
+		// this function catches. chi.Walk's flat rule is
+		// TestEveryProtectedRouteHasADeclaredScope's business, via
+		// deviceTokenProtectedRoutes. Register all five flat, for BOTH reasons.
+		r.Post("/v1/sync/records", scratchHandler)
+		r.Get("/v1/sync/records", scratchHandler)
+		r.Get("/v1/sync/manifest", scratchHandler)
+		r.Get("/v1/sync/vault", scratchHandler)
+		r.Put("/v1/sync/vault", scratchHandler)
 	})
 
 	req := httptest.NewRequest(method, path, nil)

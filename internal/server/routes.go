@@ -365,13 +365,21 @@ func (s *Server) routeSettings(r chi.Router) {
 // would find no key, and TestEveryProtectedRouteHasADeclaredScope would fail
 // the leaf rather than the table.
 //
-// NO NEW SCOPE rides on this group: every leaf requires {auth.ScopeDevice},
-// which is what every existing device holds. A distinct scope cannot be ISSUED
-// (store_pairing.go hard-codes defaultDeviceScope; 0005 pins the column
-// DEFAULT), so a lever:sync entry here would 403 every device in existence —
-// the live lockout scope_resolver.go's header and ADR 0005's Decision 12 both
-// warn against. A distinct scope is follow-up work — board card #39, a scope
-// parameter on the mint path.
+// THE FIVE LEAVES WIDENED, NOT NARROWED, and the reason is on the credential
+// side rather than the requirement side: each key in scope_resolver.go's
+// routeScopes now names a two-member set, device or sync, so a device holding
+// EITHER value passes and every device minted today keeps passing. A
+// sync-ONLY entry here would be the opposite move and would 403 every device in
+// existence — Device.Scope holds ONE string, nothing in the tree splits
+// it, so a device cannot hold both — the live lockout scope_resolver.go's header
+// and ADR 0006's Decision 12 both warn against. (⚠️ The citation that used to sit
+// here was "ADR 0005's Decision 12"; ADR 0005 has NO numbered decisions — its
+// headings are "## Why this reopens ADR 0002", "## Considered options",
+// "## Consequences" and "## Supersedes" — and Decision 12 is ADR 0006's, at
+// docs/decisions/0006-settings-sync.md:151.) A device minted lever:sync-only
+// passes these five leaves and is refused on the other thirteen keys, which is
+// ADR 0014's "What this decision does NOT close" and not an oversight of this
+// card.
 func (s *Server) routeSync(r chi.Router) {
 	r.Group(func(r chi.Router) {
 		r.Use(

@@ -616,7 +616,10 @@ func TestDecisionRelayAdapterForwardsTheFourArgumentsWhereTheSeamSays(t *testing
 
 // TestMinterAdapterForwardsTheOwnerAndTheDeviceName: the mapping is one line,
 // and a one-line mapping that drops the owner mints an OWNERLESS code — which is
-// a supported store state, so nothing downstream would notice.
+// a supported store state, so nothing downstream would notice. The scope is
+// asserted alongside them because the adapter now SUPPLIES one rather than
+// forwarding it: "" means the default scope, and a mapping that dropped it
+// entirely would be the same class of silent drop.
 func TestMinterAdapterForwardsTheOwnerAndTheDeviceName(t *testing.T) {
 	codes := &fakePairingCodes{}
 	adapter := minterAdapter{pairing: auth.NewPairingService(codes, quietLogger())}
@@ -632,19 +635,28 @@ func TestMinterAdapterForwardsTheOwnerAndTheDeviceName(t *testing.T) {
 		t.Errorf("MintPairingCode received (%q, %q), want (user-1, laptop)",
 			codes.lastUserID, codes.lastDeviceName)
 	}
+	// "" reaches the STORE as auth.ScopeDevice: the mint substitutes it before
+	// the insert, so the recorded value is the default rather than the empty one
+	// the adapter passed.
+	if codes.lastScope != auth.ScopeDevice {
+		t.Errorf("MintPairingCode stored scope %q, want %q: the adapter passes \"\" and the "+
+			"service substitutes the default, so an empty scope here means the substitution "+
+			"is missing", codes.lastScope, auth.ScopeDevice)
+	}
 }
 
-// fakePairingCodes is auth.PairingStore for the minter test. It records the two
-// arguments the adapter is responsible for forwarding and stores the code the
-// service minted, the way the real store does.
+// fakePairingCodes is auth.PairingStore for the minter test. It records the
+// arguments the adapter is responsible for reaching the store with and stores the
+// code the service minted, the way the real store does.
 type fakePairingCodes struct {
 	lastUserID     string
 	lastDeviceName string
+	lastScope      string
 	codeHash       string
 }
 
-func (f *fakePairingCodes) InsertPairingCode(_ context.Context, userID, codeHash, deviceName string, _ time.Time) error {
-	f.lastUserID, f.codeHash, f.lastDeviceName = userID, codeHash, deviceName
+func (f *fakePairingCodes) InsertPairingCode(_ context.Context, userID, codeHash, deviceName, scope string, _ time.Time) error {
+	f.lastUserID, f.codeHash, f.lastDeviceName, f.lastScope = userID, codeHash, deviceName, scope
 	return nil
 }
 
@@ -657,11 +669,13 @@ func (f *fakePairingCodes) DeviceByTokenHash(context.Context, string) (string, s
 }
 
 // DeviceScopeByTokenHash is unreachable from the minter test, which is about
-// userID reaching InsertPairingCode and must not gain a scope answer: a fake
-// that resolved a device here would turn a test about minting into a test about
-// verification. It fails loudly, in the same voice as its neighbours. The four
-// strings are the scoped lookup's whole shape — id, name, scope and the device's
-// owner id — so the miss carries four empties with the error.
+// userID and the scope reaching InsertPairingCode and MUST NOT gain a scope
+// ANSWER: a fake that resolved a device here would turn a test about minting
+// into a test about verification. The rule is about the READ side only — the
+// WRITE side does take a scope, and records it (see lastScope above). It fails
+// loudly, in the same voice as its neighbours. The four strings are the scoped
+// lookup's whole shape — id, name, scope and the device's owner id — so the miss
+// carries four empties with the error.
 func (*fakePairingCodes) DeviceScopeByTokenHash(context.Context, string) (string, string, string, string, error) {
 	panic("fakePairingCodes.DeviceScopeByTokenHash must not be called by the minter test")
 }

@@ -291,7 +291,7 @@ func (s *liveDeviceStore) DeviceByTokenHash(_ context.Context, tokenHash string)
 }
 
 // InsertPairingCode fails loudly: nothing in this file mints.
-func (*liveDeviceStore) InsertPairingCode(context.Context, string, string, string, time.Time) error {
+func (*liveDeviceStore) InsertPairingCode(context.Context, string, string, string, string, time.Time) error {
 	panic("liveDeviceStore.InsertPairingCode must not be called by a router auth test")
 }
 

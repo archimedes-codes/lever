@@ -31,7 +31,7 @@ func TestDeviceByTokenHashFindsAnActiveDeviceThenFailsAfterRevoke(t *testing.T) 
 	ctx := t.Context()
 
 	codeHash := freshCodeHash(t, "revoke")
-	if err := p.InsertPairingCode(ctx, "", codeHash, "lost-laptop", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "lost-laptop", defaultDeviceScope, time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 	deviceID, token, err := p.ClaimPairingCode(ctx, codeHash)
@@ -69,7 +69,7 @@ func TestNoPlaintextCodeOrTokenIsStored(t *testing.T) {
 	const plaintext = "lever_pair_thisIsAVeryKnownPlaintextCodeDoNotStoreIt0"
 	codeHash := hashToken(plaintext)
 
-	if err := p.InsertPairingCode(ctx, "", codeHash, "secret-check", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "secret-check", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 
@@ -112,7 +112,7 @@ func TestUserIDRoundTripsAsNullable(t *testing.T) {
 
 	// "" -> NULL -> the device it creates is unowned.
 	codeHash := freshCodeHash(t, "unowned")
-	if err := p.InsertPairingCode(ctx, "", codeHash, "unowned-device", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "unowned-device", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 	deviceID, _, err := p.ClaimPairingCode(ctx, codeHash)
@@ -145,7 +145,7 @@ func TestUserIDRoundTripsAsNullable(t *testing.T) {
 	})
 
 	ownedHash := freshCodeHash(t, "owned")
-	if err := p.InsertPairingCode(ctx, userID, ownedHash, "owned-device", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, userID, ownedHash, "owned-device", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() with an owner returned an error: %v", err)
 	}
 	ownedID, _, err := p.ClaimPairingCode(ctx, ownedHash)
@@ -165,9 +165,15 @@ func TestUserIDRoundTripsAsNullable(t *testing.T) {
 // TestInsertPairingCodeBindsUserIDFirst is the DATA-LEVEL proof of the parameter
 // order, and the only test in the tree that can give it. reflect sees types, not
 // names, so TestPairingStoreMethodShapesArePinned cannot distinguish (userID, codeHash)
-// from (codeHash, userID) — all three are strings, and a reordering compiles
-// cleanly. Here it cannot: a swapped pair puts a code hash into the user_id
+// from (codeHash, userID) — four strings now rather than three, and a reordering
+// compiles cleanly. Here it cannot: a swapped pair puts a code hash into the user_id
 // column, the foreign key rejects it, and the insert or the claim fails loudly.
+//
+// The SCOPE assertion below is the same proof extended to the fifth argument, and
+// it is the only thing bounding the reorder hazard the mint signature carries: a
+// userID<->scope swap is undetectable exactly when the scope is "", and "" is the
+// value most callers pass. Passing a NON-empty scope here is what makes the
+// assertion falsifiable.
 func TestInsertPairingCodeBindsUserIDFirst(t *testing.T) {
 	p := openLivePG(t)
 	ctx := t.Context()
@@ -185,9 +191,12 @@ func TestInsertPairingCodeBindsUserIDFirst(t *testing.T) {
 	const plaintext = "lever_pair_orderProofCodeWithEnoughLengthToBeReal00"
 	codeHash := hashToken(plaintext)
 
-	// userID FIRST, exactly as the signature reads.
-	if err := p.InsertPairingCode(ctx, userID, codeHash, "order-proof", time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("InsertPairingCode(ctx, userID, codeHash, ...) returned an error: %v", err)
+	// userID FIRST, exactly as the signature reads, and scope before expiresAt. The
+	// scope is the second vocabulary member rather than the default so that landing
+	// in the wrong column — or in no column at all — is visible.
+	if err := p.InsertPairingCode(ctx, userID, codeHash, "order-proof", "lever:sync",
+		time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("InsertPairingCode(ctx, userID, codeHash, ..., \"lever:sync\", ...) returned an error: %v", err)
 	}
 
 	// The code hash landed in code_hash, not in user_id or device_name.
@@ -195,10 +204,11 @@ func TestInsertPairingCodeBindsUserIDFirst(t *testing.T) {
 		gotHash  string
 		gotOwner any
 		gotName  string
+		gotScope string
 	)
 	err := p.Pool().QueryRow(ctx,
-		`SELECT code_hash, COALESCE(user_id, ''), device_name FROM pairing_codes WHERE code_hash = $1`,
-		codeHash).Scan(&gotHash, &gotOwner, &gotName)
+		`SELECT code_hash, COALESCE(user_id, ''), device_name, scope FROM pairing_codes WHERE code_hash = $1`,
+		codeHash).Scan(&gotHash, &gotOwner, &gotName, &gotScope)
 	if err != nil {
 		t.Fatalf("the inserted row is not where code_hash says it should be: %v", err)
 	}
@@ -210,6 +220,10 @@ func TestInsertPairingCodeBindsUserIDFirst(t *testing.T) {
 	}
 	if gotOwner != userID {
 		t.Errorf("pairing_codes.user_id = %v, want %q; userID is not in the slot it claims", gotOwner, userID)
+	}
+	if gotScope != "lever:sync" {
+		t.Errorf("pairing_codes.scope = %q, want %q; scope precedes expiresAt in the signature and "+
+			"follows expires_at in the SQL columns, so a reorder would move it into another column", gotScope, "lever:sync")
 	}
 
 	// And the claim carries that owner onto the device.
@@ -225,6 +239,39 @@ func TestInsertPairingCodeBindsUserIDFirst(t *testing.T) {
 	}
 	if deviceOwner != userID {
 		t.Errorf("device user_id = %q, want %q", deviceOwner, userID)
+	}
+}
+
+// TestClaimedCodeScopeIsCopiedOntoTheDevice is the assertion the whole mint-to-claim
+// path was missing: no test in the tree read devices.scope after a claim, so the
+// scope the claim writes could have been the constant all along and nothing would
+// have reddened.
+//
+// It mints with a NON-default scope, claims, and reads devices.scope back. The
+// value is lever:sync rather than the default precisely so the assertion cannot
+// pass on a claim that still binds defaultDeviceScope — which is what the code
+// looked like before this card.
+func TestClaimedCodeScopeIsCopiedOntoTheDevice(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+
+	const mintedScope = "lever:sync"
+	codeHash := freshCodeHash(t, "scope-copy")
+	if err := p.InsertPairingCode(ctx, "", codeHash, "sync-laptop", mintedScope, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("InsertPairingCode() returned an error: %v", err)
+	}
+	deviceID, _, err := p.ClaimPairingCode(ctx, codeHash)
+	if err != nil {
+		t.Fatalf("ClaimPairingCode() returned an error: %v", err)
+	}
+
+	got, ok := scalarText(t, p, `SELECT scope FROM devices WHERE id = $1`, deviceID)
+	if !ok {
+		t.Fatal("the claim created no devices row")
+	}
+	if got != mintedScope {
+		t.Errorf("devices.scope = %q, want %q: the claim COPIES the code's own scope rather than "+
+			"generating one, so a claim still binding defaultDeviceScope fails here", got, mintedScope)
 	}
 }
 
@@ -251,10 +298,10 @@ func TestInsertDuplicateCodeHashFails(t *testing.T) {
 	ctx := t.Context()
 
 	codeHash := freshCodeHash(t, "duplicate")
-	if err := p.InsertPairingCode(ctx, "", codeHash, "first", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "first", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("the first InsertPairingCode() returned an error: %v", err)
 	}
-	if err := p.InsertPairingCode(ctx, "", codeHash, "second", time.Now().Add(time.Hour)); err == nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "second", "lever:device", time.Now().Add(time.Hour)); err == nil {
 		t.Fatal("inserting the same code hash twice returned nil, want a unique-violation error")
 	}
 }
@@ -300,7 +347,7 @@ func TestDeviceLookupStampsLastUsedAtOncePerWindow(t *testing.T) {
 	ctx := t.Context()
 
 	codeHash := freshCodeHash(t, "last-used")
-	if err := p.InsertPairingCode(ctx, "", codeHash, "throttled-laptop", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "throttled-laptop", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 	deviceID, token, err := p.ClaimPairingCode(ctx, codeHash)
@@ -429,7 +476,7 @@ func TestClaimedCodeIsNamedAfterItsMint(t *testing.T) {
 	ctx := t.Context()
 
 	codeHash := freshCodeHash(t, "naming")
-	if err := p.InsertPairingCode(ctx, "", codeHash, "daniels-work-laptop", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "daniels-work-laptop", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 	deviceID, _, err := p.ClaimPairingCode(ctx, codeHash)
@@ -476,7 +523,7 @@ func TestDeviceLookupFailsOpenWhenTheTouchFails(t *testing.T) {
 	ctx := t.Context()
 
 	codeHash := freshCodeHash(t, "fail-open")
-	if err := p.InsertPairingCode(ctx, "", codeHash, "fail-open-laptop", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", codeHash, "fail-open-laptop", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 	deviceID, token, err := p.ClaimPairingCode(ctx, codeHash)

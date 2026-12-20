@@ -45,12 +45,13 @@
 //     story with no key to stand behind it, and sync_service.go's file header
 //     is the doc-comment guard against the "helpfully" addition.
 //
-//   - NO NEW SCOPE. The five routes require {auth.ScopeDevice} like every
-//     other /v1 route, and the reason a distinct scope is wrong is that it
-//     cannot be ISSUED: store_pairing.go hard-codes defaultDeviceScope and
-//     0005 pins DEFAULT 'lever:device', so a lever:sync route would 403 every
-//     device in existence. A distinct scope is follow-up work — board card
-//     #39, a scope parameter on the mint path — and is not invented here.
+//   - NO PER-ROUTE NARROWING. The five routes accept a device holding EITHER
+//     lever:device or lever:sync — the two-member set each /v1/sync* key in
+//     scope_resolver.go's routeScopes names — and nothing narrower. A
+//     sync-only entry would 403 every device minted today, because
+//     Device.Scope is ONE string nothing in the tree splits. The claim gained a
+//     scope of its own on board card #39, so the member is mintable; declaring
+//     it EXCLUSIVELY here is not, and is not what this card decided.
 //
 //   - NO PER-ROUTE DEADLINE and no audit record, for handlers_devices.go's two
 //     stated reasons: LEVER_CLAIM_TIMEOUT exists for the one route an

@@ -416,7 +416,7 @@ func claimOwnedDevice(t *testing.T, p *PG, userID, deviceName string) string {
 	t.Helper()
 
 	codeHash := freshCodeHash(t, "owned-device")
-	if err := p.InsertPairingCode(t.Context(), userID, codeHash, deviceName, time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(t.Context(), userID, codeHash, deviceName, "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() for user %q returned an error: %v", userID, err)
 	}
 	deviceID, _, err := p.ClaimPairingCode(t.Context(), codeHash)

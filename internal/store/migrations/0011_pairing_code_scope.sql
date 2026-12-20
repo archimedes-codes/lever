@@ -1,0 +1,61 @@
+-- 0011_pairing_code_scope.sql — one `scope` column on pairing_codes, so a MINTED CODE can carry one.
+--
+-- ADR: docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md. Evidence:
+-- docs/research/device-scope-mint-path.md.
+--
+-- WHAT THIS COLUMN IS, AND WHY 0005 LEFT IT TO A FOLLOW-UP CARD. A device row already carries a
+-- scope, and 0005_devices_scope.sql's header handed this dimension off in as many words: "NO
+-- pairing_scope COLUMN 'FOR THE FUTURE'. Nothing in this card writes or reads one … Per-code scope
+-- is the follow-up card's additive ALTER, and this file is where a reader looks for the schema
+-- decisions it declined to make." THIS FILE IS THAT FOLLOW-UP CARD, and the column is here rather
+-- than named in prose because card #39's whole premise is that a second scope value cannot be
+-- ISSUED — not that it is unwanted. A column no statement writes would be schema for a query that
+-- does not exist, which is the rule 0002_users_and_owner.sql keeps, and this one is written from
+-- the first commit that reads it: the seam card widens auth.PairingStore.InsertPairingCode and the
+-- claim's INSERT together.
+--
+-- WHY THE DEFAULT IS `lever:device` AND NOT `lever:sync`. A device has to be born holding a value
+-- EVERY route accepts, and the only value today is the one 0005_devices_scope.sql's DEFAULT pins.
+-- Two populations depend on that and both are existing behaviour rather than new policy: every code
+-- minted before this file exists, and every code the website mints afterwards — the mint form has
+-- one input, `device_name` (internal/web/templates/mint.html), so no code a browser creates can
+-- name a scope at all. A `lever:sync` default would therefore mint a device that passes the three
+-- `/v1/sync*` requirements and are refused by the other eleven keys, which is the lockout ADR 0014
+-- records rather than ships. `NOT NULL` is also what stops the failure being silent: a `scope`
+-- column admitting "" would produce a device that authenticates, covers nothing (`ScopeSet.Covers`
+-- is exact, and an empty requirement set covers nothing), and is 403'd on every protected route
+-- while still passing every test in the tree.
+--
+-- WHAT THE TREE CAN PROVE ABOUT THE WINDOW THIS SHIPS INSIDE, AND WHAT IT CANNOT.
+-- 0005_devices_scope.sql called the timing load-bearing: the window closes at the first successful
+-- claim, because ClaimPairingCode is the only path that inserts a device row. Whether that window is
+-- open is therefore a claim about whether that path has ever run in a DEPLOYMENT, and no file in
+-- this repo can answer it. There is no deployment note, no runbook, no `LEVER_DATABASE_URL` to
+-- inspect and no migration history outside a live database, so the provable half is stated here and
+-- the rest is recorded as a human answer in ADR 0014, marked `UNVERIFIED`, with the session it came
+-- from named. A migration header is permanent and this one cannot be corrected later, which is the
+-- whole reason the split is drawn here rather than written down as though it were a fact about the
+-- schema.
+--
+-- NO DOWN MIGRATION, AS EVERY FILE HERE DOES IT: `migrations.Down` returns `DownUnsupported`
+-- (`runner.go`), and `Pending()` keys on a file's NAME alone, so this shape is permanent and
+-- rolling back is a forward-fixing migration rather than a reversal.
+--
+-- NO INDEX, DELIBERATELY, under the rule 0002_users_and_owner.sql sets: "an index on a column that
+-- is NULL for every row today would be pure write amplification. Add one when a query needs it, not
+-- before." No query in card #39 filters, sorts or joins on this column — a claim reads the code's
+-- own row by `code_hash` and copies the value across — and 0005_devices_scope.sql set the same
+-- precedent for the scope it put on the device table.
+--
+-- THIS HEADER NEITHER PUNCTUATES ITSELF WITH SEMICOLONS NOR NAMES THE DEVICE TABLE BARE, AND BOTH
+-- ARE TEST REQUIREMENTS RATHER THAN STYLE CHOICES. The scope-column census in
+-- migrations_scope_test.go recovers the statement a declaration sits in by walking back to the
+-- previous semicolon, and it attributes that statement to a table by searching it for the table's
+-- name — so a header that punctuated itself in the usual way hands the census a "statement" that is
+-- mostly comment, and one that names the device table in passing hands it a second declaration on a
+-- table this file has nothing to do with. Both were measured while writing this file, which is why
+-- the habits are broken here and nowhere else. Sibling migrations keep both in their own comments
+-- without ever meeting the census, because none of them declares the column, and the census's own
+-- doc records the convention this file leans on: prose lines begin `-- `.
+ALTER TABLE pairing_codes
+    ADD COLUMN IF NOT EXISTS scope text NOT NULL DEFAULT 'lever:device';

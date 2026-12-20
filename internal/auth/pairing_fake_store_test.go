@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -84,6 +85,13 @@ type fakeCode struct {
 	userID string
 	// deviceName is the name the row was minted with.
 	deviceName string
+	// scope is the scope the row was minted with, and the claim copies it onto
+	// the device it creates exactly as *store.PG's claim does. It is PER ROW
+	// rather than read off the most recent insert because ClaimPairingCode is
+	// handed a code hash and not an index: two mints with different scopes must
+	// not cross, and only a per-row field can answer "which scope did THIS code
+	// carry?".
+	scope string
 	// expiresAt is the row's expiry, compared against the test's clock.
 	expiresAt time.Time
 	// consumed, when true, means the code has already been claimed.
@@ -95,21 +103,28 @@ type fakeInsert struct {
 	userID     string
 	codeHash   string
 	deviceName string
+	scope      string
 	expiresAt  time.Time
 }
 
-func (f *fakePairingStore) InsertPairingCode(_ context.Context, userID, codeHash, deviceName string, expiresAt time.Time) error {
+func (f *fakePairingStore) InsertPairingCode(_ context.Context, userID, codeHash, deviceName, scope string, expiresAt time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.record("insert")
-	f.inserts = append(f.inserts, fakeInsert{userID: userID, codeHash: codeHash, deviceName: deviceName, expiresAt: expiresAt})
+	f.inserts = append(f.inserts, fakeInsert{
+		userID: userID, codeHash: codeHash, deviceName: deviceName,
+		scope: scope, expiresAt: expiresAt,
+	})
 	if f.insertErr != nil {
 		return f.insertErr
 	}
 	// The fake stores the key it was handed and never re-hashes it: the
 	// service is the layer that hashes, so the key is already a hash.
-	f.codes[codeHash] = fakeCode{userID: userID, deviceName: deviceName, expiresAt: expiresAt}
+	f.codes[codeHash] = fakeCode{
+		userID: userID, deviceName: deviceName,
+		scope: scope, expiresAt: expiresAt,
+	}
 	return nil
 }
 
@@ -147,10 +162,12 @@ func (f *fakePairingStore) ClaimPairingCode(_ context.Context, codeHash string) 
 	// Scope and UserID are stamped here because this is the ONLY construction site
 	// for a device the fake hands out: a second one would silently produce an
 	// empty scope, and an empty scope covers nothing, so the middleware would
-	// 403 a device the test believes it just claimed. UserID carries the owner the
-	// MINT recorded — row.userID — so a device the fake resolves is owned by
-	// whoever minted its code, and "" when the mint named no one.
-	f.devices[HashToken(tok)] = Device{ID: "dev-1", Name: row.deviceName, Scope: ScopeDevice, UserID: row.userID}
+	// 403 a device the test believes it just claimed. Both come from the row being
+	// claimed — row.scope and row.userID — because that is the real claim's shape:
+	// the code row is the only channel into the transaction, and a device inherits
+	// the owner and the scope its own code carries. Reading the last insert instead
+	// would cross two mints that carry different scopes.
+	f.devices[HashToken(tok)] = Device{ID: "dev-1", Name: row.deviceName, Scope: row.scope, UserID: row.userID}
 	f.mints = append(f.mints, tok)
 	return "dev-1", tok, nil
 }
@@ -235,3 +252,49 @@ func newFakePairingStore() *fakePairingStore {
 type discardWriter struct{}
 
 func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+// TestFakePairingStoreCopiesEachCodesOwnScope is about the FAKE rather than the
+// service, and it exists because a fake that read the scope off its most recent
+// insert would pass every other test in the package while proving nothing.
+//
+// ClaimPairingCode is handed a code hash and not an index, so the only way the
+// fake can answer "which scope did THIS code carry?" is a per-row field — and this
+// is the test that fails if someone replaces it with the last insert. Two codes
+// are minted with different scopes and claimed out of order, so an implementation
+// that reads the last one writes the wrong value onto the first device.
+func TestFakePairingStoreCopiesEachCodesOwnScope(t *testing.T) {
+	f := newFakePairingStore()
+
+	const firstHash, secondHash = "hash-first", "hash-second"
+	expiry := time.Now().Add(time.Hour)
+	if err := f.InsertPairingCode(context.Background(), "user-1", firstHash, "sync-laptop", ScopeSync, expiry); err != nil {
+		t.Fatalf("InsertPairingCode() for the first code returned an error: %v", err)
+	}
+	if err := f.InsertPairingCode(context.Background(), "user-1", secondHash, "default-laptop", ScopeDevice, expiry); err != nil {
+		t.Fatalf("InsertPairingCode() for the second code returned an error: %v", err)
+	}
+
+	// The SECOND code is minted last, so a claim that read the most recent insert
+	// would stamp both devices with ScopeDevice.
+	_, firstToken, err := f.ClaimPairingCode(context.Background(), firstHash)
+	if err != nil {
+		t.Fatalf("ClaimPairingCode() for the first code returned an error: %v", err)
+	}
+	device := f.devices[HashToken(firstToken)]
+	if device.Scope != ScopeSync {
+		t.Errorf("the first device's scope = %q, want %q: the fake must read the scope off the "+
+			"ROW it is claiming rather than off the most recent insert, or two mints with "+
+			"different scopes cross", device.Scope, ScopeSync)
+	}
+	if device.UserID != "user-1" {
+		t.Errorf("the first device's user_id = %q, want %q", device.UserID, "user-1")
+	}
+
+	_, secondToken, err := f.ClaimPairingCode(context.Background(), secondHash)
+	if err != nil {
+		t.Fatalf("ClaimPairingCode() for the second code returned an error: %v", err)
+	}
+	if got := f.devices[HashToken(secondToken)].Scope; got != ScopeDevice {
+		t.Errorf("the second device's scope = %q, want %q", got, ScopeDevice)
+	}
+}

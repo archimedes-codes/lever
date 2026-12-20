@@ -54,13 +54,13 @@ func TestPairingSweepRemovesOnlyLapsedUnclaimed(t *testing.T) {
 
 	// All three are minted through the store, so the rows under test are rows the
 	// production writer produces rather than rows a fixture invented.
-	if err := p.InsertPairingCode(ctx, "", live, "sweep-live", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", live, "sweep-live", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() for the live code returned an error: %v", err)
 	}
-	if err := p.InsertPairingCode(ctx, "", lapsed, "sweep-lapsed", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", lapsed, "sweep-lapsed", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() for the lapsed code returned an error: %v", err)
 	}
-	if err := p.InsertPairingCode(ctx, "", consumed, "sweep-consumed", time.Now().Add(time.Hour)); err != nil {
+	if err := p.InsertPairingCode(ctx, "", consumed, "sweep-consumed", "lever:device", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() for the consumed code returned an error: %v", err)
 	}
 

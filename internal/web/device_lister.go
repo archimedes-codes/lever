@@ -80,12 +80,40 @@ type DeviceLister interface {
 // userID; this is the interface that lets the website call it without importing
 // the package that owns it.
 //
+// ⚠️ THE SEAM DELIBERATELY DOES NOT CARRY A SCOPE, AND THAT IS CARD #39's
+// DECISION RATHER THAN AN OVERSIGHT (ADR 0014,
+// docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md).
+// MintPairingCode gained a `scope string` parameter and a minted code CAN carry
+// auth.ScopeSync now, but web.Minter.MintForUser still takes (ctx, userID,
+// deviceName) and the website ALWAYS MINTS THE DEFAULT: the adapter in cmd/lever
+// supplies "" for the scope, which the mint turns into auth.ScopeDevice, so every
+// code minted from the website produces a device every protected route accepts.
+//
+// Two reasons, and they are not the same reason. The structural one is that a
+// signature carrying a scope its only caller cannot supply is a lie in the
+// interface — the website's mint form has ONE input, so there is nothing to pass.
+// The product one is that a scope selector on the mint form is a SEPARATE
+// DECISION: which scope a human picks for a device they are pairing is a UX
+// question with a lockout consequence attached (a lever:sync device is refused
+// by eleven of the fourteen routeScopes keys), not a field to add while tidying
+// the mint path. ADR 0014's "What this decision does NOT close" names it as such.
+//
+// So the call at handlers_mint.go's `cfg.Minter.MintForUser(r.Context(),
+// human.ID, deviceName)` is UNCHANGED, and templates/mint.html is unchanged with
+// it — by decision, not because either was overlooked. Widening this interface is
+// the first step of that separate decision, and it would have to come with the
+// form field or it would carry a value nobody can set.
+//
 // NOT implemented against *auth.PairingService here: the adapter that maps
 // MintPairingCode onto this method lives in cmd/lever (Task 8), because web ->
 // auth is forbidden and cmd/lever is the one package that may name both.
 type Minter interface {
 	// MintForUser mints a one-time code owned by userID for a device named
 	// deviceName, and returns the PLAINTEXT code exactly once.
+	//
+	// It takes NO scope, and the code it mints always carries the default
+	// (auth.ScopeDevice) — see the type's doc for why the omission is the
+	// decision.
 	MintForUser(ctx context.Context, userID, deviceName string) (string, error)
 }
 

@@ -65,10 +65,20 @@ var expiresAtColumnDDL = regexp.MustCompile(`(?i)\bADD COLUMN(?:\s+IF NOT EXISTS
 var devicesTableDDL = regexp.MustCompile(`(?is)ALTER TABLE devices\b[^;]*;|CREATE TABLE IF NOT EXISTS devices\b[^;]*;`)
 
 // scopeStatementsForOtherTables returns every `ADD COLUMN ... scope` declaration
-// in one migration that is NOT inside a statement naming devices. That is the
-// "invented the dimension twice" case: a scope column on some second table, which
-// 0002_users_and_owner.sql does not reserve — it reserves per-device scope for
-// devices alone.
+// in one migration that is NOT inside a statement naming a table this repo has
+// DECIDED to carry the dimension. That is the "invented the dimension twice"
+// case: a scope column on a third table, which 0002_users_and_owner.sql does not
+// reserve — it reserves per-device scope for devices alone, and card #39 added
+// pairing_codes as a second, separately argued home for it.
+//
+// IT SKIPS TWO TABLES NOW RATHER THAN ONE, and the reason is not that the
+// assertion got weaker. There was a time when `devices` was the only table the
+// dimension could be invented on, so "any other table" was a precise description
+// of the failure; the dimension now has two decided homes and a statement naming
+// either of them is the shape the schema is supposed to have. What the assertion
+// is FOR has not changed at all: catching a scope column on a THIRD table, where
+// the same permission dimension would exist a third time under a third name and
+// no ADR would say why.
 //
 // The statement is recovered by walking back to the previous semicolon rather
 // than by matching `ALTER TABLE <x>`, because the table name can be on the line
@@ -84,7 +94,7 @@ func scopeStatementsForOtherTables(sql string) []string {
 		if i := strings.Index(sql[match[0]:], ";"); i >= 0 {
 			end = match[0] + i
 		}
-		if stmt := sql[start:end]; !mentionsDevices(stmt) {
+		if stmt := sql[start:end]; !mentionsDevices(stmt) && !mentionsPairingCodes(stmt) {
 			others = append(others, strings.TrimSpace(stmt))
 		}
 	}
@@ -105,10 +115,17 @@ var bareDevicesColumnDDL = regexp.MustCompile(`(?im)^\s*(\w+)\s+(?:text|timestam
 // 0005's ALTER is wrapped, so an anchored pattern is blind to it.
 var columnDecl = regexp.MustCompile(`(?i)\bADD COLUMN(?:\s+IF NOT EXISTS)?\s+(\w+)\s+\w+`)
 
-// devicesScopeMigration is the one file this card adds. Naming it is what lets
-// the assertions below say WHICH migration owns the column rather than only that
-// some migration does.
+// devicesScopeMigration is the one file that adds the column to `devices`. Naming it is what lets
+// the assertions below say WHICH migration owns the column rather than only that some migration
+// does.
 const devicesScopeMigration = "0005_devices_scope.sql"
+
+// pairingCodesScopeMigration is the one file that adds the column to `pairing_codes`, the
+// sibling of devicesScopeMigration above for the same reason: the census names its owners rather
+// than only counting them, so a DDL that moved to another file fails with the file's name in the
+// message. Card #39 added it, and 0005_devices_scope.sql's header is where a reader is told the
+// per-code column was that follow-up card's to add.
+const pairingCodesScopeMigration = "0011_pairing_code_scope.sql"
 
 // allMigrations reads every embedded migration into a map, keyed by filename.
 func allMigrations(t *testing.T) map[string]string {
@@ -129,18 +146,25 @@ func allMigrations(t *testing.T) map[string]string {
 	return files
 }
 
-// TestDevicesScopeColumnIsAddedOnceAndNowhereElse walks every embedded migration
-// and asserts that exactly ONE file adds a scope column, that the file is
-// 0005_devices_scope.sql, and that the column lands on devices rather than on a
-// second table.
+// TestScopeColumnsAreAddedOncePerTableAndNowhereElse walks every embedded migration
+// and asserts that EACH table's scope column is added by exactly ONE file — that
+// file being 0005_devices_scope.sql for `devices` and 0011_pairing_code_scope.sql
+// for `pairing_codes` — and that the dimension is not invented on a third table.
 //
-// Three failures are worth failing on. A second migration adding the column means
-// a second card reached for the same dimension without reading this one, and
-// PostgreSQL takes the first ADD COLUMN and fails the second with 42701 —
+// Three failures are worth failing on. A second migration adding a table's column
+// means a second card reached for the same dimension without reading this one,
+// and PostgreSQL takes the first ADD COLUMN and fails the second with 42701 —
 // migrations.Up runs on every start, so that is a lever that will not boot. A
 // scope column added to some OTHER table means the dimension was invented twice,
 // and 0002_users_and_owner.sql calls per-device scope "a pure additive ALTER when
-// it is decided", so the decided shape is one column on one table.
+// it is decided", so the decided shape is one column per table that was decided
+// to carry it. And a column that MOVED to a file other than the one its header
+// names fails here with both names in the message.
+//
+// IT WAS TestDevicesScopeColumnIsAddedOnceAndNowhereElse, and the rename follows
+// the assertion rather than the other way round: with two decided homes for the
+// dimension, "the devices column is added once" is now one half of a two-table
+// rule, and a name that described only the half would hide the half.
 //
 // What this test does NOT do is fail on a file that merely MENTIONS "devices" and
 // "scope" without declaring the column. That was the first draft, and it is the
@@ -148,9 +172,42 @@ func allMigrations(t *testing.T) map[string]string {
 // words in the same sentence, so the check fires on prose that exists to explain
 // the decision. TestDevicesColumnSetIsPinned is where a column that should not be
 // there is caught, by name.
-func TestDevicesScopeColumnIsAddedOnceAndNowhereElse(t *testing.T) {
+//
+// AND it does not fail on the comments a migration writes about the column, which
+// is a real constraint on those comments rather than a property of this test:
+// scopeColumnDDL runs over RAW FILE TEXT, so a header that quoted the declaration
+// would count as a declaration. 0011_pairing_code_scope_test.go pins that rule
+// from the other side.
+func TestScopeColumnsAreAddedOncePerTableAndNowhereElse(t *testing.T) {
 	files := allMigrations(t)
 
+	// Each table's scope column, and the one file allowed to declare it. The matcher
+	// is a field on the entry rather than a switch on the table's name, so the pair of
+	// matchers stays beside the pair of tables it belongs to.
+	type scopeColumnOwner struct {
+		table     string
+		migration string
+		owner     string
+		mentions  func(statement string) bool
+	}
+	owners := []scopeColumnOwner{
+		{
+			table:     "devices",
+			migration: devicesScopeMigration,
+			owner:     "0002_users_and_owner.sql",
+			mentions:  mentionsDevices,
+		},
+		{
+			table:     "pairing_codes",
+			migration: pairingCodesScopeMigration,
+			owner: "0005_devices_scope.sql, which named per-code scope as the follow-up " +
+				"card's additive ALTER",
+			mentions: mentionsPairingCodes,
+		},
+	}
+
+	// Which files add a scope column AT ALL, and which of them name a table nobody
+	// decided to carry the dimension.
 	var adding []string
 	for _, name := range sortedNames(files) {
 		sql := files[name]
@@ -159,21 +216,63 @@ func TestDevicesScopeColumnIsAddedOnceAndNowhereElse(t *testing.T) {
 		}
 		adding = append(adding, name)
 		for _, other := range scopeStatementsForOtherTables(sql) {
-			t.Errorf("%s adds a scope column to a table that is not devices (%s). "+
-				"0002_users_and_owner.sql reserves per-device scope for devices alone, so "+
-				"a second table with a scope column is the dimension invented twice",
+			t.Errorf("%s adds a scope column to a table no ADR reserves (%s). "+
+				"0002_users_and_owner.sql reserves per-device scope for devices alone and "+
+				"card #39 added pairing_codes as the second decided home, so a scope column "+
+				"on a THIRD table is the dimension invented twice",
 				name, other)
 		}
 	}
 
 	if len(adding) == 0 {
-		t.Fatal("no migration adds a scope column to devices, so the column this card " +
-			"exists to add does not exist")
+		t.Fatal("no migration adds a scope column, so neither the devices column ADR 0005 " +
+			"decided nor the pairing_codes column card #39 exists to add is in the schema")
 	}
-	if len(adding) != 1 || adding[0] != devicesScopeMigration {
-		t.Errorf("migrations adding a scope column = %v, want exactly [%s]: a second one "+
-			"fails at boot with 42701 because Up() runs on every start, and the wrong file "+
-			"here means the DDL is not where its header says it is", adding, devicesScopeMigration)
+
+	// PER TABLE, the same rule read from the other side: for each decided table, exactly
+	// one file may declare its scope column, and it must be the file that owns it.
+	//
+	// THE TABLE IS READ OFF THE STATEMENT'S OWN TARGET, which is the whole reason this
+	// half is written as a recovery rather than as a search. 0011's header NAMES
+	// `devices` — it cites 0005_devices_scope.sql's hand-off and its DEFAULT — so a
+	// test that asked "does this file mention devices" would score that prose as a
+	// second declaration on devices and fail a file written to do the opposite. The
+	// declaration is what counts, and the table it lands on is the table the statement
+	// it sits in names: the same walk-back scopeStatementsForOtherTables does, and the
+	// same reason its doc gives for not matching `ALTER TABLE <x>` directly — this
+	// repo wraps an ALTER over two lines, so the target and the declaration are not on
+	// one line and a line-anchored pattern is blind to the statement it exists to see.
+	for _, owner := range owners {
+		var found []string
+		for _, name := range sortedNames(files) {
+			sql := files[name]
+			for _, match := range scopeColumnDDL.FindAllStringIndex(sql, -1) {
+				start := 0
+				if i := strings.LastIndex(sql[:match[0]], ";"); i >= 0 {
+					start = i + 1
+				}
+				end := len(sql)
+				if i := strings.Index(sql[match[0]:], ";"); i >= 0 {
+					end = match[0] + i
+				}
+				if owner.mentions(sql[start:end]) {
+					found = append(found, name)
+					break
+				}
+			}
+		}
+		if len(found) == 0 {
+			t.Errorf("no migration adds a scope column to %s, so the column %s exists to add "+
+				"is not in the schema at all", owner.table, owner.migration)
+			continue
+		}
+		if len(found) != 1 || found[0] != owner.migration {
+			t.Errorf("migrations adding a scope column to %s = %v, want exactly [%s]: a "+
+				"second one fails at boot with 42701 because Up() runs on every start, and "+
+				"the wrong file here means the DDL is not where its header says it is. %s "+
+				"is the file that owns it",
+				owner.table, found, owner.migration, owner.owner)
+		}
 	}
 }
 
@@ -375,6 +474,21 @@ var devicesTarget = regexp.MustCompile(`(?i)\bdevices\b`)
 
 func mentionsDevices(statement string) bool {
 	return devicesTarget.MatchString(statement)
+}
+
+// pairingCodesTarget is the sibling of devicesTarget for the second table that
+// carries a scope column. Card #39's `pairing_codes` column is what made it
+// necessary: `pairing_codes` does not CONTAIN the substring `devices`, so the
+// devices pattern never matched its statement, and a scope declaration on it read
+// as "a scope column on some other table" — the dimension invented twice — in a
+// file written to add exactly that column.
+//
+// The word boundary matters in both directions here: it keeps `pairing_codes_idx`
+// and any other identifier from matching, the same way devicesTarget's does.
+var pairingCodesTarget = regexp.MustCompile(`(?i)\bpairing_codes\b`)
+
+func mentionsPairingCodes(statement string) bool {
+	return pairingCodesTarget.MatchString(statement)
 }
 
 func sortedNames(m map[string]string) []string {

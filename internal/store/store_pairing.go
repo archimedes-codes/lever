@@ -72,11 +72,36 @@ const deviceTokenPrefix = "lever_dev_"
 // be safe against guessing.
 const tokenRandomBytes = 32
 
-// defaultDeviceScope is the scope every device is born with. It duplicates
-// auth.ScopeDevice, which this package may not import (see the file header of
-// store_devices.go); 0005_devices_scope.sql's header is where a reader is told
-// so. Changing one without the other makes every device's scope unmatchable.
+// defaultDeviceScope is the scope the `devices` column DEFAULTS to, and the value
+// every device that exists today carries. It duplicates auth.ScopeDevice, which
+// this package may not import (see the file header of store_devices.go);
+// 0005_devices_scope.sql's header is where a reader is told so. Changing one
+// without the other makes every device's scope unmatchable.
+//
+// ITS ONLY JOB IS THE DEFAULT. 0005_devices_scope.sql's `DEFAULT 'lever:device'`
+// and its byte-identical twin in 0011_pairing_code_scope.sql are what it stands
+// for, and TestDefaultDeviceScope pins the spelling. It is NOT the claim's
+// fallback: the claim COPIES the pairing code's own scope (see claimPairingCode),
+// so nothing in this package's non-test files reads this constant any more.
 const defaultDeviceScope = "lever:device"
+
+// defaultSyncScope is the SECOND member of the scope vocabulary, spelled here
+// because internal/store may not import internal/auth (see this file's header and
+// ARCHITECTURE.md's dependency rule), exactly as defaultDeviceScope above is.
+// 0005_devices_scope.sql's header is where a reader is told the duplication is
+// deliberate, and the three-way duplication rule it states now covers four
+// spellings of two values: auth.ScopeDevice and auth.ScopeSync on the verification
+// side, defaultDeviceScope above and this one on the write side, plus the SQL
+// DEFAULT in 0005_devices_scope.sql and the one in 0011_pairing_code_scope.sql.
+//
+// ⚠️ NOTHING IN THIS PACKAGE'S NON-TEST FILES READS THIS CONSTANT, and the claim does
+// not consult it: it COPIES the scope the pairing code itself carries, because a
+// scope is a policy input from the trusted caller and the code row is the only
+// trusted-caller channel into a claim. The constant exists so the spelling lives
+// beside defaultDeviceScope it must match, and TestDefaultSyncScope is its reader —
+// which is why an unused package-level constant is the correct state here rather
+// than a finding to silence.
+const defaultSyncScope = "lever:sync"
 
 // claimSQL is the conditional stamp that IS the claim. Zero rows affected is the
 // loss signal, not an error: PostgreSQL re-evaluates this WHERE clause against
@@ -95,9 +120,27 @@ const claimSQL = `UPDATE pairing_codes
      AND expires_at  > now()`
 
 // claimedCodeSQL re-reads the row the winning claim just stamped, to pick up the
-// device name the new device inherits and the owner it copies across. Read
-// INSIDE the transaction, so it sees this claim's own uncommitted stamp.
-const claimedCodeSQL = `SELECT device_name, COALESCE(user_id, '') FROM pairing_codes WHERE code_hash = $1`
+// device name the new device inherits, the owner it copies across, and the scope it
+// copies as well. Read INSIDE the transaction, so it sees this claim's own
+// uncommitted stamp.
+//
+// scope IS APPENDED AND IS **NOT** WRAPPED IN COALESCE, and that asymmetry with
+// user_id's COALESCE is deliberate rather than an oversight. The user_id column is
+// nullable (0002_users_and_owner.sql), so its COALESCE turns a real SQL NULL into
+// the "" that scans into a Go string and means "no owner" — it does work there.
+// pairing_codes.scope is `NOT NULL DEFAULT 'lever:device'`
+// (0011_pairing_code_scope.sql), so a COALESCE around it has no NULL to substitute
+// and is a NO-OP today: the rule buys nothing at present.
+//
+// What leaving it unwrapped forbids is the reverse direction. If a future edit made
+// the column nullable and someone "tidied" the two projections into agreement, a
+// NULL scope would quietly become "", and "" covers nothing — ScopeSet.Covers is
+// exact and an empty candidate matches no set member — so the claim would mint a
+// device that authenticates and is 403'd on every protected route, with no test in
+// the tree able to see it. A NOT NULL column that admits "" is the same trap one
+// layer earlier. Copying the COALESCE by reflex is therefore the mistake, and
+// keeping the asymmetry is what makes the next reader ask why.
+const claimedCodeSQL = `SELECT device_name, COALESCE(user_id, ''), scope FROM pairing_codes WHERE code_hash = $1`
 
 // deviceSQL creates the device the claim earned. The id is generated IN the
 // transaction, not in Go: gen_random_uuid()::text is core since PG 13, ::text
@@ -108,11 +151,14 @@ const claimedCodeSQL = `SELECT device_name, COALESCE(user_id, '') FROM pairing_c
 // user_id is $2, copied from the claim's RETURNING user_id, and it may be NULL —
 // toNullableText maps "" to nil. token_hash is $3, the EXACTLY-ONCE hash of the
 // token minted in this transaction; see the file header's invariant. scope is $4,
-// the constant defaultDeviceScope, so a device is never born without one — that
-// is the point of 0005_devices_scope.sql shipping the column and the write in the
-// same card. It is bound rather than inlined because a policy value belongs in the
-// argument list where a reader can see which constant it is, and because binding
-// it at the END renumbers nothing.
+// the scope the CLAIMED CODE row carries, read back by claimedCodeSQL and bound
+// here untouched, so the device is born holding the scope its code was minted
+// with rather than one this transaction invents. The statement TEXT is unchanged
+// by that: scope has been column five and $4 since 0005, so only the VALUE bound
+// to $4 moved, from the constant defaultDeviceScope to the copied string. It is
+// bound rather than inlined because a policy value belongs in the argument list
+// where a reader can see which value it is, and because binding it at the END
+// renumbers nothing.
 //
 // THE PLACEHOLDERS ARE $1..$4, NOT $2..$5, AND THAT IS NOT A TYPO. PostgreSQL
 // RENUMBERS the parameters of a statement, and a parameter with no expression to
@@ -171,16 +217,32 @@ const deleteExpiredPairingCodesSQL = `DELETE FROM pairing_codes
    AND consumed_at IS NULL`
 
 // InsertPairingCode stores a pre-hashed pairing code, the user it was minted
-// for, the device name it will create and its expiry.
+// for, the device name it will create, the scope the device it creates will hold
+// and its expiry.
 //
-// ARGUMENT ORDER IS BINDING: (ctx, userID, codeHash, deviceName string,
+// ARGUMENT ORDER IS BINDING: (ctx, userID, codeHash, deviceName, scope string,
 // expiresAt time.Time). userID is FIRST, per the contract auth's PairingStore
-// interface publishes. Every parameter after ctx is a string, so a reordering
-// here would NOT fail to compile — the mint caller (auth.PairingService.
-// MintPairingCode) passes positionally, and userID would silently receive the
-// code hash while codeHash received "". Do not "tidy" this into alphabetical or
-// by-importance order; the order is an interface fact, not a style choice.
-// TestInsertPairingCodeBindsUserIDFirst is the test that fails if it changes.
+// interface publishes. scope precedes expiresAt in the signature, and the Exec
+// arguments separately follow insertCodeSQL's column order. The four string
+// parameters after ctx would NOT fail to compile if reordered: the mint caller
+// (auth.PairingService.MintPairingCode) passes positionally, and userID would
+// silently receive the code hash while codeHash received "". Do not "tidy"
+// this into alphabetical or by-importance order; the order is an interface fact,
+// not a style choice. TestInsertPairingCodeBindsUserIDFirst is the test that
+// fails if it changes, and it now asserts the scope column too.
+//
+// THE PARAMETER ORDER IS NOT THE BINDING ORDER, AND CONFLATING THEM IS THE BUG THIS
+// FUNCTION CARRIED. These parameters end scope-then-expiresAt because scope was
+// inserted before the pre-existing expiresAt parameter, but insertCodeSQL's
+// COLUMN list ends expires_at-then-scope, and pgx binds to the columns. The
+// Exec call therefore passes expiresAt BEFORE scope even though the signature
+// takes scope before expiresAt. Reordering the SIGNATURE to make the two agree
+// would break auth's PairingStore; reordering the ARGUMENTS to
+// match the columns is the fix, and it is what the call site does.
+//
+// TestInsertStatementsBindArgumentsToTheirOwnColumns is the no-database guard on that
+// pairing. TestInsertPairingCodeBindsUserIDFirst is the data-level proof and is
+// integration-tagged, so it only runs against a real PostgreSQL.
 //
 // codeHash MUST already be the SHA-256 hex digest of the code (auth.HashToken's
 // output). The store cannot check that — there is no CHECK constraint on
@@ -194,23 +256,55 @@ const deleteExpiredPairingCodesSQL = `DELETE FROM pairing_codes
 // against the DATABASE clock with now(), so the two can only disagree by however
 // far apart those clocks are.
 //
+// ⚠️ scope IS **NOT** PASSED THROUGH toNullableText, and the difference from
+// userID two arguments earlier is invisible at the call site, so it is written
+// down here. toNullableText maps "" to SQL NULL, and pairing_codes.scope is
+// NOT NULL (0011_pairing_code_scope.sql): applying it by reflex turns an empty
+// scope into an insert that fails with SQLSTATE 23502, not_null_violation, and
+// the failure lands at CLAIM time rather than at the mint that caused it. An
+// empty string is a perfectly legal value for a NOT NULL text column; the reflex
+// is the only thing that makes it fatal.
+//
+// The store does not validate the scope either, and that is not an omission:
+// substituting a default for "" and refusing a malformed one are both auth's
+// job (auth.NormaliseScope, called by MintPairingCode), because the mint is
+// the layer that receives a scope from a trusted caller. An allowlist here would
+// be a second place to update when a third scope member lands.
+//
 // Returns ErrDisabled when no pool exists. A duplicate codeHash is a 23505 and
 // is reported as a wrapped error, not silently ignored: 256 bits means a
 // collision is a bug, not a race.
-func (p *PG) InsertPairingCode(ctx context.Context, userID, codeHash, deviceName string, expiresAt time.Time) error {
+func (p *PG) InsertPairingCode(ctx context.Context, userID, codeHash, deviceName, scope string, expiresAt time.Time) error {
 	if p.pool == nil {
 		return fmt.Errorf("store: insert pairing code: %w", ErrDisabled)
 	}
-	if _, err := p.pool.Exec(ctx, insertCodeSQL, toNullableText(userID), codeHash, deviceName, expiresAt); err != nil {
+	if _, err := p.pool.Exec(ctx, insertCodeSQL, toNullableText(userID), codeHash, deviceName,
+		expiresAt, scope); err != nil {
 		return fmt.Errorf("store: insert pairing code: %w", err)
 	}
 	return nil
 }
 
 // insertCodeSQL is the mint's write. $1 is the owner and may be NULL; the
-// remaining three are NOT NULL columns in pairing_codes.
-const insertCodeSQL = `INSERT INTO pairing_codes (user_id, code_hash, device_name, expires_at)
-     VALUES ($1, $2, $3, $4)`
+// remaining four are NOT NULL columns in pairing_codes — code_hash, device_name,
+// expires_at and the scope 0011_pairing_code_scope.sql added.
+//
+// THE COLUMN LIST AND THE EXEC ARGUMENT LIST ARE TWO ORDERS, AND ONLY ONE OF THEM IS
+// THE FUNCTION'S SIGNATURE. The signature ends (…, scope string, expiresAt time.Time),
+// not with scope. But pgx binds $1..$5 to the COLUMNS in the order they are
+// listed, so the arguments at the call site must follow the COLUMN list — expires_at fourth, scope
+// fifth — and not the parameter list. Those two orders differ by exactly one
+// transposition, and this call site had it backwards: `scope` was bound into the
+// `expires_at` slot and `expiresAt` into `scope`'s, so every mint handed PostgreSQL the
+// string "lever:device" for a `timestamptz` and failed with SQLSTATE 22007.
+//
+// TestInsertStatementsBindArgumentsToTheirOwnColumns is the no-database guard that
+// fails if the two orders drift apart again. TestStoreStatementsUseContiguousPlaceholders
+// does NOT cover this: it reads the statement's TEXT, checks placeholder contiguity,
+// and its own doc says it "does not check argument COUNT" — and the count was never the
+// problem here, five columns and five arguments either way.
+const insertCodeSQL = `INSERT INTO pairing_codes (user_id, code_hash, device_name, expires_at, scope)
+     VALUES ($1, $2, $3, $4, $5)`
 
 // ClaimPairingCode consumes the pairing code whose hash is codeHash and creates
 // the device it names, in one transaction. It returns the new device's id and
@@ -291,17 +385,18 @@ func (p *PG) claimPairingCode(ctx context.Context, codeHash string) (deviceID, t
 		return "", "", p.classifyFailedClaim(ctx, tx, codeHash)
 	}
 
-	// One stamp, one pass. The claimed row's device_name and user_id are read
-	// with a separate SELECT rather than through the UPDATE's RETURNING clause:
-	// pgx's Exec discards result rows, and re-running claimSQL to get them would
-	// both double-stamp consumed_at and lose the row to its own `consumed_at IS
-	// NULL` predicate. The transaction is uncommitted, so this read sees the
-	// winner's own stamp and nobody else's.
+	// One stamp, one pass. The claimed row's device_name, user_id and scope are
+	// read with a separate SELECT rather than through the UPDATE's RETURNING
+	// clause: pgx's Exec discards result rows, and re-running claimSQL to get them
+	// would both double-stamp consumed_at and lose the row to its own
+	// `consumed_at IS NULL` predicate. The transaction is uncommitted, so this read
+	// sees the winner's own stamp and nobody else's.
 	var (
 		deviceName string
 		userID     string
+		scope      string
 	)
-	if err = tx.QueryRow(ctx, claimedCodeSQL, codeHash).Scan(&deviceName, &userID); err != nil {
+	if err = tx.QueryRow(ctx, claimedCodeSQL, codeHash).Scan(&deviceName, &userID, &scope); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Unreachable while this transaction holds the row: it was stamped
 			// one statement ago and not yet committed. Reported rather than
@@ -321,10 +416,22 @@ func (p *PG) claimPairingCode(ctx context.Context, codeHash string) (deviceID, t
 	//
 	// Arguments in deviceSQL's own order: name, owner (possibly NULL), token hash,
 	// scope. codeHash is NOT passed here — the statement binds four parameters and
-	// deviceSQL's $1 is the name, not the code hash. The scope is the constant the
-	// migration's DEFAULT also names, so a device is never born without one.
+	// deviceSQL's $1 is the name, not the code hash.
+	//
+	// The scope is the value claimedCodeSQL read off the code row, bound directly
+	// with NO conditional and NO fallback, and the absence is a decision rather
+	// than an oversight. The store is trusting exactly one writer:
+	// auth.PairingService.MintPairingCode, which substitutes ScopeDevice for ""
+	// before the value reaches this column, and 0011_pairing_code_scope.sql's
+	// `DEFAULT 'lever:device'`, which fills any row the migration produced. So a
+	// row carrying "" cannot come from a migration and cannot come from *store.PG:
+	// the only way to put one there is a hand-written `INSERT … scope = ''`, and a
+	// fallback would then be dead code that its own test had to manufacture the
+	// state for. A device claimed from such a hand-inserted row ends up 403'd on
+	// every protected route, which is the correct consequence of a row no
+	// legitimate path can create — an empty scope covers nothing.
 	if err = tx.QueryRow(ctx, deviceSQL, deviceName, toNullableText(userID), hashToken(token),
-		defaultDeviceScope).Scan(&deviceID); err != nil {
+		scope).Scan(&deviceID); err != nil {
 		return "", "", fmt.Errorf("store: claim pairing code: create the device: %w", err)
 	}
 

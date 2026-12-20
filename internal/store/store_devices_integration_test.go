@@ -33,7 +33,14 @@ func claimTestDevice(t *testing.T, p *PG, prefix, deviceName string) (deviceID, 
 	t.Helper()
 
 	codeHash := freshCodeHash(t, prefix)
-	if err := p.InsertPairingCode(t.Context(), "", codeHash, deviceName, time.Now().Add(time.Hour)); err != nil {
+	// `"lever:device"` is the scope literal rather than defaultDeviceScope, which
+	// store_pairing.go declares in the same package: this package may not import
+	// internal/auth — the rule this file's header records — so a value that exists
+	// there as auth.ScopeDevice has to be spelled out here. Stated once, at the
+	// first of the integration call sites, rather than repeated at each of them;
+	// the remaining fifteen just carry the same literal.
+	if err := p.InsertPairingCode(t.Context(), "", codeHash, deviceName, "lever:device",
+		time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("InsertPairingCode() returned an error: %v", err)
 	}
 	deviceID, token, err := p.ClaimPairingCode(t.Context(), codeHash)

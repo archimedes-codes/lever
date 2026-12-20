@@ -185,33 +185,58 @@ found"}`; a known path with an unsupported method is `405 {"error":"method not a
 route"}`. The two are distinct on purpose — collapsing them would hide a client bug behind a missing
 route.
 
-**One scope covers every protected route, including all five `/v1/sync` leaves and all seven
-`/v1/control` leaves.** The requirement table in `internal/server/scope_resolver.go` carries an entry
-for every one of the three
-`/v1/sync*` patterns — `/v1/sync/records`, `/v1/sync/manifest`, `/v1/sync/vault` — and every entry,
-including those three, is exactly **`{auth.ScopeDevice}`**. That is the same scope every other `/v1`
-route carries, and it is the honest state rather than a shortcut: **a narrower scope cannot be
-issued**, because the mint path has no way to express one — `PairingService.MintPairingCode` takes
-`(ctx, userID, deviceName)` and no scope parameter, and `store_pairing.go` hard-codes
-`defaultDeviceScope` (`"lever:device"`) into the INSERT, with 0005 pinning the column
-`DEFAULT 'lever:device'`. So declaring a `lever:sync` (or `devices:read`, or `notifications:write`,
-or `control:command`) requirement on any route would **403 every device in existence** — a live
-lockout that the middleware's own tests cannot see, because those hand back a scope. Do not "finish the job" by
-splitting the table into narrower values: widening the CLAIM (a scope parameter on `MintPairingCode`
-and a column on the pairing-codes table) is what puts anything but `lever:device` into a
-`Device.Scope` for the table to name, and that is a filed follow-up card. Until it lands the table has
-exactly one value to offer. There is **no `lever:sync` scope anywhere in this tree** — not in the
-enum, not in the table, not in a migration — and a document or client that names one is describing
-something that does not exist.
+**Fourteen keys cover every protected route, and ELEVEN of them carry exactly one value; the three
+`/v1/sync*` keys carry two.** The requirement table in `internal/server/scope_resolver.go` carries an
+entry for every one of the three `/v1/sync*` patterns — `/v1/sync/records`, `/v1/sync/manifest`,
+`/v1/sync/vault` — and each of those three is **`{auth.ScopeDevice, auth.ScopeSync}`**, so a device
+holding **either** `lever:device` or `lever:sync` is admitted by the scope gate on all five sync handlers.
+The other **eleven** keys — the device, notification, settings and seven control keys — remain exactly
+**`{auth.ScopeDevice}`**, the same scope every other `/v1` route carries. **No route is narrowed**, and
+the reason is structural rather than a matter of taste: **`Device.Scope` holds ONE string**
+(`internal/auth/pairing.go`), read whole by one statement in
+`internal/store/store_device_lookup.go`, and nothing anywhere in the tree splits it. A route requiring
+`{lever:sync}` alone would therefore 403 every device minted today, which is the live lockout
+`internal/server/scope_resolver.go`'s header, ADR 0005, ADR 0006's Decision 12 and ADR 0012 all warn
+against — invisibly to CI, because the middleware's own tests hand back whatever scope they like. So
+the requirement side widened while the credential side stayed single-valued.
 
-**THE SEVEN CONTROL LEAVES JOIN THAT SINGLE-VALUE SET BY DECISION, AND NOT BY OMISSION** — which is
-the difference this paragraph exists to record, because a reader who found the table's fourteen keys
-all reading `{auth.ScopeDevice}` could otherwise conclude the control surface was never given a scope
-of its own. It was considered: ADR 0012 decides that a control scope is an **additive entry** in
-`routeScopes` and a value in the enum, that **nothing in that record has to be unwound** when it
-lands, and that the reason it is not there today is the same one this paragraph gives for the sync
-leaves — the value cannot be issued, so declaring it would 403 every device in existence. A control
-session's authority is therefore bounded by **its connection and by the device row's own
+**Do not "finish the job" by narrowing any key to a disjoint value.** A minted pairing code CAN carry a
+scope now — `auth.PairingService.MintPairingCode` takes a `scope string`, `0011_pairing_code_scope.sql`
+gives `pairing_codes` a `scope` column, and the claim copies the code's scope onto the device row it
+creates — so the reason this paragraph used to give ("a narrower scope cannot be issued, because the
+mint path has no way to express one") **is gone**. What survives is the rule, on a new reason: making
+a disjoint requirement safe needs a device to hold TWO values, and it cannot, because `Device.Scope` is
+one string. **`{auth.ScopeSync}` alone on any key would 403 every device in existence**, and a device
+minted `lever:sync`-only passes the five sync leaves and is refused by the other eleven. Turning that
+cumulative state into something real is a TWO-change problem — a list-valued `devices.scope` plus a
+splitting `ScopeSet.Covers` — both rewriting a hot path in `internal/auth`, and the second contradicting
+`CONTEXT.md`'s glossary term for **Scope** ("a closed `resource:action` string, **not a list a client
+picks from**"). ADR 0014 records it under "What this decision does NOT close" as a card of its own, so
+it is refused by decision rather than deferred by oversight. `auth.ScopeSync` and its store twin
+`defaultSyncScope` are the second members of the vocabulary, and the widening of the three sync keys is
+what they were minted for.
+
+**THE SEVEN CONTROL LEAVES JOIN THE DEFAULT-VALUE SET BY DECISION, AND NOT BY OMISSION** — which is
+the difference this paragraph exists to record, because a reader who found the table's eleven
+non-sync keys all reading `{auth.ScopeDevice}` could otherwise conclude the control surface was never
+given a scope of its own. It was considered: ADR 0012 decides that a control scope is an **additive
+entry** in `routeScopes` and a value in the enum, that **nothing in that record has to be unwound**
+when it lands, and that ADR 0012's invitation is still ahead of us rather than discharged.
+
+⚠️ **The reason the sync leaves used to give for the control leaves is no longer the reason, and the
+clause that attributed it here is corrected rather than quietly dropped.** This paragraph used to say
+"the reason it is not there today is the same one this paragraph gives for the sync leaves — the value
+cannot be issued, so declaring it would 403 every device in existence". The first half is **false as
+of ADR 0014**: a control scope IS issuable now, because a minted pairing code carries a scope and
+nothing in the mint path restricts the value to one vocabulary member. What is unchanged is the
+conclusion, and it now stands on its own: **declaring a control scope would still 403 every device in
+existence**, because no device in existence HOLDS one — `Device.Scope` is a single string, so
+declaring `{lever:control}` anywhere would refuse every caller that exists. Issuable-and-undeclared is
+the state, and ADR 0012's Decision 3 owns the decision to reopen it. (The three `/v1/sync*` keys
+widened precisely because a WIDENED set does not lock anyone out; a disjoint one does, and no control
+key is widened.)
+
+A control session's authority is therefore bounded by **its connection and by the device row's own
 revocation state**, not by a scope string: a held stream is re-checked against `devices` every 30 s
 and closed on a miss, and the beat refreshes the **Presence lease** rather than the credential
 (section 13). So the single value in this table is doing less work on the control surface than
@@ -284,7 +309,8 @@ line carries a code, a hash of one, or a body.
 
 A device reads its own row. **The device id comes from the request context, never from a URL**: there
 is no path parameter and none may ever be added, which is what makes the route self-scoped by
-construction — nothing to authorise, no ownership check, no 403 to emit.
+construction — nothing to authorise, no ownership check, no 403 the HANDLER emits. (The scope gate in
+front of the handler can still answer one; see below this section's status table.)
 
 **Request.** No body and no parameters. `Authorization: Bearer <token>` is the whole request.
 
@@ -317,9 +343,19 @@ the assertion is non-vacuous.
 | **500 Internal Server Error** | `{"error":"the device could not be read"}` | A driver failure or a cancelled context. Never a 401. |
 | **503 Service Unavailable** | `{"error":"device management is unavailable: no database is configured"}` | No database, so `Deps.Devices` is nil. |
 
-A 403 is NOT in this table and cannot be reached: the route is self-scoped, and the only 403 a device
-token can get on any route is the middleware's `insufficient_scope`, which has no traffic because
-every device holds `lever:device` and every route requires exactly that.
+**The handler emits no 403 of its own, and the scope gate CAN.** There is nothing to authorise here —
+the route is self-scoped — so no handler-level 403 exists, and this table correctly omits one. But the
+middleware's `insufficient_scope` 403 **is reachable on this exact route, and is reachable now**: a
+caller holding `lever:sync` is refused by `/v1/devices/current`, whose `routeScopes` key is
+`{auth.ScopeDevice}` alone — one of the ELEVEN keys this branch did not widen. The passage this
+replaces called that 403 unreachable and traffic-less, on the grounds that "every device holds
+`lever:device` and every route requires exactly that"; **both halves are false.** A minted pairing
+code can carry a scope, so a device can now be born holding `lever:sync` ALONE, and a device holding
+only that value is admitted by the three `/v1/sync*` keys and refused by this one. See the scope
+section under **Rules that hold across the whole API**, and
+`TestASyncOnlyDeviceIsRefusedByANonSyncRoute`
+(`internal/server/scope_widening_test.go`), which drives this exact path through the router and
+asserts the 403, the `error="insufficient_scope"` challenge and the body.
 
 ## 3. `DELETE /v1/devices/current`
 
@@ -398,7 +434,7 @@ never saw.
 | **200 OK** | the three keys above | The document exists and opened. |
 | **304 Not Modified** | *(empty, no Content-Type)* | `If-None-Match` matched the current version. |
 | **401 Unauthorized** | `{"error":"invalid token"}` | Missing or unknown bearer credential. |
-| **403 Forbidden** | `{"error":"the device has no user, so it cannot sync settings"}` | The device is authenticated and correctly scoped but has NO OWNER, so there is no document to read. This is the first 403 any handler in the tree emits (the middleware's `insufficient_scope` 403 has no traffic), it is constructed deliberately in tests, and the empty user id is never handed to the store — which is what keeps the 404 arm below from meaning two different things. |
+| **403 Forbidden** | `{"error":"the device has no user, so it cannot sync settings"}` | The device is authenticated and correctly scoped but has NO OWNER, so there is no document to read. This is the first 403 any handler in the tree emits (the middleware's `insufficient_scope` 403 has no traffic from a device holding `lever:device` — but it is reachable, by a device minted `lever:sync`, on the eleven keys that were not widened), it is constructed deliberately in tests, and the empty user id is never handed to the store — which is what keeps the 404 arm below from meaning two different things. |
 | **404 Not Found** | `{"error":"no settings document exists for this user yet: push one with a PUT and If-Match \"0\" to create it"}` | The user has never pushed. 404 rather than an empty 200, because a missing document and an empty one are different states and a client that cannot tell them apart cannot tell whether to push. |
 | **500 Internal Server Error** | `{"error":"the settings document could not be read or written"}` | A driver failure, a cancelled context, or `settings.ErrUndecryptable` — a row that cannot be opened is a key change or a corrupt value, never anything the caller did, and it must never be reported as a client error. The log line carries the error's TYPE and not its text, because a pgx error can carry a row value and on this route the row value is the sealed document. |
 | **503 Service Unavailable** | `{"error":"settings sync is unavailable: no database (LEVER_DATABASE_URL) or no LEVER_SETTINGS_MASTER_KEY is configured"}` | The collaborator is nil, which is ONE fact with two causes — no database or no master key — and the message names both because a client that can tell them apart can fix its own deployment. Answered as the handler's first statement. |
@@ -1055,10 +1091,13 @@ vocabulary they are written in, and
 is the record of every decision this section reports rather than derives. Three properties hold on
 all seven and are stated once here rather than seven times:
 
-- **Every one is behind a device token and requires `{auth.ScopeDevice}`**, like every other protected
-  leaf. The control surface got no scope of its own **by decision rather than by omission**: the
-  value cannot be issued today, and ADR 0012 records that a control scope is an ADDITIVE entry when
-  one can be.
+- **Every one is behind a device token and requires `{auth.ScopeDevice}`**, like every other
+  non-sync protected leaf. The control surface got no scope of its own **by decision rather than by
+  omission**, and note which half of that is load-bearing: a control scope is **issuable now** —
+  ADR 0014 gave a minted pairing code a `scope`, and nothing restricts the value — yet it is still
+  not **declared**, because declaring it would 403 every device in existence, none of which holds it.
+  ADR 0012 records that a control scope is an ADDITIVE entry when its owner decides to reopen it, and
+  that decision is still ahead of us.
 - **Every one is registered FLAT.** `routeControl` in `internal/server/routes.go` mounts no
   `r.Route("/v1/control")` wrapper, for **the flat-path rule** above: `routeScopes`' key is what
   `chi.Walk` reports, and a nested form would report a trailing-slash pattern that is not a key, so
@@ -1667,14 +1706,24 @@ control surface's. Read a bullet as covering only the surface it names.
   alarm is the one search that cannot find it. A reader who greps for the boolean form gets an empty
   result and reads it as "no table is over the trigger", which on a bloated table is the opposite of
   the truth.
-- **The scope these five routes require is the one every device already holds, and a narrower one
-  does not exist.** Every `/v1/sync` leaf requires exactly `{auth.ScopeDevice}` (`lever:device`), for
-  the reason the scope rule above gives: the mint path cannot express any other value —
-  `PairingService.MintPairingCode` takes no scope parameter and `store_pairing.go` hard-codes
-  `defaultDeviceScope` — so a `lever:sync` requirement would 403 every device in existence. A
-  distinct device scope for total sync is a filed follow-up card (**#39**), and until it lands the
-  requirement table has exactly one value to offer. **There is no `lever:sync` scope anywhere in this
-  tree**, and a client that waits for one is waiting for something that does not exist.
+- **The scope these five routes require accepts a device holding `lever:device` OR `lever:sync`.**
+  Every `/v1/sync` leaf requires `{auth.ScopeDevice, auth.ScopeSync}` (`internal/server/scope_resolver.go`'s
+  three keys, one per pattern, because the table is keyed on the chi pattern and one key covers every
+  verb on it), and `ScopeSet.Covers` is exact set membership over the requirement compared against the
+  **one** scope string a `Device` carries — so either value passes the scope gate on all five handlers.
+  The second value is real: `auth.ScopeSync` is the vocabulary's second member and a minted pairing code
+  can carry it, which is what card #39 shipped (`docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md`,
+  **ADR 0014**). **No route was narrowed**, and the reason is that `Device.Scope` holds one string: a
+  `{auth.ScopeSync}`-only requirement would 403 every device minted today.
+
+  `go run ./internal/cmd/mintpair -scope lever:sync` is the only way outside a Go test to produce that
+  scope, and the resulting device is intentionally OWNERLESS: after a claim, the sync handlers answer
+  403 for a missing owner. The flag therefore proves route-scope admission only; it does not provision
+  an owned sync identity. Assigning an owner to non-default CLI mints, and providing a supported
+  retirement path for ownerless credentials, require a product decision and are not changed here.
+  ADR 0014 records the remaining single-value limitation under "What this decision does NOT close"
+  alongside the two-change follow-up (a list-valued `devices.scope` plus a splitting `Covers`) that
+  would make the cumulative state real.
 - **`GET`/`PUT /v1/settings` is UNCHANGED, and total sync did not migrate it.** Sections 4 and 5
   describe exactly what they described before this feature landed: same two routes, same three-key GET,
   same two-key PUT, same `ETag`/`If-Match` CAS, same 256 KiB bound. Total sync adds tables BESIDE
@@ -1786,7 +1835,7 @@ control surface's. Read a bullet as covering only the surface it names.
 | 428 / 400 / 413 request validation | `internal/server/settings_put_validation_test.go` |
 | Canonicalisation before the seal | `internal/server/settings_service.go`, `internal/server/settings_canonical_test.go`, `cmd/lever/settings_e2e_test.go` |
 | The flat registration and the trailing-slash 404 | `internal/server/routes.go` (`routeSettings`), `internal/server/settings_routing_test.go` |
-| The one scope key covering both verbs | `internal/server/scope_resolver.go` (`routeScopes`), `TestEveryProtectedRouteHasADeclaredScope` |
+| The one scope key covering both verbs — the KEY half is what this row proves, and `TestEveryProtectedRouteHasADeclaredScope` does pin the key; the VALUE half is ADR 0014's, and `TestResolverResolvesEachProtectedRoute` is what pins the value (`/v1/settings` asserts `{auth.ScopeDevice}`) | `internal/server/scope_resolver.go` (`routeScopes`), `TestEveryProtectedRouteHasADeclaredScope` (the key), `TestResolverResolvesEachProtectedRoute` (the value), `docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md` |
 | The 403 for an unowned device | `internal/server/handlers_settings.go`, `internal/server/settings_failure_test.go` |
 | Tenant isolation | `TestSettingsIsScopedToTheAuthenticatedDevice`, `TestSettingsDevicesOfDifferentUsersReachTheStoreAsDifferentOwners` |
 | The leak sweep over all sixteen cases and the ten statuses they answer | `internal/server/settings_log_test.go` |
@@ -1794,7 +1843,7 @@ control surface's. Read a bullet as covering only the surface it names.
 | The design, its rejected options and its two corrections | `docs/decisions/0006-settings-sync.md` |
 | **The five sync routes' handlers, their degrade order and their fixed messages** | `internal/server/handlers_sync.go`, `internal/server/handlers_sync_vault.go`, `internal/server/sync_service.go` (the `SyncStore` seam, and the absence of a cipher field in it) |
 | The sync group's flat registration and its own throttle | `internal/server/routes.go` (`routeSync`), `internal/server/scope_resolver.go` |
-| The three `/v1/sync*` scope keys and the reason no narrower scope can be issued | `internal/server/scope_resolver.go` (`routeScopes`), `internal/server/scope_resolver_test.go` (the pinned route list carrying all five `POST`/`GET`/`PUT` sync rows), `internal/auth/service.go` (`MintPairingCode`'s three parameters), `internal/store/store_pairing.go` (`defaultDeviceScope`), `internal/store/migrations/0005_devices_scope.sql` |
+| The three `/v1/sync*` scope keys, that each names a TWO-MEMBER set, and that no route was narrowed | `internal/server/scope_resolver.go` (`routeScopes`' three entries), `internal/server/scope_resolver_test.go` (`TestResolverResolvesEachProtectedRoute` — **the test that asserts a VALUE**: all five `POST`/`GET`/`PUT` sync rows against `auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}`. ⚠️ `TestEveryProtectedRouteHasADeclaredScope`'s pinned route list proves PRESENCE only — that a key exists — so it is not proof of a value and is not cited for one), `internal/server/scope_widening_test.go` (`TestASyncOnlyDeviceIsAdmittedByEverySyncRoute` and `TestASyncOnlyDeviceIsRefusedByANonSyncRoute` — the admitted/refused pair, which is what "widened and not narrowed" means observably), `internal/auth/service.go` (`MintPairingCode`'s THREE parameters after `ctx`, with `scope` last), `internal/auth/scope.go` (`ScopeSync`), `internal/store/migrations/0011_pairing_code_scope.sql`, `docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md` |
 | The push's 4 MiB bound, its 413 and its 400 taxonomy | `TestPushOversizedBodyIs413`, `TestPushRejectsAMalformedBody`, `TestPushReturnsTheAllocatedVersions` |
 | The push's 4,096-record bound, that crossing it is a **400 and not a 413**, and that exactly 4,096 is accepted | `TestPushWithMoreRecordsThanTheBoundIs400`, `internal/server/handlers_sync.go` (`maxSyncRecordsPerPush`, the statement-count reason it exists) |
 | The pull's two clamp ranges — the cursor `[0, 8388608]` and the byte bound `[1, 8388608]` — and that an out-of-range value is clamped rather than refused | `TestPullClampsAnOverLargeCursor`, `TestPullClampsAnOverLargeLimitBytes`, `internal/server/sync_pull_clamps.go` (the two floors and why they differ) |
@@ -1888,7 +1937,7 @@ this file's contract (section 19). `TestControlCommandOverRateIsA429CarryingRetr
 root does not, so it proves the handler's arm and not the deployment's (see the "not a guarantee"
 bullet above).
 
-| The seven control routes' registrations, their flat patterns and the seven scope keys | `internal/server/routes.go` (`routeControl`), `internal/server/scope_resolver.go` (`routeScopes`), `internal/server/scope_resolver_test.go` (`TestEveryProtectedRouteHasADeclaredScope`'s pinned list — **eighteen** method+path rows, the claim route being unauthenticated — and `TestUndeclaredRouteScopeTableHasNoWebEntries`) |
+| The seven control routes' registrations and their flat patterns, and the seven current scope values | `internal/server/routes.go` (`routeControl`), `internal/server/scope_resolver.go` (`routeScopes` — the source for the current values, which remain `{auth.ScopeDevice}` and are NOT widened by ADR 0014), `internal/server/scope_resolver_test.go` (`TestEveryProtectedRouteHasADeclaredScope`'s pinned list — **eighteen** method+path rows, the claim route being unauthenticated — for PRESENCE, and `TestUndeclaredRouteScopeTableHasNoWebEntries`) |
 | **The closed event vocabulary (five names) and that only `command` and `revoked` are written** | `internal/server/control_wire.go`, `TestControlEventNamesAreTheClosedSet`, and the two `writeSSE` call sites in `internal/server/handlers_control_stream.go` |
 | **The command verbs (five) and the decision enum (two, with no `option_id`)** | `internal/server/control_wire.go` (`validCommandVerbs`, `Decision`, `DecisionAllow`, `DecisionReject`), `TestDecisionEnumHasExactlyTwoMembers`, `TestCommandVerbVocabularyIsTheFiveTheLedgerNames`, and `TestControlVocabularyHasNoPolicyWriteField` — R1 as an executable rule |
 | The stream's four headers, its flush, and that it is never gzipped | `TestControlStreamSetsTheSSEHeadersAndFlushes`, `TestControlStreamIsNotGzippedForAClientThatAsksForIt`, `writeStreamHeaders` |

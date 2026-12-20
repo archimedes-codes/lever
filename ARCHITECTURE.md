@@ -359,14 +359,23 @@ against a requirement table `internal/server` owns — `auth` receives a
 `ScopeResolver` callback, so it still returns middleware and still owns no
 route. A route that declares no requirement answers 503 rather than serving the
 request, and a token whose scope does not cover the route answers 403 with
-`error="insufficient_scope"`. FOUR protected groups require the one scope the
-tree ships, `{lever:device}` — `routeNotifications`, `routeDevices`,
-`routeSettings` and, since total sync, `routeSync` — so the 403 arm has no
-traffic yet. (The count used to read "both protected groups", which stopped being
-true the day the device routes were split out of `routeNotifications` and has been
-wrong twice since; the scope claim beside it never was. `grep -c 'requireDeviceToken()'
-internal/server/routes.go` is the count, and
-`TestEveryProtectedRouteHasADeclaredScope` is what walks the four groups' leaves
+`error="insufficient_scope"`. FIVE protected groups stand behind
+`requireDeviceToken` — `routeNotifications`, `routeDevices`, `routeSettings`,
+`routeSync` and `routeControl` — and FOUR of them require the one scope the tree
+ships, `{lever:device}`; `routeSync`'s three `/v1/sync*` keys instead require
+`{lever:device, lever:sync}`, because card #39 gave a minted pairing code a
+scope and ADR 0014
+(`docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md`) widened
+those three keys rather than narrowing any of them to a value no device holds. So
+the 403 arm has no traffic from an existing device yet — but it is reachable now,
+by a device minted `lever:sync` against any of the eleven keys that were not
+widened. (The count used to read "both protected groups", which stopped being
+true the day the device routes were split out of `routeNotifications`, then read
+"FOUR" with `routeControl` missing from its own list, and has now been wrong
+three times; the scope claim beside it was wrong a fourth time when the sync
+three widened. `grep -c 'requireDeviceToken()'
+internal/server/routes.go` is the count, and it returns 5;
+`TestEveryProtectedRouteHasADeclaredScope` is what walks the five groups' leaves
 and fails when one has no `routeScopes` entry.) ADR 0005
 (`docs/decisions/0005-device-token-scope.md`) is the record, and it supersedes
 ADR 0002 in full on the scope half only: expiry is reaffirmed on new grounds,
