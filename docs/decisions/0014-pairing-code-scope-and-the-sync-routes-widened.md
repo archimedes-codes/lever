@@ -29,7 +29,7 @@ Five pieces, and the fifth is the one the card is about:
    scope-less.
 2. `pairing_codes` gains a `scope` column — `0011_pairing_code_scope.sql`,
    `NOT NULL DEFAULT 'lever:device'` — and `auth.PairingStore.InsertPairingCode` takes the scope too.
-   Its signature is `(ctx, userID, codeHash, deviceName, scope string, expiresAt time.Time)`, so
+   Its signature is `(ctx context.Context, userID, codeHash, deviceName, scope string, expiresAt time.Time)`, so
    `scope` precedes `expiresAt`; the store's `Exec` arguments separately follow the SQL column order
    `(user_id, code_hash, device_name, expires_at, scope)`.
 3. **The claim COPIES the code's scope; it does not generate one.** `device_name` and `user_id` are
