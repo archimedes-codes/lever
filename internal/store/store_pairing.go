@@ -231,6 +231,18 @@ const deleteExpiredPairingCodesSQL = `DELETE FROM pairing_codes
 // not a style choice. TestInsertPairingCodeBindsUserIDFirst is the test that
 // fails if it changes, and it now asserts the scope column too.
 //
+// THE PARAMETER ORDER IS NOT THE BINDING ORDER, AND CONFLATING THEM IS THE BUG THIS
+// FUNCTION CARRIED. These parameters end scope-then-expiresAt because scope was
+// appended last, but insertCodeSQL's COLUMN list ends expires_at-then-scope, and pgx
+// binds to the columns. The Exec call therefore passes expiresAt BEFORE scope even
+// though the signature takes scope before expiresAt. Reordering the SIGNATURE to
+// make the two agree would break auth's PairingStore; reordering the ARGUMENTS to
+// match the columns is the fix, and it is what the call site does.
+//
+// TestInsertStatementsBindArgumentsToTheirOwnColumns is the no-database guard on that
+// pairing. TestInsertPairingCodeBindsUserIDFirst is the data-level proof and is
+// integration-tagged, so it only runs against a real PostgreSQL.
+//
 // codeHash MUST already be the SHA-256 hex digest of the code (auth.HashToken's
 // output). The store cannot check that — there is no CHECK constraint on
 // code_hash and must not be one — so this doc comment is the only guard. Passing
@@ -265,8 +277,8 @@ func (p *PG) InsertPairingCode(ctx context.Context, userID, codeHash, deviceName
 	if p.pool == nil {
 		return fmt.Errorf("store: insert pairing code: %w", ErrDisabled)
 	}
-	if _, err := p.pool.Exec(ctx, insertCodeSQL, toNullableText(userID), codeHash, deviceName, scope,
-		expiresAt); err != nil {
+	if _, err := p.pool.Exec(ctx, insertCodeSQL, toNullableText(userID), codeHash, deviceName,
+		expiresAt, scope); err != nil {
 		return fmt.Errorf("store: insert pairing code: %w", err)
 	}
 	return nil
@@ -276,10 +288,21 @@ func (p *PG) InsertPairingCode(ctx context.Context, userID, codeHash, deviceName
 // remaining four are NOT NULL columns in pairing_codes — code_hash, device_name,
 // expires_at and the scope 0011_pairing_code_scope.sql added.
 //
-// The scope is $5, APPENDED, so nothing that was already bound moves. That
-// matters because TestStoreStatementsUseContiguousPlaceholders checks
-// contiguity and NOT argument count: a call site that kept four arguments would
-// pass it and fail only at runtime, with pgx's "expected N arguments".
+// THE COLUMN LIST AND THE EXEC ARGUMENT LIST ARE TWO ORDERS, AND ONLY ONE OF THEM IS
+// THE FUNCTION'S SIGNATURE. The signature ends (…, scope string, expiresAt time.Time)
+// and scope stays LAST there, so appending it reorders nothing that was already in
+// place. But pgx binds $1..$5 to the COLUMNS in the order they are listed, so the
+// arguments at the call site must follow the COLUMN list — expires_at fourth, scope
+// fifth — and not the parameter list. Those two orders differ by exactly one
+// transposition, and this call site had it backwards: `scope` was bound into the
+// `expires_at` slot and `expiresAt` into `scope`'s, so every mint handed PostgreSQL the
+// string "lever:device" for a `timestamptz` and failed with SQLSTATE 22007.
+//
+// TestInsertStatementsBindArgumentsToTheirOwnColumns is the no-database guard that
+// fails if the two orders drift apart again. TestStoreStatementsUseContiguousPlaceholders
+// does NOT cover this: it reads the statement's TEXT, checks placeholder contiguity,
+// and its own doc says it "does not check argument COUNT" — and the count was never the
+// problem here, five columns and five arguments either way.
 const insertCodeSQL = `INSERT INTO pairing_codes (user_id, code_hash, device_name, expires_at, scope)
      VALUES ($1, $2, $3, $4, $5)`
 
