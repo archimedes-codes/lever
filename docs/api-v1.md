@@ -128,19 +128,29 @@ message text** — the messages are prose for a human reading a log.
 error", and the remote-control card widened it from one pair of routes to three.** It is a NEW member
 of this API's status set: before the notifications card `grep -rn StatusBadGateway` returned zero hits
 across Go and Markdown, and it does not contradict the rule above, because 502 *is* distinguished by
-status alone. What it means is narrow and worth stating, because a 502 is easy to over-read: the
-collaborator was configured and reached, it returned an error, **nothing went out**, and a retry is
-therefore safe. It never means "our database is down" (that is 500) and never means "your credential
-is fine but lever is broken" (that is 503). The three routes and what each one's 502 means:
+status alone. The collaborator was configured and reached, and it returned an error. The arms do
+**not** all have the same delivery or retry meaning:
 
-- **`POST /v1/notifications`** — two fixed bodies on one status, and the bodies keep them apart: the
-  configured notifier's `Send` failed, or the queue's `EnqueueNotification` failed (section 11).
-- **`POST /v1/notifications/test`** — the same two messages as the route above (section 12).
-- **`POST /v1/control/commands`** — the command IS recorded in the ledger and the write to a Target
-  stream that EXISTED could not be made (today: its queue is full), so the body says so and a retry of
-  that KEY is a replay rather than a second execution (section 17). **It is NOT a 202**: 202 on this route means "recorded, and no
-  stream was open to write to", which is a different fact from "a stream was there and the write
-  failed" — `TestControlCommandToAnUnreadableStreamIsA502AndNotA202` is the pin.
+- **Enqueue failure:** `POST /v1/notifications` can answer 502 when `EnqueueNotification` fails before
+  anything was queued or sent; a retry is safe. The probe has no enqueue arm.
+- **Synchronous pre-DATA failure:** an SMTP failure before DATA does not accept the message at that
+  channel, and the configured notifier may retry it synchronously. A 502 from the whole fan-out still
+  does not prove that no other channel accepted: `Fanout.Send` succeeds when any channel accepts, so
+  an all-failed result can include an ambiguous channel failure.
+- **Post-DATA/ambiguous failure:** a synchronous notifier error does not prove that nothing went out.
+  SMTP can fail at/after DATA after the relay accepted the message, and an HTTP channel can accept
+  before its response is lost; a client retry may therefore duplicate the notification. The probe has
+  the same synchronous ambiguity and writes no queue row.
+- **Control failure:** `POST /v1/control/commands` records the command in the ledger before the
+  write to a Target stream that EXISTED fails (today: its queue is full), so the body says so and a
+  retry of that KEY is a replay rather than a second execution (section 17). **It is NOT a 202**:
+  202 on this route means "recorded, and no stream was open to write to", which is a different fact
+  from "a stream was there and the write failed" —
+  `TestControlCommandToAnUnreadableStreamIsA502AndNotA202` is the pin.
+
+It does not mean "your credential is fine but lever is broken" (that is 503), and it is not the
+address-lookup failure status (that is 500). An enqueue 502 can specifically be a database/queue
+failure; the route-specific bodies below keep that case distinct from a channel failure.
 
 **The two bodyless statuses are not alike.** A `204` carries the content type and no body. A `304`
 carries **no** `Content-Type` and no body, because RFC 9110 §8.6 forbids a field describing a
@@ -995,14 +1005,14 @@ the enumeration defence `RevokeOwnedDevice` makes for a different reason.
 
 | Status | Body | When |
 | --- | --- | --- |
-| **202 Accepted** | `null` (exactly four bytes) | **THE ROW WAS QUEUED FOR BACKGROUND DELIVERY, and "enqueued, not yet sent" moved OUT of the 204 and INTO here.** The address was resolved, the miss did not happen, and `store.PG.EnqueueNotification` wrote one row to `notification_queue` keyed on the OWNER — never on an address, which is resolved at DELIVERY instead. RFC 9110 §15.3.3 reserves 202 for work that has not completed, and that is precisely what this is: lever holds the intent and a worker sends it. **THE BODY IS `null` AND THAT IS A DECISION RATHER THAN AN ACCIDENT** — `respondJSON` marshals for every status except 204 and 304, so a 202 through it carries four bytes; there is no representation worth returning (no id is exposed and the row is internal), and inventing a body shape for the tree's FIRST 202 would be a new API contract in a card whose subject is delivery. A card that wants an id or a status endpoint adds that endpoint. **THE NOTIFIER IS NOT CALLED ON THIS PATH** — a notification both queued and sent would be delivered twice, and at-least-once does not licence a duplicate on the happy path. `TestNotificationWithAQueueAnswers202WithANullBodyAndNeverSends` pins all three: the status, the `null` body, and `len(enqueued) == 1` with `len(sent) == 0`. |
+| **202 Accepted** | `null` (exactly four bytes) | **THE ROW WAS QUEUED FOR BACKGROUND DELIVERY, and "enqueued, not yet sent" moved OUT of the 204 and INTO here.** The address was resolved, the miss did not happen, and `store.PG.EnqueueNotification` wrote one row to `notification_queue` keyed on the OWNER — never on an address, which is resolved at DELIVERY instead. RFC 9110 §15.3.3 reserves 202 for work that has not completed, and that is precisely what this is: lever holds the intent and a worker tries delivery up to the attempt cap before parking it. **202 IS QUEUED ACCEPTANCE, NOT A DELIVERY RESULT** — later failures appear in the row's queue state, `last_error_class` and dead letters, never in a later HTTP response. **THE BODY IS `null` AND THAT IS A DECISION RATHER THAN AN ACCIDENT** — `respondJSON` marshals for every status except 204 and 304, so a 202 through it carries four bytes; there is no representation worth returning (no id is exposed and the row is internal), and inventing a body shape for the tree's FIRST 202 would be a new API contract in a card whose subject is delivery. A card that wants an id or a status endpoint adds that endpoint. **THE NOTIFIER IS NOT CALLED ON THIS PATH** — a notification both queued and sent would be delivered twice, and at-least-once does not licence a duplicate on the happy path. `TestNotificationWithAQueueAnswers202WithANullBodyAndNeverSends` pins all three: the status, the `null` body, and `len(enqueued) == 1` with `len(sent) == 0`. |
 | **204 No Content** | *(empty, with lever's content type)* | **NOTHING WAS QUEUED**, by one of two routes and the two are indistinguishable on purpose: **(a) the owner has NO DELIVERABLE ADDRESS** — the notifier was never called, nothing was queued and nothing was sent; **(b) `Deps.NotificationQueue` is nil**, so the route fell back to the synchronous send it made before the queue landed and that send was accepted (RFC 5321 §6.1's handoff, not a delivery guarantee). **WHICH STATUS A CLIENT GETS IS ITSELF INFORMATION, and the only reading that stays true on both paths is "204 means nothing was queued"** — a queue must not turn "unaddressable" into a distinguishable answer, or a dead-letter row leaks which humans have no address. A miss is not a client error, distinguishing the four causes would reveal which humans have unverified addresses, and a 503 would make every default authentik deployment look broken. `TestRecipientMissAnswers204AndNeverCallsTheNotifier` and `TestNotificationWithAQueueStillAnswers204OnAMiss` pin (a) with a recording notifier and a recording queue whose whole purpose is `len(sent) == 0` AND `len(enqueued) == 0`. **(a) has FOUR causes, not three: no email value, an unverified one, no such user, or a lookup that answers `found == true` with an EMPTY address** — the fourth is what the `AND email IS NOT NULL` predicate makes unreachable in `store.PG` today, but the handler does not rely on that WHERE clause: `submitNotification` refuses an empty `to` itself and answers the same 204 on BOTH paths, with the notifier uncalled and the queue never written. **An empty `To` is never handed to the notifier to "let it fail" — the guard is the handler's own first statements, not a collaborator's contract**: relying on `Message.Validate` to reject it would answer 500 for a perfectly normal state, because a future implementation, or a test double, can answer found-with-no-address exactly as `store.PG`'s contract permits. |
 | **400 Bad Request** | `{"error":"the request body must be a JSON object with \"kind\""}` | The body is absent, unparseable, not an object, carries a second JSON value, carries an UNKNOWN KEY (including `to`), or carries a `kind` that is missing, empty or not one of lever's two. ONE message for all of them, on the tree's stated rule — the client gets the fact, never the parse error's text — and on this route the collapse does real work: an unknown key IS a version skew, and naming the accepted keys would document lever's schema in an error body. |
 | **401 Unauthorized** | `{"error":"invalid token"}` | Missing, malformed, unknown or revoked credential — answered by the middleware before this handler runs. The handler's own defensive 401 (`{"error":"a device token is required"}`) is unreachable through the router and is kept anyway, for `handlers_devices.go`'s stated reason. |
 | **403 Forbidden** | `{"error":"the device has no user, so it cannot notify anyone"}` | The device is authenticated and correctly scoped but has NO OWNER, so there is no human to notify. 403 and not a 204-with-no-send, because "nothing to do" and "you cannot do this" are different facts for a device whose whole purpose is to notify; the empty owner id is never handed to the lookup. |
 | **413 Payload Too Large** | `{"error":"the notification is too large"}` | The body crosses 512 bytes, recognised by `*http.MaxBytesError`. **The 413 carries a JSON body**, which is why `http.MaxBytesReader` is handed a NIL response writer: the writer argument ties the bound to the connection by asking it to CLOSE on overflow, and a closed connection would make this body undeliverable. The tree's two precedents disagree — `handlePairingClaim` passes its writer and answers 400 — and this route takes the SYNC precedent, because a body over the bound is a distinct client fact and folding it into a 400 hides a version skew behind a syntax error. |
 | **500 Internal Server Error** | `{"error":"the notification could not be sent"}` | The ADDRESS LOOKUP failed — a driver failure or a cancelled context. **Never a 401** (which would blame the device for our outage) and **never a 502** (which asserts the notifier was reached and errored, and here nothing was ever composed). The log line carries the error's TYPE and not its text, because a driver error wraps the user id and a transport error can carry a relay host. |
-| **502 Bad Gateway** | one of TWO fixed messages, and which one is the fact | **The same status now carries TWO different failures, and the bodies keep them apart.** **(a) THE SEND FAILED** — the notifier was configured, `Send` returned an error, nothing was sent and a retry is safe: `{"error":"the notification could not be delivered: the configured notification channel returned an error"}`. **(b) THE ENQUEUE FAILED** — `Deps.NotificationQueue` was wired, `EnqueueNotification` returned an error, **nothing was queued and nothing was sent**: `{"error":"the notification could not be queued: the queue returned an error"}`. Two constants rather than one reuse, because a body telling an operator their CHANNEL failed when the DATABASE did is the misleading answer, and the journal says so too — `notifications: send failed` and `notifications: enqueue failed` are two messages for the same reason. In both cases a retry is safe and the body carries no internal error text and no address; the log line carries the error's TYPE and none of its text, through the same `errLogNotifyFailed`. `TestNotificationWithAFailingQueueIs502` pins (b) and the two-constant split. 502 was a NEW status in this API before the queue — `grep -rn StatusBadGateway` returned zero hits tree-wide then — and **it was used on exactly this one pair of routes when that sentence was written. It is no longer the only one: `POST /v1/control/commands` answers it too, for a different fact, and **the API-wide rule that holds it is the paragraph near the top of this file** rather than this row.** |
+| **502 Bad Gateway** | one of TWO fixed messages, and which one is the fact | **The same status now carries TWO different failures, and the bodies keep them apart.** **(a) THE SEND FAILED** — the notifier was configured, `Send` returned an error. A channel may already have accepted the message at/after DATA, so a client retry may duplicate: `{"error":"the notification could not be delivered: the configured notification channel returned an error"}`. **(b) THE ENQUEUE FAILED** — `Deps.NotificationQueue` was wired, `EnqueueNotification` returned an error, **nothing was queued and nothing was sent**: `{"error":"the notification could not be queued: the queue returned an error"}`. Two constants rather than one reuse, because a body telling an operator their CHANNEL failed when the DATABASE did is the misleading answer, and the journal says so too — `notifications: send failed` and `notifications: enqueue failed` are two messages for the same reason. In the enqueue case a retry is safe, and the body carries no internal error text and no address; the log line carries the error's TYPE and none of its text, through the same `errLogNotifyFailed`. The synchronous send arm creates no queue row and the enqueue arm writes nothing, so neither 502 creates queue state. `TestNotificationWithAFailingQueueIs502` pins (b) and the two-constant split. 502 was a NEW status in this API before the queue — `grep -rn StatusBadGateway` returned zero hits tree-wide then — and **it was used on exactly this one pair of routes when that sentence was written. It is no longer the only one: `POST /v1/control/commands` answers it too, for a different fact, and **the API-wide rule that holds it is the paragraph near the top of this file** rather than this row.** |
 | **503 Service Unavailable** | `{"error":"notifications are unavailable: no database is configured"}` | No database, so no owner's address can be resolved — by two paths: `Deps.NotifierAddress` is nil, answered as the handler's FIRST statement; or the lookup itself answers `store.ErrDisabled`, branched on in the handler's error mapping following `handlers_devices.go`'s `auth.ErrStoreUnavailable` precedent. The same deployment fact by two paths, reported by the same constant. **There is NO "no notifier" 503**: `server.New` defaults `Deps.Notifier` to `notify.Log` and `Server.Notifier()` is documented never-nil, so a deployment with no SMTP logs the notification rather than failing it — which is `README.md`'s boot property and the reason this route answers 204 rather than 503 when `LEVER_SMTP_HOST` is unset. The middleware's own 503s (no verifier, or an undeclared route scope) are separate and never reach the handler. |
 
 **No per-user quota and no `(device, kind)` cooldown — and the queue makes the missing budget WORSE
@@ -1066,7 +1076,7 @@ refused by `Message.Validate` and answered as a 500 for what is plainly a malfor
 | **400 Bad Request** | `{"error":"the request body must be a JSON object with \"kind\""}` | The body is absent, unparseable, not an object, carries trailing data or an unknown key, carries a missing/invalid `kind`, or carries an EMPTY or absent `to`. One message for all of them, as on the real route. |
 | **401 Unauthorized** | `{"error":"invalid token"}` | As on every protected route. |
 | **413 Payload Too Large** | `{"error":"the notification is too large"}` | Over the bound, with a deliverable JSON body, by the same nil-w rule. |
-| **502 Bad Gateway** | the same fixed message as section 11 | The notifier errored; nothing was sent and a retry is safe. |
+| **502 Bad Gateway** | the same fixed message as section 11 | The configured notifier returned an error after the synchronous send arm was attempted; this is the probe's only 502 body because it has no enqueue arm. There is no durable queue retry: the probe writes no queue row and creates no queue state. The configured notifier may perform its own synchronous retry (the email channel is wrapped in `notify.Retry`), and a channel may already have accepted the message at/after DATA, so a client retry may duplicate. |
 | **503 Service Unavailable** | the middleware's, not the handler's | No verifier, or an undeclared route scope. **The handler has no 503 of its own**, because it needs no collaborator beyond the notifier — which is exactly why the probe works on a deployment whose address lookup is nil. |
 
 **No 403, no 500 and no 202, and all three absences are the same fact.** The probe never reads a
@@ -1075,9 +1085,11 @@ is missing" (403) and "the lookup failed" (500) cannot arise here — and **the 
 either, because the probe has no owner to queue**: it takes its address from the body, and
 `notification_queue.user_id` is `NOT NULL` with a foreign key to `users`, so a probe row could not be
 written even if the route tried. The corollary is that the probe is the one notification path that is
-NOT durable: it does not survive a restart, it is not retried, and a 502 from it means nothing was
-queued either. The probe KEEPS 204 and KEEPS sending synchronously, on purpose:
-probing is an operator asking "does this work *now*", which is the opposite of what a queue means.
+NOT durable: it does not survive a restart, it has no durable queue retry, and a 502 from it means
+nothing was queued either. The configured notifier may nevertheless perform a synchronous retry
+before the handler answers (the email channel is wrapped in `notify.Retry`). The probe KEEPS 204 and
+KEEPS sending synchronously, on purpose: probing is an operator asking "does this work *now*", which
+is the opposite of what a queue means.
 That is why row 12 of the table at the top of this file lists SIX statuses and row 11 lists NINE — the
 ninth being the 202 the real route gained when the queue landed, and the one this route will never
 have.
@@ -1119,14 +1131,15 @@ without a breaking change. They are quoted here because the sections below lean 
 | **R4** | **At-most-once, keyed, never auto-retried.** Every command carries a client-issued id the stream echoes. Ordering across the two connections is lever's to guarantee, and **a Controller must not infer ordering from arrival** — a command POST and the event stream are separate TCP connections. | `internal/store/store_control.go` and `0010_control_commands.sql`: the key is recorded BEFORE the dispatch, so a crash between the two leaves a row with an `accepted_at` and no `delivered_at` — the **unknown** state, visible rather than re-runnable. |
 
 **The delivery guarantee is the OPPOSITE of the notification queue's, and the two status codes are
-where a reader meets the difference.** Sections 11 and 12 answer `202` for "queued, at-least-once to
-the channel, with a duplicate window on a worker crash" (ADR 0009). These routes answer `202` for
-"recorded, and nothing will deliver it" (R4), and the reason the two cannot share a semantics is
-ADR 0009's own: the producer→queue leg *can* be idempotent while the worker→channel leg *cannot*,
-because none of the three notification channels offers an idempotency key — **and a control channel
-cannot tolerate a duplicate at all, because a duplicated command is not a duplicate notification.**
-An unacknowledged command is therefore **UNKNOWN, not failed**, and no status in this section ever
-means "it ran".
+where a reader meets the difference.** Section 11's queued route answers `202` for "queued, with
+bounded delivery attempts and a duplicate window on a worker crash" (ADR 0009). Section 12's probe
+never answers `202`: it sends synchronously and has no durable queue retry. These control routes
+answer `202` for "recorded, and nothing will deliver it" (R4), and the reason the two cannot share a
+semantics is ADR 0009's own: the producer→queue leg *can* be idempotent while the worker→channel leg
+*cannot*, because none of the three notification channels offers an idempotency key — **and a control
+channel cannot tolerate a duplicate at all, because a duplicated command is not a duplicate
+notification.** An unacknowledged command is therefore **UNKNOWN, not failed**, and no status in this
+section ever means "it ran".
 
 ---
 

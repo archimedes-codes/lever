@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/textproto"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -410,5 +411,118 @@ func TestFakeHangUnwindsWhenTheTestEnds(t *testing.T) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// assertNoRelayIdentity checks the public error and every wrapped cause,
+// including errors.Join's multi-unwrap form used by fmt.Errorf with %w.
+func assertNoRelayIdentity(t *testing.T, err error, values ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("Send() returned nil, want a transport failure")
+	}
+	var walk func(error)
+	walk = func(current error) {
+		if current == nil {
+			return
+		}
+		for _, value := range values {
+			if strings.Contains(current.Error(), value) {
+				t.Errorf("error %q contains relay-controlled value %q", current, value)
+			}
+		}
+		if multi, ok := current.(interface{ Unwrap() []error }); ok {
+			for _, cause := range multi.Unwrap() {
+				walk(cause)
+			}
+			return
+		}
+		if single, ok := current.(interface{ Unwrap() error }); ok {
+			walk(single.Unwrap())
+		}
+	}
+	walk(err)
+}
+
+// TestSendSanitizesAdversarialRelayResponses proves that relay-controlled
+// response text never reaches a direct or retry-wrapped transport error.
+func TestSendSanitizesAdversarialRelayResponses(t *testing.T) {
+	const (
+		recipient = "private-recipient@example.com"
+		username  = "private-smtp-user"
+		from      = "private-envelope-from@example.com"
+		password  = "adversarial-password"
+	)
+	response := "refused recipient=" + recipient + " user=" + username + " from=" + from + " password=" + password
+
+	for _, tc := range []struct {
+		name          string
+		failCommand   string
+		failCode      int
+		dataCode      int
+		stage         string
+		dataAccepted  bool
+		retry         bool
+		wantRetryable bool
+	}{
+		{name: "authentication", failCommand: "AUTH", failCode: 535, stage: "smtp auth"},
+		{name: "envelope sender", failCommand: "MAIL", failCode: 550, stage: "smtp mail from"},
+		{name: "recipient", failCommand: "RCPT", failCode: 550, stage: "smtp rcpt"},
+		{name: "data command", failCommand: "DATA", failCode: 552, stage: "smtp data", dataAccepted: true},
+		{name: "final data verdict", dataCode: 552, stage: "smtp close data", dataAccepted: true},
+		{name: "retry wrapped transient", failCommand: "RCPT", failCode: 451, stage: "smtp rcpt", retry: true, wantRetryable: true},
+		{name: "retry wrapped permanent", failCommand: "RCPT", failCode: 550, stage: "smtp rcpt", retry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newScriptedEmail(t, username, password, from, tc.failCommand, tc.failCode, tc.dataCode, response)
+			msg := testMessage()
+			msg.To = recipient
+
+			var err error
+			if tc.retry {
+				r := NewRetry(n, 2, 0)
+				r.sleepForTests = noSleep
+				err = r.Send(t.Context(), msg)
+			} else {
+				err = n.Send(t.Context(), msg)
+			}
+			assertNoRelayIdentity(t, err, recipient, username, from, password)
+			if !strings.Contains(err.Error(), tc.stage) {
+				t.Errorf("Send() = %q, want stage %q", err, tc.stage)
+			}
+			if errors.Is(err, errDataAccepted) != tc.dataAccepted {
+				t.Errorf("errors.Is(err, errDataAccepted) = %v, want %v", errors.Is(err, errDataAccepted), tc.dataAccepted)
+			}
+			if tc.retry && retryable(err) != tc.wantRetryable {
+				t.Errorf("retryable(%v) = %v, want %v", err, retryable(err), tc.wantRetryable)
+			}
+
+			var protoErr *textproto.Error
+			if !errors.As(err, &protoErr) {
+				t.Fatalf("Send() = %v, want a classified *textproto.Error", err)
+			}
+			wantCode := tc.failCode
+			if tc.dataCode != 0 {
+				wantCode = tc.dataCode
+			}
+			if protoErr.Code != wantCode {
+				t.Errorf("SMTP code = %d, want %d", protoErr.Code, wantCode)
+			}
+		})
+	}
+}
+
+// TestSanitizeSMTPErrorDropsMalformedResponseText covers the other stdlib
+// protocol error shape, which quotes the offending relay line.
+func TestSanitizeSMTPErrorDropsMalformedResponseText(t *testing.T) {
+	const recipient = "malformed-recipient@example.com"
+	err := sanitizeSMTPError(textproto.ProtocolError("short response: " + recipient))
+	assertNoRelayIdentity(t, err, recipient)
+	var protocolErr textproto.ProtocolError
+	if !errors.As(err, &protocolErr) {
+		t.Fatalf("sanitizeSMTPError() = %v, want textproto.ProtocolError", err)
+	}
+	if err.Error() != "SMTP server sent a malformed response" {
+		t.Errorf("sanitizeSMTPError() = %q, want fixed protocol error", err)
 	}
 }

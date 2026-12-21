@@ -95,7 +95,7 @@ const defaultShutdownDrainTimeout = 10 * time.Second
 // worker must treat that as DISABLED rather than crash-looping a process whose database
 // is simply behind. The detection is internal/notify's — DrainOne's first claim reads
 // SQLSTATE 42P01 and returns notify.ErrQueueTableMissing — and this is the other half
-// of the two-half answer queue.go's sentinel doc describes: notify returns the
+// of the two-half answer queue.go's ErrQueueTableMissing documentation describes: notify returns the
 // sentinel, cmd/lever logs it at Info and stays quiet.
 //
 // THE ARM RETURNS NIL, AND THE REASON IS joinSweeper RATHER THAN TASTE. joinSweeper

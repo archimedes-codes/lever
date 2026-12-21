@@ -15,8 +15,9 @@ import (
 	"time"
 )
 
-// Tests for the classification: the two entry points' signatures, the three
-// verdict tables, and the three traps httpclassify.go's doc names.
+// Tests for the classification's PRIMARY subject: the two entry points' signatures,
+// the sentinel mapping, the verdict table, type-based classification, the TLS
+// class, and the client/host pins around it.
 //
 // THE SIGNATURE PIN IS A TEST AND NOT A COMMENT, because an earlier draft of this
 // plan gave two incompatible classifyTransport signatures five paragraphs apart
@@ -24,10 +25,11 @@ import (
 // TransportSignature asserts the five-argument form by reflect, so a later edit
 // that changes it fails here rather than in three channel files.
 //
-// The trap tests are the ones that matter most: Slack's "ok" is not JSON,
-// Pushover's error object has no `success` field and echoes a parameter NAME, and
-// Discord's 204 carries no body at all. Each is a case where a reasonable-looking
-// implementation produces the wrong answer, and each has a named test below.
+// This file deliberately does NOT carry the Retry-After arithmetic or the three
+// body-shape traps: those live in httpclassify_wait_test.go (the wait arithmetic
+// and the traps) and queue_classify_test.go (the header parser's non-negativity
+// guard), which is where httpclassify.go's companions queue_classify.go and the
+// wait rules are tested by subject.
 
 // TestClassifyTransportSignature pins the one signature the plan fixed, by
 // reflect rather than by a call: an earlier draft gave two incompatible signatures
@@ -280,147 +282,6 @@ func TestClassifyTransportTLSIsItsOwnClass(t *testing.T) {
 	}
 }
 
-// TRAP 1 — Slack's success body is not JSON, and a decoder on it fails in a way
-// that looks like a transport error. The test asserts the trap from BOTH sides:
-// the classifier does NOT read the body as a verdict (the transport level answers
-// "unreadable body, retry"), and slack.go's own comparison is what turns a real
-// "ok" into a success.
-func TestTrap1SlackSuccessBodyIsNotJSON(t *testing.T) {
-	// The classifier's half: the two bytes "ok" are not JSON, so the 2xx arm's
-	// body read fails and the catch-all retries. This is the trap, not a bug — a
-	// decoder that "succeeded" here would be reading Slack's success body as a
-	// verdict object, which is exactly the mistake trap 1 names.
-	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}
-	out, err := classifyTransport("slack", resp, nil, []byte(slackOK), resp.Header, CauseTransport)
-	if err == nil {
-		t.Fatal(`a 200 carrying "ok" was read as a body verdict, so the trap is gone`)
-	}
-	if out.Cause != CauseTransport {
-		t.Errorf("Cause = %v, want the catch-all CauseTransport", out.Cause)
-	}
-
-	// The proof that the trap is real: decoding "ok" as JSON fails, and the failure
-	// is the one retry.go's io.ErrUnexpectedEOF-adjacent arms would retry. If this
-	// ever stops failing, the trap is gone and slack.go's comparison can go with it.
-	_, decodeErr := decodeVerdict([]byte(slackOK))
-	if decodeErr == nil {
-		t.Error("decoding Slack's \"ok\" as JSON succeeded, so the trap this test guards no longer exists")
-	} else if !strings.Contains(decodeErr.Error(), "invalid character") {
-		t.Errorf("decode error = %v, want an \"invalid character\" failure", decodeErr)
-	}
-}
-
-// TRAP 2 — Pushover's error object is {status, errors[], request}, it has NO
-// `success` field, and it echoes the offending parameter NAME. The test asserts
-// the shape is read from `status` alone and that the body's own text is nowhere in
-// anything this package returns.
-func TestTrap2PushoverErrorObjectShape(t *testing.T) {
-	// The live probe's shape, verbatim from the research: an invalid token, an
-	// array of errors that NAME the parameter, and status 0.
-	probe := `{"token":"invalid","errors":["application token is invalid, are you sure it's for a user and not a group?"],"status":0,"request":"f0000000-0000-0000-0000-000000000000"}`
-
-	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}
-	out, err := classifyTransport("pushover", resp, nil, []byte(probe), resp.Header, CauseHTTP4xx)
-	if err == nil {
-		t.Fatal("a 200 whose status is 0 was treated as a success")
-	}
-	if out.Cause != CauseHTTP4xx {
-		t.Errorf("Cause = %v, want CauseHTTP4xx (Pushover's verdict is permanent)", out.Cause)
-	}
-
-	// A status of 1 IS a success, and the same body minus the errors array is what
-	// a delivered notification looks like.
-	delivered := `{"status":1,"request":"f0000000-0000-0000-0000-000000000000"}`
-	okOut, okErr := classifyTransport("pushover", resp, nil, []byte(delivered), resp.Header, CauseHTTP4xx)
-	if okErr != nil {
-		t.Fatalf("a 200 with status 1 failed: %v", okErr)
-	}
-	if okOut.Cause != CauseUnknown {
-		t.Errorf("Cause = %v, want no cause", okOut.Cause)
-	}
-
-	// The body's own text is never carried by anything this package returns.
-	assertNoSecrets(t, []error{err, okErr})
-	for _, secret := range []string{"invalid", "errors", "request", "token"} {
-		if strings.Contains(err.Error(), secret) {
-			t.Errorf("the error carries the body's %q: %q", secret, err.Error())
-		}
-	}
-}
-
-// TRAP 3 — Discord's 204 is a success and carries NO body, so a body-parse failure
-// on a 204 is not an error.
-func TestTrap3Discord204IsASuccess(t *testing.T) {
-	resp := &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: http.NoBody}
-	for _, body := range []string{"", "   ", "not json at all"} {
-		out, err := classifyTransport("discord", resp, nil, []byte(body), resp.Header, CauseHTTP4xx)
-		if err != nil {
-			t.Errorf("a 204 with body %q produced %v, want no error", body, err)
-		}
-		if out.Cause != CauseUnknown {
-			t.Errorf("a 204 with body %q produced Cause %v, want no cause", body, out.Cause)
-		}
-	}
-
-	// A 200 whose body is NOT JSON is a different answer: the status says success
-	// and the body says something unreadable, which is the catch-all rather than a
-	// success.
-	resp200 := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}
-	out, err := classifyTransport("discord", resp200, nil, []byte("<html>rate limited by a proxy</html>"), resp200.Header, CauseHTTP4xx)
-	if err == nil {
-		t.Fatal("a 200 with an unreadable body was treated as a success")
-	}
-	if out.Cause != CauseTransport {
-		t.Errorf("Cause = %v, want the catch-all CauseTransport", out.Cause)
-	}
-}
-
-// TestClassifyTransportRetryAfterBothForms covers the two forms RFC 9110 §10.2.3
-// allows, because a CDN in front of a channel may send a date where the vendor
-// sends seconds.
-//
-// THE DATE FORM IS MEASURED AGAINST THE PRODUCTION CLOCK, and that is the test's
-// own honesty requirement: retryAfterOf reads the header against time.Now(), the
-// way the production path does, so a date constructed from a fixed 2026 instant
-// would be elapsed by the time the assertion ran and ZERO would be the CORRECT
-// answer. The date is therefore built relative to now, and the assertion is that
-// the delta survives the parse.
-func TestClassifyTransportRetryAfterBothForms(t *testing.T) {
-	seconds := retryAfterHeader("65")
-	out, _ := classifyTransport("discord", &http.Response{StatusCode: 429, Header: seconds, Body: http.NoBody}, nil, nil, seconds, CauseHTTP4xx)
-	if out.RetryAfter != 65*time.Second {
-		t.Errorf("RetryAfter = %v, want 65s", out.RetryAfter)
-	}
-
-	date := http.Header{}
-	date.Set("Retry-After", time.Now().Add(90*time.Second).UTC().Format(http.TimeFormat))
-	dateOut, _ := classifyTransport("discord", &http.Response{StatusCode: 429, Header: date, Body: http.NoBody}, nil, nil, date, CauseHTTP4xx)
-	if dateOut.RetryAfter < 88*time.Second || dateOut.RetryAfter > 91*time.Second {
-		t.Errorf("RetryAfter from an HTTP-date = %v, want ~90s", dateOut.RetryAfter)
-	}
-
-	garbage := retryAfterHeader("whenever")
-	garbageOut, _ := classifyTransport("discord", &http.Response{StatusCode: 429, Header: garbage, Body: http.NoBody}, nil, nil, garbage, CauseHTTP4xx)
-	if garbageOut.RetryAfter != 0 {
-		t.Errorf("RetryAfter from an unparseable header = %v, want 0 so the jitter decides", garbageOut.RetryAfter)
-	}
-}
-
-// TestParseRetryAfterSecondsIsNeverNegative pins the guard: a negative or elapsed
-// wait is zero rather than a negative duration, because QueueNext would add it to
-// a floor and a negative floor is a retry storm.
-func TestParseRetryAfterSecondsIsNeverNegative(t *testing.T) {
-	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	for _, value := range []string{"", "  ", "-5", "0", "abc", now.Add(-time.Hour).Format(http.TimeFormat)} {
-		if got := parseRetryAfterSeconds(value, now); got < 0 {
-			t.Errorf("parseRetryAfterSeconds(%q) = %v, want a non-negative duration", value, got)
-		}
-	}
-	if got := parseRetryAfterSeconds("65", now); got != 65*time.Second {
-		t.Errorf("parseRetryAfterSeconds(\"65\") = %v, want 65s", got)
-	}
-}
-
 // TestChannelClientCarriesTheThreeProperties is the client-side half of the
 // security argument: a non-nil CheckRedirect returning http.ErrUseLastResponse,
 // QueueHTTPTimeout as the Timeout, and no insecure transport anywhere.
@@ -626,13 +487,6 @@ func TestHTTPPostReadsTheBodyBounded(t *testing.T) {
 	if len(body) > maxChannelResponseBytes {
 		t.Errorf("read %d bytes, want at most maxChannelResponseBytes (%d)", len(body), maxChannelResponseBytes)
 	}
-}
-
-// retryAfterHeader builds the header a channel's 429 carries.
-func retryAfterHeader(value string) http.Header {
-	hdr := http.Header{}
-	hdr.Set("Retry-After", value)
-	return hdr
 }
 
 // hostFor returns the host of a URL, for the allow-list test's table. It is the

@@ -5,7 +5,10 @@
 // AGENTS.md's rule rather than a preference. The seam is "reads the environment";
 // config.go keeps the shape of the result and config_validate.go keeps the shape of
 // one value. load() is the one function that names every variable, so it stays whole
-// here rather than being split per key family.
+// here rather than being split per key family. SMTP is the exception: its helpers
+// registerSMTPTextSettings and registerSMTPPortSetting live in config_smtp.go and run
+// at the same points in load(). All other registrations, keyAddress through
+// keyStorageStatInterval, stay inline.
 
 package config
 
@@ -186,10 +189,7 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		cfg.BaseURL = v
 		return nil
 	})
-	l.field(keySMTPHost, func(v string) error { cfg.SMTP.Host = v; return nil })
-	l.field(keySMTPUsername, func(v string) error { cfg.SMTP.Username = v; return nil })
-	l.field(keySMTPPassword, func(v string) error { cfg.SMTP.Password = v; return nil })
-	l.field(keySMTPFrom, func(v string) error { cfg.SMTP.From = v; return nil })
+	registerSMTPTextSettings(l, cfg)
 
 	l.field(keyShutdownTimeout, func(v string) error {
 		d, err := time.ParseDuration(v)
@@ -203,17 +203,7 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		return nil
 	})
 
-	l.field(keySMTPPort, func(v string) error {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return fmt.Errorf("must be a number")
-		}
-		if n < 1 || n > 65535 {
-			return fmt.Errorf("must be between 1 and 65535")
-		}
-		cfg.SMTP.Port = n
-		return nil
-	})
+	registerSMTPPortSetting(l, cfg)
 
 	l.field(keyClaimBurst, func(v string) error {
 		n, err := strconv.Atoi(v)
@@ -593,8 +583,8 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 	// guard, so the operator is told about the listener first: a boot that
 	// cannot start is one refusal at a time. Read from here rather than from
 	// l.field(keyDatabaseURL) because the rule needs cfg.Env, and the Env
-	// setter is registered at config_load.go:159 — nine lines after
-	// LEVER_DATABASE_URL's own, at :150 — so a setter would read the default
+	// setter (l.field(keyEnv, ...)) is registered after LEVER_DATABASE_URL's own
+	// setter in this function — so a setter would read the default
 	// EnvDev and make every prod URL look like dev's.
 	if l.err == nil {
 		if tlsErr := checkDatabaseTLS(cfg); tlsErr != nil {

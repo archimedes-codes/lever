@@ -25,9 +25,12 @@ func NewLog(logger *slog.Logger) *Log {
 // Send logs msg at info level. It validates first so the log stays honest
 // about what was actually notified, and returns the validation error.
 //
-// The Body is logged because the point of the dev notifier is to let a
-// developer read the notification; a deployment that must not log bodies
-// should configure the email channel instead.
+// The recipient is NEVER logged: the log notifier is the default on a
+// deployment with no SMTP, and its records go to the application log, which
+// ADR 0008 extends to PII — no user's address in any log line. The Body is
+// logged because the point of the dev notifier is to let a developer read the
+// notification; a deployment that must not log bodies should configure the
+// email channel instead.
 func (l *Log) Send(_ context.Context, msg Message) error {
 	if err := msg.Validate(); err != nil {
 		return err
@@ -35,7 +38,6 @@ func (l *Log) Send(_ context.Context, msg Message) error {
 
 	l.logger.Info("notify",
 		"kind", string(msg.Kind),
-		"to", msg.To,
 		"subject", msg.Subject,
 		"body", msg.Body,
 	)

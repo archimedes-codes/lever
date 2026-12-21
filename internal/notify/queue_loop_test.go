@@ -15,7 +15,7 @@ import (
 // against the fakes in queue_fake_test.go.
 //
 // IT IS A FILE OF ITS OWN, and the split is the one AGENTS.md asks for rather than a
-// preference: queue_test.go holds the POLICY's tests — QueueNext's eight rules,
+// preference: queue_policy_test.go holds the POLICY's tests — QueueNext's eight rules,
 // fullJitter's bound, classOf's thirteen strings — queue_fake_test.go holds the four
 // fakes, and this file holds the loop's assertions, whose subject is a store, an
 // address resolver, a prose pair and a notifier rather than an arithmetic table. A

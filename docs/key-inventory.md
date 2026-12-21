@@ -109,13 +109,15 @@ and validated through `settings.DecodeMasterKey`. They are deliberately absent f
 `grep -rn "LEVER_SETTINGS_PREVIOUS_MASTER_KEY" internal/ cmd/`, which shows **no `internal/config`
 hit** and hits only `cmd/lever/` (the tool that reads them, as expected). The reason is
 `internal/config`'s standing — its package doc calls it "env parsing only; a leaf package everything
-may import" (`internal/config/config.go:1-3`) — plus what a new variable costs there:
-`config_load.go` carries **28 `l.field` call sites today, one for every variable**, and a 29th would
-be one more field, one more validator, one more `Safe()` masking line and one more entry in the
-two-file sync rule with `.env.example` — for a value the server never reads. (The tree also asserts,
-in eight places, a per-variable "**eight registration points**" figure that it never derives; it is
-quoted as the tree's figure if you like, but the argument above does not need it, and it must not be
-presented as the same quantity as the 28.) **State the consequence, because it is the thing that
+may import" (`internal/config/config.go:1-3`) — plus what a new variable costs there: the per-variable
+registration call sites in `config_load.go`'s `load()` function, plus the SMTP helper registrations in
+`config_smtp.go` (`registerSMTPTextSettings`, `registerSMTPPortSetting`), one more `Safe()` masking
+line or family entry, and one more entry in the two-file sync rule with `.env.example` — for a value
+the server never reads. (The tree also asserts, in eight places, a per-variable "**eight registration
+points**" figure that it never derives; it is quoted as the tree's figure if you like, but the argument
+above does not need it.) `checkDatabaseTLS` in `config_dbtls.go` is a separate cross-field guard, not
+another per-variable loader family. Measure the registration call sites rather than re-pinning a
+numeric count. **State the consequence, because it is the thing that
 will confuse an operator:** the server never reads either one, so setting them changes nothing about
 what lever serves — they exist for the tool's duration only. Their roles are in Section 1's "Key
 roles" subsection.

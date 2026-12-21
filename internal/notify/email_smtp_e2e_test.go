@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/archimedes-codes/lever/internal/config"
 )
 
 // The tests in this file drive the REAL net/smtp client over a real TCP socket
@@ -316,6 +318,49 @@ func TestSendUpgradesWithSTARTTLSWhenTheRelayAdvertisesIt(t *testing.T) {
 	}
 }
 
+// TestSendUpgradesWithSTARTTLSWhenTheConfiguredCAPoolIsTrusted is the positive
+// half of the CA-trust pair: when the configuration carries a CA pool
+// (LEVER_SMTP_CA_FILE), NewEmail threads it into rootCAs and the STARTTLS
+// handshake succeeds against a relay whose certificate that pool covers.
+// It is built through NewEmail with a complete config.SMTP literal rather than
+// by mutating rootCAs after construction, which is the path production takes.
+func TestSendUpgradesWithSTARTTLSWhenTheConfiguredCAPoolIsTrusted(t *testing.T) {
+	f := startFakeSMTP(t)
+	cert, pool := selfSignedCert(t)
+	f.useTLS(cert)
+	f.advertise("STARTTLS")
+
+	n := NewEmail(config.SMTP{
+		Host:       fakeHost, // "localhost", matching the fixture certificate's SAN
+		From:       "lever@example.com",
+		CACertPool: pool,
+	})
+	n.dialer = &fakeDialer{target: f.listener.Addr().String()}
+
+	if err := n.Send(t.Context(), testMessage()); err != nil {
+		t.Fatalf("Send() = %v, want the STARTTLS submission to succeed", err)
+	}
+
+	if !f.didUpgrade() {
+		t.Errorf("fake never completed a TLS handshake; transcript = %q", f.transcript())
+	}
+	// Two EHLOs, one before the upgrade and one after: net/smtp re-sends it, and
+	// a fake that answers only once silently breaks the client.
+	ehlos := 0
+	for _, cmd := range f.transcript() {
+		if strings.HasPrefix(strings.ToUpper(cmd), "EHLO") {
+			ehlos++
+		}
+	}
+	if ehlos != 2 {
+		t.Errorf("fake saw %d EHLOs, want 2 (one before STARTTLS, one after)", ehlos)
+	}
+	want := normaliseMessageID(string(wireMessage(testMessage(), "lever@example.com")))
+	if got := normaliseMessageID(f.payload()); got != want {
+		t.Errorf("DATA payload over TLS =\n%q\nwant\n%q", got, want)
+	}
+}
+
 // TestSendFailsWhenSTARTTLSsCertificateIsNotTrusted pins the property the
 // rewritten comment states: verification is ON and runs against the roots it is
 // given, so a relay with an untrusted certificate fails rather than being
@@ -346,8 +391,14 @@ func TestSendFailsWhenSTARTTLSsCertificateIsNotTrusted(t *testing.T) {
 // TestSendErrorMessageNeverCarriesThePassword is the package-wide form of the
 // pin in notifier_test.go: however the send fails, and through whichever
 // decorator, the SMTP password must not appear in the error a caller logs.
+// It also asserts the error carries neither the recipient address nor the
+// SMTP username: an error is written to the notification journal, and ADR
+// 0008 extends the no-secrets rule to PII, so a recipient address or an
+// auth username in it would be a leak rather than a convenience.
 func TestSendErrorMessageNeverCarriesThePassword(t *testing.T) {
 	const password = "sup3rs3cr3t-do-not-log"
+	const username = "lever-smtp-user"
+	const recipient = "dev@example.com"
 
 	cases := []struct {
 		name string
@@ -357,7 +408,7 @@ func TestSendErrorMessageNeverCarriesThePassword(t *testing.T) {
 			name: "cleartext refusal",
 			send: func(t *testing.T) error {
 				f := startFakeSMTP(t)
-				return newEmailOver(t, f, "lever", password).Send(t.Context(), testMessage())
+				return newEmailOver(t, f, username, password).Send(t.Context(), testMessage())
 			},
 		},
 		{
@@ -374,6 +425,31 @@ func TestSendErrorMessageNeverCarriesThePassword(t *testing.T) {
 				return r.Send(t.Context(), testMessage())
 			},
 		},
+		{
+			name: "smtp auth failure",
+			send: func(t *testing.T) error {
+				f := startFakeSMTP(t)
+				f.advertise("AUTH PLAIN LOGIN")
+				f.failWith("AUTH", 535)
+				return newEmailOver(t, f, username, password).Send(t.Context(), testMessage())
+			},
+		},
+		{
+			name: "smtp rcpt refusal",
+			send: func(t *testing.T) error {
+				f := startFakeSMTP(t)
+				f.failWith("RCPT", 550)
+				return newEmailOver(t, f, "", "").Send(t.Context(), testMessage())
+			},
+		},
+		{
+			name: "smtp data refusal",
+			send: func(t *testing.T) error {
+				f := startFakeSMTP(t)
+				f.failWith("DATA", 552)
+				return newEmailOver(t, f, "", "").Send(t.Context(), testMessage())
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -382,8 +458,10 @@ func TestSendErrorMessageNeverCarriesThePassword(t *testing.T) {
 			if err == nil {
 				t.Fatal("Send() returned nil, want a failure to inspect")
 			}
-			if strings.Contains(err.Error(), password) {
-				t.Errorf("error %q carries the SMTP password", err)
+			for _, secret := range []string{password, username, recipient} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("error %q carries %q, want neither the password, the username nor the recipient", err, secret)
+				}
 			}
 		})
 	}

@@ -18,7 +18,7 @@ import (
 // ships and httpclassify_test.go pins it.
 //
 // THE TWO HALVES, AND WHY BOTH LIVE HERE. classifyTransport turns an HTTP response
-// — or the absence of one — into the QueueOutcome queue.go's QueueNext dispatches
+// — or the absence of one — into the QueueOutcome queue_policy.go's QueueNext dispatches
 // on. classifySentinel turns the two package sentinels into the same shape, and
 // it is the bridge the queue's contract needs: a channel writes the cause BEFORE
 // the error is stripped, because a stripped error cannot be classified by identity

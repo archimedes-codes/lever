@@ -15,8 +15,8 @@
 // THE THREE FAILURES AND THE THREE STATUSES, because two of them are one word
 // apart in a journal and nothing in the response says which happened:
 //
-//   - the notifier was configured, Send returned an error → 502, and a retry is
-//     safe because nothing was sent;
+//   - the notifier was configured, Send returned an error → 502; a channel may
+//     already have accepted the message at/after DATA, so a client retry may duplicate;
 //   - the address lookup failed for a REASON (a driver failure, a cancelled
 //     context) → 500, and never 502, because nothing was ever composed;
 //   - the address lookup failed because there is NO DATABASE (store.ErrDisabled) →
@@ -50,9 +50,9 @@ import (
 // before this card, and the two things it must not leak.
 //
 // 502 MEANS EXACTLY ONE THING HERE: the notifier was configured, Send returned an
-// error, nothing was sent and a retry is safe. That last clause is why it is not a
-// 500 — a 500 tells a client its request was mishandled, and here the request was
-// fine and the relay blinked.
+// error. A channel may already have accepted the message at/after DATA, so a client
+// retry may duplicate. That distinction is why it is not a 500 — a 500 tells a client
+// its request was mishandled, and here the request was fine and the relay blinked.
 //
 // The response carries NO internal error text and NO address, and both are
 // asserted rather than assumed: the fixture error's text carries an address and a

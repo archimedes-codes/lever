@@ -5,10 +5,11 @@
 // This is a second file in internal/config rather than more of config.go, and the
 // reason is AGENTS.md's file-size rule read as a design instruction: "interface the
 // seam, then split along it". config.go holds only what is cross-cutting and must
-// stay in one site — the Config struct, the load() defaults literal, the key
-// constants and the Safe() map. Everything that parses and validates one variable
-// family lives beside its own family, the way internal/store splits into store.go
-// plus store_devices.go and store_pairing.go.
+// stay in one site — the Config struct, the load() defaults literal, the Safe() map,
+// and the non-SMTP key constants. The SMTP group (struct, key constants, loader
+// registrations, Safe() entries) lives in config_smtp.go. Everything that parses and
+// validates one variable family lives beside its own family, the way internal/store
+// splits into store.go plus store_devices.go and store_pairing.go.
 //
 // Nothing here imports anything of ours: config is a leaf.
 

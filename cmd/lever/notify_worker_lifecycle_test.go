@@ -31,7 +31,7 @@ import (
 // conversion cannot put a nil *store.PG inside an interface.
 //
 // THE PARKED-ROW ERROR LINE IS DELIBERATELY NOT ASSERTED HERE. notify.Queue.park writes
-// it, so its test is internal/notify's queue_test.go, and asserting it from cmd/lever
+// it, so its test is internal/notify's queue_loop_test.go, and asserting it from cmd/lever
 // would assert internal/notify's contract from the wrong package — the rule
 // notifications_log_test.go states for the notifier's own behaviour.
 

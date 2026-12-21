@@ -28,7 +28,7 @@
 // answer to "why did nothing get delivered", so one sentinel was enough. With a
 // fan-out the two answers differ and a caller has to tell them apart:
 // ErrNotConfigured is "this notifier cannot deliver anything", which parks a
-// queued row on attempt 1 (queue.go's CauseConfig); ErrChannelDisabled is "this
+// queued row on attempt 1 (queue_policy.go's CauseConfig); ErrChannelDisabled is "this
 // ONE channel is off", which is skipped so the other channels can still answer.
 // Collapsing them would mean a deployment with Discord configured and Slack not
 // parks every Slack-kind notification instead of sending the Discord one.

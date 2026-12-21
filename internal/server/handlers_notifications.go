@@ -172,9 +172,9 @@ const (
 	// logged through errLogNotifyFailed, never sent.
 	notifyInternalMessage = "the notification could not be sent"
 	// notifySendFailedMessage answers the one status this API had no member for: the
-	// notifier was configured, Send returned an error, nothing was sent and a retry
-	// is safe. It says nothing about the transport, because the transport's error can
-	// carry a relay host and a recipient address.
+	// notifier was configured and Send returned an error. A channel may already have
+	// accepted the message at/after DATA, so a client retry may duplicate. Errors can carry
+	// a relay host and recipient address and are never exposed.
 	notifySendFailedMessage = "the notification could not be delivered: the configured " +
 		"notification channel returned an error"
 	// notifyEnqueueFailedMessage answers the queue's own failure arm: the collaborator
@@ -501,9 +501,9 @@ func (s *Server) submitNotification(w http.ResponseWriter, r *http.Request, kind
 	})
 	if err != nil {
 		// 502, and the one status in this API whose whole meaning is "the configured
-		// channel returned an error": nothing was sent, so a retry is safe. The
-		// log line carries the error's TYPE and not its text, because a transport
-		// error can carry a relay host and a recipient.
+		// channel returned an error": a channel may already have accepted the message
+		// at/after DATA, so a client retry may duplicate. The log carries the error's
+		// TYPE, not its text, because a transport error can carry a relay host and recipient.
 		s.logger.Error(notifySendLogMsg, "error", errLogNotifyFailed(err))
 		respondError(w, http.StatusBadGateway, notifySendFailedMessage)
 		return

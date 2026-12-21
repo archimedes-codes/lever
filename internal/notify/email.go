@@ -13,6 +13,7 @@ import (
 	"mime/quotedprintable"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -59,24 +60,32 @@ type Email struct {
 	// dialer is the transport's only seam. Non-nil from NewEmail.
 	dialer dialer
 	// rootCAs overrides the trust anchors used to verify the relay's
-	// certificate after STARTTLS. Nil — every production Email — means
-	// crypto/tls verifies against the host's root CA set, which is exactly the
-	// behaviour from before the field existed, so threading it is
-	// behaviour-preserving.
+	// certificate after STARTTLS. Nil — the default from NewEmail unless the
+	// configuration carries a CA bundle — means crypto/tls verifies against the
+	// host's root CA set. A configured pool trusts ONLY that bundle: it
+	// replaces rather than merges with the host roots, so a relay certificate
+	// the bundle does not contain is refused even when a public CA would
+	// sign it.
 	//
-	// Only a test sets it, and it is the ONLY way to reach the STARTTLS branch
-	// from one: net/smtp's own testHookStartTLS is unexported and fires only
-	// inside SendMail, which lever does not call.
+	// Only a test sets it directly, and it is the ONLY way to reach the
+	// STARTTLS branch from one: net/smtp's own testHookStartTLS is unexported
+	// and fires only inside SendMail, which lever does not call.
 	rootCAs *x509.CertPool
 }
 
 // NewEmail returns an email notifier for the given SMTP settings. It performs
 // no connection work, so constructing one with an empty config is fine — that
 // is exactly the "SMTP not set up yet" state lever boots in.
+//
+// The configured CA pool (config.SMTP.CACertPool, parsed from
+// LEVER_SMTP_CA_FILE) is carried into rootCAs: a nil pool means the host root
+// set is used for STARTTLS verification, and a configured pool trusts only
+// that bundle. Verification is always ON — InsecureSkipVerify is never set.
 func NewEmail(cfg config.SMTP) *Email {
 	return &Email{
-		cfg:    cfg,
-		dialer: &net.Dialer{Timeout: defaultDialTimeout},
+		cfg:     cfg,
+		dialer:  &net.Dialer{Timeout: defaultDialTimeout},
+		rootCAs: cfg.CACertPool,
 	}
 }
 
@@ -87,7 +96,9 @@ func NewEmail(cfg config.SMTP) *Email {
 // It returns ErrNotConfigured when host or from address is missing, a
 // validation error when the message is malformed (checked first, so a caller
 // bug is never reported as "SMTP is off"), and otherwise the delivery failure.
-// Auth credentials are never included in an error.
+// Auth credentials are never included in an error, and neither is the
+// recipient, the SMTP username or the envelope From: an error is safe to log,
+// which is the property the server's notification journal relies on.
 //
 // A context that is ALREADY done is refused before anything is spent on it: the
 // check runs before the dial, so a cancelled context returns context.Canceled and
@@ -135,9 +146,13 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 	// no socket, no watcher and no round trip. It also names the right failure:
 	// a dial that observes a cancelled context reports "context canceled" from
 	// inside the dialer, which reads like the relay's fault rather than the
-	// caller's.
+	// caller's. The early check refuses the send and names the failure BY TYPE.
+	// The recipient is deliberately NOT interpolated: an error is logged by the
+	// server's notification journal, and a recipient address in it would leak
+	// PII into the log (ADR 0008). The stage phrase stays so an operator can
+	// still tell a refused send from a dial failure.
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("notify: send to %s: %w", msg.To, err)
+		return fmt.Errorf("notify: send: %w", err)
 	}
 
 	addr := net.JoinHostPort(e.cfg.Host, fmt.Sprint(e.cfg.Port))
@@ -164,7 +179,7 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 	// context.DeadlineExceeded it can classify BY TYPE instead of a socket error
 	// whose text it has to match.
 	if time.Now().After(deadline) {
-		return fmt.Errorf("notify: send to %s: %w", msg.To, context.DeadlineExceeded)
+		return fmt.Errorf("notify: send: %w", context.DeadlineExceeded)
 	}
 	if err := conn.SetDeadline(deadline); err != nil {
 		_ = conn.Close()
@@ -214,12 +229,12 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 	// guarantee hold across the whole window between "config checked" and
 	// "conversation started" rather than only for the instant before the dial.
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("notify: send to %s: %w", msg.To, err)
+		return fmt.Errorf("notify: send: %w", err)
 	}
 
 	client, err := smtp.NewClient(conn, e.cfg.Host)
 	if err != nil {
-		return fmt.Errorf("notify: smtp handshake with %s: %w", addr, err)
+		return fmt.Errorf("notify: smtp handshake with %s: %w", addr, sanitizeSMTPError(err))
 	}
 	// Close runs FIRST, so it is the last deferred call: defers run in reverse,
 	// and Quit has to see the textproto connection still open. Skipping it is
@@ -237,31 +252,31 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 	// sender's own name, and relays that greylist at the HELO stage notice the
 	// difference, so lever says its own name explicitly.
 	if err := client.Hello(e.cfg.Host); err != nil {
-		return fmt.Errorf("notify: smtp hello to %s: %w", addr, err)
+		return fmt.Errorf("notify: smtp hello to %s: %w", addr, sanitizeSMTPError(err))
 	}
 
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		// The branch is skipped when the relay does not advertise STARTTLS, and
-		// when it does, the certificate is VERIFIED against the host's root CA
-		// set: this Config sets no InsecureSkipVerify and no RootCAs in
-		// production, and crypto/tls verifies by default. An earlier comment
-		// here claimed the opposite on three counts — that InsecureSkipVerify
-		// was set deliberately (it appears nowhere but inside that comment),
-		// that the server name was "checked explicitly below" (nothing checks
-		// it), and implicitly that verification was off (RootCAs was never set,
-		// so verification ran against the host roots).
+		// when it does, the certificate is VERIFIED against the roots it is
+		// given: this Config sets no InsecureSkipVerify, and RootCAs is the
+		// configured CA pool when one exists (NewEmail threads
+		// cfg.CACertPool through) and nil otherwise. A nil RootCAs means
+		// crypto/tls verifies against the host's root CA set; a configured
+		// pool trusts ONLY that bundle and replaces the host roots rather
+		// than merging with them. Either way verification is ON.
 		//
 		// The real property: a relay presenting a certificate that is not
-		// publicly trusted cannot be used over STARTTLS, and neither can
-		// localhost, a 127.0.0.1 relay, or a port-forwarded local MailHog —
-		// each fails with "certificate signed by unknown authority". Whether
-		// that is a production defect or a documentation defect depends on which
-		// relay lever is pointed at, which this tree cannot answer; it is named
-		// here rather than silently answered in either direction. rootCAs is the
+		// trusted by the roots it is given cannot be used over STARTTLS, and
+		// neither can localhost, a 127.0.0.1 relay, or a port-forwarded local
+		// MailHog — each fails with "certificate signed by unknown authority"
+		// unless the configured pool covers it. Whether that is a production
+		// defect or a documentation defect depends on which relay lever is
+		// pointed at, which this tree cannot answer; it is named here rather
+		// than silently answered in either direction. rootCAs is the
 		// override that makes the branch testable at all.
 		tlsCfg := &tls.Config{ServerName: e.cfg.Host, RootCAs: e.rootCAs}
 		if err := client.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("notify: starttls with %s: %w", addr, err)
+			return fmt.Errorf("notify: starttls with %s: %w", addr, sanitizeSMTPError(err))
 		}
 	}
 
@@ -279,15 +294,15 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 		}
 		auth := smtp.PlainAuth("", e.cfg.Username, e.cfg.Password, e.cfg.Host)
 		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("notify: smtp auth as %s: %w", e.cfg.Username, err)
+			return fmt.Errorf("notify: smtp auth: %w", sanitizeSMTPError(err))
 		}
 	}
 
 	if err := client.Mail(e.cfg.From); err != nil {
-		return fmt.Errorf("notify: smtp mail from %s: %w", e.cfg.From, err)
+		return fmt.Errorf("notify: smtp mail from: %w", sanitizeSMTPError(err))
 	}
 	if err := client.Rcpt(msg.To); err != nil {
-		return fmt.Errorf("notify: smtp rcpt to %s: %w", msg.To, err)
+		return fmt.Errorf("notify: smtp rcpt: %w", sanitizeSMTPError(err))
 	}
 
 	// From here the message may already be queued on the relay, so every error
@@ -298,14 +313,14 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 	// message rather than a compile error.
 	w, err := client.Data()
 	if err != nil {
-		return fmt.Errorf("notify: smtp data for %s: %w: %w", msg.To, errDataAccepted, err)
+		return fmt.Errorf("notify: smtp data: %w: %w", errDataAccepted, sanitizeSMTPError(err))
 	}
 	if _, err := w.Write(wireMessage(msg, e.cfg.From)); err != nil {
 		_ = w.Close()
-		return fmt.Errorf("notify: smtp write body for %s: %w: %w", msg.To, errDataAccepted, err)
+		return fmt.Errorf("notify: smtp write body: %w: %w", errDataAccepted, sanitizeSMTPError(err))
 	}
 	if err := w.Close(); err != nil {
-		return fmt.Errorf("notify: smtp close data for %s: %w: %w", msg.To, errDataAccepted, err)
+		return fmt.Errorf("notify: smtp close data: %w: %w", errDataAccepted, sanitizeSMTPError(err))
 	}
 
 	return nil
@@ -316,6 +331,33 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 // twice. It is unexported because nothing outside the package should branch on
 // it: retry.go is its only reader, and a caller's job is to report the failure.
 var errDataAccepted = errors.New("smtp: message handed to the relay")
+
+// sanitizeSMTPError replaces a relay-controlled protocol failure with a fixed
+// error that retains only its classification. A relay can echo an envelope
+// address, an authentication identity, or any other submitted value in an SMTP
+// response; wrapping that response with %w would put it in lever's error and,
+// through Retry and the notification journal, in the log.
+//
+// A numeric SMTP reply is retained as a *textproto.Error with a fixed message:
+// retry.go classifies the code, while the response text is never needed to
+// decide whether a send is transient. Malformed or incomplete protocol replies
+// become a fixed protocol error rather than quoting the relay's line. Network,
+// context, TLS, and local validation errors are returned unchanged: they are
+// not relay response text, and replacing them would change existing retry and
+// cancellation behavior.
+func sanitizeSMTPError(err error) error {
+	var protoErr *textproto.Error
+	if errors.As(err, &protoErr) {
+		return &textproto.Error{Code: protoErr.Code, Msg: "SMTP server refused the command"}
+	}
+
+	var protocolErr textproto.ProtocolError
+	if errors.As(err, &protocolErr) {
+		return textproto.ProtocolError("SMTP server sent a malformed response")
+	}
+
+	return err
+}
 
 // wireMessage renders msg as an RFC 5322 message. The body is quoted-printable
 // so arbitrary UTF-8 source excerpts survive any transport, and the Subject is

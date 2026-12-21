@@ -9,7 +9,9 @@
 // file-size note is really about applies: a file that holds four subjects is
 // four files with one name. config_test.go's TestLoadDefaults and
 // TestLoadReadsEveryVariable keep the DATABASE_TIMEOUT rows those two functions
-// own, and nothing here duplicates them.
+// own, and nothing here duplicates them. TestLoadReadsEveryVariable is now the
+// non-SMTP acceptance table: SMTP variables have their own table in
+// config_smtp_test.go (TestLoadReadsSMTPVariables).
 //
 // The database keys are two, and they are one subject because one GATES THE OTHER:
 // LEVER_DATABASE_URL decides whether there is a pool at all, and
