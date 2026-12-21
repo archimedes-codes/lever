@@ -269,7 +269,7 @@ const rescheduleNotificationSQL = `UPDATE notification_queue
 // fan-out is SEQUENTIAL over every configured channel, and the email channel carries
 // notify.Retry, so one row's delivery can be 3×20 s of SMTP plus 2.25 s of pausing
 // with three webhook channels behind it. notify.QueueLease is the number that covers
-// that and queue.go's doc carries the arithmetic; a lease below a live send is a
+// that and queue_policy.go's doc carries the arithmetic; a lease below a live send is a
 // duplicate generator. River's warning governs it: "Setting a value too low will
 // result in more duplicate executions" — and a lease far above it means a crashed
 // worker's row waits for the length of the lease before this statement's second arm
