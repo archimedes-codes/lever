@@ -161,9 +161,13 @@ func TestEmailAddressingAndSenderComeFromConfig(t *testing.T) {
 	if err == nil {
 		t.Fatal("Send() with a cancelled context returned nil, want an error")
 	}
-	// The error must be safe to log: it names the recipient but never a password.
+	// The error must be safe to log: it names no recipient, no username and
+	// never a password, because the server's notification journal writes it.
 	if strings.Contains(err.Error(), "password") {
 		t.Errorf("Send() error %q mentions a password, want no secret material", err)
+	}
+	if strings.Contains(err.Error(), "dev@example.com") {
+		t.Errorf("Send() error %q carries the recipient address, want no PII", err)
 	}
 }
 
@@ -182,7 +186,7 @@ func TestLogNotifierRecordsAndLogs(t *testing.T) {
 	}
 
 	got := buf.String()
-	for _, want := range []string{"question", "Task needs an answer", "dev@example.com"} {
+	for _, want := range []string{"question", "Task needs an answer"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("log output %q does not contain %q", got, want)
 		}
@@ -194,10 +198,21 @@ func TestLogNotifierRecordsAndLogs(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(got)), &record); err != nil {
 		t.Fatalf("log output is not a single JSON record: %v (%q)", err, got)
 	}
-	for _, field := range []string{"level", "msg", "kind", "to", "subject"} {
+	for _, field := range []string{"level", "msg", "kind", "subject"} {
 		if _, ok := record[field]; !ok {
 			t.Errorf("log record %v is missing the %q field", record, field)
 		}
+	}
+
+	// The recipient must appear NOWHERE: neither its value in the serialized
+	// record nor a "to" field. ADR 0008 extends the no-secrets rule to PII, and
+	// the log notifier is the default on a deployment with no SMTP, so its
+	// records are the most widely read lines lever writes.
+	if strings.Contains(got, msg.To) {
+		t.Errorf("log output %q carries the recipient address %q", got, msg.To)
+	}
+	if _, ok := record["to"]; ok {
+		t.Errorf("log record %v carries a %q field, want the recipient never logged", record, "to")
 	}
 }
 
