@@ -20,13 +20,14 @@
 // enabled in .golangci.yml, so nothing in the build checks. This file checks the
 // OUTCOME rather than trusting the function.
 //
-// THE ONE PLACE THE ADDRESS IS SUPPOSED TO APPEAR, and it is named here so the sweep
-// is not read as a blanket ban: notify.Log's own Send logs it, because the log
-// notifier's whole purpose is to let a developer read what would have been sent.
-// That is the DEFAULT notifier on a deployment with no SMTP, so the sweep runs
-// against a FAKE notifier — the production one is not this file's subject, and
-// asserting its behaviour would assert internal/notify's contract from the wrong
-// package.
+// THE ONE PLACE THE ADDRESS USED TO APPEAR, and it is named here so the sweep
+// is not read as a blanket ban: it is now NOWHERE. notify.Log's own Send used
+// to log the recipient because the log notifier's purpose was to let a
+// developer read what would have been sent; that was reversed so the default
+// notifier on a deployment with no SMTP obeys the same ADR 0008 rule as every
+// other surface. The sweep therefore runs against a FAKE notifier — the
+// production ones are not this file's subject, and asserting their behaviour
+// would assert internal/notify's contract from the wrong package.
 //
 // THE THREE NEGATIVE CONTROLS ARE NOT OPTIONAL, on sync_log_test.go's reasoning:
 // every arm asserts the stream carries SOMETHING (the request logger writes one
@@ -171,7 +172,9 @@ func TestNotificationFailureLogsCarryTheTypeAndNotTheText(t *testing.T) {
 // THE ADDRESS IS ASSERTED PRESENT WHERE IT IS SUPPOSED TO BE — the fake notifier's
 // recording, which is the handler's own argument — and ABSENT from the log, which is
 // what makes the assertion mean something rather than passing on a request that
-// never carried an address.
+// never carried an address. The recipient is NOT an intentional exception on any
+// surface: no log line, no response body, and no error text the handler passes
+// through may carry it.
 //
 // The probe is swept too, and it is the sharper case: its address arrives in the
 // REQUEST BODY, so a handler that echoed the body into a log line — the
