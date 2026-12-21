@@ -5,7 +5,9 @@
 // AGENTS.md's rule rather than a preference. The seam is "reads the environment";
 // config.go keeps the shape of the result and config_validate.go keeps the shape of
 // one value. load() is the one function that names every variable, so it stays whole
-// here rather than being split per key family.
+// here rather than being split per key family. The SMTP registrations are the
+// exception: they live in config_smtp.go's helpers, called from here at the same
+// points, because that file was at the same tripwire.
 
 package config
 
@@ -186,10 +188,7 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		cfg.BaseURL = v
 		return nil
 	})
-	l.field(keySMTPHost, func(v string) error { cfg.SMTP.Host = v; return nil })
-	l.field(keySMTPUsername, func(v string) error { cfg.SMTP.Username = v; return nil })
-	l.field(keySMTPPassword, func(v string) error { cfg.SMTP.Password = v; return nil })
-	l.field(keySMTPFrom, func(v string) error { cfg.SMTP.From = v; return nil })
+	registerSMTPTextSettings(l, cfg)
 
 	l.field(keyShutdownTimeout, func(v string) error {
 		d, err := time.ParseDuration(v)
@@ -203,17 +202,7 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		return nil
 	})
 
-	l.field(keySMTPPort, func(v string) error {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return fmt.Errorf("must be a number")
-		}
-		if n < 1 || n > 65535 {
-			return fmt.Errorf("must be between 1 and 65535")
-		}
-		cfg.SMTP.Port = n
-		return nil
-	})
+	registerSMTPPortSetting(l, cfg)
 
 	l.field(keyClaimBurst, func(v string) error {
 		n, err := strconv.Atoi(v)

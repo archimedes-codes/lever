@@ -141,6 +141,16 @@ func TestLoadErrors(t *testing.T) {
 			wantMsg:    "is required when LEVER_SMTP_HOST is set",
 		},
 		{
+			// A missing CA bundle file is a boot error: loader.field attaches
+			// the key because the setter returns a plain error. The path does
+			// not exist, so loadSMTPCAPool's os.ReadFile fails.
+			name:       "smtp CA file that does not exist is rejected",
+			env:        map[string]string{"LEVER_SMTP_CA_FILE": "/nonexistent/ca-bundle.pem"},
+			wantKey:    "LEVER_SMTP_CA_FILE",
+			wantReason: ReasonInvalid,
+			wantMsg:    "cannot read CA bundle",
+		},
+		{
 			name:       "claim burst that is not a number is rejected",
 			env:        map[string]string{"LEVER_CLAIM_BURST": "many"},
 			wantKey:    "LEVER_CLAIM_BURST",

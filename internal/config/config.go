@@ -10,9 +10,11 @@
 // The value validators live in config_validate.go and the loader in config_load.go,
 // both split out of this file in the commit that grew it past 600 lines, which is
 // AGENTS.md's rule rather than a preference: "a file you are about to grow past
-// ~600 lines is split in the same commit that grows it." What stays here is what has
+// ~600 lines is split in the same commit that grows it." The SMTP group — struct,
+// key constants, loader registrations, and Safe() entries — lives in
+// config_smtp.go for the same reason. What stays here is what has
 // to be read as one unit -- the Config struct and its accessors, Safe(), and every
-// key constant Load reads.
+// non-SMTP key constant Load reads.
 package config
 
 import (
@@ -89,26 +91,6 @@ func (e *Error) Error() string {
 
 // Unwrap exposes the underlying cause to errors.Is and errors.As.
 func (e *Error) Unwrap() error { return e.Err }
-
-// SMTP holds the outbound mail settings. All fields are optional at this
-// stage: with no host configured the server uses the log notifier instead, and
-// the email notifier reports ErrNotConfigured rather than pretending to send.
-type SMTP struct {
-	// Host is the SMTP server hostname.
-	Host string
-	// Port is the SMTP server port (default 587).
-	Port int
-	// Username is the SMTP auth username, if the server requires auth.
-	Username string
-	// Password is the SMTP auth secret. Never logged.
-	Password string
-	// From is the envelope and header From address.
-	From string
-}
-
-// Configured reports whether enough of the SMTP settings are present to send.
-// Host and From are the minimum: a server with no return address is useless.
-func (s SMTP) Configured() bool { return s.Host != "" && s.From != "" }
 
 // AttemptBudget is the per-address attempt budget the rate limiter enforces, and
 // is the whole budget internal/ratelimit sees: the limiter needs the two bucket
@@ -423,25 +405,13 @@ func (c Config) Level() slog.Level {
 // Safe returns the configuration keyed by environment variable name, with
 // secrets masked, suitable for logging at startup.
 func (c Config) Safe() map[string]string {
-	secret := func(set bool) string {
-		if set {
-			return redacted
-		}
-		return unset
-	}
-
-	return map[string]string{
+	out := map[string]string{
 		"LEVER_ADDRESS":          c.Address,
 		"LEVER_DATABASE_URL":     secret(c.DatabaseConfigured()),
 		"LEVER_ENV":              c.Env,
 		"LEVER_LOG_LEVEL":        c.LogLevel,
 		"LEVER_SHUTDOWN_TIMEOUT": c.ShutdownTimeout.String(),
 		"LEVER_BASE_URL":         c.BaseURL,
-		"LEVER_SMTP_HOST":        orUnset(c.SMTP.Host),
-		"LEVER_SMTP_PORT":        strconv.Itoa(c.SMTP.Port),
-		"LEVER_SMTP_USERNAME":    orUnset(c.SMTP.Username),
-		"LEVER_SMTP_PASSWORD":    secret(c.SMTP.Password != ""),
-		"LEVER_SMTP_FROM":        orUnset(c.SMTP.From),
 		"LEVER_CLAIM_BURST":      strconv.Itoa(c.ClaimBurst),
 		"LEVER_CLAIM_INTERVAL":   c.ClaimInterval.String(),
 		"LEVER_CLAIM_TIMEOUT":    c.ClaimTimeout.String(),
@@ -459,7 +429,7 @@ func (c Config) Safe() map[string]string {
 		"LEVER_PAIRING_SWEEP_INTERVAL": c.PairingSweepInterval.String(),
 
 		// The four deployment-scoped channel credentials, each rendered through the
-		// SAME `secret` closure as LEVER_DATABASE_URL. Two of them are not obviously
+		// SAME package-level `secret` helper as LEVER_DATABASE_URL. Two of them are not obviously
 		// secrets and the reason is worth one line: a webhook URL is a BEARER
 		// CREDENTIAL IN URL FORM (its last path segment IS the token), and a Pushover
 		// user key NAMES A HUMAN as well as authenticating lever. A length or a prefix
@@ -471,8 +441,8 @@ func (c Config) Safe() map[string]string {
 		"LEVER_PUSHOVER_USER":         secret(c.PushoverUser != ""),
 		"LEVER_NOTIFY_QUEUE_INTERVAL": c.NotifyQueueInterval.String(),
 
-		// The at-rest master key. Masked through the same `secret` closure as
-		// LEVER_DATABASE_URL and LEVER_SMTP_PASSWORD rather than rendered at all,
+		// The at-rest master key. Masked through the same package-level `secret`
+		// helper as LEVER_DATABASE_URL and LEVER_SMTP_PASSWORD rather than rendered at all,
 		// because a length or a prefix would tell an attacker which key to try
 		// and logStartup prints this map at Info on every boot.
 		"LEVER_SETTINGS_MASTER_KEY": secret(c.SettingsConfigured()),
@@ -494,6 +464,11 @@ func (c Config) Safe() map[string]string {
 		// because nothing scrapes the record itself.
 		"LEVER_STORAGE_STAT_INTERVAL": c.StorageStatInterval.String(),
 	}
+
+	for k, v := range c.smtpSafe() {
+		out[k] = v
+	}
+	return out
 }
 
 func orUnset(v string) string {
@@ -504,6 +479,7 @@ func orUnset(v string) string {
 }
 
 // Environment variable names read by Load. Documented in README.md.
+// The SMTP keys live in config_smtp.go beside their registrations.
 const (
 	keyAddress         = "LEVER_ADDRESS"
 	keyDatabaseURL     = "LEVER_DATABASE_URL"
@@ -511,11 +487,6 @@ const (
 	keyLogLevel        = "LEVER_LOG_LEVEL"
 	keyShutdownTimeout = "LEVER_SHUTDOWN_TIMEOUT"
 	keyBaseURL         = "LEVER_BASE_URL"
-	keySMTPHost        = "LEVER_SMTP_HOST"
-	keySMTPPort        = "LEVER_SMTP_PORT"
-	keySMTPUsername    = "LEVER_SMTP_USERNAME"
-	keySMTPPassword    = "LEVER_SMTP_PASSWORD"
-	keySMTPFrom        = "LEVER_SMTP_FROM"
 	keyClaimBurst      = "LEVER_CLAIM_BURST"
 	keyClaimInterval   = "LEVER_CLAIM_INTERVAL"
 	keyClaimTimeout    = "LEVER_CLAIM_TIMEOUT"
@@ -543,8 +514,8 @@ const (
 
 	// The four deployment-scoped channel credentials (ADR 0009). They sit with the
 	// sweep keys rather than the front door's because they belong to neither: they are
-	// the outbound half of the configuration, and SMTP's five keys above are the one
-	// channel this group joins rather than replaces.
+	// the outbound half of the configuration, and SMTP's six keys in config_smtp.go
+	// are the one channel this group joins rather than replaces.
 	//
 	// THE TWO WEBHOOK KEYS ARE THE WHOLE URL AND NOT A TOKEN, which is
 	// Config.DiscordWebhook's and Config.SlackWebhook's argument in one line: the

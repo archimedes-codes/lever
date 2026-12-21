@@ -62,6 +62,9 @@ func TestLoadDefaults(t *testing.T) {
 }
 
 func TestLoadReadsEveryVariable(t *testing.T) {
+	// SMTP variables have their own table in config_smtp_test.go
+	// (TestLoadReadsSMTPVariables); this table is the non-SMTP acceptance
+	// table that config_database_test.go and config_errors_test.go refer to.
 	env := map[string]string{
 		"LEVER_ADDRESS":          "127.0.0.1:9999",
 		"LEVER_DATABASE_URL":     "postgres://user@localhost:5432/lever?sslmode=verify-full&sslrootcert=/etc/lever/db-ca.pem",
@@ -76,11 +79,6 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		// a non-verifying leg is refused by the TLS guard in
 		// config_dbtls.go.
 		"LEVER_BASE_URL":         "https://lever.example.com",
-		"LEVER_SMTP_HOST":        "smtp.example.com",
-		"LEVER_SMTP_PORT":        "2525",
-		"LEVER_SMTP_USERNAME":    "apikey",
-		"LEVER_SMTP_PASSWORD":    "hunter2",
-		"LEVER_SMTP_FROM":        "lever@example.com",
 		"LEVER_CLAIM_BURST":      "25",
 		"LEVER_CLAIM_INTERVAL":   "90s",
 		"LEVER_CLAIM_TIMEOUT":    "15s",
@@ -103,11 +101,6 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		{"LogLevel", cfg.LogLevel, "debug"},
 		{"ShutdownTimeout", cfg.ShutdownTimeout, 45 * time.Second},
 		{"BaseURL", cfg.BaseURL, "https://lever.example.com"},
-		{"SMTP.Host", cfg.SMTP.Host, "smtp.example.com"},
-		{"SMTP.Port", cfg.SMTP.Port, 2525},
-		{"SMTP.Username", cfg.SMTP.Username, "apikey"},
-		{"SMTP.Password", cfg.SMTP.Password, "hunter2"},
-		{"SMTP.From", cfg.SMTP.From, "lever@example.com"},
 		{"ClaimBurst", cfg.ClaimBurst, 25},
 		{"ClaimInterval", cfg.ClaimInterval, 90 * time.Second},
 		{"ClaimTimeout", cfg.ClaimTimeout, 15 * time.Second},
@@ -117,9 +110,6 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		if c.got != c.want {
 			t.Errorf("%s = %v, want %v", c.name, c.got, c.want)
 		}
-	}
-	if !cfg.SMTP.Configured() {
-		t.Error("SMTP.Configured() = false with host and from set, want true")
 	}
 }
 
@@ -406,26 +396,6 @@ func TestSafeMasksSecrets(t *testing.T) {
 		if _, ok := safe[key]; !ok {
 			t.Errorf("Safe() dropped %s, want it present (it is not a secret)", key)
 		}
-	}
-}
-
-func TestSMTPConfigured(t *testing.T) {
-	tests := []struct {
-		name string
-		smtp SMTP
-		want bool
-	}{
-		{"nothing set", SMTP{}, false},
-		{"host only", SMTP{Host: "smtp.example.com"}, false},
-		{"from only", SMTP{From: "lever@example.com"}, false},
-		{"host and from", SMTP{Host: "smtp.example.com", From: "lever@example.com"}, true},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.smtp.Configured(); got != tc.want {
-				t.Errorf("Configured() = %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
 
