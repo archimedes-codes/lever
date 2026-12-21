@@ -7,7 +7,7 @@ import (
 
 // THE LEASE'S ARITHMETIC, as a test rather than as a comment, and it is a file of its
 // own because the file it came out of crossed AGENTS.md's 600-line tripwire in the same
-// commit that added it: queue_test.go holds the POLICY's tests — QueueNext's eight
+// commit that added it: queue_policy_test.go holds the POLICY's tests — QueueNext's eight
 // rules, fullJitter's ramp, classOf's twelve strings — and this holds the one number
 // whose whole justification is a sum. A single file covering both subjects is the "two
 // files" AGENTS.md warns about, and the seam is the one the code already has.
