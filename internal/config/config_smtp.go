@@ -122,14 +122,17 @@ func secret(set bool) string {
 
 // smtpSafe returns the Safe() entries for the SMTP group. The CA path is not
 // a secret — it names a file, not its contents — so it renders at its real
-// value; the password is masked through the package-level secret helper.
+// value. The password, username, and envelope sender are masked through the
+// package-level secret helper: the startup log prints this map at Info on every
+// boot, and neither an authentication identity nor a sender address belongs in
+// it.
 func (c Config) smtpSafe() map[string]string {
 	return map[string]string{
 		keySMTPHost:     orUnset(c.SMTP.Host),
 		keySMTPPort:     strconv.Itoa(c.SMTP.Port),
-		keySMTPUsername: orUnset(c.SMTP.Username),
+		keySMTPUsername: secret(c.SMTP.Username != ""),
 		keySMTPPassword: secret(c.SMTP.Password != ""),
-		keySMTPFrom:     orUnset(c.SMTP.From),
+		keySMTPFrom:     secret(c.SMTP.From != ""),
 		keySMTPCAFile:   orUnset(c.SMTP.CAFile),
 	}
 }

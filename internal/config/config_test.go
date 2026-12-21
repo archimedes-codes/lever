@@ -373,7 +373,7 @@ func TestSafeMasksSecrets(t *testing.T) {
 	}
 
 	safe := cfg.Safe()
-	for _, secret := range []string{"sup3rs3cret", "smtp-password"} {
+	for _, secret := range []string{"sup3rs3cret", "smtp-password", "apikey", "lever@example.com"} {
 		for key, val := range safe {
 			if strings.Contains(val, secret) {
 				t.Errorf("Safe()[%q] = %q leaks the secret %q", key, val, secret)

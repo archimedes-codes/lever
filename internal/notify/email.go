@@ -13,6 +13,7 @@ import (
 	"mime/quotedprintable"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -233,7 +234,7 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 
 	client, err := smtp.NewClient(conn, e.cfg.Host)
 	if err != nil {
-		return fmt.Errorf("notify: smtp handshake with %s: %w", addr, err)
+		return fmt.Errorf("notify: smtp handshake with %s: %w", addr, sanitizeSMTPError(err))
 	}
 	// Close runs FIRST, so it is the last deferred call: defers run in reverse,
 	// and Quit has to see the textproto connection still open. Skipping it is
@@ -251,7 +252,7 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 	// sender's own name, and relays that greylist at the HELO stage notice the
 	// difference, so lever says its own name explicitly.
 	if err := client.Hello(e.cfg.Host); err != nil {
-		return fmt.Errorf("notify: smtp hello to %s: %w", addr, err)
+		return fmt.Errorf("notify: smtp hello to %s: %w", addr, sanitizeSMTPError(err))
 	}
 
 	if ok, _ := client.Extension("STARTTLS"); ok {
@@ -275,7 +276,7 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 		// override that makes the branch testable at all.
 		tlsCfg := &tls.Config{ServerName: e.cfg.Host, RootCAs: e.rootCAs}
 		if err := client.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("notify: starttls with %s: %w", addr, err)
+			return fmt.Errorf("notify: starttls with %s: %w", addr, sanitizeSMTPError(err))
 		}
 	}
 
@@ -293,15 +294,15 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 		}
 		auth := smtp.PlainAuth("", e.cfg.Username, e.cfg.Password, e.cfg.Host)
 		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("notify: smtp auth: %w", err)
+			return fmt.Errorf("notify: smtp auth: %w", sanitizeSMTPError(err))
 		}
 	}
 
 	if err := client.Mail(e.cfg.From); err != nil {
-		return fmt.Errorf("notify: smtp mail from: %w", err)
+		return fmt.Errorf("notify: smtp mail from: %w", sanitizeSMTPError(err))
 	}
 	if err := client.Rcpt(msg.To); err != nil {
-		return fmt.Errorf("notify: smtp rcpt: %w", err)
+		return fmt.Errorf("notify: smtp rcpt: %w", sanitizeSMTPError(err))
 	}
 
 	// From here the message may already be queued on the relay, so every error
@@ -312,14 +313,14 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 	// message rather than a compile error.
 	w, err := client.Data()
 	if err != nil {
-		return fmt.Errorf("notify: smtp data: %w: %w", errDataAccepted, err)
+		return fmt.Errorf("notify: smtp data: %w: %w", errDataAccepted, sanitizeSMTPError(err))
 	}
 	if _, err := w.Write(wireMessage(msg, e.cfg.From)); err != nil {
 		_ = w.Close()
-		return fmt.Errorf("notify: smtp write body: %w: %w", errDataAccepted, err)
+		return fmt.Errorf("notify: smtp write body: %w: %w", errDataAccepted, sanitizeSMTPError(err))
 	}
 	if err := w.Close(); err != nil {
-		return fmt.Errorf("notify: smtp close data: %w: %w", errDataAccepted, err)
+		return fmt.Errorf("notify: smtp close data: %w: %w", errDataAccepted, sanitizeSMTPError(err))
 	}
 
 	return nil
@@ -330,6 +331,33 @@ func (e *Email) Send(ctx context.Context, msg Message) error {
 // twice. It is unexported because nothing outside the package should branch on
 // it: retry.go is its only reader, and a caller's job is to report the failure.
 var errDataAccepted = errors.New("smtp: message handed to the relay")
+
+// sanitizeSMTPError replaces a relay-controlled protocol failure with a fixed
+// error that retains only its classification. A relay can echo an envelope
+// address, an authentication identity, or any other submitted value in an SMTP
+// response; wrapping that response with %w would put it in lever's error and,
+// through Retry and the notification journal, in the log.
+//
+// A numeric SMTP reply is retained as a *textproto.Error with a fixed message:
+// retry.go classifies the code, while the response text is never needed to
+// decide whether a send is transient. Malformed or incomplete protocol replies
+// become a fixed protocol error rather than quoting the relay's line. Network,
+// context, TLS, and local validation errors are returned unchanged: they are
+// not relay response text, and replacing them would change existing retry and
+// cancellation behavior.
+func sanitizeSMTPError(err error) error {
+	var protoErr *textproto.Error
+	if errors.As(err, &protoErr) {
+		return &textproto.Error{Code: protoErr.Code, Msg: "SMTP server refused the command"}
+	}
+
+	var protocolErr textproto.ProtocolError
+	if errors.As(err, &protocolErr) {
+		return textproto.ProtocolError("SMTP server sent a malformed response")
+	}
+
+	return err
+}
 
 // wireMessage renders msg as an RFC 5322 message. The body is quoted-printable
 // so arbitrary UTF-8 source excerpts survive any transport, and the Subject is

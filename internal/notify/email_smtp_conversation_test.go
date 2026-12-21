@@ -2,10 +2,14 @@ package notify
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
 	"strings"
+	"testing"
+
+	"github.com/archimedes-codes/lever/internal/config"
 )
 
 // This file is the fake relay's CONVERSATION half: the SMTP dialogue one
@@ -432,4 +436,131 @@ func (f *fakeSMTP) isClosed() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.closed
+}
+
+// scriptedSMTP is a test-only SMTP peer over net.Pipe. It answers each command
+// with a fixed response, with optional adversarial AUTH/MAIL/RCPT/DATA refusals
+// and a final DATA verdict. It lets the real net/smtp client parse responses
+// that echo values submitted by the client.
+type scriptedSMTP struct {
+	auth        bool
+	failCommand string
+	failCode    int
+	dataCode    int
+	response    string
+	conns       []net.Conn
+}
+
+func newScriptedEmail(t *testing.T, username, password, from, failCommand string, failCode, dataCode int, response string) *Email {
+	t.Helper()
+	d := &scriptedSMTP{
+		auth: username != "", failCommand: failCommand, failCode: failCode,
+		dataCode: dataCode, response: response,
+	}
+	t.Cleanup(func() {
+		for _, conn := range d.conns {
+			_ = conn.Close()
+		}
+	})
+	n := NewEmail(config.SMTP{Host: fakeHost, From: from, Username: username, Password: password})
+	n.dialer = d
+	return n
+}
+
+func (d *scriptedSMTP) DialContext(_ context.Context, _, _ string) (net.Conn, error) {
+	client, peer := net.Pipe()
+	d.conns = append(d.conns, client, peer)
+	go d.serve(peer)
+	return client, nil
+}
+
+func (d *scriptedSMTP) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	reader := bufio.NewReader(conn)
+	writer := bufio.NewWriter(conn)
+	reply := func(response string) bool {
+		if _, err := fmt.Fprint(writer, response); err != nil {
+			return false
+		}
+		return writer.Flush() == nil
+	}
+	if !reply("220 scripted ESMTP ready\r\n") {
+		return
+	}
+
+	inData := false
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if inData {
+			if line != ".\r\n" {
+				continue
+			}
+			inData = false
+			if d.dataCode != 0 {
+				_ = reply(fmt.Sprintf("%d %s\r\n", d.dataCode, d.response))
+				return
+			}
+			if !reply("250 queued\r\n") {
+				return
+			}
+			continue
+		}
+
+		command := strings.ToUpper(strings.TrimRight(line, "\r\n"))
+		fields := strings.Fields(command)
+		if len(fields) == 0 {
+			continue
+		}
+		verb := fields[0]
+		refused := d.failCommand == verb && d.failCode != 0
+		switch {
+		case verb == "EHLO":
+			if d.auth {
+				if !reply("250-scripted\r\n250-AUTH PLAIN LOGIN\r\n250 END\r\n") {
+					return
+				}
+			} else if !reply("250 scripted\r\n") {
+				return
+			}
+		case verb == "HELO":
+			if !reply("250 scripted\r\n") {
+				return
+			}
+		case verb == "AUTH":
+			if refused {
+				_ = reply(fmt.Sprintf("%d %s\r\n", d.failCode, d.response))
+				return
+			}
+			if !reply("235 accepted\r\n") {
+				return
+			}
+		case verb == "MAIL" || verb == "RCPT":
+			if refused {
+				_ = reply(fmt.Sprintf("%d %s\r\n", d.failCode, d.response))
+				return
+			}
+			if !reply("250 accepted\r\n") {
+				return
+			}
+		case command == "DATA":
+			if refused {
+				_ = reply(fmt.Sprintf("%d %s\r\n", d.failCode, d.response))
+				return
+			}
+			if !reply("354 go ahead\r\n") {
+				return
+			}
+			inData = true
+		case command == "QUIT":
+			_ = reply("221 bye\r\n")
+			return
+		default:
+			if !reply("250 accepted\r\n") {
+				return
+			}
+		}
+	}
 }

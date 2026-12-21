@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -178,12 +179,14 @@ func TestSMTPConfigured(t *testing.T) {
 }
 
 // TestSMTPSafeRendersTheCAMode proves Safe() renders the CA path at its real
-// value (it names a file, not its contents) and masks the password.
+// value (it names a file, not its contents) and masks credentials and sender
+// identity, which logStartup prints at Info on every boot.
 func TestSMTPSafeRendersTheCAMode(t *testing.T) {
 	caPath := writeTestCAPEM(t)
 
 	cfg, err := load(fakeEnv(map[string]string{
 		"LEVER_SMTP_HOST":     "smtp.example.com",
+		"LEVER_SMTP_USERNAME": "smtp-user",
 		"LEVER_SMTP_FROM":     "lever@example.com",
 		"LEVER_SMTP_PASSWORD": "smtp-password",
 		"LEVER_SMTP_CA_FILE":  caPath,
@@ -200,9 +203,19 @@ func TestSMTPSafeRendersTheCAMode(t *testing.T) {
 	if safe["LEVER_SMTP_PASSWORD"] != redacted {
 		t.Errorf("Safe()[LEVER_SMTP_PASSWORD] = %q, want %q", safe["LEVER_SMTP_PASSWORD"], redacted)
 	}
+	for _, key := range []string{"LEVER_SMTP_USERNAME", "LEVER_SMTP_FROM"} {
+		if safe[key] != redacted {
+			t.Errorf("Safe()[%s] = %q, want %q", key, safe[key], redacted)
+		}
+	}
+	if safe["LEVER_SMTP_HOST"] != "smtp.example.com" {
+		t.Errorf("Safe()[LEVER_SMTP_HOST] = %q, want the non-secret host", safe["LEVER_SMTP_HOST"])
+	}
 	for key, val := range safe {
-		if val == "smtp-password" {
-			t.Errorf("Safe()[%q] = %q leaks the SMTP password", key, val)
+		for _, value := range []string{"smtp-password", "smtp-user", "lever@example.com"} {
+			if strings.Contains(val, value) {
+				t.Errorf("Safe()[%q] = %q leaks the SMTP value %q", key, val, value)
+			}
 		}
 	}
 }
@@ -216,5 +229,10 @@ func TestSMTPSafeUnsetCARendersUnset(t *testing.T) {
 	}
 	if got := cfg.Safe()["LEVER_SMTP_CA_FILE"]; got != unset {
 		t.Errorf("Safe()[LEVER_SMTP_CA_FILE] = %q with an empty environment, want %q", got, unset)
+	}
+	for _, key := range []string{"LEVER_SMTP_USERNAME", "LEVER_SMTP_FROM"} {
+		if got := cfg.Safe()[key]; got != unset {
+			t.Errorf("Safe()[%s] = %q with an empty environment, want %q", key, got, unset)
+		}
 	}
 }
