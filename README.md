@@ -42,8 +42,10 @@ Three features, in build order:
    outage. **A human WITH a verified address gets a `202`**: the notification is written
    to `notification_queue` and a background worker delivers it, so the `202` means
    "lever holds it and a worker will try up to the attempt cap, then park it" and not
-   "it was sent" (ADR 0009). Delivery is at least once: a retry after an uncertain send
-   can produce a duplicate.
+   "it was sent" (ADR 0009). The queue makes bounded attempts, not an unconditional delivery
+   guarantee: retryable failures use full-jitter backoff up to the attempt cap, permanent failures
+   park immediately, and a retry after an uncertain send can produce a duplicate within ADR 0009's
+   channel/duplicate-window semantics.
    `POST /v1/notifications/test` is the operator probe: it takes an address in
    its body and always sends synchronously, because a probe has no owner to queue.
    It is NOT an SMTP check — the address is handed to the whole notifier, which is a
@@ -486,28 +488,34 @@ nothing about the recipient either, by the same rule.
 landed.** A `202` means the row was written to `notification_queue` and a worker has not necessarily
 claimed it, let alone delivered it — so the two statuses that look like "success and nothing
 happened" are both about a send lever has not observed. What a `202` DOES buy is durability: the
-notification survives a restart, and a channel that is down is retried rather than dropped.
+notification survives a restart, and a retryable channel failure is retried rather than dropped
+immediately. The retry is bounded: `QueueNext` in `internal/notify/queue_policy.go` parks a row when
+its attempt budget is exhausted, and permanent verdicts park on the first attempt rather than
+spending that budget.
 
 **THE RETRY, stated precisely rather than aspirationally, because this sentence used to claim more
 than the code delivered.** A retryable failure — a 5xx, a timeout, a DNS failure, a refused
 connection, a TLS failure, or a 429 — reschedules the row to `pending` with a `not_before` and the
-worker pauses; the pause is the larger of the full-jitter backoff and the vendor's own
-`Retry-After`, so a Discord 429 that documents 65 s is honoured at 65 s and Slack's 30 s at 30 s. The row is retried up to
-the attempt cap (8), which `notify.QueueMaxAttempts` — the number the WORKER compares the claim's attempt count against —
-and the migration's `max_attempts` default both spell, and then PARKED, which is the `dead_letters: N` boot
-count and the parked-row ERROR line — so "retried rather than dropped" means "retried up to a cap
-and then dead-lettered where an operator can see it", never "dropped silently". A PERMANENT
-verdict — a 4xx other than 429, a redirect, a revoked webhook — parks on the FIRST attempt rather
-than burning the budget on an answer that cannot change. A row whose worker died mid-send is
+worker pauses. The backoff is `fullJitter` in `internal/notify/queue_policy.go`: a random duration in
+`[0, min(QueueBackoffCap, QueueBackoffBase*2^(attempt-1))]`. **Only a 429 uses `Retry-After` as a
+floor**, so its wait is `max(jitter, RetryAfter)`; a 5xx's `RetryAfter` is recorded on the outcome but
+is not used as that floor. The row is retried up to the attempt cap (8), which `notify.QueueMaxAttempts`
+— the number the WORKER compares the claim's attempt count against — and the migration's
+`max_attempts` default both spell, and then PARKED, which is the `dead_letters: N` boot count and the
+parked-row ERROR line — so "retried rather than dropped" means "retried up to a cap and then
+dead-lettered where an operator can see it", never "dropped silently" or guaranteed delivered. A
+PERMANENT verdict — a 4xx other than 429, a redirect, a revoked webhook — parks on the FIRST attempt
+rather than burning the budget on an answer that cannot change. A row whose worker died mid-send is
 reclaimed once its lease expires, at the attempt count it had already reached rather than with a
 fresh budget.
 
-**WHAT A RETRY CANNOT DO, and the limit is structural rather than a gap.** At-least-once is the
-owner's decision, so a crash between the claim and the terminal statement means the row is claimed
-again by the next process and MAY be delivered twice: none of the three channels offers an
-idempotency key (Discord's nonce is a Create-Message field rather than a webhook field, Pushover's
-timestamp is display-only, and Slack has neither). And the retry is bounded by the attempt cap, so
-a channel that is down for longer than eight attempts' worth of backoff still ends parked.
+**WHAT A RETRY CANNOT DO, and the limit is structural rather than a gap.** ADR 0009's narrower
+claim is at-least-once **to the channel, with a duplicate window on a worker crash**, not an
+unconditional end-to-end delivery guarantee: a crash between the claim and the terminal statement
+means the row is claimed again by the next process and MAY be delivered twice. None of the three
+channels offers an idempotency key (Discord's nonce is a Create-Message field rather than a webhook
+field, Pushover's timestamp is display-only, and Slack has neither). The attempt cap also bounds the
+retry: a channel that is down for longer than eight attempts' worth of backoff still ends parked.
 
 To check the transport independently of all that, `POST /v1/notifications/test` takes an address in
 its request body and sends SYNCHRONOUSLY, so it needs no provisioned human and no verified `users`

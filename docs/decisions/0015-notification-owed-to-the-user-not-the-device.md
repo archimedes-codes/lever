@@ -6,13 +6,16 @@ superseded-by:
 
 # Queued notifications are owed to the user, not the creating device, and survive device-token revocation
 
-**The evidence base is `docs/research/notifications-v1-done-when-and-open-gaps.md` (commit
-`329b568`), finding 6 ("Queued rows outlive device revocation"), read together with
-`docs/research/notifications-v2-queue-and-channels.md`'s gap #4, which flagged the same open
-question without a decision.** That report is the evidence trail and is marked `status: current`;
-it is not edited by this record. The report's own §8 classifies "Revocation semantics for queued
-rows" as **still open — no decision, and the code does not check**, which is the gap this ADR
-closes by decision rather than by code change.
+**The evidence base is the immutable external research artifact
+`docs/research/notifications-v1-done-when-and-open-gaps.md` at commit
+`329b568a64e7d4f2c5f7daacec93191d53209f99`, finding 6 ("Queued rows outlive device revocation"),
+read together with `docs/research/notifications-v2-queue-and-channels.md`'s gap #4, which flagged
+the same open question without a decision.** That report is cited as an artifact of commit
+`329b568`; it is **not present in this branch's `HEAD`** and is not added by this record. Its
+`status: current` front matter describes that commit, not the current tree, and it is not edited
+here. The report's own §8 classifies "Revocation semantics for queued rows" as **still open — no
+decision, and the code does not check**, which is the gap this ADR closes by decision rather than
+by code change.
 
 **This record is a tree-refresh adjustment, not a renumbering.** ADR 0014
 (`0014-pairing-code-scope-and-the-sync-routes-widened.md`) was free when this card was planned and
@@ -32,7 +35,7 @@ interval for a **held stream** (ADR 0012), and neither reaches an already-enqueu
 `notification_queue` carries `user_id text NOT NULL REFERENCES users (id) ON DELETE CASCADE` and
 `kind`; it has **no `device_id` column** (`internal/store/migrations/0009_notification_queue.sql`).
 The worker's `deliver` re-resolves the recipient address from the owning user and sends; it never
-consults the device or its token (`internal/notify/queue_loop.go:187-216`, research finding 6).
+consults the device or its token (`Queue.deliver` in `internal/notify/queue_loop.go`, research finding 6).
 The enqueue route authenticates a device, but the durable intent it writes is the **user's**, so
 revoking that device between enqueue and delivery does not withdraw the notification. This is the
 decision: the queue is a durable outbox for a human, not a per-device message buffer.
@@ -72,7 +75,7 @@ This record changes **no schema and no code**. Specifically:
   notification's fate depend on the creating device's credential lifetime, which is the device
   ownership this ADR rejects.
 - **No change to `NotifyAddress`'s four-cause collapse.** `NotifyAddress`
-  (`internal/store/store_users.go:439-466`) still returns one address and one `found` bool, and the
+  (`PG.NotifyAddress` in `internal/store/store_users.go`) still returns one address and one `found` bool, and the
   three causes of a miss — "no email value", "email_verified is not true", "no such user" — remain
   **one indistinguishable answer on purpose**, the enumeration defence ADR 0009 decision 6 restated
   and `CONTEXT.md`'s `Notification` entry pins. This ADR does not touch it, and the queued path's
@@ -93,7 +96,7 @@ accepted ADR is history, and the correction is recorded here rather than by edit
 - **The residual risk is stated accurately, and it is not "pending rows are purged".** A pending
   (or sending) row **cannot be withdrawn by operator action**: there is no route, no SQL statement
   and no sweeper arm that deletes a non-terminal row on a device's behalf. `purgeNotificationsSQL`
-  (`internal/store/store_notify_queue_rows.go:195`) is
+  (`internal/store/store_notify_queue_rows.go`) is
   `DELETE FROM notification_queue WHERE finalized_at < $1 AND status IN ('sent', 'dead')` — it
   removes only old **sent/dead** rows that carry a `finalized_at`, and by ADR 0009's second CHECK
   (`(status IN ('sent','dead')) = (finalized_at IS NOT NULL)`) a pending row never has one, so the
@@ -101,7 +104,8 @@ accepted ADR is history, and the correction is recorded here rather than by edit
   **owner deletion**, via `user_id … REFERENCES users (id) ON DELETE CASCADE`
   (`0009_notification_queue.sql`), or **parking**, after which the row becomes `dead` with a
   `finalized_at` and is purged once it is older than `QueueDeadLetterRetention` —
-  **14 days** (`internal/notify/queue.go:91`, swept in `internal/notify/queue_loop.go:171`). This
+  **14 days** (`QueueDeadLetterRetention` in `internal/notify/queue_policy.go`, swept after each
+  batch by `Queue.DrainOne` in `internal/notify/queue_loop.go`). This
   record does **not** claim the purge removes pending rows, and a reader who believes it does has
   misread the predicate.
 - **A device revoked between enqueue and delivery still produces its notification.** That is the

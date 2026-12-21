@@ -7,8 +7,9 @@ import (
 
 // The queue's POLICY: the constants, the row and outcome vocabulary, the
 // Cause and QueueDecision sets, QueueNext's eight rules, fullJitter, classOf
-// and maxDuration. queue.go keeps the seams and the sentinel, and
-// queue_classify.go keeps the classification helpers — one subject per file.
+// and maxDuration. queue_policy.go holds the POLICY; queue.go keeps the seams
+// and the sentinel, and queue_classify.go keeps the classification helpers —
+// one subject per file.
 
 // The queue's policy constants, and the reason they are constants rather than
 // LEVER_ variables is retry.go's own: nothing reads any of them as a decision
@@ -31,7 +32,8 @@ const (
 	QueueBackoffBase = 30 * time.Second
 	// QueueBackoffCap is the ceiling of the ramp: min(QueueBackoffCap,
 	// QueueBackoffBase*2^(attempt-1)). The exponent is attempt-1, the same one
-	// fullJitter uses, so a row's first failure waits at most the base.
+	// fullJitter uses in queue_policy.go, so a row's first failure waits at most
+	// the base.
 	QueueBackoffCap = 15 * time.Minute
 	// QueueLease is how long a claimed row is excluded from other claims, and the
 	// number is 120 s rather than 60 s because the arithmetic below is the one that
@@ -115,8 +117,8 @@ type QueueRow struct {
 	Kind   string
 	// Attempts is POST-increment: the claim's RETURNING reads the updated row, so
 	// the first claim reports 1, not 0. Every attempt-number rule in QueueNext
-	// assumes this, which is why rules 1-3's "park on attempt 1" need no special
-	// case.
+	// (queue_policy.go) assumes this, which is why rules 1-3's "park on attempt 1"
+	// need no special case.
 	Attempts int
 }
 

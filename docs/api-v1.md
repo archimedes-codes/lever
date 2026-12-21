@@ -128,19 +128,29 @@ message text** — the messages are prose for a human reading a log.
 error", and the remote-control card widened it from one pair of routes to three.** It is a NEW member
 of this API's status set: before the notifications card `grep -rn StatusBadGateway` returned zero hits
 across Go and Markdown, and it does not contradict the rule above, because 502 *is* distinguished by
-status alone. What it means is narrow and worth stating, because a 502 is easy to over-read: the
-collaborator was configured and reached, it returned an error, **nothing went out**, and a retry is
-therefore safe. It never means "our database is down" (that is 500) and never means "your credential
-is fine but lever is broken" (that is 503). The three routes and what each one's 502 means:
+status alone. The collaborator was configured and reached, and it returned an error. The arms do
+**not** all have the same delivery or retry meaning:
 
-- **`POST /v1/notifications`** — two fixed bodies on one status, and the bodies keep them apart: the
-  configured notifier's `Send` failed, or the queue's `EnqueueNotification` failed (section 11).
-- **`POST /v1/notifications/test`** — the same two messages as the route above (section 12).
-- **`POST /v1/control/commands`** — the command IS recorded in the ledger and the write to a Target
-  stream that EXISTED could not be made (today: its queue is full), so the body says so and a retry of
-  that KEY is a replay rather than a second execution (section 17). **It is NOT a 202**: 202 on this route means "recorded, and no
-  stream was open to write to", which is a different fact from "a stream was there and the write
-  failed" — `TestControlCommandToAnUnreadableStreamIsA502AndNotA202` is the pin.
+- **Enqueue failure:** `POST /v1/notifications` can answer 502 when `EnqueueNotification` fails before
+  anything was queued or sent; a retry is safe. The probe has no enqueue arm.
+- **Synchronous pre-DATA failure:** an SMTP failure before DATA does not accept the message at that
+  channel, and the configured notifier may retry it synchronously. A 502 from the whole fan-out still
+  does not prove that no other channel accepted: `Fanout.Send` succeeds when any channel accepts, so
+  an all-failed result can include an ambiguous channel failure.
+- **Post-DATA/ambiguous failure:** a synchronous notifier error does not prove that nothing went out.
+  SMTP can fail at/after DATA after the relay accepted the message, and an HTTP channel can accept
+  before its response is lost; a client retry may therefore duplicate the notification. The probe has
+  the same synchronous ambiguity and writes no queue row.
+- **Control failure:** `POST /v1/control/commands` records the command in the ledger before the
+  write to a Target stream that EXISTED fails (today: its queue is full), so the body says so and a
+  retry of that KEY is a replay rather than a second execution (section 17). **It is NOT a 202**:
+  202 on this route means "recorded, and no stream was open to write to", which is a different fact
+  from "a stream was there and the write failed" —
+  `TestControlCommandToAnUnreadableStreamIsA502AndNotA202` is the pin.
+
+It does not mean "your credential is fine but lever is broken" (that is 503), and it is not the
+address-lookup failure status (that is 500). An enqueue 502 can specifically be a database/queue
+failure; the route-specific bodies below keep that case distinct from a channel failure.
 
 **The two bodyless statuses are not alike.** A `204` carries the content type and no body. A `304`
 carries **no** `Content-Type` and no body, because RFC 9110 §8.6 forbids a field describing a
@@ -1066,7 +1076,7 @@ refused by `Message.Validate` and answered as a 500 for what is plainly a malfor
 | **400 Bad Request** | `{"error":"the request body must be a JSON object with \"kind\""}` | The body is absent, unparseable, not an object, carries trailing data or an unknown key, carries a missing/invalid `kind`, or carries an EMPTY or absent `to`. One message for all of them, as on the real route. |
 | **401 Unauthorized** | `{"error":"invalid token"}` | As on every protected route. |
 | **413 Payload Too Large** | `{"error":"the notification is too large"}` | Over the bound, with a deliverable JSON body, by the same nil-w rule. |
-| **502 Bad Gateway** | the same fixed message as section 11 | The notifier errored. A channel may already have accepted the message at/after DATA, so a client retry may duplicate. The probe writes no queue row; this synchronous failure creates no queue state. |
+| **502 Bad Gateway** | the same fixed message as section 11 | The configured notifier returned an error after the synchronous send arm was attempted; this is the probe's only 502 body because it has no enqueue arm. There is no durable queue retry: the probe writes no queue row and creates no queue state. The configured notifier may perform its own synchronous retry (the email channel is wrapped in `notify.Retry`), and a channel may already have accepted the message at/after DATA, so a client retry may duplicate. |
 | **503 Service Unavailable** | the middleware's, not the handler's | No verifier, or an undeclared route scope. **The handler has no 503 of its own**, because it needs no collaborator beyond the notifier — which is exactly why the probe works on a deployment whose address lookup is nil. |
 
 **No 403, no 500 and no 202, and all three absences are the same fact.** The probe never reads a
@@ -1075,9 +1085,11 @@ is missing" (403) and "the lookup failed" (500) cannot arise here — and **the 
 either, because the probe has no owner to queue**: it takes its address from the body, and
 `notification_queue.user_id` is `NOT NULL` with a foreign key to `users`, so a probe row could not be
 written even if the route tried. The corollary is that the probe is the one notification path that is
-NOT durable: it does not survive a restart, it is not retried, and a 502 from it means nothing was
-queued either. The probe KEEPS 204 and KEEPS sending synchronously, on purpose:
-probing is an operator asking "does this work *now*", which is the opposite of what a queue means.
+NOT durable: it does not survive a restart, it has no durable queue retry, and a 502 from it means
+nothing was queued either. The configured notifier may nevertheless perform a synchronous retry
+before the handler answers (the email channel is wrapped in `notify.Retry`). The probe KEEPS 204 and
+KEEPS sending synchronously, on purpose: probing is an operator asking "does this work *now*", which
+is the opposite of what a queue means.
 That is why row 12 of the table at the top of this file lists SIX statuses and row 11 lists NINE — the
 ninth being the 202 the real route gained when the queue landed, and the one this route will never
 have.
@@ -1119,14 +1131,15 @@ without a breaking change. They are quoted here because the sections below lean 
 | **R4** | **At-most-once, keyed, never auto-retried.** Every command carries a client-issued id the stream echoes. Ordering across the two connections is lever's to guarantee, and **a Controller must not infer ordering from arrival** — a command POST and the event stream are separate TCP connections. | `internal/store/store_control.go` and `0010_control_commands.sql`: the key is recorded BEFORE the dispatch, so a crash between the two leaves a row with an `accepted_at` and no `delivered_at` — the **unknown** state, visible rather than re-runnable. |
 
 **The delivery guarantee is the OPPOSITE of the notification queue's, and the two status codes are
-where a reader meets the difference.** Sections 11 and 12 answer `202` for "queued, at-least-once to
-the channel, with a duplicate window on a worker crash" (ADR 0009). These routes answer `202` for
-"recorded, and nothing will deliver it" (R4), and the reason the two cannot share a semantics is
-ADR 0009's own: the producer→queue leg *can* be idempotent while the worker→channel leg *cannot*,
-because none of the three notification channels offers an idempotency key — **and a control channel
-cannot tolerate a duplicate at all, because a duplicated command is not a duplicate notification.**
-An unacknowledged command is therefore **UNKNOWN, not failed**, and no status in this section ever
-means "it ran".
+where a reader meets the difference.** Section 11's queued route answers `202` for "queued, with
+bounded delivery attempts and a duplicate window on a worker crash" (ADR 0009). Section 12's probe
+never answers `202`: it sends synchronously and has no durable queue retry. These control routes
+answer `202` for "recorded, and nothing will deliver it" (R4), and the reason the two cannot share a
+semantics is ADR 0009's own: the producer→queue leg *can* be idempotent while the worker→channel leg
+*cannot*, because none of the three notification channels offers an idempotency key — **and a control
+channel cannot tolerate a duplicate at all, because a duplicated command is not a duplicate
+notification.** An unacknowledged command is therefore **UNKNOWN, not failed**, and no status in this
+section ever means "it ran".
 
 ---
 
