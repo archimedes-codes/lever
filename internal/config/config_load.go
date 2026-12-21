@@ -6,8 +6,10 @@
 // config.go keeps the shape of the result and config_validate.go keeps the shape of
 // one value. load() is the one function that names every variable, so it stays whole
 // here rather than being split per key family. The SMTP registrations are the
-// exception: they live in config_smtp.go's helpers, called from here at the same
-// points, because that file was at the same tripwire.
+// exception: they live in config_smtp.go's helpers (registerSMTPTextSettings and
+// registerSMTPPortSetting), called from here at the same points, because that file
+// was at the same tripwire. The non-SMTP registrations — keyAddress through
+// keyStorageStatInterval — stay inline in load() below.
 
 package config
 
@@ -582,8 +584,8 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 	// guard, so the operator is told about the listener first: a boot that
 	// cannot start is one refusal at a time. Read from here rather than from
 	// l.field(keyDatabaseURL) because the rule needs cfg.Env, and the Env
-	// setter is registered at config_load.go:159 — nine lines after
-	// LEVER_DATABASE_URL's own, at :150 — so a setter would read the default
+	// setter (l.field(keyEnv, ...)) is registered after LEVER_DATABASE_URL's own
+	// setter in this function — so a setter would read the default
 	// EnvDev and make every prod URL look like dev's.
 	if l.err == nil {
 		if tlsErr := checkDatabaseTLS(cfg); tlsErr != nil {

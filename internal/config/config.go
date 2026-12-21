@@ -497,8 +497,8 @@ const (
 	keyDatabaseTimeout = "LEVER_DATABASE_TIMEOUT"
 
 	// The OIDC front door. Their parsers and validators live in config_oidc.go
-	// and config_validate.go; the constants stay here because this is the one
-	// site that names every variable Load reads.
+	// and config_validate.go; the constants stay here because this block names
+	// every non-SMTP variable Load reads (the SMTP keys live in config_smtp.go).
 	keyTrustedProxies       = "LEVER_TRUSTED_PROXIES"
 	keyLoginBurst           = "LEVER_LOGIN_BURST"
 	keyLoginInterval        = "LEVER_LOGIN_INTERVAL"
@@ -514,8 +514,8 @@ const (
 
 	// The four deployment-scoped channel credentials (ADR 0009). They sit with the
 	// sweep keys rather than the front door's because they belong to neither: they are
-	// the outbound half of the configuration, and SMTP's six keys in config_smtp.go
-	// are the one channel this group joins rather than replaces.
+	// the outbound half of the configuration, and the SMTP group's keys in
+	// config_smtp.go are the one channel this group joins rather than replaces.
 	//
 	// THE TWO WEBHOOK KEYS ARE THE WHOLE URL AND NOT A TOKEN, which is
 	// Config.DiscordWebhook's and Config.SlackWebhook's argument in one line: the

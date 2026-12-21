@@ -232,6 +232,7 @@ variable set to whitespace-only is a typo and is reported, not defaulted.
 | `LEVER_SMTP_USERNAME` | *(unset)* | SMTP auth user. |
 | `LEVER_SMTP_PASSWORD` | *(unset)* | SMTP auth secret. Never logged, never echoed in an error. |
 | `LEVER_SMTP_FROM` | *(unset)* | From address. Required when `LEVER_SMTP_HOST` is set. |
+| `LEVER_SMTP_CA_FILE` | *(unset)* | Path to a PEM bundle of trust anchors for STARTTLS. Unset ⇒ uses the host root set. Set ⇒ trusts ONLY that PEM bundle (replaces, not merges, with host roots). Read once at boot; must contain at least one PEM certificate. An unreadable path or a file with no PEM certificate refuses startup. Not a secret — renders at its real value in the startup log. |
 
 The startup log line prints the whole table with `LEVER_DATABASE_URL`,
 `LEVER_SMTP_PASSWORD`, `LEVER_SETTINGS_MASTER_KEY`, every OIDC client secret and

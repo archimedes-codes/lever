@@ -241,10 +241,10 @@ func databaseTLSIsVerifying(rawURL string) bool {
 // checkProdExposure's exact shape, called from load()'s tail AFTER every
 // per-variable setter has run — which is the whole reason the rule is a
 // cross-field guard: unlike the l.field(keyDatabaseURL) setter it CAN read
-// cfg.Env, whose setter is registered at config_load.go:159 — nine lines after
-// LEVER_DATABASE_URL's own, at :150. (Read from here rather than from that
-// setter, because a setter would read the default EnvDev and make every prod
-// URL look like dev's.)
+// cfg.Env, whose setter (l.field(keyEnv, ...)) is registered after
+// LEVER_DATABASE_URL's own setter in config_load.go's load() function.
+// (Read from here rather than from that setter, because a setter would read
+// the default EnvDev and make every prod URL look like dev's.)
 //
 // Three load-bearing sentences:
 //
