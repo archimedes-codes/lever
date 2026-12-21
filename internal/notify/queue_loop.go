@@ -9,17 +9,20 @@ import (
 
 // The queue's PASS: Queue, NewQueue and DrainOne.
 //
-// IT IS A FILE OF ITS OWN AND NOT AN APPEND TO queue.go, and the reason is the one
-// AGENTS.md gives for splitting: queue.go holds the VOCABULARY — the constants, the
-// four seams, the row, the outcome, the Cause set, QueueNext, fullJitter and classOf —
-// which is a subject a reader holds in one pass, and the loop is a different subject
-// with its own six rules. Growing queue.go past 800 lines to hold both would have put
-// a second file's worth of reading into the first, and the split is part of the change
-// rather than a follow-up card.
+// IT IS A FILE OF ITS OWN AND NOT AN APPEND TO THE QUEUE FILES, and the reason
+// is the one AGENTS.md gives for splitting: queue_policy.go holds the POLICY —
+// the constants, the row and outcome vocabulary, the Cause and QueueDecision
+// sets, QueueNext, fullJitter and classOf — while queue_classify.go holds the
+// CLASSIFICATION helpers and queue.go keeps the seams and the sentinel. The loop
+// is a different subject with its own six rules. Growing queue_policy.go past
+// 800 lines to hold the loop as well would have put a second file's worth of
+// reading into the policy file, and the split is part of the change rather than
+// a follow-up card.
 //
 // THE DIVISION OF LABOUR, restated because it is the one thing a reader of this file
-// needs: internal/notify owns the POLICY (queue.go) and the PASS (this file), and
-// cmd/lever owns the GOROUTINE — the ticker, the interval from
+// needs: internal/notify owns the POLICY (queue_policy.go), the CLASSIFICATION
+// (queue_classify.go), and the PASS (this file), and cmd/lever owns the GOROUTINE —
+// the ticker, the interval from
 // LEVER_NOTIFY_QUEUE_INTERVAL, the join and the bounded final drain. ARCHITECTURE.md
 // says this package does not own "when", and DrainOne owns only how long ONE pass
 // works, never when the next one starts.

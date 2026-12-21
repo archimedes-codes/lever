@@ -28,7 +28,7 @@ import (
 // guess: Pushover's error object is {status, errors[], request} — there is NO
 // `success` field — and it ECHOES THE OFFENDING PARAMETER NAME. A body logged
 // verbatim therefore logs a field named after a secret. Only `status` is parsed, by
-// queue.go's decodeVerdict, and the `errors` array is never decoded at all.
+// queue_classify.go's decodeVerdict, and the `errors` array is never decoded at all.
 //
 // NO PER-MINUTE RATE IS ENCODED, and the refusal is deliberate. Pushover publishes
 // no per-second or per-minute request figure at all: the only concurrency number is

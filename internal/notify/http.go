@@ -50,7 +50,7 @@ import (
 // the same question and get the same answer.
 //
 // THE TIMEOUT IS QUEUEHTTPTIMEOUT AND IT IS IMPORTED, NOT REDECLARED. It is
-// declared in queue.go beside the other queue constants because it is part of the
+// declared in queue_policy.go beside the other queue constants because it is part of the
 // delivery budget rather than of any one channel's, and because it matches
 // email.go's sendTimeout: both bound one outbound send. This is the tree's FIRST
 // outbound HTTP client with a deadline — internal/oidc uses http.DefaultClient,
@@ -97,7 +97,7 @@ import (
 //     rather than optional, and the fix is a DialContext that rejects
 //     loopback/private/link-local/cloud-metadata addresses after resolution.
 //   - NO RETRY INSIDE THE CLIENT. http.Client does not re-attempt, and neither
-//     does this file: the retry policy is queue.go's, and a transport that retried
+//     does this file: the retry policy is queue_policy.go's, and a transport that retried
 //     on its own would double every budget the queue already spent.
 //   - NO PROXY, NO CUSTOM TRANSPORT, NO CONNECTION POOLING KNOBS. The stdlib's
 //     default transport is used, which pools per host — three hosts, one worker,
@@ -109,7 +109,7 @@ func newChannelClient() *http.Client {
 	return &http.Client{
 		// QueueHTTPTimeout bounds the WHOLE exchange: dial, TLS, request,
 		// response headers and the body read. It is the queue's budget, imported
-		// from queue.go rather than restated here.
+		// from queue_policy.go rather than restated here.
 		Timeout: QueueHTTPTimeout,
 		// Refuse every redirect. The response is returned as-is and classified
 		// CauseRedirect, which parks the row: the URL that redirected is not the
@@ -271,7 +271,7 @@ func httpPostWith(ctx context.Context, channel string, wantHost string, rawURL s
 }
 
 // retryAfterOf reads the Retry-After header, in whichever of its two forms the
-// server sent (queue.go's parseRetryAfterSeconds takes both). A header the vendor
+// server sent (queue_classify.go's parseRetryAfterSeconds takes both). A header the vendor
 // did not send is zero, and zero means "the jitter decides" rather than "retry at
 // once".
 func retryAfterOf(hdr http.Header) time.Duration {
