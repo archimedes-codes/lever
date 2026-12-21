@@ -27,9 +27,10 @@ import (
 // the function that joins it and asserts the journal an operator would actually read.
 //
 // The detection is internal/notify's (DrainOne's first claim reads SQLSTATE 42P01 and
-// returns notify.ErrQueueTableMissing) and this is the other half queue.go's sentinel
-// doc describes: notify returns the sentinel, cmd/lever logs it at INFO and ends the
-// goroutine CLEANLY, because there is nothing to retry and the process keeps serving.
+// returns notify.ErrQueueTableMissing, declared in internal/notify/queue.go), and this is
+// the other half of that sentinel's documentation: notify returns the sentinel, cmd/lever
+// logs it at INFO and ends the goroutine CLEANLY, because there is nothing to retry and
+// the process keeps serving.
 //
 // SPLIT OUT OF notify_worker_test.go, which held five subjects in one 853-line file. Its
 // siblings, each named for one subject: notify_worker_lifecycle_test.go (the goroutine's

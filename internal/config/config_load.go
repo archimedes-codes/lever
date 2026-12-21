@@ -5,11 +5,10 @@
 // AGENTS.md's rule rather than a preference. The seam is "reads the environment";
 // config.go keeps the shape of the result and config_validate.go keeps the shape of
 // one value. load() is the one function that names every variable, so it stays whole
-// here rather than being split per key family. The SMTP registrations are the
-// exception: they live in config_smtp.go's helpers (registerSMTPTextSettings and
-// registerSMTPPortSetting), called from here at the same points, because that file
-// was at the same tripwire. The non-SMTP registrations — keyAddress through
-// keyStorageStatInterval — stay inline in load() below.
+// here rather than being split per key family. SMTP is the exception: its helpers
+// registerSMTPTextSettings and registerSMTPPortSetting live in config_smtp.go and run
+// at the same points in load(). All other registrations, keyAddress through
+// keyStorageStatInterval, stay inline.
 
 package config
 
