@@ -41,7 +41,9 @@ Three features, in build order:
    default (authentik ≥ 2025.10 sends `email_verified=False`) lands in rather than an
    outage. **A human WITH a verified address gets a `202`**: the notification is written
    to `notification_queue` and a background worker delivers it, so the `202` means
-   "lever holds it and will try" and not "it was sent" (ADR 0009).
+   "lever holds it and a worker will try up to the attempt cap, then park it" and not
+   "it was sent" (ADR 0009). Delivery is at least once: a retry after an uncertain send
+   can produce a duplicate.
    `POST /v1/notifications/test` is the operator probe: it takes an address in
    its body and always sends synchronously, because a probe has no owner to queue.
    It is NOT an SMTP check — the address is handed to the whole notifier, which is a
