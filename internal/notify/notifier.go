@@ -6,7 +6,7 @@
 // implementations — discord.go, slack.go and pushover.go, one file per channel as
 // the four-step procedure in ARCHITECTURE.md asks — and Send takes a Kind because
 // a push notification renders differently from an email. A queued delivery sits
-// behind all of them: queue.go holds the retry policy, queue_loop.go holds ONE
+// behind all of them: queue_policy.go holds the retry policy, queue_loop.go holds ONE
 // delivery pass (DrainOne), and cmd/lever owns the goroutine and the tick that runs
 // it — there is no loop in this package, because the one that used to be here
 // (Queue.Run) had no production caller.
@@ -93,7 +93,7 @@ func (m Message) Validate() error {
 // on this interface rather than changing it, and both were added by the queue card:
 // Retry re-attempts a transport failure on the synchronous path, and Queue does the
 // same for the durable one — it takes a Notifier, reads a Cause off the error a channel
-// returns when the error carries one (queue.go's outcomeCarrier), and never infers one
+// returns when the error carries one (queue_classify.go's outcomeCarrier), and never infers one
 // from the error's text. Fanout sits in front of both, delivering one message to every
 // configured channel and succeeding if ANY of them did.
 //

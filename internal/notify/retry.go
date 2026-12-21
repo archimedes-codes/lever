@@ -71,7 +71,7 @@ import (
 //
 // The owner reversed the zero-duplicates decision for QUEUED delivery: a failure
 // after the first byte leaves the process is now retried, and the mitigation for the
-// duplicate is the claim's lease rather than a rule. That reversal lives in queue.go,
+// duplicate is the claim's lease rather than a rule. That reversal lives in queue_policy.go,
 // and it is a DIFFERENT POLICY rather than an edit to this one, for the reasons this
 // doc already gives: a handler budget of 2.25 s of pausing against a queue that has
 // no handler and has to cover the vendors' own documented waits — Slack's 30 s and
