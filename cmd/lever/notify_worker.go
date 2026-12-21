@@ -99,13 +99,17 @@ func notifyQueueFor(st store.Store) *store.PG {
 // buildNotifyQueue is the ONE call main.go's buildApp makes into this file, and it
 // returns nil for the one cause that makes a queue impossible: no database.
 //
-// THE FIVE ARGUMENTS ARE *store.PG PASSED TWICE, and that is not a typo. notify's two
-// seams are different interfaces over the same object: QueueStore is the five
-// queue statements and QueueAddress is NotifyAddress, which resolves a row's recipient
-// AT DELIVERY rather than at submission (0009's section 2 — a `to` column would void
-// the at-rest property for one column). *store.PG satisfies both structurally, so
-// there is no adapter and there must not be one: the NotifierAddress precedent in
-// notifications.go argues the same case for the same store.
+// THE TWO ARGUMENTS GO THROUGH TWO DIFFERENT SEAMS, and the row-type difference
+// between them is why one needs an adapter. QueueAddress is NotifyAddress, which
+// resolves a row's recipient AT DELIVERY rather than at submission (0009's section
+// 2 — a `to` column would void the at-rest property for one column), and *store.PG
+// satisfies it with the identical signature, so pg goes in as-is. QueueStore is
+// different: its ClaimNotifications returns []any of store.NotificationRow, and Go
+// matches signatures by type identity, so the queue's []any of notify.QueueRow
+// cannot be produced by *store.PG without internal/notify importing
+// internal/store — which the dependency rule forbids. The adapter in
+// notify_queue_adapter.go is where the two packages meet: it converts each row
+// field for field and delegates every outcome and purge method.
 //
 // THE PROSE IS notify.Prose{}, the empty struct that holds the only two fixed
 // subject/body pairs in the tree, and inner is the fan-out over every configured
@@ -127,7 +131,7 @@ func buildNotifyQueue(pg *store.PG, logger *slog.Logger, channels []notify.Notif
 		// buildNotifierAddress's nil is silent too.
 		return nil
 	}
-	return notify.NewQueue(pg, pg, notify.Prose{}, notify.NewFanout(logger, channels...), logger)
+	return notify.NewQueue(newQueueStoreAdapter(pg), pg, notify.Prose{}, notify.NewFanout(logger, channels...), logger)
 }
 
 // buildNotifyChannels is the fan-out's channel set, and it is ONE call into

@@ -36,7 +36,7 @@ const (
 	// the base.
 	QueueBackoffCap = 15 * time.Minute
 	// QueueLease is how long a claimed row is excluded from other claims, and the
-	// number is 120 s rather than 60 s because the arithmetic below is the one that
+	// number is 180 s rather than 120 s because the arithmetic below is the one that
 	// actually holds.
 	//
 	// THE ARITHMETIC, worked rather than asserted. One row's delivery is ONE FAN-OUT
@@ -52,34 +52,31 @@ const (
 	//     their documented worst case (750 ms and 1.5 s) = 2.25 s;
 	//     3×20 s + 2.25 s = 62.25 s for the email channel ALONE.
 	//   Discord, Slack, Pushover: QueueHTTPTimeout (10 s) each, bounding the whole
-	//     exchange — dial, TLS, request, response headers and body read — so
-	//     3×10 s = 30 s.
-	//   TOTAL: 92.25 s, against a lease of 60 s. The old doc's "a 10 s send deadline
-	//   plus a 10 s dial cannot fire on a live sender" counted ONE email send and no
-	//   retry decorator and no other channel, which is why the lease could expire
-	//   under a sender that was still working — and a lease that expires under a live
-	//   sender is a DUPLICATE generator, the exact cost River's warning names.
+	//     exchange — dial, TLS, request, response headers and body read — so six
+	//     sequential webhook sends are 6×10 s = 60 s (the deployment channel plus
+	//     the per-user channels Task 4 adds, at the final maximum fan-out).
+	//   TOTAL: 62.25 s + 60 s = 122.25 s.
 	//
-	// 120 s CLEARS 92.25 s by 27.75 s — a fifth of the worst case, left for
-	//   scheduler delay, a DNS resolution outside the dial bound and the store round
-	//   trips on either side of the send. It is not a round number chosen for
+	// 180 s CLEARS 122.25 s by 57.75 s — more than a fifth of the worst case, left
+	//   for scheduler delay, a DNS resolution outside the dial bound and the store
+	//   round trips on either side of the send. It is not a round number chosen for
 	//   comfort: it is the smallest multiple of 30 s that clears the sum with that
 	//   margin, and TestQueueLeaseClearsTheTrueWorstCase recomputes the sum from the
 	//   constants it is made of rather than restating either number.
 	//
-	// WHAT THE LEASE COSTS WHEN IT IS WRONG IN THE OTHER DIRECTION, and why 120 s
+	// WHAT THE LEASE COSTS WHEN IT IS WRONG IN THE OTHER DIRECTION, and why 180 s
 	// rather than 10 minutes: a row whose worker DIES waits for the lease before the
 	// claim's expired-lease arm reclaims it (claimNotificationsSQL's second predicate
 	// arm), so a long lease is a long window in which a crashed row is unavailable.
-	// 120 s is two minutes of unavailability against a duplicate send, and the owner
+	// 180 s is three minutes of unavailability against a duplicate send, and the owner
 	// took duplicates on deliberately (Spec Decision 2) while a lost notification is
 	// not recoverable at all.
 	//
 	// AND THE ARITHMETIC IS PINNED, by TestQueueLeaseClearsTheTrueWorstCase, which
-	// recomputes the sum from the constants it is made of rather than restating 120 s
+	// recomputes the sum from the constants it is made of rather than restating 180 s
 	// — so a change to RetryAttempts, sendTimeout or QueueHTTPTimeout fails the test
 	// that justifies the lease rather than silently invalidating it.
-	QueueLease = 120 * time.Second
+	QueueLease = 180 * time.Second
 	// QueueHTTPTimeout bounds one channel POST's whole lifetime. It is declared
 	// here rather than in http.go because it is part of the queue's delivery
 	// budget rather than of any one channel's, and because it matches email.go's

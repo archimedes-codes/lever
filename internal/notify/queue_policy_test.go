@@ -513,8 +513,8 @@ func TestQueueConstantsAreTheDocumentedOnes(t *testing.T) {
 	if QueueBackoffCap != 15*time.Minute {
 		t.Errorf("QueueBackoffCap = %v, want 15m", QueueBackoffCap)
 	}
-	if QueueLease != 120*time.Second {
-		t.Errorf("QueueLease = %v, want 120s", QueueLease)
+	if QueueLease != 180*time.Second {
+		t.Errorf("QueueLease = %v, want 180s", QueueLease)
 	}
 	if QueueHTTPTimeout != 10*time.Second {
 		t.Errorf("QueueHTTPTimeout = %v, want 10s (email.go's sendTimeout)", QueueHTTPTimeout)

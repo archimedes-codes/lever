@@ -333,11 +333,14 @@ func (b *blockingStore) NotifyAddress(context.Context, string) (string, bool, er
 	return "", false, nil
 }
 
-func (b *blockingStore) CompleteNotification(context.Context, string) error { return nil }
-func (b *blockingStore) RescheduleNotification(context.Context, string, time.Time, string) error {
+func (b *blockingStore) CompleteNotification(context.Context, string, int) error { return nil }
+func (b *blockingStore) RescheduleNotification(context.Context, string, int, time.Time, string) error {
 	return nil
 }
-func (b *blockingStore) ParkNotification(context.Context, string, string) error { return nil }
+func (b *blockingStore) ParkNotification(context.Context, string, int, string) error { return nil }
+func (b *blockingStore) RefreshNotificationLease(context.Context, string, int, time.Duration) (bool, error) {
+	return true, nil
+}
 func (b *blockingStore) PurgeNotifications(context.Context, time.Time) (int, error) {
 	return 0, nil
 }
@@ -434,25 +437,29 @@ func (s *reschedulingStore) ClaimNotifications(_ context.Context, _ int, _ time.
 	return s.rows, nil
 }
 
-func (s *reschedulingStore) CompleteNotification(_ context.Context, id string) error {
+func (s *reschedulingStore) CompleteNotification(_ context.Context, id string, _ int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.completed = append(s.completed, id)
 	return nil
 }
 
-func (s *reschedulingStore) RescheduleNotification(_ context.Context, id string, _ time.Time, _ string) error {
+func (s *reschedulingStore) RescheduleNotification(_ context.Context, id string, _ int, _ time.Time, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rescheduled = append(s.rescheduled, id)
 	return nil
 }
 
-func (s *reschedulingStore) ParkNotification(_ context.Context, id string, _ string) error {
+func (s *reschedulingStore) ParkNotification(_ context.Context, id string, _ int, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.parked = append(s.parked, id)
 	return nil
+}
+
+func (s *reschedulingStore) RefreshNotificationLease(context.Context, string, int, time.Duration) (bool, error) {
+	return true, nil
 }
 
 func (s *reschedulingStore) PurgeNotifications(context.Context, time.Time) (int, error) {

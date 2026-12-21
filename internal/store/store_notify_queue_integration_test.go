@@ -393,7 +393,7 @@ func TestALeasedRowIsNotClaimableByASecondClaim(t *testing.T) {
 
 	// Completing it makes the queue empty rather than busy, and the row is now FINALISED —
 	// which is 0009's second CHECK satisfied by a statement rather than by a convention.
-	if err := p.CompleteNotification(ctx, id); err != nil {
+	if err := p.CompleteNotification(ctx, id, 1); err != nil {
 		t.Fatalf("CompleteNotification() returned an error: %v", err)
 	}
 	row := readQueueRow(t, p, id)
@@ -541,10 +541,10 @@ func TestPurgeNotificationsRemovesFinalisedRowsOlderThanTheCutoffAndLeavesPendin
 				"pass so the third row stays untouched", len(claimed))
 		}
 	}
-	if err := p.CompleteNotification(ctx, sent); err != nil {
+	if err := p.CompleteNotification(ctx, sent, 1); err != nil {
 		t.Fatalf("CompleteNotification() returned an error: %v", err)
 	}
-	if err := p.ParkNotification(ctx, dead, "http_4xx"); err != nil {
+	if err := p.ParkNotification(ctx, dead, 1, "http_4xx"); err != nil {
 		t.Fatalf("ParkNotification() returned an error: %v", err)
 	}
 	if _, err := p.Pool().Exec(ctx,
@@ -604,7 +604,7 @@ func TestEnqueueNotificationForADeletedUserCascades(t *testing.T) {
 	if _, err := p.ClaimNotifications(ctx, 10, time.Minute); err != nil {
 		t.Fatalf("ClaimNotifications() returned an error: %v", err)
 	}
-	if err := p.ParkNotification(ctx, id, "config"); err != nil {
+	if err := p.ParkNotification(ctx, id, 1, "config"); err != nil {
 		t.Fatalf("ParkNotification() returned an error: %v", err)
 	}
 
@@ -745,7 +745,7 @@ func TestRescheduleNotificationRecordsTheClassAndClearsTheLease(t *testing.T) {
 	}
 
 	notBefore := time.Now().Add(5 * time.Second)
-	if err := p.RescheduleNotification(ctx, id, notBefore, "timeout"); err != nil {
+	if err := p.RescheduleNotification(ctx, id, 1, notBefore, "timeout"); err != nil {
 		t.Fatalf("RescheduleNotification() returned an error: %v", err)
 	}
 

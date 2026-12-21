@@ -91,7 +91,7 @@ func TestReschedulePutsTheRowBackInTheQueueAndItIsClaimedASecondTime(t *testing.
 
 	// THE RETRYABLE FAILURE. This is the shape the worker's RescheduleNotification
 	// call has: a `not_before` in the future and a CLASS rather than an error's text.
-	if err := p.RescheduleNotification(ctx, id, time.Now().Add(5*time.Second), "timeout"); err != nil {
+	if err := p.RescheduleNotification(ctx, id, 1, time.Now().Add(5*time.Second), "timeout"); err != nil {
 		t.Fatalf("RescheduleNotification() returned an error: %v", err)
 	}
 
@@ -181,7 +181,7 @@ func TestReschedulePutsTheRowBackInTheQueueAndItIsClaimedASecondTime(t *testing.
 	// FINALLY, completing it is a terminal transition the purge can see — which is
 	// the property an orphaned row never reached: a row stuck at `sending` forever is
 	// not purgable and not countable.
-	if err := p.CompleteNotification(ctx, id); err != nil {
+	if err := p.CompleteNotification(ctx, id, 2); err != nil {
 		t.Fatalf("CompleteNotification() returned an error: %v", err)
 	}
 	done := readQueueRow(t, p, id)

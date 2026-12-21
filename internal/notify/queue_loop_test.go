@@ -463,6 +463,279 @@ func TestDrainOneKeepsGoingAfterAFailedPass(t *testing.T) {
 	}
 }
 
+// TestDrainOneParksARowClaimedOverTheAttemptCapWithoutSending is the cap rule
+// stated at the loop: a row claimed at attempts > max parks with class
+// "attempts_exhausted" immediately after the claim, before address resolution
+// or any send. This covers all three ways a row arrives over the cap — a
+// pending row at the cap, an expired sending row at the cap, and a reclamation
+// that pushed it past — because the check reads only the row the claim returned.
+func TestDrainOneParksARowClaimedOverTheAttemptCapWithoutSending(t *testing.T) {
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", QueueMaxAttempts+1)}}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+	inner := &recordingNotifier{}
+	q := newTestQueue(store, address, inner)
+
+	worked, err := q.DrainOne(context.Background())
+	if err != nil {
+		t.Fatalf("DrainOne failed: %v", err)
+	}
+	if worked != 1 {
+		t.Errorf("worked = %d, want 1: the capped row was claimed and parked", worked)
+	}
+	_, parked, rescheduled := store.snapshot()
+	if len(parked) != 1 {
+		t.Fatalf("parked = %+v, want one row", parked)
+	}
+	if parked[0].class != "attempts_exhausted" {
+		t.Errorf("class = %q, want %q", parked[0].class, "attempts_exhausted")
+	}
+	if len(rescheduled) != 0 {
+		t.Errorf("rescheduled = %+v, want nothing: a capped row parks, it does not retry", rescheduled)
+	}
+	if inner.count() != 0 {
+		t.Errorf("inner.Send was reached %d times, want 0: a row over the cap parks without sending", inner.count())
+	}
+	if address.calls != 0 {
+		t.Errorf("NotifyAddress was reached %d times, want 0: the cap check runs before address resolution", address.calls)
+	}
+}
+
+// TestDrainOneAllowsExactlyOneSendAtTheAttemptCap pins the other half of the
+// cap rule: a row claimed at attempts == max gets exactly one final send. A
+// success completes it; a failure parks it through QueueNext's rule 8.
+func TestDrainOneAllowsExactlyOneSendAtTheAttemptCap(t *testing.T) {
+	t.Run("a success at the cap completes", func(t *testing.T) {
+		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", QueueMaxAttempts)}}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		inner := &recordingNotifier{}
+		q := newTestQueue(store, address, inner)
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		if inner.count() != 1 {
+			t.Errorf("inner.Send was reached %d times, want 1: a row at exactly max gets one final send", inner.count())
+		}
+		completed, parked, _ := store.snapshot()
+		if len(completed) != 1 || completed[0] != "row-1" {
+			t.Errorf("completed = %v, want [row-1]: the final send succeeded and must complete", completed)
+		}
+		if len(parked) != 0 {
+			t.Errorf("parked = %+v, want nothing", parked)
+		}
+	})
+
+	t.Run("a failure at the cap parks through QueueNext", func(t *testing.T) {
+		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", QueueMaxAttempts)}}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP5xx}}}
+		q := newTestQueue(store, address, inner)
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		if inner.count() != 1 {
+			t.Errorf("inner.Send was reached %d times, want 1: a row at exactly max gets one final send", inner.count())
+		}
+		_, parked, rescheduled := store.snapshot()
+		if len(parked) != 1 {
+			t.Fatalf("parked = %+v, want one row: the final send failed and the budget is spent", parked)
+		}
+		// The class is the failure's cause, not "attempts_exhausted": the row
+		// reached the cap by being SENT, and QueueNext rule 8 parks with the
+		// cause. Only a row CLAIMED over the cap parks with "attempts_exhausted".
+		if parked[0].class != "http_5xx" {
+			t.Errorf("class = %q, want %q: the cap rule parks with the failure's cause, not attempts_exhausted",
+				parked[0].class, "http_5xx")
+		}
+		if len(rescheduled) != 0 {
+			t.Errorf("rescheduled = %+v, want nothing: the budget is spent", rescheduled)
+		}
+	})
+}
+
+// TestDrainOneSkipsARowWhoseClaimWasLost pins the refresh-false rule: when
+// RefreshNotificationLease reports the claim was lost, the row is skipped
+// without sending, and neither completed nor parked — the row belongs to the
+// worker that reclaimed it.
+func TestDrainOneSkipsARowWhoseClaimWasLost(t *testing.T) {
+	store := &fakeQueueStore{
+		rows:        []any{queueRow("row-1", "user-1", "question", 1)},
+		refreshLost: true,
+	}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+	inner := &recordingNotifier{}
+	q := newTestQueue(store, address, inner)
+
+	if _, err := q.DrainOne(context.Background()); err != nil {
+		t.Fatalf("DrainOne failed: %v", err)
+	}
+	if store.refreshCalls != 1 {
+		t.Errorf("RefreshNotificationLease was called %d time(s), want 1: the refresh runs before every send", store.refreshCalls)
+	}
+	if inner.count() != 0 {
+		t.Errorf("inner.Send was reached %d times, want 0: a lost claim skips the send", inner.count())
+	}
+	completed, parked, rescheduled := store.snapshot()
+	if len(completed) != 0 || len(parked) != 0 || len(rescheduled) != 0 {
+		t.Errorf("completed=%v parked=%+v rescheduled=%+v, want none: a lost claim changes nothing — the row belongs to the reclaiming worker",
+			completed, parked, rescheduled)
+	}
+}
+
+// TestDrainOneLeavesARowForRecoveryWhenTheRefreshFails pins the refresh-error
+// rule: when RefreshNotificationLease returns an error, the row is left for
+// lease recovery — logged by type, neither sent nor parked.
+func TestDrainOneLeavesARowForRecoveryWhenTheRefreshFails(t *testing.T) {
+	var buf bytes.Buffer
+	store := &fakeQueueStore{
+		rows:       []any{queueRow("row-1", "user-1", "question", 1)},
+		refreshErr: errors.New("pq: connection reset"),
+	}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+	inner := &recordingNotifier{}
+	q := NewQueue(store, address, fakeQueueProse{}, inner, newTestLogger(&buf))
+	q.sleep = noSleep
+
+	if _, err := q.DrainOne(context.Background()); err != nil {
+		t.Fatalf("a failing refresh should not fail the pass: %v", err)
+	}
+	if inner.count() != 0 {
+		t.Errorf("inner.Send was reached %d times, want 0: a refresh error leaves the row for lease recovery", inner.count())
+	}
+	completed, parked, _ := store.snapshot()
+	if len(completed) != 0 || len(parked) != 0 {
+		t.Errorf("completed=%v parked=%+v, want neither: the refresh error is not a reason to park or complete",
+			completed, parked)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, "could not refresh a row's lease") {
+		t.Errorf("the journal lacks the refresh-failure line:\n%s", logged)
+	}
+	if !strings.Contains(logged, "*errors.errorString") {
+		t.Errorf("the refresh-failure line carries the error's TYPE, want *errors.errorString:\n%s", logged)
+	}
+	if strings.Contains(logged, "pq: connection reset") {
+		t.Errorf("the refresh-failure line carries the error's TEXT rather than its type:\n%s", logged)
+	}
+}
+
+// TestDrainOneRefreshesTheLeaseBeforeEverySend pins that the refresh runs
+// before the send, not after it: a successful row is refreshed exactly once,
+// and a rescheduled row is refreshed on its next pass rather than being
+// refreshed after the outcome was recorded.
+func TestDrainOneRefreshesTheLeaseBeforeEverySend(t *testing.T) {
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+	inner := &recordingNotifier{}
+	q := newTestQueue(store, address, inner)
+
+	if _, err := q.DrainOne(context.Background()); err != nil {
+		t.Fatalf("DrainOne failed: %v", err)
+	}
+	if store.refreshCalls != 1 {
+		t.Errorf("RefreshNotificationLease was called %d time(s), want 1: exactly one refresh per send", store.refreshCalls)
+	}
+}
+
+// TestDrainOneLogsErrorsByTypeOnly pins the type-only logging rule on every
+// queue error path: the recipient lookup, the completion, the reschedule, the
+// park, the refresh and the pause each log the error's TYPE (%T) plus fixed
+// kind, user_id and attempts metadata — and never the error's text.
+func TestDrainOneLogsErrorsByTypeOnly(t *testing.T) {
+	const canary = "canary-secret-driver-text"
+
+	t.Run("recipient lookup", func(t *testing.T) {
+		var buf bytes.Buffer
+		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+		address := &fakeQueueAddress{err: errors.New(canary)}
+		q := NewQueue(store, address, fakeQueueProse{}, &recordingNotifier{}, newTestLogger(&buf))
+		q.sleep = noSleep
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		logged := buf.String()
+		if strings.Contains(logged, canary) {
+			t.Errorf("the recipient-lookup line carries the error's TEXT:\n%s", logged)
+		}
+		for _, required := range []string{"could not resolve a recipient", "question", "user-1", "*errors.errorString"} {
+			if !strings.Contains(logged, required) {
+				t.Errorf("the recipient-lookup line lacks %q:\n%s", required, logged)
+			}
+		}
+	})
+
+	t.Run("completion", func(t *testing.T) {
+		var buf bytes.Buffer
+		store := &fakeQueueStore{
+			rows:        []any{queueRow("row-1", "user-1", "question", 1)},
+			completeErr: errors.New(canary),
+		}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		q := NewQueue(store, address, fakeQueueProse{}, &recordingNotifier{}, newTestLogger(&buf))
+		q.sleep = noSleep
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		logged := buf.String()
+		if strings.Contains(logged, canary) {
+			t.Errorf("the completion line carries the error's TEXT:\n%s", logged)
+		}
+		for _, required := range []string{"could not complete a row", "question", "user-1", "*errors.errorString"} {
+			if !strings.Contains(logged, required) {
+				t.Errorf("the completion line lacks %q:\n%s", required, logged)
+			}
+		}
+	})
+
+	t.Run("park", func(t *testing.T) {
+		var buf bytes.Buffer
+		store := &fakeQueueStore{
+			rows:    []any{queueRow("row-1", "user-1", "sms", 1)},
+			parkErr: errors.New(canary),
+		}
+		q := NewQueue(store, &fakeQueueAddress{}, fakeQueueProse{}, &recordingNotifier{}, newTestLogger(&buf))
+		q.sleep = noSleep
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		logged := buf.String()
+		if strings.Contains(logged, canary) {
+			t.Errorf("the park line carries the error's TEXT:\n%s", logged)
+		}
+		for _, required := range []string{"could not park a row", "sms", "user-1", "*errors.errorString"} {
+			if !strings.Contains(logged, required) {
+				t.Errorf("the park line lacks %q:\n%s", required, logged)
+			}
+		}
+	})
+
+	t.Run("pause", func(t *testing.T) {
+		var buf bytes.Buffer
+		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP5xx}}}
+		q := NewQueue(store, address, fakeQueueProse{}, inner, newTestLogger(&buf))
+		q.sleep = func(context.Context, time.Duration) error { return errors.New(canary) }
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		logged := buf.String()
+		if strings.Contains(logged, canary) {
+			t.Errorf("the pause line carries the error's TEXT:\n%s", logged)
+		}
+		for _, required := range []string{"stopped pausing between attempts", "question", "user-1", "*errors.errorString"} {
+			if !strings.Contains(logged, required) {
+				t.Errorf("the pause line lacks %q:\n%s", required, logged)
+			}
+		}
+	})
+}
+
 // TestNewQueueDefaultsAreTheDocumentedOnes pins the two knobs NewQueue installs, so
 // a change to either is a change made on purpose. The batch and the budget are
 // constants rather than parameters, and the reason is retry.go's own: nothing reads

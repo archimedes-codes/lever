@@ -141,12 +141,21 @@ const enqueueNotificationSQL = `INSERT INTO notification_queue (user_id, kind)
 // Go clock, for the reason ClaimNotifications' doc gives about the two clocks: the app
 // clock and the DB clock must not disagree about when a row finished, and every
 // timestamp in this table is written by the database that stores it.
+//
+// `AND attempts = $2` IS THE CLAIM FENCE, and it is the reason this statement
+// takes the attempt count the claim returned. A row's lease can expire while a
+// worker is still sending; a second worker then reclaims the row and the claim
+// increments `attempts`. The first worker's late completion must then be a NO-OP
+// rather than a clobber of the row the second worker now owns, and the fence is
+// what makes that true in the database rather than in a check the caller could
+// forget. Zero rows affected is the stale-outcome signal, not an error.
 const completeNotificationSQL = `UPDATE notification_queue
      SET status = 'sent',
          finalized_at = now(),
          locked_until = NULL
    WHERE id = $1
-     AND status = 'sending'`
+     AND status = 'sending'
+     AND attempts = $2`
 
 // parkNotificationSQL marks one row dead, and it is the terminal state a row that
 // has run out of attempts — or that failed on a first attempt for a reason no retry
@@ -168,13 +177,19 @@ const completeNotificationSQL = `UPDATE notification_queue
 // and inspected". A parked row is durable PII in a tree that already flags recipient
 // addresses in logs as a problem, which is exactly why PurgeNotifications exists and
 // why the ADR names a 14-day retention with an owner rather than an unbounded table.
+//
+// `AND attempts = $3` IS THE CLAIM FENCE, for the same reason completeNotificationSQL
+// carries it: a late park from a worker whose lease expired and whose row was
+// reclaimed at a higher attempt count is a NO-OP, not a dead-letter of a row another
+// worker now owns. Zero rows affected is the stale-outcome signal, not an error.
 const parkNotificationSQL = `UPDATE notification_queue
      SET status = 'dead',
          finalized_at = now(),
          locked_until = NULL,
          last_error_class = $2
    WHERE id = $1
-     AND status = 'sending'`
+     AND status = 'sending'
+     AND attempts = $3`
 
 // purgeNotificationsSQL deletes terminal rows finalised before the cutoff.
 //
@@ -250,18 +265,24 @@ func (p *PG) EnqueueNotification(ctx context.Context, userID string, kind string
 
 // CompleteNotification marks one row sent and stamps it finalised.
 //
-// Zero rows affected means the row was not `sending` — a lease that expired and was
-// re-claimed, a row already finalised, or an id that never existed — and it is NOT
-// an error. That is claimSQL's zero-rows-is-the-signal mechanism and it is what makes
-// a duplicate completion after a lease expiry a no-op rather than a clobber of a row
-// another worker owns.
+// attempts is the count the CLAIM returned, and it is the fence: the statement's
+// `AND attempts = $2` matches only while the row is still this worker's claim at
+// this attempt count. A worker whose lease expired and whose row was reclaimed at
+// a higher count writes zero rows, which is a stale-outcome no-op rather than an
+// error — the row now belongs to the worker that reclaimed it.
+//
+// Zero rows affected means the row was not `sending` at this attempt count — a
+// lease that expired and was re-claimed, a row already finalised, or an id that
+// never existed — and it is NOT an error. That is claimSQL's zero-rows-is-the-signal
+// mechanism and it is what makes a duplicate completion after a lease expiry a
+// no-op rather than a clobber of a row another worker owns.
 //
 // The caller branches on nothing here: the row is terminal either way, and a caller
 // that wants to know whether IT won the row should read the claim's own result rather
 // than re-derive it from this statement's row count.
 //
 // Returns ErrDisabled when no pool exists.
-func (p *PG) CompleteNotification(ctx context.Context, id string) error {
+func (p *PG) CompleteNotification(ctx context.Context, id string, attempts int) error {
 	if p.pool == nil {
 		return fmt.Errorf("store: complete notification: %w", ErrDisabled)
 	}
@@ -270,7 +291,7 @@ func (p *PG) CompleteNotification(ctx context.Context, id string) error {
 	// body states: reading it would invite someone to turn "no rows" back into an
 	// error, which would make a lease expiry look like a failure to a worker that did
 	// the work.
-	if _, err := p.pool.Exec(ctx, completeNotificationSQL, id); err != nil {
+	if _, err := p.pool.Exec(ctx, completeNotificationSQL, id, attempts); err != nil {
 		return fmt.Errorf("store: complete notification %s: %w", id, err)
 	}
 	return nil
@@ -292,16 +313,18 @@ func (p *PG) CompleteNotification(ctx context.Context, id string) error {
 // secret, which is why PurgeNotifications exists and why the ADR names a retention with
 // an owner rather than an unbounded table.
 //
-// Zero rows affected means the row was not `sending`, and it is not an error, for the
-// reason CompleteNotification's doc gives.
+// Zero rows affected means the row was not `sending` at this attempt count, and it
+// is not an error, for the reason CompleteNotification's doc gives. attempts is the
+// claim fence: a late park from a worker whose row was reclaimed at a higher count
+// matches zero rows and changes nothing.
 //
 // Returns ErrDisabled when no pool exists.
-func (p *PG) ParkNotification(ctx context.Context, id string, errorClass string) error {
+func (p *PG) ParkNotification(ctx context.Context, id string, attempts int, errorClass string) error {
 	if p.pool == nil {
 		return fmt.Errorf("store: park notification: %w", ErrDisabled)
 	}
 
-	if _, err := p.pool.Exec(ctx, parkNotificationSQL, id, errorClass); err != nil {
+	if _, err := p.pool.Exec(ctx, parkNotificationSQL, id, errorClass, attempts); err != nil {
 		return fmt.Errorf("store: park notification %s: %w", id, err)
 	}
 	return nil

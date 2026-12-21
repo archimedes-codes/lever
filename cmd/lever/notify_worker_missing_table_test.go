@@ -215,11 +215,14 @@ func (m *missingTableStore) NotifyAddress(context.Context, string) (string, bool
 	return "", false, nil
 }
 
-func (m *missingTableStore) CompleteNotification(context.Context, string) error { return nil }
-func (m *missingTableStore) RescheduleNotification(context.Context, string, time.Time, string) error {
+func (m *missingTableStore) CompleteNotification(context.Context, string, int) error { return nil }
+func (m *missingTableStore) RescheduleNotification(context.Context, string, int, time.Time, string) error {
 	return nil
 }
-func (m *missingTableStore) ParkNotification(context.Context, string, string) error { return nil }
+func (m *missingTableStore) ParkNotification(context.Context, string, int, string) error { return nil }
+func (m *missingTableStore) RefreshNotificationLease(context.Context, string, int, time.Duration) (bool, error) {
+	return true, nil
+}
 func (m *missingTableStore) PurgeNotifications(context.Context, time.Time) (int, error) {
 	return 0, nil
 }

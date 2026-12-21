@@ -55,6 +55,13 @@ type fakeQueueStore struct {
 	purgedAt   time.Time
 	purged     int
 	purgeCalls int
+
+	// refreshCalls counts RefreshNotificationLease calls, refreshLost makes the
+	// refresh report that the claim was lost (false, nil), and refreshErr makes it
+	// fail. The zero value is a current claim: (true, nil).
+	refreshCalls int
+	refreshLost  bool
+	refreshErr   error
 }
 
 type rescheduledRow struct {
@@ -80,7 +87,7 @@ func (f *fakeQueueStore) ClaimNotifications(_ context.Context, limit int, lease 
 	return f.rows, nil
 }
 
-func (f *fakeQueueStore) CompleteNotification(_ context.Context, id string) error {
+func (f *fakeQueueStore) CompleteNotification(_ context.Context, id string, _ int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.completeErr != nil {
@@ -90,7 +97,7 @@ func (f *fakeQueueStore) CompleteNotification(_ context.Context, id string) erro
 	return nil
 }
 
-func (f *fakeQueueStore) RescheduleNotification(_ context.Context, id string, notBefore time.Time, errorClass string) error {
+func (f *fakeQueueStore) RescheduleNotification(_ context.Context, id string, _ int, notBefore time.Time, errorClass string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.reschedule != nil {
@@ -100,7 +107,7 @@ func (f *fakeQueueStore) RescheduleNotification(_ context.Context, id string, no
 	return nil
 }
 
-func (f *fakeQueueStore) ParkNotification(_ context.Context, id string, errorClass string) error {
+func (f *fakeQueueStore) ParkNotification(_ context.Context, id string, _ int, errorClass string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.parkErr != nil {
@@ -108,6 +115,19 @@ func (f *fakeQueueStore) ParkNotification(_ context.Context, id string, errorCla
 	}
 	f.parked = append(f.parked, parkedRow{id: id, class: errorClass})
 	return nil
+}
+
+// refreshResult is what RefreshNotificationLease answers, and refreshErr is its
+// error. The default (zero value) is (true, nil) — the claim is current — so a
+// test that does not care about the refresh is not forced to configure it.
+func (f *fakeQueueStore) RefreshNotificationLease(_ context.Context, _ string, _ int, _ time.Duration) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refreshCalls++
+	if f.refreshErr != nil {
+		return false, f.refreshErr
+	}
+	return !f.refreshLost, nil
 }
 
 func (f *fakeQueueStore) PurgeNotifications(_ context.Context, before time.Time) (int, error) {
@@ -240,11 +260,14 @@ func (f *flakyQueueStore) ClaimNotifications(_ context.Context, _ int, _ time.Du
 	return nil, nil
 }
 
-func (f *flakyQueueStore) CompleteNotification(context.Context, string) error { return nil }
-func (f *flakyQueueStore) RescheduleNotification(context.Context, string, time.Time, string) error {
+func (f *flakyQueueStore) CompleteNotification(context.Context, string, int) error { return nil }
+func (f *flakyQueueStore) RescheduleNotification(context.Context, string, int, time.Time, string) error {
 	return nil
 }
-func (f *flakyQueueStore) ParkNotification(context.Context, string, string) error { return nil }
+func (f *flakyQueueStore) ParkNotification(context.Context, string, int, string) error { return nil }
+func (f *flakyQueueStore) RefreshNotificationLease(context.Context, string, int, time.Duration) (bool, error) {
+	return true, nil
+}
 func (f *flakyQueueStore) PurgeNotifications(context.Context, time.Time) (int, error) {
 	return 0, nil
 }
