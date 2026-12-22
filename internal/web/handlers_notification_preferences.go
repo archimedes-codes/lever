@@ -344,7 +344,7 @@ func preferencesSave(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, 
 
 	version, _, err := cfg.Preferences.SavePreference(r.Context(), userID, channel, version, urlField, tokenField, userField)
 	if err != nil {
-		preferencesWriteFailed(w, r, cfg, "web: save notification preference failed", err)
+		preferencesWriteFailed(w, cfg, "web: save notification preference failed", err)
 		return
 	}
 
@@ -381,7 +381,7 @@ func preferencesSave(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, 
 // — the write is a no-op the store answers nil for, and the redirect is the same.
 func preferencesDisable(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel string, version int64) {
 	if err := cfg.Preferences.DisablePreference(r.Context(), userID, channel, version); err != nil {
-		preferencesWriteFailed(w, r, cfg, "web: disable notification preference failed", err)
+		preferencesWriteFailed(w, cfg, "web: disable notification preference failed", err)
 		return
 	}
 
@@ -405,7 +405,7 @@ func preferencesDisable(w http.ResponseWriter, r *http.Request, cfg WebsiteConfi
 func preferencesClear(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel string, version int64) {
 	deleted, err := cfg.Preferences.ClearPreference(r.Context(), userID, channel, version)
 	if err != nil {
-		preferencesWriteFailed(w, r, cfg, "web: clear notification preference failed", err)
+		preferencesWriteFailed(w, cfg, "web: clear notification preference failed", err)
 		return
 	}
 	if !deleted {
@@ -438,7 +438,7 @@ func preferencesClear(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig,
 // logged by type and never by text. errors.Is is how the sentinels are told apart,
 // never a string comparison, because the adapter wraps the store's sentinels with
 // %w and errors.Is stays transparent through every layer.
-func preferencesWriteFailed(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, logMessage string, err error) {
+func preferencesWriteFailed(w http.ResponseWriter, cfg WebsiteConfig, logMessage string, err error) {
 	switch {
 	case errors.Is(err, ErrPreferenceConflict):
 		respondHTML(w, http.StatusConflict, preferencesConflictMessage)
