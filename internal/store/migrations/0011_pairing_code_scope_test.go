@@ -66,14 +66,14 @@ func TestPairingCodeScopeMigrationIsDiscovered(t *testing.T) {
 			names, pairingCodeScopeMigration, migrationName)
 	}
 
-	if len(names) != 11 {
-		t.Errorf("Names() has %d migrations (%v), want 11 — the schema is 0001..0011, and a "+
+	if len(names) != 12 {
+		t.Errorf("Names() has %d migrations (%v), want 12 — the schema is 0001..0012, and a "+
 			"file that is not in that run means a card landed out of order", len(names), names)
 	}
-	if names[len(names)-1] != pairingCodeScopeMigration {
+	if names[len(names)-1] != notificationCredentialsMigration {
 		t.Errorf("Names() ends with %q, want %q last: the newest migration applies last, and a "+
 			"newest-file assertion that has not moved is a card that landed out of order — "+
-			"the full list is %v", names[len(names)-1], pairingCodeScopeMigration, names)
+			"the full list is %v", names[len(names)-1], notificationCredentialsMigration, names)
 	}
 }
 

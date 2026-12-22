@@ -42,6 +42,7 @@ package main
 
 import (
 	"github.com/archimedes-codes/lever/internal/config"
+	"github.com/archimedes-codes/lever/internal/notifycred"
 	"github.com/archimedes-codes/lever/internal/server"
 	"github.com/archimedes-codes/lever/internal/settings"
 	"github.com/archimedes-codes/lever/internal/store"
@@ -221,4 +222,70 @@ func decodeMasterKey(value string) []byte {
 		return nil
 	}
 	return key
+}
+
+// buildNotifyCredentialService builds the per-user notification-credential
+// cipher over the SAME configured master key buildSettings uses, or returns nil
+// when the settings key is absent or invalid.
+//
+// IT REUSES THE ONE KEY AND ADDS NO ENVIRONMENT VARIABLE, and that is a
+// decision with a name rather than a convenience. The master key is already
+// LEVER_SETTINGS_MASTER_KEY, read at boot and validated by config at load time;
+// a second variable for the notification domain would be a second spelling of
+// one secret, and the two could drift. Sharing the key is what makes key
+// rotation a single re-wrap operation (Task 6 runs one walk over the settings
+// rows and one over the credential rows), and the two cipher domains are kept
+// apart by internal/notifycred's own HKDF salt, info and AAD purpose — not by
+// a second key. There is no fifth direct dependency: internal/notifycred is
+// stdlib-only, exactly as internal/settings is.
+//
+// THE NIL CASES ARE THE SAME TWO buildSettings HAS, AND THE ORDER MATTERS FOR
+// THE SAME REASON. A nil *notifycred.Service is usable — Configured() reports
+// false and every Seal and Open answers notifycred.ErrNotConfigured — so a
+// keyless deployment boots and the preferences routes answer 503 rather than
+// panicking. Returning nil here (rather than a Service over a nil key) keeps
+// the nil a REAL nil, which is what a `svc == nil` check at a call site can
+// test; a non-nil Service over an unconfigured key would be a typed-nil-shaped
+// trap the website's preferencesViewFor has to defend against.
+//
+// THE KEY IS DECODED HERE, IN THE COMPOSITION ROOT, AND NOT INSIDE
+// internal/notifycred. That is the boundary the plan draws: the store must
+// never import the cipher, and the cipher must not own the decode rule either
+// — settings.DecodeMasterKey is the one implementation of "what a master key
+// is", and a second copy here would be the drift internal/settings's doc
+// records the cost of (a value config accepts and a decoder decodes differently
+// yields a DIFFERENT but valid 32-byte key, and every credential becomes
+// undecryptable). decodeMasterKey above is the thin caller, and this function
+// calls it rather than settings.DecodeMasterKey directly so the composition
+// root has exactly one decode path.
+//
+// THE NIL IS NOT LOGGED, for the same reason buildSettings' is not: config.Load
+// has already reported the key as [set]/[unset] on the startup line through
+// Safe(), and a second line would be the same fact twice. It is also not logged
+// when the key IS present, which is the part worth stating: logStartup prints
+// the masked map at Info on every boot, and a second line naming the key — even
+// as a length or a prefix — would put a fragment of the master key in the
+// journal, which is the one leak this feature cannot recover from.
+//
+// THERE IS NO LOGGER PARAMETER AND NO STORE PARAMETER, for the reasons
+// buildSettings' doc gives: nothing below it logs, and the cipher takes only the
+// key. The store pairing arrives with the routes (Tasks 4–5), which is where the
+// "no database" half of the nil would join this function's "no key" half — the
+// same split buildSettingsService makes for the settings cipher.
+func buildNotifyCredentialService(cfg *config.Config) *notifycred.Service {
+	if !cfg.SettingsConfigured() {
+		return nil
+	}
+	key := decodeMasterKey(cfg.SettingsMasterKey)
+	if len(key) == 0 {
+		// A value config.Load accepted but that does not decode is a load-time
+		// bug, not a keyless deployment: config.validateSettingsMasterKey and
+		// settings.DecodeMasterKey are held in step by
+		// TestConfigAndSettingsAgreeOnEveryMasterKeyShape, so this branch is
+		// unreachable in production. Returning nil rather than handing a
+		// wrong-length key to notifycred.New keeps the failure a 503 instead of
+		// a cipher that seals under a key nobody can prove.
+		return nil
+	}
+	return notifycred.New(key)
 }
