@@ -14,6 +14,7 @@
 <form method="post" action="/settings/notifications">
 <input type="hidden" name="channel" value="{{.Channel}}">
 <input type="hidden" name="version" value="{{.Version}}">
+<input type="hidden" name="instance_id" value="{{.InstanceID}}">
 {{if eq .Channel "pushover"}}
 <input type="password" name="token" value="" autocomplete="off">
 <input type="password" name="user" value="" autocomplete="off">

@@ -106,6 +106,8 @@ const (
 	preferencesFormAction = "action"
 	// preferencesFormVersion is the CAS version the page last showed.
 	preferencesFormVersion = "version"
+	// preferencesFormInstanceID is the row incarnation the page last showed.
+	preferencesFormInstanceID = "instance_id"
 	// preferencesFormURL is the webhook URL field, for discord and slack.
 	preferencesFormURL = "url"
 	// preferencesFormToken is the Pushover token field.
@@ -249,11 +251,12 @@ func preferencesHandler(cfg WebsiteConfig) http.HandlerFunc {
 //     value it does not recognise down to the adapter, because the store's CHECK
 //     constraint would refuse it anyway and the response would be a 500 for a
 //     client fact.
-//  5. The version is parsed as a non-negative integer. A missing or malformed
-//     version is preferencesInvalidMessage: the CAS needs a number, and "your form
-//     was invalid" is the one answer for a form that did not carry one.
-//  6. The action runs. A stale version is preferencesConflictMessage; a missing row
-//     on disable or clear is preferencesMissingMessage; every other failure is
+//  5. The version is parsed as a non-negative integer, then the instance id is
+//     validated against it. A missing or malformed version, a missing id at a
+//     nonzero version, an id at version zero, or malformed UUID text is
+//     preferencesInvalidMessage. Identity is read from the POST body alone.
+//  6. The action runs. A snapshot conflict is preferencesConflictMessage; a missing
+//     row on disable or clear is preferencesMissingMessage; every other failure is
 //     preferencesInternalMessage with the error logged by type.
 //
 // THE SECRET HANDLING IS THE POINT OF THIS HANDLER. The submitted credential fields
@@ -313,10 +316,11 @@ func preferencesWriteHandler(cfg WebsiteConfig) http.HandlerFunc {
 			respondHTML(w, http.StatusBadRequest, preferencesInvalidMessage)
 			return
 		}
-		// Task 2 only propagates the new interface signatures. Task 3 reads the
-		// incarnation snapshot from the form; until then an empty id fails closed
-		// in the store instead of mutating a replacement credential.
-		instanceID := ""
+		instanceID, err := parsePreferenceInstanceID(r.PostFormValue(preferencesFormInstanceID), version)
+		if err != nil {
+			respondHTML(w, http.StatusBadRequest, preferencesInvalidMessage)
+			return
+		}
 
 		switch action {
 		case preferencesActionSave:

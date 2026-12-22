@@ -16,6 +16,10 @@ import (
 	"time"
 )
 
+// preferencesTestInstanceID is the canonical UUID used by existing-row fixtures.
+// Create fixtures deliberately leave InstanceID empty and use version zero.
+const preferencesTestInstanceID = "123e4567-e89b-42d3-a456-426614174000"
+
 // fakeNotificationPreferences is an in-memory NotificationPreferences. It is keyed
 // by owner and channel, because that is the shape of the real ownership predicate:
 // every statement carries `WHERE user_id = $1 AND channel = $2`, and a fake that
@@ -104,9 +108,9 @@ func (f *fakeNotificationPreferences) PreferencesFor(_ context.Context, userID s
 	return out, nil
 }
 
-// SavePreference records the request and answers the configured result. It does not
-// mutate the fake's map: whether the write landed is the adapter's and the store's
-// property, and the fake answers the way a successful store write does.
+// SavePreference records the request and returns the store's saved incarnation.
+// A create has an empty instance id; an existing-row fixture supplies the
+// canonical UUID alongside its nonzero version.
 func (f *fakeNotificationPreferences) SavePreference(_ context.Context, userID, channel, instanceID string, expectedVersion int64, url, token, user string) (string, int64, time.Time, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

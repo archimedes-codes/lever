@@ -38,7 +38,7 @@ func preferencesTime() time.Time {
 }
 
 // validDiscordForm is a save form carrying a valid pinned-host Discord webhook.
-const validDiscordForm = "channel=discord&action=save&version=0&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken"
+const validDiscordForm = "channel=discord&action=save&version=0&instance_id=&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken"
 
 // preferencesPost builds a save/disable/clear POST carrying the CSRF headers
 // mustProtection builds over: the Origin has to be a trusted one and Sec-Fetch-Site
@@ -78,7 +78,7 @@ func preferencesRouter(t *testing.T, prefs NotificationPreferences, userID strin
 // middleware's 401-with-Location contract, not the handler's.
 func TestUnauthenticatedPreferencesPageIs401WithARedirect(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
-	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 1, UpdatedAt: preferencesTime()})
+	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 1, InstanceID: preferencesTestInstanceID, UpdatedAt: preferencesTime()})
 	router, _, _ := preferencesRouter(t, prefs, "")
 
 	rec := httptest.NewRecorder()
@@ -214,6 +214,9 @@ func TestSaveIsScopedToTheCaller(t *testing.T) {
 	if prefs.saves[0].expectedVersion != 0 {
 		t.Errorf("save call carried version %d, want 0 (a create)", prefs.saves[0].expectedVersion)
 	}
+	if prefs.saves[0].instanceID != "" {
+		t.Errorf("create save call carried instance id %q, want empty", prefs.saves[0].instanceID)
+	}
 }
 
 // TestSaveCreatesAMissingRowAtVersionZero: a first save carries version 0 and no row
@@ -330,7 +333,7 @@ func TestSaveReportsAStaleVersionAsTheFixedConflict(t *testing.T) {
 	prefs.saveErr = fmt.Errorf("lever: save notification preference: %w", ErrPreferenceConflict)
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
 
-	req := preferencesPost("channel=discord&action=save&version=2&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken")
+	req := preferencesPost("channel=discord&action=save&version=2&instance_id=123e4567-e89b-42d3-a456-426614174000&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken")
 	req.AddCookie(cookie)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -355,7 +358,7 @@ func TestDisableFlipsOnlyTheEnabledFlag(t *testing.T) {
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
 
 	// The form carries credential fields on purpose: a disable must ignore them.
-	req := preferencesPost("channel=discord&action=disable&version=4&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F999%2Fs3cr3t-token&token=tok&user=usr")
+	req := preferencesPost("channel=discord&action=disable&version=4&instance_id=123e4567-e89b-42d3-a456-426614174000&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F999%2Fs3cr3t-token&token=tok&user=usr")
 	req.AddCookie(cookie)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -366,8 +369,8 @@ func TestDisableFlipsOnlyTheEnabledFlag(t *testing.T) {
 	if len(prefs.disables) != 1 {
 		t.Fatalf("disable calls = %d, want 1", len(prefs.disables))
 	}
-	if prefs.disables[0].userID != "user-1" || prefs.disables[0].channel != "discord" || prefs.disables[0].expectedVersion != 4 {
-		t.Errorf("disable call = %+v, want the caller's id, discord and version 4", prefs.disables[0])
+	if prefs.disables[0].userID != "user-1" || prefs.disables[0].channel != "discord" || prefs.disables[0].expectedVersion != 4 || prefs.disables[0].instanceID != preferencesTestInstanceID {
+		t.Errorf("disable call = %+v, want the caller's id, discord, version 4 and the row's instance id", prefs.disables[0])
 	}
 	if len(prefs.saves) != 0 {
 		t.Errorf("the disable arm called SavePreference: %+v", prefs.saves)
@@ -408,7 +411,7 @@ func TestDisableAnAlreadyDisabledRowIsAnIdempotentSuccess(t *testing.T) {
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
 
 	for range 2 {
-		req := preferencesPost("channel=discord&action=disable&version=4")
+		req := preferencesPost("channel=discord&action=disable&version=4&instance_id=123e4567-e89b-42d3-a456-426614174000")
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
@@ -429,7 +432,7 @@ func TestDisableReportsAStaleVersionAsTheFixedConflict(t *testing.T) {
 	prefs.disableErr = fmt.Errorf("lever: disable notification preference: %w", ErrPreferenceConflict)
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
 
-	req := preferencesPost("channel=discord&action=disable&version=2")
+	req := preferencesPost("channel=discord&action=disable&version=2&instance_id=123e4567-e89b-42d3-a456-426614174000")
 	req.AddCookie(cookie)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -449,7 +452,7 @@ func TestClearDeletesTheCallersRow(t *testing.T) {
 	prefs.deleted = true
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
 
-	req := preferencesPost("channel=discord&action=clear&version=4")
+	req := preferencesPost("channel=discord&action=clear&version=4&instance_id=123e4567-e89b-42d3-a456-426614174000")
 	req.AddCookie(cookie)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -460,8 +463,8 @@ func TestClearDeletesTheCallersRow(t *testing.T) {
 	if len(prefs.clears) != 1 {
 		t.Fatalf("clear calls = %d, want 1", len(prefs.clears))
 	}
-	if prefs.clears[0].userID != "user-1" || prefs.clears[0].channel != "discord" || prefs.clears[0].expectedVersion != 4 {
-		t.Errorf("clear call = %+v, want the caller's id, discord and version 4", prefs.clears[0])
+	if prefs.clears[0].userID != "user-1" || prefs.clears[0].channel != "discord" || prefs.clears[0].expectedVersion != 4 || prefs.clears[0].instanceID != preferencesTestInstanceID {
+		t.Errorf("clear call = %+v, want the caller's id, discord, version 4 and the row's instance id", prefs.clears[0])
 	}
 }
 
@@ -497,7 +500,7 @@ func TestClearReportsAStaleVersionAsTheFixedConflict(t *testing.T) {
 	prefs.clearErr = fmt.Errorf("lever: clear notification preference: %w", ErrPreferenceConflict)
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
 
-	req := preferencesPost("channel=discord&action=clear&version=2")
+	req := preferencesPost("channel=discord&action=clear&version=2&instance_id=123e4567-e89b-42d3-a456-426614174000")
 	req.AddCookie(cookie)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -507,6 +510,89 @@ func TestClearReportsAStaleVersionAsTheFixedConflict(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), preferencesConflictMessage) {
 		t.Errorf("the response does not carry the fixed conflict message:\n%s", rec.Body.String())
+	}
+}
+
+func TestPreferencesRejectMalformedOrMissingIdentityBeforeTheAdapter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		form string
+	}{
+		{name: "nonzero version without id", form: "channel=discord&action=save&version=4&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken"},
+		{name: "version zero with id", form: "channel=discord&action=save&version=0&instance_id=" + preferencesTestInstanceID + "&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken"},
+		{name: "malformed id", form: "channel=discord&action=save&version=4&instance_id=not-a-uuid&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken"},
+		{name: "nil UUID", form: "channel=discord&action=disable&version=4&instance_id=00000000-0000-0000-0000-000000000000"},
+		{name: "wrong UUID length", form: "channel=discord&action=clear&version=4&instance_id=123e4567-e89b-42d3-a456"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefs := newFakeNotificationPreferences()
+			router, cookie, _ := preferencesRouter(t, prefs, "user-1")
+			req := preferencesPost(tc.form)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("POST with invalid identity = %d, want 400 (body %q)", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), preferencesInvalidMessage) {
+				t.Errorf("the response does not carry the fixed invalid message: %q", rec.Body.String())
+			}
+			if len(prefs.saves) != 0 || len(prefs.disables) != 0 || len(prefs.clears) != 0 {
+				t.Errorf("invalid identity reached the adapter: saves=%+v disables=%+v clears=%+v", prefs.saves, prefs.disables, prefs.clears)
+			}
+		})
+	}
+}
+
+func TestPreferencesReadIdentityOnlyFromThePostBody(t *testing.T) {
+	prefs := newFakeNotificationPreferences()
+	router, cookie, logBuf := preferencesRouter(t, prefs, "user-1")
+
+	// The body is a create form. The query carries a different incarnation and
+	// version, but neither may steer the adapter or appear in the PRG redirect.
+	req := preferencesPost(validDiscordForm)
+	req.URL.RawQuery = "instance_id=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa&version=99"
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST with query-only identity = %d, want 303 (body %q)", rec.Code, rec.Body.String())
+	}
+	if len(prefs.saves) != 1 {
+		t.Fatalf("save calls = %d, want 1", len(prefs.saves))
+	}
+	if prefs.saves[0].instanceID != "" || prefs.saves[0].expectedVersion != 0 {
+		t.Errorf("query-only identity reached the adapter: %+v", prefs.saves[0])
+	}
+	location := rec.Header().Get("Location")
+	if strings.Contains(location, "instance_id") || strings.Contains(location, "aaaaaaaa") {
+		t.Errorf("the redirect contains instance identity: %q", location)
+	}
+	if strings.Contains(logBuf.String(), "instance_id") || strings.Contains(logBuf.String(), "aaaaaaaa") {
+		t.Errorf("the log contains instance identity: %q", logBuf.String())
+	}
+}
+
+func TestPreferencesSavePassesSeparateInstanceAndVersionFields(t *testing.T) {
+	prefs := newFakeNotificationPreferences()
+	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
+
+	req := preferencesPost("channel=discord&action=save&version=4&instance_id=" + strings.ToUpper(preferencesTestInstanceID) + "&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken")
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST = %d, want 303 (body %q)", rec.Code, rec.Body.String())
+	}
+	if len(prefs.saves) != 1 {
+		t.Fatalf("save calls = %d, want 1", len(prefs.saves))
+	}
+	call := prefs.saves[0]
+	if call.instanceID != preferencesTestInstanceID || call.expectedVersion != 4 {
+		t.Errorf("save call = %+v, want separate normalized instance id and version 4", call)
 	}
 }
 

@@ -168,6 +168,9 @@ func TestRewrapNotificationCredentialMovesBetweenKeysWithoutLosingItsPlaintext(t
 	if write.expectedVersion != 4 {
 		t.Errorf("the CAS must be at the version READ (4), got %d — the re-wrap introduces no new version semantics", write.expectedVersion)
 	}
+	if write.expectedInstanceID != "123e4567-e89b-42d3-a456-426614174000" {
+		t.Errorf("the CAS must carry the row's instance id, got %q", write.expectedInstanceID)
+	}
 	if !write.enabled {
 		t.Errorf("the write must preserve the row's enabled flag — a re-wrap is not a preference change")
 	}
@@ -184,6 +187,52 @@ func TestRewrapNotificationCredentialMovesBetweenKeysWithoutLosingItsPlaintext(t
 	}
 	if _, err := notifycred.New(oldKey).Open(ctx, userID, notifycred.ChannelDiscord, write.sealed); !errors.Is(err, notifycred.ErrUndecryptable) {
 		t.Errorf("the old key must refuse the re-wrapped credential with ErrUndecryptable, got %v", err)
+	}
+}
+
+func TestRewrapNotificationCredentialPassesBothSnapshotFieldsAndDoesNotRetryConflicts(t *testing.T) {
+	ctx := t.Context()
+	oldKey, newKey := rewrapCredentialFixtureKeys(t)
+	const userID = "user-rewrap-identity"
+	sealed := rewrapSealCredentialUnder(ctx, t, userID, notifycred.ChannelDiscord, oldKey, testRewrapCredentialDoc)
+	row := rewrapCredentialRow(userID, "discord", sealed, false, 9)
+
+	for _, tc := range []struct {
+		name         string
+		mode         string
+		wantConflict int
+	}{
+		{name: "success passes both fields", mode: rewrapFakeModeOK},
+		{name: "conflict is counted once and not retried", mode: rewrapFakeModeConflict, wantConflict: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := &rewrapFakeCredentialWriter{mode: tc.mode}
+			counters := &rewrapCounters{}
+			handler := &notificationRewrapRowHandler{
+				oldSvc: notifycred.New(oldKey), newSvc: notifycred.New(newKey),
+				writer: writer, counters: counters, logger: quietLogger(),
+			}
+			handler.rewrapOneRow(ctx, row)
+
+			if len(writer.writes) != 1 {
+				t.Fatalf("writes = %d, want exactly 1 (conflicts are never retried)", len(writer.writes))
+			}
+			write := writer.writes[0]
+			if write.expectedInstanceID != row.InstanceID || write.expectedVersion != row.Version ||
+				write.enabled != row.Enabled {
+				t.Errorf("writer received %+v, want row instance=%q version=%d enabled=%v", write, row.InstanceID, row.Version, row.Enabled)
+			}
+			opened, err := notifycred.New(newKey).Open(ctx, userID, notifycred.ChannelDiscord, write.sealed)
+			if err != nil || !bytes.Equal(opened, []byte(testRewrapCredentialDoc)) {
+				t.Errorf("the re-wrap must pass newly sealed bytes that open under the new key: open error=%v plaintext=%q", err, opened)
+			}
+			if bytes.Equal(write.sealed, row.Sealed) {
+				t.Error("the re-wrap passed the old-key ciphertext instead of newly sealed bytes")
+			}
+			if counters.conflicted != tc.wantConflict {
+				t.Errorf("conflicted = %d, want %d", counters.conflicted, tc.wantConflict)
+			}
+		})
 	}
 }
 

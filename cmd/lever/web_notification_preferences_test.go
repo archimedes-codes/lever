@@ -17,12 +17,14 @@ package main
 // and no credential field reaches an error's text or a log line.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/notifycred"
@@ -31,6 +33,160 @@ import (
 	"github.com/archimedes-codes/lever/internal/store"
 	"github.com/archimedes-codes/lever/internal/web"
 )
+
+// preferenceStoreWrite records one store write made by the adapter.
+type preferenceStoreWrite struct {
+	userID             string
+	channel            string
+	expectedInstanceID string
+	expectedVersion    int64
+	enabled            bool
+	sealed             json.RawMessage
+}
+
+// preferenceStoreDelete records one conditional delete made by the adapter.
+type preferenceStoreDelete struct {
+	userID             string
+	channel            string
+	expectedInstanceID string
+	expectedVersion    int64
+}
+
+// fakeNotificationPreferenceStore is the store half of the adapter seam. It
+// records writes and deletes so tests can assert both snapshot fields without
+// needing a database.
+type fakeNotificationPreferenceStore struct {
+	row       store.NotificationCredentialRow
+	found     bool
+	readErr   error
+	writeErr  error
+	deleteErr error
+
+	savedInstanceID string
+	savedVersion    int64
+	savedUpdatedAt  time.Time
+	deleted         bool
+	writes          []preferenceStoreWrite
+	deletes         []preferenceStoreDelete
+}
+
+func (f *fakeNotificationPreferenceStore) ReadNotificationCredential(context.Context, string, string) (store.NotificationCredentialRow, bool, error) {
+	return f.row, f.found, f.readErr
+}
+
+func (f *fakeNotificationPreferenceStore) WriteNotificationCredential(_ context.Context, userID, channel, expectedInstanceID string, expectedVersion int64, enabled bool, sealed json.RawMessage) (string, int64, time.Time, error) {
+	f.writes = append(f.writes, preferenceStoreWrite{
+		userID: userID, channel: channel, expectedInstanceID: expectedInstanceID,
+		expectedVersion: expectedVersion, enabled: enabled, sealed: sealed,
+	})
+	if f.writeErr != nil {
+		return "", 0, time.Time{}, f.writeErr
+	}
+	return f.savedInstanceID, f.savedVersion, f.savedUpdatedAt, nil
+}
+
+func (f *fakeNotificationPreferenceStore) DeleteNotificationCredential(_ context.Context, userID, channel, expectedInstanceID string, expectedVersion int64) (bool, error) {
+	f.deletes = append(f.deletes, preferenceStoreDelete{
+		userID: userID, channel: channel, expectedInstanceID: expectedInstanceID, expectedVersion: expectedVersion,
+	})
+	return f.deleted, f.deleteErr
+}
+
+func TestPreferenceAdapterPropagatesSeparateInstanceAndVersionSnapshots(t *testing.T) {
+	cipher := notifycred.New(testMasterKey)
+	sealed, err := cipher.Seal(context.Background(), "user-1", notifycred.ChannelDiscord,
+		[]byte(`{"url":"https://discord.com/api/webhooks/1/token"}`))
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	const instanceID = "123e4567-e89b-42d3-a456-426614174000"
+	const otherInstanceID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+	t.Run("preferences copies the row incarnation", func(t *testing.T) {
+		storeFake := &fakeNotificationPreferenceStore{
+			row:   store.NotificationCredentialRow{InstanceID: instanceID, UserID: "user-1", Channel: "discord", Sealed: sealed, Enabled: true, Version: 4, UpdatedAt: time.Now()},
+			found: true,
+		}
+		adapter := notificationPreferencesAdapter{pg: storeFake, cipher: cipher}
+		statuses, err := adapter.PreferencesFor(context.Background(), "user-1")
+		if err != nil {
+			t.Fatalf("PreferencesFor: %v", err)
+		}
+		if len(statuses) != 3 || statuses[0].InstanceID != instanceID || statuses[0].Version != 4 {
+			t.Errorf("PreferencesFor statuses = %+v, want discord instance %q at version 4", statuses, instanceID)
+		}
+	})
+
+	t.Run("save and clear pass both fields and save returns the store id", func(t *testing.T) {
+		storeFake := &fakeNotificationPreferenceStore{savedInstanceID: instanceID, savedVersion: 5, savedUpdatedAt: time.Now(), deleted: true}
+		adapter := notificationPreferencesAdapter{pg: storeFake, cipher: cipher}
+		savedID, version, _, err := adapter.SavePreference(context.Background(), "user-1", "discord", instanceID, 4,
+			"https://discord.com/api/webhooks/1/token", "", "")
+		if err != nil {
+			t.Fatalf("SavePreference: %v", err)
+		}
+		if savedID != instanceID || version != 5 {
+			t.Errorf("SavePreference returned instance=%q version=%d, want store values %q/5", savedID, version, instanceID)
+		}
+		if len(storeFake.writes) != 1 || storeFake.writes[0].expectedInstanceID != instanceID || storeFake.writes[0].expectedVersion != 4 {
+			t.Errorf("save writes = %+v, want both snapshot fields", storeFake.writes)
+		}
+		deleted, err := adapter.ClearPreference(context.Background(), "user-1", "discord", instanceID, 4)
+		if err != nil || !deleted {
+			t.Fatalf("ClearPreference = %v, %v; want true, nil", deleted, err)
+		}
+		if len(storeFake.deletes) != 1 || storeFake.deletes[0].expectedInstanceID != instanceID || storeFake.deletes[0].expectedVersion != 4 {
+			t.Errorf("clear deletes = %+v, want both snapshot fields", storeFake.deletes)
+		}
+	})
+
+	t.Run("disable refuses another incarnation at the same version", func(t *testing.T) {
+		storeFake := &fakeNotificationPreferenceStore{
+			row:   store.NotificationCredentialRow{InstanceID: instanceID, UserID: "user-1", Channel: "discord", Sealed: sealed, Enabled: true, Version: 4},
+			found: true,
+		}
+		adapter := notificationPreferencesAdapter{pg: storeFake, cipher: cipher}
+		err := adapter.DisablePreference(context.Background(), "user-1", "discord", otherInstanceID, 4)
+		if !errors.Is(err, web.ErrPreferenceConflict) {
+			t.Fatalf("DisablePreference error = %v, want ErrPreferenceConflict", err)
+		}
+		if len(storeFake.writes) != 0 {
+			t.Errorf("disable wrote sealed bytes from another incarnation: %+v", storeFake.writes)
+		}
+	})
+
+	t.Run("matching disable preserves bytes and final CAS checks both fields", func(t *testing.T) {
+		storeFake := &fakeNotificationPreferenceStore{
+			row:   store.NotificationCredentialRow{InstanceID: instanceID, UserID: "user-1", Channel: "discord", Sealed: sealed, Enabled: true, Version: 4},
+			found: true,
+		}
+		adapter := notificationPreferencesAdapter{pg: storeFake, cipher: cipher}
+		if err := adapter.DisablePreference(context.Background(), "user-1", "discord", instanceID, 4); err != nil {
+			t.Fatalf("DisablePreference: %v", err)
+		}
+		if len(storeFake.writes) != 1 {
+			t.Fatalf("disable writes = %d, want 1", len(storeFake.writes))
+		}
+		write := storeFake.writes[0]
+		if write.expectedInstanceID != instanceID || write.expectedVersion != 4 || write.enabled || !bytes.Equal(write.sealed, sealed) {
+			t.Errorf("disable write = %+v, want matching snapshot, enabled=false and original sealed bytes", write)
+		}
+	})
+
+	t.Run("already disabled matching row is idempotent without a write", func(t *testing.T) {
+		storeFake := &fakeNotificationPreferenceStore{
+			row:   store.NotificationCredentialRow{InstanceID: instanceID, UserID: "user-1", Channel: "discord", Sealed: sealed, Enabled: false, Version: 4},
+			found: true,
+		}
+		adapter := notificationPreferencesAdapter{pg: storeFake, cipher: cipher}
+		if err := adapter.DisablePreference(context.Background(), "user-1", "discord", instanceID, 4); err != nil {
+			t.Fatalf("DisablePreference: %v", err)
+		}
+		if len(storeFake.writes) != 0 {
+			t.Errorf("idempotent disable performed a write: %+v", storeFake.writes)
+		}
+	})
+}
 
 // TestPreferencesViewForReturnsARealNil pins that the builder returns a REAL nil —
 // not a typed-nil interface — when the store assertion fails, the settings service is

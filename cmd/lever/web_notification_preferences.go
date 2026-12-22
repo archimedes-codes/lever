@@ -60,14 +60,23 @@ import (
 // and neither is the website's to import, so cmd/lever holds both — the same reason
 // settingsAdapter and the resolver adapter exist.
 type notificationPreferencesAdapter struct {
-	// pg is the store the rows are read, written and deleted through. A concrete
-	// *store.PG for the reason deviceListAdapter's is: the four notification-
-	// credentials statements live on *store.PG rather than on the four-method
-	// store.Store interface.
-	pg *store.PG
+	// pg is the store the rows are read, written and deleted through. Production
+	// uses *store.PG, whose notification-credentials statements live on *PG rather
+	// than on the four-method store.Store interface. The narrow interface keeps the
+	// adapter testable with a recording store.
+	pg preferenceStore
 	// cipher seals and opens the credential. Non-nil whenever the adapter is built,
 	// because preferencesViewFor returns nil when either half is missing.
 	cipher *notifycred.Service
+}
+
+// preferenceStore is the store half of the notification-preferences adapter.
+// *store.PG satisfies it in production; tests use a recording fake to assert the
+// separate instance and version arguments without a database.
+type preferenceStore interface {
+	ReadNotificationCredential(ctx context.Context, userID, channel string) (store.NotificationCredentialRow, bool, error)
+	WriteNotificationCredential(ctx context.Context, userID, channel, expectedInstanceID string, expectedVersion int64, enabled bool, sealed json.RawMessage) (instanceID string, version int64, updatedAt time.Time, err error)
+	DeleteNotificationCredential(ctx context.Context, userID, channel, expectedInstanceID string, expectedVersion int64) (deleted bool, err error)
 }
 
 // preferenceChannels is the fixed order the page renders in: discord, slack,
@@ -183,10 +192,11 @@ func (a notificationPreferencesAdapter) preferenceDocument(ch notifycred.Channel
 	return doc, nil
 }
 
-// SavePreference validates, seals and writes the credential at expectedVersion, and
-// returns the version and timestamp the row landed at. A successful save sets
-// enabled=true; a missing row at version 0 creates; a stale version is mapped onto
-// web.ErrPreferenceConflict.
+// SavePreference validates, seals and writes the credential at the submitted
+// instance incarnation and expectedVersion, and returns the instance id, version
+// and timestamp the row landed at. A successful save sets enabled=true; a missing
+// row at version 0 with an empty id creates; a stale or mismatched snapshot is
+// mapped onto web.ErrPreferenceConflict.
 //
 // THE VALIDATION IS THE GATE, and it runs BEFORE anything is sealed or written: an
 // empty or invalid credential is rejected and never written, so a typo in a webhook
@@ -241,11 +251,12 @@ func (a notificationPreferencesAdapter) SavePreference(ctx context.Context, user
 	return savedInstanceID, version, updatedAt, nil
 }
 
-// DisablePreference flips the row to enabled=false at expectedVersion, preserving
+// DisablePreference flips the row to enabled=false only when both the submitted
+// instance id and expectedVersion match the row read from the store, preserving
 // the sealed bytes. It never requires or accepts replacement secret material: the
 // store's write is called with the row's own sealed value read back, so a disable
 // cannot overwrite a credential. A missing row is mapped onto
-// web.ErrPreferenceNotFound; a stale version onto web.ErrPreferenceConflict.
+// web.ErrPreferenceNotFound; a mismatched snapshot onto web.ErrPreferenceConflict.
 func (a notificationPreferencesAdapter) DisablePreference(ctx context.Context, userID, channel, instanceID string, expectedVersion int64) error {
 	// The row is read first so the sealed bytes can be preserved: the store's
 	// CAS write replaces the credential column, and a disable must write the SAME
@@ -260,16 +271,18 @@ func (a notificationPreferencesAdapter) DisablePreference(ctx context.Context, u
 		return fmt.Errorf("lever: disable notification preference: %w", web.ErrPreferenceNotFound)
 	}
 
-	// THE ALREADY-DISABLED ROW AT THE CURRENT VERSION IS AN IDEMPOTENT SUCCESS, and
-	// the version check is what makes it honest rather than a silent acceptance of a
-	// stale write: a row that is already disabled but at ANOTHER version is a stale
-	// read, and the answer is the conflict — the human re-reads the page. Only a
-	// row disabled at exactly the version the page showed is a no-op, and a no-op
-	// that bumps the version would not be idempotent, so it returns without writing.
+	if row.InstanceID != instanceID || row.Version != expectedVersion {
+		return fmt.Errorf("lever: disable notification preference: %w", web.ErrPreferenceConflict)
+	}
+
+	// THE ALREADY-DISABLED ROW AT THE CURRENT SNAPSHOT IS AN IDEMPOTENT SUCCESS, and
+	// the identity and version check is what makes it honest rather than a silent
+	// acceptance of a stale write: a row that is already disabled but at ANOTHER
+	// snapshot is a stale read, and the answer is the conflict — the human re-reads
+	// the page. Only a row disabled at exactly the snapshot the page showed is a
+	// no-op, and a no-op that bumps the version would not be idempotent, so it
+	// returns without writing.
 	if !row.Enabled {
-		if row.Version != expectedVersion {
-			return fmt.Errorf("lever: disable notification preference: %w", web.ErrPreferenceConflict)
-		}
 		return nil
 	}
 

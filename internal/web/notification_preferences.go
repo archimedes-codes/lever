@@ -14,11 +14,11 @@
 // token, and a Pushover user key names a human. The store holds each credential
 // sealed under the per-(user, channel) cipher, and this package's job is to let a
 // human manage that secret WITHOUT EVER SEEING IT. ChannelStatus therefore carries
-// exactly five facts per channel — whether a credential is configured, whether it is
-// enabled, whether it is USABLE (it decrypts and parses), the CAS version and the
-// last update. It has NO field a secret could live in: no address, no ciphertext, no
-// plaintext, no token, no URL, no user key. The only way a secret reaches a page is
-// a future edit that adds such a field, and the tests in
+// exactly six facts per channel — whether a credential is configured, whether it is
+// enabled, whether it is USABLE (it decrypts and parses), the instance incarnation,
+// the CAS version and the last update. It has NO field a secret could live in: no
+// address, no ciphertext, no plaintext, no token, no URL, no user key. The only way
+// a secret reaches a page is a future edit that adds such a field, and the tests in
 // handlers_notification_preferences_test.go assert the sentinel's absence from the
 // page, the redirect and the log — the same discipline settings_view.go's header
 // records for the settings document.
@@ -111,10 +111,12 @@ type NotificationPreferences interface {
 	// is the one place a credential touches this package's edge.
 	PreferencesFor(ctx context.Context, userID string) ([]ChannelStatus, error)
 
-	// SavePreference seals and writes userID's credential for channel at
-	// expectedVersion, and returns the version and timestamp the row landed at. A
-	// successful save sets enabled=true. expectedVersion 0 with no existing row
-	// CREATES the row; a stale version is a conflict.
+	// SavePreference seals and writes userID's credential for channel at the
+	// submitted instance incarnation and expectedVersion, and returns the instance
+	// id, version and timestamp the row landed at. A successful save sets enabled=true.
+	// expectedVersion 0 with an empty instance id and no existing row CREATES the row;
+	// any other write must name the row's current incarnation and version. A stale or
+	// mismatched snapshot is a conflict.
 	//
 	// The credential is passed as the channel's fields: URL for discord and slack,
 	// Token and User for pushover. The adapter validates the shape (a pinned-host
@@ -123,14 +125,15 @@ type NotificationPreferences interface {
 	// never logged, never rendered and never returned.
 	SavePreference(ctx context.Context, userID, channel, instanceID string, expectedVersion int64, url, token, user string) (savedInstanceID string, version int64, updatedAt time.Time, err error)
 
-	// DisablePreference flips userID's row for channel to enabled=false at
-	// expectedVersion, preserving the sealed bytes. It never requires or accepts
-	// replacement secret material. A missing row is a no-op, not an error; a stale
-	// version is a conflict.
+	// DisablePreference flips userID's row for channel to enabled=false only when
+	// both the submitted instance id and expectedVersion match the row. It never
+	// requires or accepts replacement secret material. A missing row returns
+	// ErrPreferenceNotFound; an instance/version mismatch is a conflict.
 	DisablePreference(ctx context.Context, userID, channel, instanceID string, expectedVersion int64) error
 
-	// ClearPreference deletes userID's row for channel IF it is at expectedVersion,
-	// and reports whether it deleted anything. A missing row is an idempotent
-	// no-op (deleted false, nil); a stale version is a conflict.
+	// ClearPreference deletes userID's row for channel IF both the submitted
+	// instance id and expectedVersion match, and reports whether it deleted
+	// anything. A missing row is an idempotent no-op (deleted false, nil); a
+	// mismatched snapshot is a conflict.
 	ClearPreference(ctx context.Context, userID, channel, instanceID string, expectedVersion int64) (deleted bool, err error)
 }
