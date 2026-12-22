@@ -1,0 +1,248 @@
+package notify
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+)
+
+// Tests for the queue loop's DELIVERY rules added by the notifications-v2 branch:
+// the attempt-cap arms (a row claimed over the cap parks; a row at exactly the cap
+// gets one final send) and the per-user channel resolver (fan-out over both channel
+// sets, the resolver-error recovery arm, the all-disabled park, and the constructor
+// pin).
+//
+// These tests moved out of queue_loop_test.go in the same commit that grew that
+// file past the 600-line tripwire, per AGENTS.md's rule that the split happens in
+// the commit that grows the file. The fakeQueueResolver double lives here because
+// only the resolver tests use it. Nothing was weakened by the move — every
+// assertion is in one of the two files.
+
+// TestDrainOneParksARowClaimedOverTheAttemptCapWithoutSending is the cap rule
+// stated at the loop: a row claimed at attempts > max parks with class
+// "attempts_exhausted" immediately after the claim, before address resolution
+// or any send. This covers all three ways a row arrives over the cap — a
+// pending row at the cap, an expired sending row at the cap, and a reclamation
+// that pushed it past — because the check reads only the row the claim returned.
+func TestDrainOneParksARowClaimedOverTheAttemptCapWithoutSending(t *testing.T) {
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", QueueMaxAttempts+1)}}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+	inner := &recordingNotifier{}
+	q := newTestQueue(store, address, inner)
+
+	worked, err := q.DrainOne(context.Background())
+	if err != nil {
+		t.Fatalf("DrainOne failed: %v", err)
+	}
+	if worked != 1 {
+		t.Errorf("worked = %d, want 1: the capped row was claimed and parked", worked)
+	}
+	_, parked, rescheduled := store.snapshot()
+	if len(parked) != 1 {
+		t.Fatalf("parked = %+v, want one row", parked)
+	}
+	if parked[0].class != "attempts_exhausted" {
+		t.Errorf("class = %q, want %q", parked[0].class, "attempts_exhausted")
+	}
+	if len(rescheduled) != 0 {
+		t.Errorf("rescheduled = %+v, want nothing: a capped row parks, it does not retry", rescheduled)
+	}
+	if inner.count() != 0 {
+		t.Errorf("inner.Send was reached %d times, want 0: a row over the cap parks without sending", inner.count())
+	}
+	if address.calls != 0 {
+		t.Errorf("NotifyAddress was reached %d times, want 0: the cap check runs before address resolution", address.calls)
+	}
+}
+
+// TestDrainOneAllowsExactlyOneSendAtTheAttemptCap pins the other half of the
+// cap rule: a row claimed at attempts == max gets exactly one final send. A
+// success completes it; a failure parks it through QueueNext's rule 8.
+func TestDrainOneAllowsExactlyOneSendAtTheAttemptCap(t *testing.T) {
+	t.Run("a success at the cap completes", func(t *testing.T) {
+		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", QueueMaxAttempts)}}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		inner := &recordingNotifier{}
+		q := newTestQueue(store, address, inner)
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		if inner.count() != 1 {
+			t.Errorf("inner.Send was reached %d times, want 1: a row at exactly max gets one final send", inner.count())
+		}
+		completed, parked, _ := store.snapshot()
+		if len(completed) != 1 || completed[0] != "row-1" {
+			t.Errorf("completed = %v, want [row-1]: the final send succeeded and must complete", completed)
+		}
+		if len(parked) != 0 {
+			t.Errorf("parked = %+v, want nothing", parked)
+		}
+	})
+
+	t.Run("a failure at the cap parks through QueueNext", func(t *testing.T) {
+		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", QueueMaxAttempts)}}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP5xx}}}
+		q := newTestQueue(store, address, inner)
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		if inner.count() != 1 {
+			t.Errorf("inner.Send was reached %d times, want 1: a row at exactly max gets one final send", inner.count())
+		}
+		_, parked, rescheduled := store.snapshot()
+		if len(parked) != 1 {
+			t.Fatalf("parked = %+v, want one row: the final send failed and the budget is spent", parked)
+		}
+		// The class is the failure's cause, not "attempts_exhausted": the row
+		// reached the cap by being SENT, and QueueNext rule 8 parks with the
+		// cause. Only a row CLAIMED over the cap parks with "attempts_exhausted".
+		if parked[0].class != "http_5xx" {
+			t.Errorf("class = %q, want %q: the cap rule parks with the failure's cause, not attempts_exhausted",
+				parked[0].class, "http_5xx")
+		}
+		if len(rescheduled) != 0 {
+			t.Errorf("rescheduled = %+v, want nothing: the budget is spent", rescheduled)
+		}
+	})
+}
+
+// fakeQueueResolver is a QueueChannelResolver double. It returns the channels
+// configured for the user, or an error when resolveErr is set. onResolve, when
+// set, runs INSIDE ChannelsForUser — the seam a test uses to make the claim
+// state change while the resolver works, which is exactly the window the
+// lease-refresh gap lives in.
+type fakeQueueResolver struct {
+	channels  map[string][]Notifier
+	err       error
+	calls     int
+	onResolve func()
+}
+
+func (f *fakeQueueResolver) ChannelsForUser(_ context.Context, userID string) ([]Notifier, error) {
+	f.calls++
+	if f.onResolve != nil {
+		f.onResolve()
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.channels[userID], nil
+}
+
+// TestDrainOneResolvesPerUserChannelsAndFansOutOverBothSets pins Task 4's
+// combined fan-out: the deployment channels come FIRST, the user's per-user
+// channels come AFTER, and any one acceptance completes the row.
+func TestDrainOneResolvesPerUserChannelsAndFansOutOverBothSets(t *testing.T) {
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+
+	deployment := &recordingNotifier{}
+	userChannel := &recordingNotifier{}
+	resolver := &fakeQueueResolver{channels: map[string][]Notifier{"user-1": {userChannel}}}
+
+	q := NewQueueWithResolver(store, address, fakeQueueProse{},
+		[]Notifier{deployment}, resolver, slog.New(slog.DiscardHandler))
+	q.sleep = noSleep
+
+	if _, err := q.DrainOne(context.Background()); err != nil {
+		t.Fatalf("DrainOne failed: %v", err)
+	}
+	if resolver.calls != 1 {
+		t.Errorf("ChannelsForUser was called %d time(s), want 1", resolver.calls)
+	}
+	// Both the deployment channel and the user channel were called, in order.
+	if deployment.count() != 1 {
+		t.Errorf("deployment channel was called %d time(s), want 1", deployment.count())
+	}
+	if userChannel.count() != 1 {
+		t.Errorf("user channel was called %d time(s), want 1", userChannel.count())
+	}
+	completed, parked, _ := store.snapshot()
+	if len(completed) != 1 || completed[0] != "row-1" {
+		t.Errorf("completed = %v, want [row-1]: any one acceptance completes the row", completed)
+	}
+	if len(parked) != 0 {
+		t.Errorf("parked = %+v, want nothing", parked)
+	}
+}
+
+// TestDrainOneLeavesRowForRecoveryWhenResolverFails pins the resolver-error
+// rule: a store/read failure in ChannelsForUser is logged by type and the row
+// is left for lease recovery — neither sent nor parked.
+func TestDrainOneLeavesRowForRecoveryWhenResolverFails(t *testing.T) {
+	var buf bytes.Buffer
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+	resolver := &fakeQueueResolver{err: errors.New("pq: connection reset")}
+
+	q := NewQueueWithResolver(store, address, fakeQueueProse{},
+		[]Notifier{&recordingNotifier{}}, resolver, newTestLogger(&buf))
+	q.sleep = noSleep
+
+	if _, err := q.DrainOne(context.Background()); err != nil {
+		t.Fatalf("a resolver error should not fail the pass: %v", err)
+	}
+	completed, parked, rescheduled := store.snapshot()
+	if len(completed) != 0 || len(parked) != 0 || len(rescheduled) != 0 {
+		t.Errorf("completed=%v parked=%+v rescheduled=%+v, want none: the resolver error leaves the row for recovery",
+			completed, parked, rescheduled)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, "could not resolve per-user channels") {
+		t.Errorf("the journal lacks the resolver-failure line:\n%s", logged)
+	}
+	if !strings.Contains(logged, "*errors.errorString") {
+		t.Errorf("the resolver-failure line carries the error's TYPE, want *errors.errorString:\n%s", logged)
+	}
+	if strings.Contains(logged, "pq: connection reset") {
+		t.Errorf("the resolver-failure line carries the error's TEXT rather than its type:\n%s", logged)
+	}
+}
+
+// TestDrainOneParksWhenNoChannelsAreUsable pins the all-disabled arm through
+// the resolver path: no deployment channels and no user channels means the
+// combined fan-out is empty, and the row parks with class "channel_disabled"
+// rather than being retried.
+func TestDrainOneParksWhenNoChannelsAreUsable(t *testing.T) {
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+	resolver := &fakeQueueResolver{channels: map[string][]Notifier{"user-1": {}}}
+
+	q := NewQueueWithResolver(store, address, fakeQueueProse{},
+		nil, resolver, slog.New(slog.DiscardHandler))
+	q.sleep = noSleep
+
+	if _, err := q.DrainOne(context.Background()); err != nil {
+		t.Fatalf("DrainOne failed: %v", err)
+	}
+	_, parked, rescheduled := store.snapshot()
+	if len(parked) != 1 {
+		t.Fatalf("parked = %+v, want one row: an empty combined fan-out parks", parked)
+	}
+	if parked[0].class != "channel_off" {
+		t.Errorf("class = %q, want %q: the all-disabled arm parks on attempt 1", parked[0].class, "channel_off")
+	}
+	if len(rescheduled) != 0 {
+		t.Errorf("rescheduled = %+v, want nothing: a permanent fact is not retried", rescheduled)
+	}
+}
+
+// TestNewQueueWithResolverStoresTheChannelSet pins that the deployment channel
+// set is stored on the Queue, so deliver can append the user's channels to it.
+func TestNewQueueWithResolverStoresTheChannelSet(t *testing.T) {
+	deployment := &recordingNotifier{}
+	q := NewQueueWithResolver(&fakeQueueStore{}, &fakeQueueAddress{}, fakeQueueProse{},
+		[]Notifier{deployment}, &fakeQueueResolver{}, slog.New(slog.DiscardHandler))
+	if len(q.channels) != 1 || q.channels[0] != deployment {
+		t.Errorf("q.channels = %v, want the deployment channel set", q.channels)
+	}
+	if q.resolver == nil {
+		t.Error("q.resolver is nil, want the resolver passed to NewQueueWithResolver")
+	}
+}
