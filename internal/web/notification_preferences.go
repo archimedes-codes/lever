@@ -69,6 +69,9 @@ type ChannelStatus struct {
 	// complete credential. A configured-but-unusable row (corrupt, re-keyed or
 	// incomplete) is shown as such, never as if it were fine.
 	Usable bool
+	// InstanceID is the row incarnation carried alongside Version. It is empty
+	// when there is no row.
+	InstanceID string
 	// Version is the row's CAS version, 0 when there is no row.
 	Version int64
 	// UpdatedAt is when the row was last written, zero when there is no row.
@@ -118,16 +121,16 @@ type NotificationPreferences interface {
 	// webhook for the webhook channels, both fields for pushover) before it seals,
 	// so an invalid credential is never written. The fields are SECRET: they are
 	// never logged, never rendered and never returned.
-	SavePreference(ctx context.Context, userID, channel string, expectedVersion int64, url, token, user string) (version int64, updatedAt time.Time, err error)
+	SavePreference(ctx context.Context, userID, channel, instanceID string, expectedVersion int64, url, token, user string) (savedInstanceID string, version int64, updatedAt time.Time, err error)
 
 	// DisablePreference flips userID's row for channel to enabled=false at
 	// expectedVersion, preserving the sealed bytes. It never requires or accepts
 	// replacement secret material. A missing row is a no-op, not an error; a stale
 	// version is a conflict.
-	DisablePreference(ctx context.Context, userID, channel string, expectedVersion int64) error
+	DisablePreference(ctx context.Context, userID, channel, instanceID string, expectedVersion int64) error
 
 	// ClearPreference deletes userID's row for channel IF it is at expectedVersion,
 	// and reports whether it deleted anything. A missing row is an idempotent
 	// no-op (deleted false, nil); a stale version is a conflict.
-	ClearPreference(ctx context.Context, userID, channel string, expectedVersion int64) (deleted bool, err error)
+	ClearPreference(ctx context.Context, userID, channel, instanceID string, expectedVersion int64) (deleted bool, err error)
 }

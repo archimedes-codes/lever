@@ -43,7 +43,7 @@ func writeCredential(t *testing.T, pg *store.PG, userID string, channel notifycr
 	t.Helper()
 
 	ctx := t.Context()
-	if _, _, err := pg.WriteNotificationCredential(ctx, userID, string(channel), 0, enabled, sealed); err != nil {
+	if _, _, _, err := pg.WriteNotificationCredential(ctx, userID, string(channel), "", 0, enabled, sealed); err != nil {
 		t.Fatalf("WriteNotificationCredential(%s) returned an error: %v", channel, err)
 	}
 }

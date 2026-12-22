@@ -4,6 +4,7 @@ package store
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -24,7 +25,7 @@ func TestCredentialCascadeOnUserDeletion(t *testing.T) {
 	userID := credTestUser(t, p, "cred-issuer-9", "cred-subject-9")
 
 	for _, channel := range []string{"discord", "slack", "pushover"} {
-		if _, _, err := p.WriteNotificationCredential(ctx, userID, channel, 0, true, credJSON(credentialA)); err != nil {
+		if _, _, _, err := p.WriteNotificationCredential(ctx, userID, channel, "", 0, true, credJSON(credentialA)); err != nil {
 			t.Fatalf("first write for %s returned an error: %v", channel, err)
 		}
 	}
@@ -67,7 +68,7 @@ func TestCredentialKeysetWalkIsStrictAndOrdered(t *testing.T) {
 		{userA, "discord", credentialA},
 		{userB, "discord", credentialB},
 	} {
-		if _, _, err := p.WriteNotificationCredential(ctx, tc.user, tc.channel, 0, true, credJSON(tc.doc)); err != nil {
+		if _, _, _, err := p.WriteNotificationCredential(ctx, tc.user, tc.channel, "", 0, true, credJSON(tc.doc)); err != nil {
 			t.Fatalf("write for (%s, %s) returned an error: %v", tc.user, tc.channel, err)
 		}
 	}
@@ -147,7 +148,7 @@ func TestCredentialWalkSeesEveryUsersRows(t *testing.T) {
 		{userA, "discord", credentialA},
 		{userB, "slack", credentialB},
 	} {
-		if _, _, err := p.WriteNotificationCredential(ctx, tc.user, tc.channel, 0, true, credJSON(tc.doc)); err != nil {
+		if _, _, _, err := p.WriteNotificationCredential(ctx, tc.user, tc.channel, "", 0, true, credJSON(tc.doc)); err != nil {
 			t.Fatalf("write for (%s, %s) returned an error: %v", tc.user, tc.channel, err)
 		}
 	}
@@ -181,7 +182,7 @@ func TestCredentialMissingOwnerIsAnOrdinaryError(t *testing.T) {
 	// A user id that does not exist in users. The foreign key refuses the
 	// insert with 23503, which must surface as an ordinary wrapped error — not
 	// as the conflict sentinel.
-	_, _, err := p.WriteNotificationCredential(ctx, "00000000-0000-0000-0000-000000000000", "discord", 0, true, credJSON(credentialA))
+	_, _, _, err := p.WriteNotificationCredential(ctx, "00000000-0000-0000-0000-000000000000", "discord", "", 0, true, credJSON(credentialA))
 	if err == nil {
 		t.Fatal("write for a nonexistent owner returned no error, want the foreign key failure")
 	}
@@ -231,7 +232,7 @@ func TestCredentialRowComparisonIsLexicographic(t *testing.T) {
 	userID := credTestUser(t, p, "cred-issuer-12", "cred-subject-12")
 
 	for _, channel := range []string{"discord", "pushover", "slack"} {
-		if _, _, err := p.WriteNotificationCredential(ctx, userID, channel, 0, true, credJSON(credentialA)); err != nil {
+		if _, _, _, err := p.WriteNotificationCredential(ctx, userID, channel, "", 0, true, credJSON(credentialA)); err != nil {
 			t.Fatalf("write for %s returned an error: %v", channel, err)
 		}
 	}
@@ -249,6 +250,315 @@ func TestCredentialRowComparisonIsLexicographic(t *testing.T) {
 		t.Errorf("walk after (user, discord) = %s then %s, want pushover then slack — the row "+
 			"comparison is not lexicographic", page[0].Channel, page[1].Channel)
 	}
+}
+
+// The identity and ABA cases below use separate *PG connections for racers.
+// Public store methods do not accept pgx.Tx; these tests do not claim they can
+// pause inside a delete/probe. Direct SQL forced interleavings are supplements,
+// not substitutes for these public API tests.
+
+func TestCredentialABAStaleSnapshotCannotMutateReplacement(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+	userID := credTestUser(t, p, "cred-aba", "subject")
+
+	instanceA, versionA, _, err := p.WriteNotificationCredential(ctx, userID, "discord", "", 0, true, credJSON(credentialA))
+	if err != nil {
+		t.Fatalf("create A: %v", err)
+	}
+	deleted, err := p.DeleteNotificationCredential(ctx, userID, "discord", instanceA, versionA)
+	if err != nil || !deleted {
+		t.Fatalf("clear A: deleted=%v err=%v", deleted, err)
+	}
+	instanceB, versionB, _, err := p.WriteNotificationCredential(ctx, userID, "discord", "", 0, true, credJSON(credentialB))
+	if err != nil {
+		t.Fatalf("create B: %v", err)
+	}
+	if instanceB == instanceA || versionB != 1 {
+		t.Fatalf("replacement B = (%q, %d), want a different id at version 1", instanceB, versionB)
+	}
+
+	for _, operation := range []struct {
+		name string
+		run  func() error
+	}{
+		{"stale update", func() error {
+			_, _, _, err := p.WriteNotificationCredential(ctx, userID, "discord", instanceA, versionA, false, credJSON(credentialC))
+			return err
+		}},
+		{"stale disable", func() error {
+			_, _, _, err := p.WriteNotificationCredential(ctx, userID, "discord", instanceA, versionA, false, credJSON(credentialB))
+			return err
+		}},
+		{"stale clear", func() error {
+			_, err := p.DeleteNotificationCredential(ctx, userID, "discord", instanceA, versionA)
+			return err
+		}},
+	} {
+		t.Run(operation.name, func(t *testing.T) {
+			if err := operation.run(); !errors.Is(err, ErrNotificationCredentialConflict) {
+				t.Fatalf("stale operation error = %v, want conflict", err)
+			}
+			row, found, err := p.ReadNotificationCredential(ctx, userID, "discord")
+			if err != nil || !found {
+				t.Fatalf("read B: found=%v err=%v", found, err)
+			}
+			if row.InstanceID != instanceB || row.Version != versionB || !row.Enabled {
+				t.Errorf("B changed: id=%q version=%d enabled=%v", row.InstanceID, row.Version, row.Enabled)
+			}
+			credJSONEqual(t, row.Sealed, credJSON(credentialB), "B sealed")
+		})
+	}
+}
+
+func TestCredentialIdentityRejectsBadSnapshotsWithoutMutation(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+	userID := credTestUser(t, p, "cred-bad-id", "subject")
+	otherUser := credTestUser(t, p, "cred-bad-id", "other")
+
+	instanceID, version, _, err := p.WriteNotificationCredential(ctx, userID, "discord", "", 0, true, credJSON(credentialA))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	for _, tc := range []struct {
+		name     string
+		instance string
+		version  int64
+		owner    string
+	}{
+		{"missing", "", version, userID},
+		{"malformed", "not-a-uuid", version, userID},
+		{"nil", "00000000-0000-0000-0000-000000000000", version, userID},
+		{"unknown", "22222222-2222-4222-8222-222222222222", version, userID},
+		{"wrong owner", instanceID, version, otherUser},
+		{"stale", instanceID, version + 1, userID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, err := p.WriteNotificationCredential(ctx, tc.owner, "discord", tc.instance, tc.version, false, credJSON(credentialC))
+			if !errors.Is(err, ErrNotificationCredentialConflict) {
+				t.Fatalf("write error = %v, want conflict", err)
+			}
+			_, _, _, err = p.WriteNotificationCredential(ctx, tc.owner, "slack", tc.instance, tc.version, true, credJSON(credentialC))
+			if !errors.Is(err, ErrNotificationCredentialConflict) {
+				t.Fatalf("nonzero write on missing row error = %v, want conflict", err)
+			}
+		})
+	}
+	row, found, err := p.ReadNotificationCredential(ctx, userID, "discord")
+	if err != nil || !found || row.InstanceID != instanceID || row.Version != version {
+		t.Fatalf("row changed after rejected writes: found=%v row=%+v err=%v", found, row, err)
+	}
+	credJSONEqual(t, row.Sealed, credJSON(credentialA), "sealed after rejected writes")
+}
+
+func TestCredentialSameIncarnationSnapshotsHaveOneWinner(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+	userID := credTestUser(t, p, "cred-same-id", "subject")
+	instanceID, version, _, err := p.WriteNotificationCredential(ctx, userID, "discord", "", 0, true, credJSON(credentialA))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, value := range []string{credentialB, credentialC} {
+		wg.Add(1)
+		go func(value string) {
+			defer wg.Done()
+			<-start
+			_, _, _, err := p.WriteNotificationCredential(ctx, userID, "discord", instanceID, version, true, credJSON(value))
+			results <- err
+		}(value)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	winners, conflicts := 0, 0
+	for err := range results {
+		switch {
+		case err == nil:
+			winners++
+		case errors.Is(err, ErrNotificationCredentialConflict):
+			conflicts++
+		default:
+			t.Fatalf("racer returned unexpected error: %v", err)
+		}
+	}
+	if winners != 1 || conflicts != 1 {
+		t.Fatalf("same-incarnation racers: winners=%d conflicts=%d, want 1/1", winners, conflicts)
+	}
+}
+
+func TestCredentialConcurrentCreatorsHaveOneWinner(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+	userID := credTestUser(t, p, "cred-creators", "subject")
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, value := range []string{credentialA, credentialB} {
+		wg.Add(1)
+		go func(value string) {
+			defer wg.Done()
+			<-start
+			_, _, _, err := p.WriteNotificationCredential(ctx, userID, "discord", "", 0, true, credJSON(value))
+			results <- err
+		}(value)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	winners := 0
+	for err := range results {
+		if err == nil {
+			winners++
+		} else if !errors.Is(err, ErrNotificationCredentialConflict) {
+			t.Fatalf("creator returned unexpected error: %v", err)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("concurrent creators: winners=%d, want 1", winners)
+	}
+}
+
+func TestCredentialFreshIDsAcrossRepeatedRecreate(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+	userID := credTestUser(t, p, "cred-recreate", "subject")
+	seen := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		instanceID, version, _, err := p.WriteNotificationCredential(ctx, userID, "discord", "", 0, true, credJSON(credentialA))
+		if err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+		if version != 1 || seen[instanceID] {
+			t.Fatalf("create %d returned id=%q version=%d; ids must be fresh", i, instanceID, version)
+		}
+		seen[instanceID] = true
+		deleted, err := p.DeleteNotificationCredential(ctx, userID, "discord", instanceID, version)
+		if err != nil || !deleted {
+			t.Fatalf("clear %d: deleted=%v err=%v", i, deleted, err)
+		}
+	}
+}
+
+func TestCredentialLegacyDeleteNoCreateArms(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+	userID := credTestUser(t, p, "cred-legacy-delete", "subject")
+	deleted, err := p.DeleteNotificationCredential(ctx, userID, "discord", "", 0)
+	if err != nil || deleted {
+		t.Fatalf("missing legacy delete: deleted=%v err=%v, want false/nil", deleted, err)
+	}
+	instanceID, version, _, err := p.WriteNotificationCredential(ctx, userID, "discord", "", 0, true, credJSON(credentialA))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := p.DeleteNotificationCredential(ctx, userID, "discord", "", 0); !errors.Is(err, ErrNotificationCredentialConflict) {
+		t.Fatalf("existing legacy delete error = %v, want conflict", err)
+	}
+	if _, err := p.DeleteNotificationCredential(ctx, userID, "discord", "", version); !errors.Is(err, ErrNotificationCredentialConflict) {
+		t.Fatalf("version with missing id error = %v, want conflict", err)
+	}
+	deleted, err = p.DeleteNotificationCredential(ctx, userID, "discord", instanceID, version)
+	if err != nil || !deleted {
+		t.Fatalf("valid delete: deleted=%v err=%v", deleted, err)
+	}
+}
+
+// TestCredentialClearUpdateRaceNeverDeletesAReplacement proves the public API
+// race outcome: clear and update of one incarnation cannot delete a later
+// incarnation. Each racer uses a separate *PG over the same private schema;
+// public methods do not accept pgx.Tx and no test claims they can pause inside
+// the delete/probe statements.
+func TestCredentialClearUpdateRaceNeverDeletesAReplacement(t *testing.T) {
+	p := openLivePG(t)
+	ctx := t.Context()
+	userID := credTestUser(t, p, "cred-clear-update-race", "subject")
+	instanceID, version, _, err := p.WriteNotificationCredential(ctx, userID, "discord", "", 0, true, credJSON(credentialA))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	other := secondConnectionToLiveSchema(t)
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, racer := range []*PG{p, other} {
+		wg.Add(1)
+		go func(pg *PG) {
+			defer wg.Done()
+			<-start
+			if pg == p {
+				_, err := pg.DeleteNotificationCredential(ctx, userID, "discord", instanceID, version)
+				results <- err
+				return
+			}
+			_, _, _, err := pg.WriteNotificationCredential(ctx, userID, "discord", instanceID, version, false, credJSON(credentialB))
+			results <- err
+		}(racer)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	var racerErrors []error
+	for err := range results {
+		racerErrors = append(racerErrors, err)
+	}
+	if len(racerErrors) != 2 {
+		t.Fatalf("got %d racer results, want 2", len(racerErrors))
+	}
+	var winners, conflicts int
+	for _, err := range racerErrors {
+		switch {
+		case err == nil:
+			winners++
+		case errors.Is(err, ErrNotificationCredentialConflict):
+			conflicts++
+		default:
+			t.Fatalf("racer returned unexpected error: %v", err)
+		}
+	}
+	if winners != 1 || conflicts != 1 {
+		t.Fatalf("clear/update racers: winners=%d conflicts=%d, want exactly one of each; errors=%v",
+			winners, conflicts, racerErrors)
+	}
+
+	// A replacement is created only when the clear won. If the update won, the
+	// old row remains and the create correctly conflicts; that is also a valid
+	// race outcome and still cannot mutate the old incarnation.
+	replacementID, replacementVersion, _, createErr := p.WriteNotificationCredential(ctx, userID, "discord", "", 0, true, credJSON(credentialB))
+	if createErr != nil {
+		if !errors.Is(createErr, ErrNotificationCredentialConflict) {
+			t.Fatalf("create replacement after race: %v", createErr)
+		}
+		row, found, err := p.ReadNotificationCredential(ctx, userID, "discord")
+		if err != nil || !found {
+			t.Fatalf("read row after update won race: found=%v err=%v", found, err)
+		}
+		if row.InstanceID != instanceID || row.Version <= version {
+			t.Errorf("old incarnation changed unexpectedly: id=%q version=%d", row.InstanceID, row.Version)
+		}
+		return
+	}
+	if replacementID == instanceID || replacementVersion != 1 {
+		t.Fatalf("replacement = (%q, %d), want a fresh id at version 1", replacementID, replacementVersion)
+	}
+	_, _, _, err = p.WriteNotificationCredential(ctx, userID, "discord", instanceID, version, true, credJSON(credentialC))
+	if !errors.Is(err, ErrNotificationCredentialConflict) {
+		t.Fatalf("stale update after clear/update race error = %v, want conflict", err)
+	}
+	row, found, err := p.ReadNotificationCredential(ctx, userID, "discord")
+	if err != nil || !found {
+		t.Fatalf("read replacement: found=%v err=%v", found, err)
+	}
+	if row.InstanceID != replacementID || row.Version != replacementVersion {
+		t.Errorf("replacement changed: id=%q version=%d", row.InstanceID, row.Version)
+	}
+	credJSONEqual(t, row.Sealed, credJSON(credentialB), "replacement sealed")
 }
 
 // Ensure the pgx import is used even if the tests above are reduced: the

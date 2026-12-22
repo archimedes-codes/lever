@@ -79,7 +79,7 @@ func TestRewrapWalksMoveEveryCredentialUnderTheNewKeyAgainstALiveDatabase(t *tes
 		if err != nil {
 			t.Fatalf("sealing the fixture credential for user %d: %v", i, err)
 		}
-		if _, _, err := pg.WriteNotificationCredential(ctx, user.ID, "discord", 0, true, sealed); err != nil {
+		if _, _, _, err := pg.WriteNotificationCredential(ctx, user.ID, "discord", "", 0, true, sealed); err != nil {
 			t.Fatalf("seeding the fixture credential for user %d: %v", i, err)
 		}
 		userIDs = append(userIDs, user.ID)

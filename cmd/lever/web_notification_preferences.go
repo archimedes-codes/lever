@@ -105,6 +105,7 @@ func (a notificationPreferencesAdapter) PreferencesFor(ctx context.Context, user
 			continue
 		}
 		status.Configured = true
+		status.InstanceID = row.InstanceID
 		status.Enabled = row.Enabled
 		status.Version = row.Version
 		status.UpdatedAt = row.UpdatedAt
@@ -199,10 +200,10 @@ func (a notificationPreferencesAdapter) preferenceDocument(ch notifycred.Channel
 //
 // The credential fields are SECRET: they are passed to Seal and nothing else. They
 // are never logged, never wrapped into an error's text, and never returned.
-func (a notificationPreferencesAdapter) SavePreference(ctx context.Context, userID, channel string, expectedVersion int64, url, token, user string) (int64, time.Time, error) {
+func (a notificationPreferencesAdapter) SavePreference(ctx context.Context, userID, channel, instanceID string, expectedVersion int64, url, token, user string) (string, int64, time.Time, error) {
 	ch := notifycred.Channel(channel)
 	if !ch.Valid() {
-		return 0, time.Time{}, fmt.Errorf("lever: save notification preference: unknown channel %q", channel)
+		return "", 0, time.Time{}, fmt.Errorf("lever: save notification preference: unknown channel %q", channel)
 	}
 
 	// The private plaintext shape, sealed under the (user, channel) cipher. The
@@ -211,33 +212,33 @@ func (a notificationPreferencesAdapter) SavePreference(ctx context.Context, user
 	// set, so a Discord save never carries a Pushover token.
 	doc, err := a.preferenceDocument(ch, url, token, user)
 	if err != nil {
-		return 0, time.Time{}, err
+		return "", 0, time.Time{}, err
 	}
 	plaintext, err := json.Marshal(doc)
 	if err != nil {
 		// encoding/json cannot fail to marshal this struct, so this is
 		// unreachable; %w and not %v keeps errors.Is transparent per AGENTS.md.
-		return 0, time.Time{}, fmt.Errorf("lever: seal notification preference: %w", err)
+		return "", 0, time.Time{}, fmt.Errorf("lever: seal notification preference: %w", err)
 	}
 
 	sealed, err := a.cipher.Seal(ctx, userID, ch, plaintext)
 	if err != nil {
 		// The plaintext is NOT named in the wrap, and neither is the sealed value:
 		// both are credentials, and an error's text can reach a log line.
-		return 0, time.Time{}, fmt.Errorf("lever: seal notification preference: %w", err)
+		return "", 0, time.Time{}, fmt.Errorf("lever: seal notification preference: %w", err)
 	}
 
-	version, updatedAt, err := a.pg.WriteNotificationCredential(ctx, userID, channel, expectedVersion, true, sealed)
+	savedInstanceID, version, updatedAt, err := a.pg.WriteNotificationCredential(ctx, userID, channel, instanceID, expectedVersion, true, sealed)
 	if err != nil {
 		if errors.Is(err, store.ErrNotificationCredentialConflict) {
 			// The store's sentinel is mapped onto the web package's own, because
 			// internal/web must not import internal/store to name it. The wrap
 			// keeps errors.Is transparent through every layer.
-			return 0, time.Time{}, fmt.Errorf("lever: save notification preference: %w", web.ErrPreferenceConflict)
+			return "", 0, time.Time{}, fmt.Errorf("lever: save notification preference: %w", web.ErrPreferenceConflict)
 		}
-		return 0, time.Time{}, fmt.Errorf("lever: save notification preference: %w", err)
+		return "", 0, time.Time{}, fmt.Errorf("lever: save notification preference: %w", err)
 	}
-	return version, updatedAt, nil
+	return savedInstanceID, version, updatedAt, nil
 }
 
 // DisablePreference flips the row to enabled=false at expectedVersion, preserving
@@ -245,7 +246,7 @@ func (a notificationPreferencesAdapter) SavePreference(ctx context.Context, user
 // store's write is called with the row's own sealed value read back, so a disable
 // cannot overwrite a credential. A missing row is mapped onto
 // web.ErrPreferenceNotFound; a stale version onto web.ErrPreferenceConflict.
-func (a notificationPreferencesAdapter) DisablePreference(ctx context.Context, userID, channel string, expectedVersion int64) error {
+func (a notificationPreferencesAdapter) DisablePreference(ctx context.Context, userID, channel, instanceID string, expectedVersion int64) error {
 	// The row is read first so the sealed bytes can be preserved: the store's
 	// CAS write replaces the credential column, and a disable must write the SAME
 	// bytes back with enabled=false. An undecryptable row is still writable — the
@@ -272,7 +273,7 @@ func (a notificationPreferencesAdapter) DisablePreference(ctx context.Context, u
 		return nil
 	}
 
-	_, _, err = a.pg.WriteNotificationCredential(ctx, userID, channel, expectedVersion, false, row.Sealed)
+	_, _, _, err = a.pg.WriteNotificationCredential(ctx, userID, channel, instanceID, expectedVersion, false, row.Sealed)
 	if err != nil {
 		if errors.Is(err, store.ErrNotificationCredentialConflict) {
 			return fmt.Errorf("lever: disable notification preference: %w", web.ErrPreferenceConflict)
@@ -285,8 +286,8 @@ func (a notificationPreferencesAdapter) DisablePreference(ctx context.Context, u
 // ClearPreference deletes the row at expectedVersion and reports whether it deleted
 // anything. A missing row is (false, nil) — the store's idempotent no-op — and a
 // stale version is mapped onto web.ErrPreferenceConflict.
-func (a notificationPreferencesAdapter) ClearPreference(ctx context.Context, userID, channel string, expectedVersion int64) (bool, error) {
-	deleted, err := a.pg.DeleteNotificationCredential(ctx, userID, channel, expectedVersion)
+func (a notificationPreferencesAdapter) ClearPreference(ctx context.Context, userID, channel, instanceID string, expectedVersion int64) (bool, error) {
+	deleted, err := a.pg.DeleteNotificationCredential(ctx, userID, channel, instanceID, expectedVersion)
 	if err != nil {
 		if errors.Is(err, store.ErrNotificationCredentialConflict) {
 			return false, fmt.Errorf("lever: clear notification preference: %w", web.ErrPreferenceConflict)

@@ -65,7 +65,7 @@ type notificationCredentialReader interface {
 // re-wrap passes the flag it READ so a rotation cannot silently disable a
 // channel.
 type notificationCredentialWriter interface {
-	WriteNotificationCredential(ctx context.Context, userID, channel string, expectedVersion int64, enabled bool, sealed json.RawMessage) (int64, time.Time, error)
+	WriteNotificationCredential(ctx context.Context, userID, channel, expectedInstanceID string, expectedVersion int64, enabled bool, sealed json.RawMessage) (instanceID string, version int64, updatedAt time.Time, err error)
 }
 
 // notificationRewrapRowHandler is the notification-domain analogue of
@@ -272,7 +272,7 @@ func (h *notificationRewrapRowHandler) rewrapOneRow(ctx context.Context, row sto
 	// rotation must not flip a channel off. WriteNotificationCredential's
 	// statement rewrites the whole row, so the flag it read is the flag it
 	// writes back.
-	_, _, err = h.writer.WriteNotificationCredential(ctx, row.UserID, row.Channel, row.Version, row.Enabled, sealed)
+	_, _, _, err = h.writer.WriteNotificationCredential(ctx, row.UserID, row.Channel, row.InstanceID, row.Version, row.Enabled, sealed)
 	switch {
 	case err == nil:
 		h.counters.moved++

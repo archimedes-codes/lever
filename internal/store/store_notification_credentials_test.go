@@ -63,23 +63,23 @@ func TestNotificationCredentialMethodsRejectADisconnectedStore(t *testing.T) {
 	}
 	// Every zero value: a failure that handed back data would be rendered by a
 	// handler that checked the error and carried on anyway.
-	if len(row.Sealed) != 0 || row.Enabled || row.Version != 0 || !row.UpdatedAt.IsZero() || row.UserID != "" || row.Channel != "" {
+	if len(row.Sealed) != 0 || row.InstanceID != "" || row.Enabled || row.Version != 0 || !row.UpdatedAt.IsZero() || row.UserID != "" || row.Channel != "" {
 		t.Errorf("ReadNotificationCredential() returned data alongside the error: %+v", row)
 	}
 
-	version, updatedAt, err := p.WriteNotificationCredential(ctx, "user-1", "discord", 3, true, json.RawMessage(`{"a":1}`))
+	instanceID, version, updatedAt, err := p.WriteNotificationCredential(ctx, "user-1", "discord", "123e4567-e89b-42d3-a456-426614174000", 3, true, json.RawMessage(`{"a":1}`))
 	if !errors.Is(err, ErrDisabled) {
 		t.Errorf("WriteNotificationCredential() err = %v, want ErrDisabled", err)
 	}
 	// A zero version alongside a nil error would read as "the CAS won at
 	// version 0", which is the state version 0 means "no row" — the one value
 	// that must never come back as a success.
-	if version != 0 || !updatedAt.IsZero() {
-		t.Errorf("WriteNotificationCredential() returned data alongside the error: version=%d updatedAt=%v",
-			version, updatedAt)
+	if instanceID != "" || version != 0 || !updatedAt.IsZero() {
+		t.Errorf("WriteNotificationCredential() returned data alongside the error: instanceID=%q version=%d updatedAt=%v",
+			instanceID, version, updatedAt)
 	}
 
-	deleted, err := p.DeleteNotificationCredential(ctx, "user-1", "discord", 3)
+	deleted, err := p.DeleteNotificationCredential(ctx, "user-1", "discord", "123e4567-e89b-42d3-a456-426614174000", 3)
 	if !errors.Is(err, ErrDisabled) {
 		t.Errorf("DeleteNotificationCredential() err = %v, want ErrDisabled", err)
 	}
@@ -140,8 +140,8 @@ func TestNotificationCredentialMethodShapesArePinned(t *testing.T) {
 	}
 
 	writeType := reflect.TypeOf(p.WriteNotificationCredential)
-	if writeType.NumIn() != 6 || writeType.NumOut() != 3 {
-		t.Errorf("WriteNotificationCredential has %d ins / %d outs, want 6 / 3",
+	if writeType.NumIn() != 7 || writeType.NumOut() != 4 {
+		t.Errorf("WriteNotificationCredential has %d ins / %d outs, want 7 / 4",
 			writeType.NumIn(), writeType.NumOut())
 	}
 	// The parameter order is the contract: (ctx, userID, channel,
@@ -150,19 +150,25 @@ func TestNotificationCredentialMethodShapesArePinned(t *testing.T) {
 	if got := writeType.In(2); got.Kind() != reflect.String {
 		t.Errorf("WriteNotificationCredential's 3rd param (channel) is %v, want string", got)
 	}
-	if got := writeType.In(3); got.Kind() != reflect.Int64 {
-		t.Errorf("WriteNotificationCredential's 4th param (expectedVersion) is %v, want int64", got)
+	if got := writeType.In(3); got.Kind() != reflect.String {
+		t.Errorf("WriteNotificationCredential's 4th param (expectedInstanceID) is %v, want string", got)
 	}
-	if got := writeType.In(4); got.Kind() != reflect.Bool {
-		t.Errorf("WriteNotificationCredential's 5th param (enabled) is %v, want bool", got)
+	if got := writeType.In(4); got.Kind() != reflect.Int64 {
+		t.Errorf("WriteNotificationCredential's 5th param (expectedVersion) is %v, want int64", got)
 	}
-	if got := writeType.Out(0); got.Kind() != reflect.Int64 {
-		t.Errorf("WriteNotificationCredential's first return is %v, want int64 (version)", got)
+	if got := writeType.In(5); got.Kind() != reflect.Bool {
+		t.Errorf("WriteNotificationCredential's 6th param (enabled) is %v, want bool", got)
+	}
+	if got := writeType.Out(0); got.Kind() != reflect.String {
+		t.Errorf("WriteNotificationCredential's first return is %v, want string (instance id)", got)
+	}
+	if got := writeType.Out(1); got.Kind() != reflect.Int64 {
+		t.Errorf("WriteNotificationCredential's second return is %v, want int64 (version)", got)
 	}
 
 	deleteType := reflect.TypeOf(p.DeleteNotificationCredential)
-	if deleteType.NumIn() != 4 || deleteType.NumOut() != 2 {
-		t.Errorf("DeleteNotificationCredential has %d ins / %d outs, want 4 / 2",
+	if deleteType.NumIn() != 5 || deleteType.NumOut() != 2 {
+		t.Errorf("DeleteNotificationCredential has %d ins / %d outs, want 5 / 2",
 			deleteType.NumIn(), deleteType.NumOut())
 	}
 	if got := deleteType.Out(0); got.Kind() != reflect.Bool {
@@ -183,21 +189,18 @@ func TestNotificationCredentialMethodShapesArePinned(t *testing.T) {
 }
 
 // TestNotificationCredentialRowCarriesTheOwnerChannelAndNothingElse pins the
-// row type: six fields, the owner and channel among them, and no
-// plaintext-shaped field. The forbidden-name walk is settings' idiom reused:
-// Sealed is the only credential-bearing field, and its name names the CIPHERTEXT
-// rather than a secret, which is exactly what the store's boundary requires.
+// row type: seven fields, including the incarnation id, and no plaintext-shaped
+// field.
 func TestNotificationCredentialRowCarriesTheOwnerChannelAndNothingElse(t *testing.T) {
 	rowType := reflect.TypeOf(NotificationCredentialRow{})
-	if rowType.NumField() != 6 {
-		t.Errorf("NotificationCredentialRow has %d fields, want 6: user, channel, sealed, enabled, "+
-			"version and timestamp — a field added here is a field the re-wrap walks, so a widening "+
-			"is a change to the sweep's contract", rowType.NumField())
+	if rowType.NumField() != 7 {
+		t.Errorf("NotificationCredentialRow has %d fields, want 7: instance id, user, channel, sealed, enabled, version and timestamp", rowType.NumField())
 	}
 	for _, want := range []struct {
 		name string
 		typ  reflect.Type
 	}{
+		{"InstanceID", reflect.TypeOf("")},
 		{"UserID", reflect.TypeOf("")},
 		{"Channel", reflect.TypeOf("")},
 		{"Sealed", reflect.TypeOf(json.RawMessage{})},
@@ -263,7 +266,7 @@ func TestNotificationCredentialStatementsOwnTheirUser(t *testing.T) {
 	// check can see — user_id and channel are both text, so a transposition of
 	// the first two VALUES entries would type-check and fail only at the
 	// foreign key or the CHECK constraint, against a real server.
-	if !strings.Contains(firstWriteSQL, "(user_id, channel, credential, enabled, version, updated_at)") {
+	if !strings.Contains(firstWriteSQL, "(user_id, channel, instance_id, credential, enabled, version, updated_at)") {
 		t.Errorf("firstWriteSQL must declare the owner and channel as its first two columns, got:\n%s",
 			firstWriteSQL)
 	}

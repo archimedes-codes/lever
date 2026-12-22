@@ -313,14 +313,18 @@ func preferencesWriteHandler(cfg WebsiteConfig) http.HandlerFunc {
 			respondHTML(w, http.StatusBadRequest, preferencesInvalidMessage)
 			return
 		}
+		// Task 2 only propagates the new interface signatures. Task 3 reads the
+		// incarnation snapshot from the form; until then an empty id fails closed
+		// in the store instead of mutating a replacement credential.
+		instanceID := ""
 
 		switch action {
 		case preferencesActionSave:
-			preferencesSave(w, r, cfg, human.ID, channel, version)
+			preferencesSave(w, r, cfg, human.ID, channel, instanceID, version)
 		case preferencesActionDisable:
-			preferencesDisable(w, r, cfg, human.ID, channel, version)
+			preferencesDisable(w, r, cfg, human.ID, channel, instanceID, version)
 		case preferencesActionClear:
-			preferencesClear(w, r, cfg, human.ID, channel, version)
+			preferencesClear(w, r, cfg, human.ID, channel, instanceID, version)
 		}
 	}
 }
@@ -339,7 +343,7 @@ func preferencesWriteHandler(cfg WebsiteConfig) http.HandlerFunc {
 // PRG carries no secret — the redirect is the bare page path, and the new version
 // reaches the browser on the re-rendered page, which the adapter read back from the
 // row it wrote.
-func preferencesSave(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel string, version int64) {
+func preferencesSave(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel, instanceID string, version int64) {
 	// THE CREDENTIAL FIELDS COME FROM THE POST BODY ALONE, like channel, action
 	// and version in preferencesWriteHandler: r.PostFormValue reads r.PostForm,
 	// which ParseForm fills from the body only. A credential waiting in the URL
@@ -357,7 +361,7 @@ func preferencesSave(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, 
 		return
 	}
 
-	version, _, err := cfg.Preferences.SavePreference(r.Context(), userID, channel, version, urlField, tokenField, userField)
+	_, version, _, err := cfg.Preferences.SavePreference(r.Context(), userID, channel, instanceID, version, urlField, tokenField, userField)
 	if err != nil {
 		preferencesWriteFailed(w, cfg, "web: save notification preference failed", err)
 		return
@@ -394,8 +398,8 @@ func preferencesSave(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, 
 // A missing row is the fixed not-found/no-op response; a stale version is the
 // conflict; an already-disabled row at the current version is an idempotent success
 // — the write is a no-op the store answers nil for, and the redirect is the same.
-func preferencesDisable(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel string, version int64) {
-	if err := cfg.Preferences.DisablePreference(r.Context(), userID, channel, version); err != nil {
+func preferencesDisable(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel, instanceID string, version int64) {
+	if err := cfg.Preferences.DisablePreference(r.Context(), userID, channel, instanceID, version); err != nil {
 		preferencesWriteFailed(w, cfg, "web: disable notification preference failed", err)
 		return
 	}
@@ -417,8 +421,8 @@ func preferencesDisable(w http.ResponseWriter, r *http.Request, cfg WebsiteConfi
 // probe which channels a user has configured by watching the answers. A stale
 // version is the conflict: the row moved under the reader, and the delete must not
 // land on somebody else's newer write.
-func preferencesClear(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel string, version int64) {
-	deleted, err := cfg.Preferences.ClearPreference(r.Context(), userID, channel, version)
+func preferencesClear(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel, instanceID string, version int64) {
+	deleted, err := cfg.Preferences.ClearPreference(r.Context(), userID, channel, instanceID, version)
 	if err != nil {
 		preferencesWriteFailed(w, cfg, "web: clear notification preference failed", err)
 		return

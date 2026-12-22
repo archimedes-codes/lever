@@ -145,7 +145,7 @@ func TestSavePreferenceSealsOnlyTheFieldsTheChannelNeeds(t *testing.T) {
 	// The end-to-end shape: a save against a pool-less store runs the validation and
 	// the seal and then answers store.ErrDisabled from the write — which proves the
 	// document building happened before the store was asked.
-	_, _, err = adapter.SavePreference(context.Background(), "user-1", "discord", 0,
+	_, _, _, err = adapter.SavePreference(context.Background(), "user-1", "discord", "", 0,
 		"https://discord.com/api/webhooks/1/token", "tok-canary", "usr-canary")
 	if !errors.Is(err, store.ErrDisabled) {
 		t.Fatalf("SavePreference against a pool-less store = %v, want it to wrap "+
@@ -176,7 +176,7 @@ func TestSavePreferenceRejectsAnIncompleteCredentialAndNeverSeals(t *testing.T) 
 		{"unknown channel", "email", "x", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := adapter.SavePreference(context.Background(), "user-1", tc.channel, 0, tc.url, tc.token, tc.user)
+			_, _, _, err := adapter.SavePreference(context.Background(), "user-1", tc.channel, "", 0, tc.url, tc.token, tc.user)
 			if err == nil {
 				t.Fatal("SavePreference returned no error, want a rejection")
 			}
@@ -250,7 +250,7 @@ func TestSavePreferenceRejectsInvalidWebhookURLs(t *testing.T) {
 		{"slack http scheme", "slack", "http://hooks.slack.com/services/T/B/X", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := adapter.SavePreference(context.Background(), "user-1", tc.channel, 0, tc.url, "", "")
+			_, _, _, err := adapter.SavePreference(context.Background(), "user-1", tc.channel, "", 0, tc.url, "", "")
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("SavePreference accepted invalid URL %q, want a rejection", tc.url)

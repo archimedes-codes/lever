@@ -82,17 +82,17 @@ func (f failingNotificationPreferences) PreferencesFor(context.Context, string) 
 }
 
 // SavePreference fails on the save half.
-func (f failingNotificationPreferences) SavePreference(context.Context, string, string, int64, string, string, string) (int64, time.Time, error) {
-	return 0, time.Time{}, f.saveErr
+func (f failingNotificationPreferences) SavePreference(context.Context, string, string, string, int64, string, string, string) (string, int64, time.Time, error) {
+	return "", 0, time.Time{}, f.saveErr
 }
 
 // DisablePreference fails on the disable half.
-func (f failingNotificationPreferences) DisablePreference(context.Context, string, string, int64) error {
+func (f failingNotificationPreferences) DisablePreference(context.Context, string, string, string, int64) error {
 	return f.saveErr
 }
 
 // ClearPreference fails on the clear half.
-func (f failingNotificationPreferences) ClearPreference(context.Context, string, string, int64) (bool, error) {
+func (f failingNotificationPreferences) ClearPreference(context.Context, string, string, string, int64) (bool, error) {
 	return false, f.saveErr
 }
 

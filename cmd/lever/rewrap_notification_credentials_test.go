@@ -68,11 +68,12 @@ func (f *rewrapFakeCredentialReader) ListNotificationCredentialsAfter(ctx contex
 
 // rewrapFakeCredentialWrite records one WriteNotificationCredential call.
 type rewrapFakeCredentialWrite struct {
-	userID          string
-	channel         string
-	expectedVersion int64
-	enabled         bool
-	sealed          json.RawMessage
+	userID             string
+	channel            string
+	expectedInstanceID string
+	expectedVersion    int64
+	enabled            bool
+	sealed             json.RawMessage
 }
 
 // rewrapFakeCredentialWriter is the test double for
@@ -84,15 +85,15 @@ type rewrapFakeCredentialWriter struct {
 	writes []rewrapFakeCredentialWrite
 }
 
-func (f *rewrapFakeCredentialWriter) WriteNotificationCredential(ctx context.Context, userID, channel string, expectedVersion int64, enabled bool, sealed json.RawMessage) (int64, time.Time, error) {
-	f.writes = append(f.writes, rewrapFakeCredentialWrite{userID: userID, channel: channel, expectedVersion: expectedVersion, enabled: enabled, sealed: sealed})
+func (f *rewrapFakeCredentialWriter) WriteNotificationCredential(ctx context.Context, userID, channel, expectedInstanceID string, expectedVersion int64, enabled bool, sealed json.RawMessage) (string, int64, time.Time, error) {
+	f.writes = append(f.writes, rewrapFakeCredentialWrite{userID: userID, channel: channel, expectedInstanceID: expectedInstanceID, expectedVersion: expectedVersion, enabled: enabled, sealed: sealed})
 	switch f.mode {
 	case rewrapFakeModeConflict:
-		return 0, time.Time{}, fmt.Errorf("store: write notification credential: %w", store.ErrNotificationCredentialConflict)
+		return "", 0, time.Time{}, fmt.Errorf("store: write notification credential: %w", store.ErrNotificationCredentialConflict)
 	case rewrapFakeModeError:
-		return 0, time.Time{}, errors.New("connection reset by peer")
+		return "", 0, time.Time{}, errors.New("connection reset by peer")
 	default:
-		return expectedVersion + 1, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), nil
+		return expectedInstanceID, expectedVersion + 1, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), nil
 	}
 }
 
@@ -100,7 +101,8 @@ func (f *rewrapFakeCredentialWriter) WriteNotificationCredential(ctx context.Con
 // tests. The sealed value is whatever the caller sealed.
 func rewrapCredentialRow(userID, channel string, sealed json.RawMessage, enabled bool, version int64) store.NotificationCredentialRow {
 	return store.NotificationCredentialRow{
-		UserID: userID, Channel: channel, Sealed: sealed,
+		InstanceID: "123e4567-e89b-42d3-a456-426614174000",
+		UserID:     userID, Channel: channel, Sealed: sealed,
 		Enabled: enabled, Version: version, UpdatedAt: time.Now(),
 	}
 }

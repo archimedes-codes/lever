@@ -54,6 +54,7 @@ type fakeNotificationPreferences struct {
 type preferenceSaveCall struct {
 	userID          string
 	channel         string
+	instanceID      string
 	expectedVersion int64
 	url             string
 	token           string
@@ -66,6 +67,7 @@ type preferenceSaveCall struct {
 type preferenceVersionCall struct {
 	userID          string
 	channel         string
+	instanceID      string
 	expectedVersion int64
 }
 
@@ -105,46 +107,46 @@ func (f *fakeNotificationPreferences) PreferencesFor(_ context.Context, userID s
 // SavePreference records the request and answers the configured result. It does not
 // mutate the fake's map: whether the write landed is the adapter's and the store's
 // property, and the fake answers the way a successful store write does.
-func (f *fakeNotificationPreferences) SavePreference(_ context.Context, userID, channel string, expectedVersion int64, url, token, user string) (int64, time.Time, error) {
+func (f *fakeNotificationPreferences) SavePreference(_ context.Context, userID, channel, instanceID string, expectedVersion int64, url, token, user string) (string, int64, time.Time, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.saveErr != nil {
-		return 0, time.Time{}, f.saveErr
+		return "", 0, time.Time{}, f.saveErr
 	}
 	f.saves = append(f.saves, preferenceSaveCall{
-		userID: userID, channel: channel, expectedVersion: expectedVersion,
+		userID: userID, channel: channel, instanceID: instanceID, expectedVersion: expectedVersion,
 		url: url, token: token, user: user,
 	})
 	version := f.newVersion
 	if version == 0 {
 		version = expectedVersion + 1
 	}
-	return version, preferencesTime(), nil
+	return instanceID, version, preferencesTime(), nil
 }
 
 // DisablePreference records the request and answers the configured error. It answers
 // nil for EVERY request the way the real store does for an already-disabled row, so a
 // handler that branched on the answer could not tell the states apart even in
 // principle.
-func (f *fakeNotificationPreferences) DisablePreference(_ context.Context, userID, channel string, expectedVersion int64) error {
+func (f *fakeNotificationPreferences) DisablePreference(_ context.Context, userID, channel, instanceID string, expectedVersion int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.disableErr != nil {
 		return f.disableErr
 	}
-	f.disables = append(f.disables, preferenceVersionCall{userID: userID, channel: channel, expectedVersion: expectedVersion})
+	f.disables = append(f.disables, preferenceVersionCall{userID: userID, channel: channel, instanceID: instanceID, expectedVersion: expectedVersion})
 	return nil
 }
 
 // ClearPreference records the request and answers the configured deleted flag and
 // error. A missing row is (false, nil) — the store's idempotent no-op — and the fake
 // answers it the same way.
-func (f *fakeNotificationPreferences) ClearPreference(_ context.Context, userID, channel string, expectedVersion int64) (bool, error) {
+func (f *fakeNotificationPreferences) ClearPreference(_ context.Context, userID, channel, instanceID string, expectedVersion int64) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.clearErr != nil {
 		return false, f.clearErr
 	}
-	f.clears = append(f.clears, preferenceVersionCall{userID: userID, channel: channel, expectedVersion: expectedVersion})
+	f.clears = append(f.clears, preferenceVersionCall{userID: userID, channel: channel, instanceID: instanceID, expectedVersion: expectedVersion})
 	return f.deleted, nil
 }

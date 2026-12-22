@@ -55,7 +55,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ErrNotificationCredentialConflict means a compare-and-swap lost: the row was
@@ -88,6 +87,9 @@ var ErrNotificationCredentialConflict = errors.New("store: notification credenti
 // opens; a plaintext-shaped field here would be a plaintext in a response
 // body.
 type NotificationCredentialRow struct {
+	// InstanceID identifies this row incarnation. It is concurrency metadata,
+	// not a credential or an authentication capability.
+	InstanceID string
 	// UserID is the row's owner. It is half of the composite primary key and
 	// half of the walk's keyset cursor.
 	UserID string
@@ -130,7 +132,7 @@ type NotificationCredentialRow struct {
 // credential is scanned into json.RawMessage rather than decoded: the store
 // does not parse the value (see the file header), and a RawMessage is the
 // bytes as they came back.
-const readNotificationCredentialSQL = `SELECT credential, enabled, version, updated_at
+const readNotificationCredentialSQL = `SELECT instance_id::text, credential, enabled, version, updated_at
    FROM notification_credentials
   WHERE user_id = $1
     AND channel = $2`
@@ -177,11 +179,12 @@ const readNotificationCredentialSQL = `SELECT credential, enabled, version, upda
 // appears only against a real database. store_sql_placeholders_test.go's AST
 // walk checks the contiguity automatically.
 const writeNotificationCredentialSQL = `UPDATE notification_credentials
-   SET credential = $4, enabled = $5, version = version + 1, updated_at = now()
+   SET credential = $5, enabled = $6, version = version + 1, updated_at = now()
  WHERE user_id = $1
    AND channel = $2
-   AND version = $3
-RETURNING version, updated_at`
+   AND instance_id = $3
+   AND version = $4
+RETURNING instance_id::text, version, updated_at`
 
 // firstWriteSQL is the create-if-absent half of the write: expectedVersion "0"
 // on a (user, channel) with no row.
@@ -220,9 +223,10 @@ RETURNING version, updated_at`
 // The placeholder numbering starts at the first bound parameter, $1 the owner,
 // $2 the channel, $3 the enabled flag and $4 the sealed value; nothing
 // precedes them in the column list that would renumber them.
-const firstWriteSQL = `INSERT INTO notification_credentials (user_id, channel, credential, enabled, version, updated_at)
-     VALUES ($1, $2, $4, $3, 1, now())
-RETURNING version, updated_at`
+const firstWriteSQL = `INSERT INTO notification_credentials
+     (user_id, channel, instance_id, credential, enabled, version, updated_at)
+     VALUES ($1, $2, gen_random_uuid(), $4, $3, 1, now())
+RETURNING instance_id::text, version, updated_at`
 
 // deleteSQL is the conditional delete: the (user, channel) row goes away ONLY
 // IF it is at the version the caller last read.
@@ -247,7 +251,8 @@ RETURNING version, updated_at`
 const deleteNotificationCredentialSQL = `DELETE FROM notification_credentials
  WHERE user_id = $1
    AND channel = $2
-   AND version = $3`
+   AND instance_id = $3
+   AND version = $4`
 
 // deleteProbeSQL reads back ONLY the version of a (user, channel) row, for the
 // one purpose DeleteNotificationCredential has: to tell "no row" apart from
@@ -299,7 +304,7 @@ const deleteProbeSQL = `SELECT version FROM notification_credentials
 // new statement cannot be forgotten in a registry the way a hand-maintained
 // list can", and duplicating its coverage here would be the registry it
 // replaced.
-const listNotificationCredentialsAfterSQL = `SELECT user_id, channel, credential, enabled, version, updated_at
+const listNotificationCredentialsAfterSQL = `SELECT user_id, channel, instance_id::text, credential, enabled, version, updated_at
    FROM notification_credentials
   WHERE (user_id, channel) > ($1, $2)
   ORDER BY user_id, channel
@@ -327,13 +332,13 @@ func (p *PG) ReadNotificationCredential(ctx context.Context, userID, channel str
 	}
 
 	row := NotificationCredentialRow{UserID: userID, Channel: channel}
-	// The scan targets follow readNotificationCredentialSQL's projection order: credential, enabled,
-	// version, updated_at. The owner and channel are the caller's own arguments,
+	// The scan targets follow readNotificationCredentialSQL's projection order: instance_id, credential,
+	// enabled, version, updated_at. The owner and channel are the caller's own arguments,
 	// so they are filled from them rather than scanned — the row the statement
 	// returned is addressed by exactly these two values, and reading them back
 	// would add nothing but a round trip.
 	err := p.pool.QueryRow(ctx, readNotificationCredentialSQL, userID, channel).
-		Scan(&row.Sealed, &row.Enabled, &row.Version, &row.UpdatedAt)
+		Scan(&row.InstanceID, &row.Sealed, &row.Enabled, &row.Version, &row.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return NotificationCredentialRow{}, false, nil
 	}
@@ -398,117 +403,6 @@ func (p *PG) ReadNotificationCredential(ctx context.Context, userID, channel str
 // a row that exists has been written.
 //
 // Returns ErrDisabled when no pool exists.
-func (p *PG) WriteNotificationCredential(ctx context.Context, userID, channel string, expectedVersion int64, enabled bool, sealed json.RawMessage) (int64, time.Time, error) {
-	if p.pool == nil {
-		return 0, time.Time{}, fmt.Errorf("store: write notification credential: %w", ErrDisabled)
-	}
-
-	var (
-		version   int64
-		updatedAt time.Time
-	)
-	// A row came back, so the CAS won and this is the whole answer. The scan
-	// targets follow writeNotificationCredentialSQL's RETURNING order: version, updated_at.
-	err := p.pool.QueryRow(ctx, writeNotificationCredentialSQL, userID, channel, expectedVersion, sealed, enabled).
-		Scan(&version, &updatedAt)
-	if err == nil {
-		return version, updatedAt, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		// A real failure — a cancelled context, a statement timeout, a broken
-		// connection. Not a conflict, and labelling it as one would send the
-		// client off to re-read against a database that is not answering.
-		return 0, time.Time{}, fmt.Errorf("store: write notification credential: %w", err)
-	}
-
-	// Zero rows, and the cause is decided by the version the caller asked for.
-	if expectedVersion != 0 {
-		// A row should have existed at expectedVersion and either never did or
-		// has moved. One answer for both, per revokeOwnedDeviceSQL's
-		// enumeration defence: distinguishing them would let a caller probe
-		// which users have credentials.
-		return 0, time.Time{}, fmt.Errorf("store: write notification credential: %w", ErrNotificationCredentialConflict)
-	}
-
-	// expectedVersion == 0 is a first write, so the create-if-absent half runs.
-	// Its errors are classified, not collapsed: a unique violation is the
-	// conflicting insert the matrix names, and every other error — including
-	// the missing-owner foreign key — remains an ordinary wrapped error.
-	if err = p.pool.QueryRow(ctx, firstWriteSQL, userID, channel, enabled, sealed).
-		Scan(&version, &updatedAt); err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return 0, time.Time{}, fmt.Errorf("store: write notification credential: %w", ErrNotificationCredentialConflict)
-		}
-		return 0, time.Time{}, fmt.Errorf("store: write notification credential: %w", err)
-	}
-	return version, updatedAt, nil
-}
-
-// DeleteNotificationCredential removes the (userID, channel) row IF it is at
-// expectedVersion, and reports whether it deleted anything.
-//
-// THE THREE ARMS ARE THE CONTRACT, and they are deliberately not collapsible:
-//
-//   - deleted=true, nil: the conditional delete matched, so the row was there
-//     at exactly the version the caller read and it is gone.
-//   - deleted=false, nil: the delete matched zero rows AND the probe found no
-//     row at all. The user never had this channel's credential (or already
-//     cleared it), so the delete is an idempotent no-op — the state the
-//     website's "clear" action answers with a fixed no-op response rather than
-//     an error.
-//   - ErrNotificationCredentialConflict: the delete matched zero rows AND the
-//     probe found a row at ANOTHER version. The caller's version is stale, and
-//     the row is somebody else's newer write — re-read, do not delete.
-//
-// The probe reads back ONLY the version (deleteProbeSQL), never the sealed
-// value: the caller already knows the (user, channel) it asked about, and the
-// only fact it needs is whether a row exists at another version. Returning the
-// credential here would put ciphertext into a code path whose only job is to
-// classify a conflict — the enumeration defence revokeOwnedDeviceSQL states.
-//
-// The two-step shape (conditional delete, then probe) is deliberate and
-// commented at deleteSQL: it is the only way to distinguish "missing" from
-// "stale" without a transaction, and a transaction here would add a round trip
-// and a failure mode for a classification the website maps onto two fixed
-// responses anyway. The race window between the delete and the probe is real
-// but harmless: a row that appears in it makes the answer "conflict" rather
-// than "no-op", which is the safe direction — the caller re-reads instead of
-// believing a delete it did not get.
-//
-// No credential content and no version is named in any error, and none may be
-// added: the sealed value is the one thing this method must never return.
-//
-// Returns ErrDisabled when no pool exists.
-func (p *PG) DeleteNotificationCredential(ctx context.Context, userID, channel string, expectedVersion int64) (bool, error) {
-	if p.pool == nil {
-		return false, fmt.Errorf("store: delete notification credential: %w", ErrDisabled)
-	}
-
-	tag, err := p.pool.Exec(ctx, deleteNotificationCredentialSQL, userID, channel, expectedVersion)
-	if err != nil {
-		return false, fmt.Errorf("store: delete notification credential: %w", err)
-	}
-	if tag.RowsAffected() == 1 {
-		return true, nil
-	}
-
-	// Zero rows: missing or stale. The probe reads back the version alone and
-	// says which.
-	var version int64
-	err = p.pool.QueryRow(ctx, deleteProbeSQL, userID, channel).Scan(&version)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("store: delete notification credential: %w", err)
-	}
-	// A row exists at another version — the caller's version is stale. The
-	// probed version is NOT returned to the caller: it is identity-adjacent
-	// metadata, and the only answer the matrix allows here is the conflict.
-	return false, fmt.Errorf("store: delete notification credential: %w", ErrNotificationCredentialConflict)
-}
-
 // ListNotificationCredentialsAfter returns up to limit rows from
 // (user_id, channel) AFTER the composite cursor, in (user_id, channel) order,
 // and is the ONLY notification-credentials statement in this package with no
@@ -577,9 +471,9 @@ func (p *PG) ListNotificationCredentialsAfter(ctx context.Context, cursorUserID,
 	for rows.Next() {
 		var row NotificationCredentialRow
 		// The scan targets follow listNotificationCredentialsAfterSQL's
-		// projection order: user_id, channel, credential, enabled, version,
-		// updated_at.
-		if err := rows.Scan(&row.UserID, &row.Channel, &row.Sealed, &row.Enabled, &row.Version, &row.UpdatedAt); err != nil {
+		// projection order: user_id, channel, instance_id, credential, enabled,
+		// version, updated_at.
+		if err := rows.Scan(&row.UserID, &row.Channel, &row.InstanceID, &row.Sealed, &row.Enabled, &row.Version, &row.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: list notification credentials: scan row: %w", err)
 		}
 		out = append(out, row)
