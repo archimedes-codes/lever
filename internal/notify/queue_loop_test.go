@@ -583,6 +583,50 @@ func TestDrainOneSkipsARowWhoseClaimWasLost(t *testing.T) {
 	}
 }
 
+// TestDrainOneRefreshesAfterChannelResolution pins the lease-refresh gap: the
+// refresh must run AFTER the per-user channel resolution, immediately before the
+// send. The resolver here reclaims the row's claim from inside ChannelsForUser —
+// another worker took the row while this one was resolving channels. A refresh
+// that ran BEFORE the resolver would have seen a fresh claim, and this worker
+// would still send into a row the other worker now owns. The refresh after
+// resolution sees the lost claim and the row is skipped without sending.
+func TestDrainOneRefreshesAfterChannelResolution(t *testing.T) {
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+	deployment := &recordingNotifier{}
+
+	// The resolver loses the claim DURING channel resolution — the exact window
+	// the gap lives in.
+	resolver := &fakeQueueResolver{
+		channels: map[string][]Notifier{"user-1": {&recordingNotifier{}}},
+		onResolve: func() {
+			store.loseClaim()
+		},
+	}
+
+	q := NewQueueWithResolver(store, address, fakeQueueProse{},
+		[]Notifier{deployment}, resolver, slog.New(slog.DiscardHandler))
+	q.sleep = noSleep
+
+	if _, err := q.DrainOne(context.Background()); err != nil {
+		t.Fatalf("DrainOne failed: %v", err)
+	}
+	if resolver.calls != 1 {
+		t.Errorf("ChannelsForUser was called %d time(s), want 1", resolver.calls)
+	}
+	if store.refreshCalls != 1 {
+		t.Errorf("RefreshNotificationLease was called %d time(s), want 1: exactly one refresh per send", store.refreshCalls)
+	}
+	if deployment.count() != 0 {
+		t.Errorf("the deployment notifier was reached %d time(s), want 0: the claim was lost during channel resolution, so the row must be skipped without sending", deployment.count())
+	}
+	completed, parked, rescheduled := store.snapshot()
+	if len(completed) != 0 || len(parked) != 0 || len(rescheduled) != 0 {
+		t.Errorf("completed=%v parked=%+v rescheduled=%+v, want none: a lost claim changes nothing — the row belongs to the reclaiming worker",
+			completed, parked, rescheduled)
+	}
+}
+
 // TestDrainOneLeavesARowForRecoveryWhenTheRefreshFails pins the refresh-error
 // rule: when RefreshNotificationLease returns an error, the row is left for
 // lease recovery — logged by type, neither sent nor parked.
@@ -758,15 +802,22 @@ func TestNewQueueDefaultsAreTheDocumentedOnes(t *testing.T) {
 }
 
 // fakeQueueResolver is a QueueChannelResolver double. It returns the channels
-// configured for the user, or an error when resolveErr is set.
+// configured for the user, or an error when resolveErr is set. onResolve, when
+// set, runs INSIDE ChannelsForUser — the seam a test uses to make the claim
+// state change while the resolver works, which is exactly the window the
+// lease-refresh gap lives in.
 type fakeQueueResolver struct {
-	channels map[string][]Notifier
-	err      error
-	calls    int
+	channels  map[string][]Notifier
+	err       error
+	calls     int
+	onResolve func()
 }
 
 func (f *fakeQueueResolver) ChannelsForUser(_ context.Context, userID string) ([]Notifier, error) {
 	f.calls++
+	if f.onResolve != nil {
+		f.onResolve()
+	}
 	if f.err != nil {
 		return nil, f.err
 	}

@@ -161,6 +161,17 @@ func (f *fakeQueueStore) purgeCount() int {
 	return f.purgeCalls
 }
 
+// loseClaim simulates another worker reclaiming the row: every refresh after
+// this point reports the claim lost. A resolver calls it from inside
+// ChannelsForUser to prove the queue refreshes AFTER channel resolution — a
+// refresh that ran before the resolver would have seen a fresh claim and the
+// worker would send into a row the other worker now owns.
+func (f *fakeQueueStore) loseClaim() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refreshLost = true
+}
+
 func (f *fakeQueueStore) lastLease() time.Duration {
 	f.mu.Lock()
 	defer f.mu.Unlock()

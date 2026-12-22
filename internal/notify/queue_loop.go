@@ -246,15 +246,19 @@ func (q *Queue) DrainOne(ctx context.Context) (int, error) {
 // for a fact that belongs to one row.
 //
 // BEFORE THE SEND, deliver refreshes the row's lease through
-// RefreshNotificationLease. The claim leases a whole BATCH for one QueueLease, but
-// the rows are worked SEQUENTIALLY and a retry pause can outlast the lease — so a
-// row late in the batch could be reclaimed by another worker while this one is still
-// working it. The refresh extends `locked_until` only while the row is still
-// `sending` at the attempts this worker claimed: false means the claim was lost and
-// the row is skipped WITHOUT sending, and an error means the store could not answer,
-// which is logged by type and leaves the row for lease recovery. No transaction is
-// held across the network send — the refresh is its own committed statement, exactly
-// like the claim.
+// RefreshNotificationLease — AFTER address and per-user channel resolution, and
+// immediately before prose construction and the send. The claim leases a whole
+// BATCH for one QueueLease, but the rows are worked SEQUENTIALLY and a retry pause
+// can outlast the lease — so a row late in the batch could be reclaimed by another
+// worker while this one is still working it. Worse, the per-user channel resolver
+// does credential reads and decryption, which can itself outlast the lease: a
+// refresh that ran BEFORE the resolver would have seen a fresh claim, and this
+// worker would then send into a row another worker reclaimed in the meantime. The
+// refresh therefore runs LAST, with no resolver work between it and the send:
+// false means the claim was lost and the row is skipped WITHOUT sending, and an
+// error means the store could not answer, which is logged by type and leaves the
+// row for lease recovery. No transaction is held across the network send — the
+// refresh is its own committed statement, exactly like the claim.
 func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 	kind := Kind(row.Kind)
 	if !kind.Valid() {
@@ -285,26 +289,7 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 		return
 	}
 
-	// THE LEASE REFRESH, immediately before the send. false means the claim was
-	// lost — the row was reclaimed at a higher attempt count or is no longer
-	// `sending` — and the row is skipped without sending. An error is logged by
-	// type and leaves the row for lease recovery; neither answer parks the row.
-	fresh, refreshErr := q.store.RefreshNotificationLease(ctx, row.ID, row.Attempts, QueueLease)
-	if refreshErr != nil {
-		q.logger.Error("notify: queue could not refresh a row's lease",
-			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", refreshErr))
-		return
-	}
-	if !fresh {
-		// The claim was lost: another worker reclaimed the row, or it reached a
-		// terminal state. Skipping is the at-least-once answer — the row is the
-		// other worker's now, and sending would duplicate into it.
-		q.logger.Debug("notify: queue skipped a row whose claim was lost",
-			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts)
-		return
-	}
-
-	// THE CHANNEL RESOLUTION, after the lease refresh and before the send.
+	// THE CHANNEL RESOLUTION, before the lease refresh and before the send.
 	// The deployment channels come first, the user's own channels after — the
 	// fixed order fan-out.go's rule 1 promises. A resolver error is a STORE
 	// failure, not a row failure: it is logged by type and the row is left for
@@ -327,6 +312,28 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 		channels = append(channels, q.channels...)
 		channels = append(channels, userChannels...)
 		inner = NewFanout(q.logger, channels...)
+	}
+
+	// THE LEASE REFRESH, immediately before the send — and AFTER the channel
+	// resolution above, because the resolver does credential reads and decryption
+	// that can outlast the lease. false means the claim was lost — the row was
+	// reclaimed at a higher attempt count or is no longer `sending` — and the row
+	// is skipped without sending. An error is logged by type and leaves the row
+	// for lease recovery; neither answer parks the row. No resolver work runs
+	// between this refresh and the send below.
+	fresh, refreshErr := q.store.RefreshNotificationLease(ctx, row.ID, row.Attempts, QueueLease)
+	if refreshErr != nil {
+		q.logger.Error("notify: queue could not refresh a row's lease",
+			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", refreshErr))
+		return
+	}
+	if !fresh {
+		// The claim was lost: another worker reclaimed the row, or it reached a
+		// terminal state. Skipping is the at-least-once answer — the row is the
+		// other worker's now, and sending would duplicate into it.
+		q.logger.Debug("notify: queue skipped a row whose claim was lost",
+			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts)
+		return
 	}
 
 	subject, body := q.prose.Prose(kind)
