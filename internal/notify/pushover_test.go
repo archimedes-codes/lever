@@ -100,6 +100,38 @@ func TestPushoverOnlyStatusOneIsDelivered(t *testing.T) {
 	}
 }
 
+// TestPushoverMalformedJSONBodyIsAPermanentVerdict is the regression for the
+// verdict the shared classifier cannot give Pushover: a 200 whose body is not
+// JSON at all. decodeVerdict fails to parse it, and an unreadable body can
+// never mark delivery — but nor is it a transport failure, because Pushover
+// DID answer. The approved plan is explicit that only HTTP 200 with an
+// explicit JSON status 1 delivers, and that an invalid verdict takes the
+// channel's own permanent cause, so the row parks on attempt 1 exactly like a
+// readable body without status 1. The body itself is never quoted in the
+// error: Pushover's error object echoes the offending parameter NAME.
+func TestPushoverMalformedJSONBodyIsAPermanentVerdict(t *testing.T) {
+	fake := newFakeChannel(t, fakeChannelResponse{status: http.StatusOK, body: "not json"})
+	channel := newPushoverForTest()
+	fake.servePushover(t, channel)
+
+	err := channel.Send(context.Background(), pushoverMessage())
+	if err == nil {
+		t.Fatal("Send over a 200 with a malformed JSON body was treated as a delivery")
+	}
+	out := outcomeFromError(err)
+	if out.Cause != CauseHTTP4xx {
+		t.Errorf("Cause = %v, want CauseHTTP4xx (the permanent invalid verdict)", out.Cause)
+	}
+	decision, notBefore, class := QueueNext(1, QueueMaxAttempts, out)
+	if decision != QueuePark || notBefore != 0 || class != "http_4xx" {
+		t.Errorf("QueueNext = (%v, %v, %q), want (park, 0, \"http_4xx\")", decision, notBefore, class)
+	}
+	assertNoSecrets(t, []error{err})
+	if strings.Contains(err.Error(), "not json") {
+		t.Errorf("the error quotes the response body: %q", err.Error())
+	}
+}
+
 // TestPushoverHappyPathIsStatusOne proves the success case: a 200 whose body carries
 // status 1.
 func TestPushoverHappyPathIsStatusOne(t *testing.T) {

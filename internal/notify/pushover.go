@@ -187,12 +187,11 @@ func (p *Pushover) Send(ctx context.Context, msg Message) error {
 		}
 		// A 204 or any other non-200 2xx is not the documented success, and a
 		// 200 whose body is unreadable or carries no explicit status 1 is not
-		// a delivery either. An unreadable body is a transport-shaped
-		// ambiguity (the catch-all retries); a readable body without an
-		// explicit status 1 is Pushover's permanent rejection.
-		if verdictErr != nil {
-			return transportError("pushover", CauseTransport, resp.StatusCode)
-		}
+		// a delivery either. An unreadable body is NOT a transport failure:
+		// Pushover DID answer, so the row is parked on the channel's own
+		// permanent cause exactly as a readable body without status 1 is.
+		// The body is never quoted — Pushover's error object echoes the
+		// offending parameter NAME, and logging it would log a secret's name.
 		return &channelError{
 			channel: "pushover",
 			out:     QueueOutcome{Cause: CauseHTTP4xx},
