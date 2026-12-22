@@ -405,3 +405,136 @@ func TestRewrapValidatesTheDatabaseEnvVarsOnTheNewKeySuppliedBranch(t *testing.T
 		})
 	}
 }
+
+// TestRewrapParsesTheNotificationCursor pins the composite cursor's three
+// states: a well-formed "user_id/channel" parses into its two halves, an
+// empty value means "start of the walk", and every malformed shape is
+// refused with a message that names the FLAG and never echoes the value —
+// the value is a resume point, and a malformed one must not be repeated back
+// into a log or an error where a secret could ride along in it.
+func TestRewrapParsesTheNotificationCursor(t *testing.T) {
+	tests := []struct {
+		name        string
+		value       string
+		wantUser    string
+		wantChannel string
+		wantErr     bool
+		wantSubstr  []string
+	}{
+		{
+			name:  "empty means the start of the walk",
+			value: "",
+		},
+		{
+			name:     "a well-formed composite parses",
+			value:    "user-123/discord",
+			wantUser: "user-123", wantChannel: "discord",
+		},
+		{
+			name:     "a channel containing no slash is the only separator",
+			value:    "user-123/pushover",
+			wantUser: "user-123", wantChannel: "pushover",
+		},
+		{
+			name:       "a slash but no user is refused",
+			value:      "/discord",
+			wantErr:    true,
+			wantSubstr: []string{"-notification-cursor"},
+		},
+		{
+			name:       "a user but no channel is refused",
+			value:      "user-123/",
+			wantErr:    true,
+			wantSubstr: []string{"-notification-cursor"},
+		},
+		{
+			name:       "no separator at all is refused",
+			value:      "user-123",
+			wantErr:    true,
+			wantSubstr: []string{"-notification-cursor"},
+		},
+		{
+			name:       "a second slash is refused rather than silently split",
+			value:      "user-123/discord/extra",
+			wantErr:    true,
+			wantSubstr: []string{"-notification-cursor"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			user, channel, err := parseNotificationCursor(tc.value)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("the malformed cursor %q must be refused", tc.value)
+				}
+				for _, sub := range tc.wantSubstr {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("the refusal must name the flag %q, got %q", sub, err.Error())
+					}
+				}
+				// The value itself must never be echoed: it is an operator
+				// resume point, and echoing it is how a secret could ride
+				// into a log line.
+				if tc.value != "" && strings.Contains(err.Error(), tc.value) {
+					t.Errorf("the refusal must never echo the cursor value, got %q", err.Error())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("the cursor %q must parse, got %v", tc.value, err)
+			}
+			if user != tc.wantUser || channel != tc.wantChannel {
+				t.Errorf("expected %q/%q, got %q/%q", tc.wantUser, tc.wantChannel, user, channel)
+			}
+		})
+	}
+}
+
+// TestRewrapFlagSetParsesBothCursors pins that the two cursors are INDEPENDENT
+// flags: -cursor keeps the settings walk's resume point verbatim, and
+// -notification-cursor is the composite one, and neither one's presence
+// switches the other walk on or off. The notification walk runs only when
+// -notification-credentials is set.
+func TestRewrapFlagSetParsesBothCursors(t *testing.T) {
+	opts, err := parseRewrapFlags([]string{
+		"-cursor", "user-9",
+		"-notification-cursor", "user-9/slack",
+		"-notification-credentials",
+	})
+	if err != nil {
+		t.Fatalf("the flags must parse: %v", err)
+	}
+	if opts.cursor != "user-9" {
+		t.Errorf("-cursor must keep the settings resume point verbatim, got %q", opts.cursor)
+	}
+	if opts.notificationCursor != "user-9/slack" {
+		t.Errorf("-notification-cursor must hold the composite value, got %q", opts.notificationCursor)
+	}
+	if !opts.notificationCredentials {
+		t.Errorf("-notification-credentials must be recorded on the options")
+	}
+
+	// A malformed composite cursor is refused at PARSE time, before any key
+	// resolution or store open — the cheapest possible failure, and the one
+	// that cannot echo a secret.
+	rewrapSetEnv(t, map[string]string{})
+	var stdout, stderr bytes.Buffer
+	err = runRewrapIO([]string{
+		"-old-key", testRewrapOldKey,
+		"-new-key", testRewrapNewKey,
+		"-notification-cursor", "not-a-composite-cursor",
+	}, &stdout, &stderr)
+	if err == nil {
+		t.Fatalf("a malformed -notification-cursor must be refused, got no error")
+	}
+	if !strings.Contains(err.Error(), "-notification-cursor") {
+		t.Errorf("the refusal must name the flag, got %q", err.Error())
+	}
+	if strings.Contains(err.Error(), "not-a-composite-cursor") {
+		t.Errorf("the refusal must never echo the cursor value, got %q", err.Error())
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("a refusal must print NOTHING on stdout, got %q", stdout.String())
+	}
+}

@@ -526,8 +526,8 @@ func TestRewrapNeverPrintsAKeyOrAPlaintext(t *testing.T) {
 	}
 	stdout, stderr := opts.stdout, opts.stderr
 
-	err := rewrapWalk(ctx, reader, writer, opts, quietLogger())
-	if err == nil {
+	result := rewrapWalk(ctx, reader, writer, opts, quietLogger())
+	if err := rewrapWalkError(result); err == nil {
 		t.Fatalf("the garbage row must fail the walk, got no error — the leak test needs a failure path")
 	}
 

@@ -1,9 +1,10 @@
 # Runbook — the settings master key was compromised (or the host was)
 
 **Subject of this document: `LEVER_SETTINGS_MASTER_KEY`** — the 32-byte master key from which
-lever's per-user settings DEKs are derived (AES-256-GCM, ADR 0006; rotation and the re-wrap:
-ADR 0010, `docs/decisions/0010-settings-key-rotation-and-re-wrap.md`). If the compromise is of the
-HOST rather than of one key, this document's Part A does not apply — hand off to Part B.
+lever's per-user settings DEKs **and** per-user notification credential DEKs are derived
+(AES-256-GCM, ADR 0006 for settings; ADR 0016 for the notification credentials, which share this
+key in a separate cipher domain; rotation and the re-wrap: ADR 0010 and ADR 0016). If the compromise
+is of the HOST rather than of one key, this document's Part A does not apply — hand off to Part B.
 
 Where the key lives: the deployment's `EnvironmentFile`, **`/etc/lever/lever.env`** (mode `0640`
 root:lever; see `lever.service`'s header). README's env table never names a path, and its
@@ -35,13 +36,21 @@ looks like the right one, and it is the first thing this runbook says: the insti
 the key" is a data-loss event, not a rotation. A key change is a rotation **only** if `lever rewrap`
 runs first (step 5).
 
+**Since ADR 0016 the same key also seals every per-user notification credential**, and the symptom
+there is quieter than the settings 500: an undecryptable credential is a broken-channel **skip** on
+queued delivery — the channel is skipped, the row is not failed, and the delivery logs carry no key
+failure. The operator finds it by reading the re-wrap counters, not the delivery logs. A key change
+with no re-wrap therefore strands BOTH classes, and the re-wrap must cover both.
+
 ### 3. The safe action available with zero new code is to UNSET the key and restart.
 
 If you need to stop the exposure NOW, before a re-wrap can be arranged: remove
 `LEVER_SETTINGS_MASTER_KEY` from `/etc/lever/lever.env` (or set it empty) and restart lever.
 `GET`/`PUT /v1/settings` then answer **503** — the ciphertext stays in the database, unreadable to
 everyone including legitimate users, and it is **reversible**: put the key back and service returns.
-This is the only safe immediate action on the menu below. It buys time; it does not resolve
+Queued delivery's per-user channels are likewise unavailable (every credential answers
+`ErrNotConfigured`, so each channel is skipped); the deployment channels keep sending. This is the
+only safe immediate action on the menu below. It buys time; it does not resolve
 anything.
 
 ### 4. Treat backups as exposed.
@@ -65,14 +74,20 @@ tell you, and a backup taken under the leaked key is itself suspect.**
 openssl rand -base64 32            # the new key — generate it, never reuse the leaked one
 export LEVER_SETTINGS_REWRAP_NEW_KEY='<new key>'
 export LEVER_SETTINGS_PREVIOUS_MASTER_KEY='<the leaked key>'
-lever rewrap -dry-run              # optional first pass: reports would-move, writes nothing
-lever rewrap
+lever rewrap -dry-run -notification-credentials   # optional first pass: reports would-move, writes nothing
+lever rewrap -notification-credentials
 ```
 
 `lever rewrap` opens every `user_settings` row under the old key, seals the plaintext under the new
-one, and writes it back at a version bump. Flags: `-old-key` / `-new-key` (env fallbacks as above;
+one, and writes it back at a version bump. **With `-notification-credentials` it then walks
+`notification_credentials` the same way** — every per-user credential is opened under the old key in
+the notification cipher domain, re-sealed under the new key, and CAS-written at the version read with
+its `enabled` flag preserved. Both walks share the old/new key resolution and the counters; the
+settings walk runs first, and a settings hard error stops the run before the notification walk
+starts. Flags: `-old-key` / `-new-key` (env fallbacks as above;
 `-new-key` defaults to the configured `LEVER_SETTINGS_MASTER_KEY` when absent), `-limit` (default
-500 rows per page), `-cursor` (resume point), `-dry-run`. **`lever rewrap` runs before
+500 rows per page), `-cursor` (settings resume point), `-notification-cursor` (notification resume
+point, as `user_id/channel`), `-dry-run`. **`lever rewrap` runs before
 `config.Load()`'s refusals would block it** — it is runnable in every state a fumbling operator
 arrives in, including a malformed current key in the env file.
 
@@ -82,15 +97,20 @@ gates nothing. **A dry run exercises `Open` under both keys only** — it stops 
 before the CAS — so `would-move` counts the rows the OLD key opens, a `Seal` failure is invisible in
 a dry run, and a device pushing during the window shows up as `conflicted` only in a REAL run.
 Step 6's `failed == 0` gate therefore certifies nothing about the write path until a real run has
-reported it.
+reported it. When both walks run, **both summaries print** — a separate
+`rewrap notification credentials complete:` line with its own composite cursor and counters — and
+diagnostics stay on stderr.
 
 ### 6. Re-run until `failed == 0`.
 
-The exit code is non-zero when `failed > 0`. **A non-zero exit with `moved > 0` is still safe to
-re-run**: the walk is idempotent, because a row already under the new key is `skipped`. A row
-neither key opens is counted in `failed` and left byte-untouched — the tool reports, it never
-overwrites what it cannot read (ADR 0010, Decision 4); investigate such rows before declaring
-success.
+The exit code is non-zero when `failed > 0` in EITHER walk. **A non-zero exit with `moved > 0` is
+still safe to re-run**: the walks are idempotent, because a row already under the new key is
+`skipped`. A row neither key opens is counted in `failed` and left byte-untouched — the tool reports,
+it never overwrites what it cannot read (ADR 0010, Decision 4, applied to both cipher domains by
+ADR 0016); investigate such rows before declaring success. With both walks run, check **both**
+summaries' `failed` counters: a settings row-level failure does not stop the notification walk, and
+a notification hard list error prints its partial summary and returns an error after the settings
+summary has already printed.
 
 ### 7. THEN swap the env file.
 
@@ -123,6 +143,10 @@ read is gone; treat the incident as a disclosure.**
   plus a dump is sufficient to produce a validly-sealed document for a chosen user (every AAD field
   is attacker-forgeable once the key is known). Reasoned from `Seal`'s signature and confirmed at
   the cipher level, not verified through a real HTTP round-trip.
+- **Since ADR 0016 the same applies to per-user notification credentials**: master key plus a dump
+  is sufficient to forge a validly-sealed credential for any `(user_id, channel)` — a webhook URL
+  lever would call, or a Pushover token/user pair. The notification domain's separation from the
+  settings domain does not help here: both derive from the same leaked key.
 - What a key leak alone does NOT buy: device impersonation. Device tokens and session hashes are
   SHA-256 digests, not derivations from this key.
 
@@ -179,12 +203,14 @@ gloss over.
 | **Reset one user's settings** | YES | Per-user, CSRF-protected, human-scoped — the website's reset (`internal/web/handlers_settings.go`). Does nothing for a leak; listed so the menu is complete. |
 | **Revoke a device / sign out sessions** | YES | Does NOT touch the document: settings are keyed on `user_id`, not on any device or session. A revoked device's already-pulled data stays pulled. |
 | **Restore from a backup** | NOTHING EXISTS | No backup tooling, no restore path, no record of where the key was put (Part A step 4). |
-| **Re-wrap properly** | YES (since `ca1d516`) | `lever rewrap`, Part A steps 5–7. The only non-destructive rotation. |
+| **Re-wrap properly** | YES (since `ca1d516`; both credential classes since ADR 0016) | `lever rewrap -notification-credentials`, Part A steps 5–7. The only non-destructive rotation, and it now covers `user_settings` AND `notification_credentials` in one pass. |
 
 ## What this runbook does not cover
 
 Online re-wrap (impossible by construction — ADR 0010, Decision 1); a per-row key version (the
 downgrade path the design refuses); a KMS (deferred, named; and it would not fix process compromise
-anyway); and the Archimedes client's post-rotation 412 behaviour (unbuilt, unverified). A
+anyway); a separate master key for notification credentials (ADR 0016 deliberately shares the
+settings key in a separate cipher domain — there is no second key to rotate); and the Archimedes
+client's post-rotation 412 behaviour (unbuilt, unverified). A
 process-compromise runbook beyond Part B's table — host hardening, forensics, rebuild tooling — is
 a deployment document and outside this tree.
