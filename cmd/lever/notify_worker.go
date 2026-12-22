@@ -99,6 +99,13 @@ func notifyQueueFor(st store.Store) *store.PG {
 // buildNotifyQueue is the ONE call main.go's buildApp makes into this file, and it
 // returns nil for the one cause that makes a queue impossible: no database.
 //
+// THE FOURTH ARGUMENT IS THE PER-USER CHANNEL RESOLVER. buildApp passes the value
+// newNotifyCredentialResolver returns — a real nil when there is no database, no
+// master key, or no configured cipher. A real nil means the queue delivers over
+// the deployment channels alone; a typed-nil interface would make the queue call
+// ChannelsForUser on a nil pointer, which is why the resolver builder returns a
+// real nil rather than a nil *notifyCredentialResolver wrapped in the interface.
+//
 // THE TWO ARGUMENTS GO THROUGH TWO DIFFERENT SEAMS, and the row-type difference
 // between them is why one needs an adapter. QueueAddress is NotifyAddress, which
 // resolves a row's recipient AT DELIVERY rather than at submission (0009's section
@@ -123,7 +130,7 @@ func notifyQueueFor(st store.Store) *store.PG {
 // (the claim) and queue_loop.go (DrainOne, which sends after the claim has committed)
 // are the two files that enforce it, and the comment is recorded here because this is
 // the file that wires them together.
-func buildNotifyQueue(pg *store.PG, logger *slog.Logger, channels []notify.Notifier) *notify.Queue {
+func buildNotifyQueue(pg *store.PG, logger *slog.Logger, channels []notify.Notifier, resolver notify.QueueChannelResolver) *notify.Queue {
 	if pg == nil {
 		// The no-database case, and it is NOT logged here: store.Open has already
 		// warned at Warn level that LEVER_DATABASE_URL is unset, and a second line
@@ -131,7 +138,7 @@ func buildNotifyQueue(pg *store.PG, logger *slog.Logger, channels []notify.Notif
 		// buildNotifierAddress's nil is silent too.
 		return nil
 	}
-	return notify.NewQueue(newQueueStoreAdapter(pg), pg, notify.Prose{}, notify.NewFanout(logger, channels...), logger)
+	return notify.NewQueueWithResolver(newQueueStoreAdapter(pg), pg, notify.Prose{}, channels, resolver, logger)
 }
 
 // buildNotifyChannels is the fan-out's channel set, and it is ONE call into

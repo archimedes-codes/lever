@@ -67,6 +67,16 @@ type Queue struct {
 	prose   QueueProse
 	inner   Notifier
 	logger  *slog.Logger
+	// channels are the DEPLOYMENT channels the queue fans out over, in the
+	// fixed order ChannelConfig.Channels returned them. They are stored rather
+	// than only wrapped in inner's Fanout so deliver can append the per-user
+	// channels the resolver returns for the row's owner.
+	channels []Notifier
+	// resolver is the optional per-user channel resolver. nil means the
+	// deployment has no per-user channel wiring (no database, no master key,
+	// or a hand-built queue in a test); deliver then sends over the deployment
+	// channels alone.
+	resolver QueueChannelResolver
 	// sleep is the pause the queue takes before a retry, and it is a field so a
 	// test can make the waits free and assert on how many happened instead of
 	// waiting for them — retry.go's sleep/sleepForTests pair is the precedent.
@@ -85,23 +95,57 @@ type Queue struct {
 // a programming error and fails on the first pass rather than at construction, because
 // this package does not panic.
 //
+// NewQueue builds a queue with NO per-user resolver: delivery goes over the
+// notifier inner alone. cmd/lever's buildNotifyQueue uses NewQueueWithResolver
+// instead, which also carries the deployment channel set and the resolver.
+//
 // The four knobs are NOT parameters. retry.go's stated ground applies exactly — nothing
 // reads them as a decision input, so a LEVER_ variable would cost a dozen edits to buy
 // a knob no operator turns — and the batch and the budget are the two constants beside
 // this type's doc.
 func NewQueue(store QueueStore, address QueueAddress, prose QueueProse, inner Notifier, logger *slog.Logger) *Queue {
+	return newQueue(store, address, prose, nil, nil, logger, inner)
+}
+
+// NewQueueWithResolver returns a queue that resolves per-user channels at
+// delivery time, on top of the deployment channels.
+//
+// channels is the DEPLOYMENT channel set — the same slice buildNotifyChannels
+// returns and buildNotifier's fan-out was built over. deliver appends the
+// resolver's per-user channels AFTER these, so the fan-out order is
+// deployment-first, per-user-second, and any one acceptance still completes
+// the row (fanout.go's rule 3).
+//
+// resolver may be a real nil: a queue built with a nil resolver delivers over
+// the deployment channels alone, which is the no-database and the keyless
+// deployment's answer. A typed-nil resolver is a programming error the
+// composition root avoids by passing a real nil.
+//
+// The body is shared with NewQueue through newQueue; the two constructors
+// differ only in which fields they fill.
+func NewQueueWithResolver(store QueueStore, address QueueAddress, prose QueueProse, channels []Notifier, resolver QueueChannelResolver, logger *slog.Logger) *Queue {
+	inner := NewFanout(logger, channels...)
+	return newQueue(store, address, prose, channels, resolver, logger, inner)
+}
+
+// newQueue is the ONE constructor both NewQueue and NewQueueWithResolver call.
+// It defaults the logger, the sleep, the batch and the budget, and stores
+// whatever channel set and resolver the caller passed.
+func newQueue(store QueueStore, address QueueAddress, prose QueueProse, channels []Notifier, resolver QueueChannelResolver, logger *slog.Logger, inner Notifier) *Queue {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Queue{
-		store:   store,
-		address: address,
-		prose:   prose,
-		inner:   inner,
-		logger:  logger,
-		sleep:   sleepCtx,
-		batch:   QueueBatchLimit,
-		max:     QueueMaxAttempts,
+		store:    store,
+		address:  address,
+		prose:    prose,
+		inner:    inner,
+		channels: channels,
+		resolver: resolver,
+		logger:   logger,
+		sleep:    sleepCtx,
+		batch:    QueueBatchLimit,
+		max:      QueueMaxAttempts,
 	}
 }
 
@@ -260,8 +304,33 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 		return
 	}
 
+	// THE CHANNEL RESOLUTION, after the lease refresh and before the send.
+	// The deployment channels come first, the user's own channels after — the
+	// fixed order fan-out.go's rule 1 promises. A resolver error is a STORE
+	// failure, not a row failure: it is logged by type and the row is left for
+	// lease recovery, exactly like a refresh error. Broken credentials never
+	// reach the queue — the adapter skips them and returns only the channels
+	// it could build.
+	inner := q.inner
+	if q.resolver != nil {
+		userChannels, resolveErr := q.resolver.ChannelsForUser(ctx, row.UserID)
+		if resolveErr != nil {
+			q.logger.Error("notify: queue could not resolve per-user channels",
+				"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", resolveErr))
+			return
+		}
+		// One Fanout over the deployment channels followed by the user's
+		// channels. Any one acceptance still completes the row (fanout.go's
+		// rule 3), and an empty combined set still parks through the
+		// all-disabled arm.
+		channels := make([]Notifier, 0, len(q.channels)+len(userChannels))
+		channels = append(channels, q.channels...)
+		channels = append(channels, userChannels...)
+		inner = NewFanout(q.logger, channels...)
+	}
+
 	subject, body := q.prose.Prose(kind)
-	err = q.inner.Send(ctx, Message{To: address, Subject: subject, Body: body, Kind: kind})
+	err = inner.Send(ctx, Message{To: address, Subject: subject, Body: body, Kind: kind})
 	if err == nil {
 		if completeErr := q.store.CompleteNotification(ctx, row.ID, row.Attempts); completeErr != nil {
 			q.logger.Error("notify: queue could not complete a row",

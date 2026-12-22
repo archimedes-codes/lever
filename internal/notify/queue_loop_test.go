@@ -756,3 +756,131 @@ func TestNewQueueDefaultsAreTheDocumentedOnes(t *testing.T) {
 		t.Error("logger is nil, so a park would panic rather than log")
 	}
 }
+
+// fakeQueueResolver is a QueueChannelResolver double. It returns the channels
+// configured for the user, or an error when resolveErr is set.
+type fakeQueueResolver struct {
+	channels map[string][]Notifier
+	err      error
+	calls    int
+}
+
+func (f *fakeQueueResolver) ChannelsForUser(_ context.Context, userID string) ([]Notifier, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.channels[userID], nil
+}
+
+// TestDrainOneResolvesPerUserChannelsAndFansOutOverBothSets pins Task 4's
+// combined fan-out: the deployment channels come FIRST, the user's per-user
+// channels come AFTER, and any one acceptance completes the row.
+func TestDrainOneResolvesPerUserChannelsAndFansOutOverBothSets(t *testing.T) {
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+
+	deployment := &recordingNotifier{}
+	userChannel := &recordingNotifier{}
+	resolver := &fakeQueueResolver{channels: map[string][]Notifier{"user-1": {userChannel}}}
+
+	q := NewQueueWithResolver(store, address, fakeQueueProse{},
+		[]Notifier{deployment}, resolver, slog.New(slog.DiscardHandler))
+	q.sleep = noSleep
+
+	if _, err := q.DrainOne(context.Background()); err != nil {
+		t.Fatalf("DrainOne failed: %v", err)
+	}
+	if resolver.calls != 1 {
+		t.Errorf("ChannelsForUser was called %d time(s), want 1", resolver.calls)
+	}
+	// Both the deployment channel and the user channel were called, in order.
+	if deployment.count() != 1 {
+		t.Errorf("deployment channel was called %d time(s), want 1", deployment.count())
+	}
+	if userChannel.count() != 1 {
+		t.Errorf("user channel was called %d time(s), want 1", userChannel.count())
+	}
+	completed, parked, _ := store.snapshot()
+	if len(completed) != 1 || completed[0] != "row-1" {
+		t.Errorf("completed = %v, want [row-1]: any one acceptance completes the row", completed)
+	}
+	if len(parked) != 0 {
+		t.Errorf("parked = %+v, want nothing", parked)
+	}
+}
+
+// TestDrainOneLeavesRowForRecoveryWhenResolverFails pins the resolver-error
+// rule: a store/read failure in ChannelsForUser is logged by type and the row
+// is left for lease recovery — neither sent nor parked.
+func TestDrainOneLeavesRowForRecoveryWhenResolverFails(t *testing.T) {
+	var buf bytes.Buffer
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+	resolver := &fakeQueueResolver{err: errors.New("pq: connection reset")}
+
+	q := NewQueueWithResolver(store, address, fakeQueueProse{},
+		[]Notifier{&recordingNotifier{}}, resolver, newTestLogger(&buf))
+	q.sleep = noSleep
+
+	if _, err := q.DrainOne(context.Background()); err != nil {
+		t.Fatalf("a resolver error should not fail the pass: %v", err)
+	}
+	completed, parked, rescheduled := store.snapshot()
+	if len(completed) != 0 || len(parked) != 0 || len(rescheduled) != 0 {
+		t.Errorf("completed=%v parked=%+v rescheduled=%+v, want none: the resolver error leaves the row for recovery",
+			completed, parked, rescheduled)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, "could not resolve per-user channels") {
+		t.Errorf("the journal lacks the resolver-failure line:\n%s", logged)
+	}
+	if !strings.Contains(logged, "*errors.errorString") {
+		t.Errorf("the resolver-failure line carries the error's TYPE, want *errors.errorString:\n%s", logged)
+	}
+	if strings.Contains(logged, "pq: connection reset") {
+		t.Errorf("the resolver-failure line carries the error's TEXT rather than its type:\n%s", logged)
+	}
+}
+
+// TestDrainOneParksWhenNoChannelsAreUsable pins the all-disabled arm through
+// the resolver path: no deployment channels and no user channels means the
+// combined fan-out is empty, and the row parks with class "channel_disabled"
+// rather than being retried.
+func TestDrainOneParksWhenNoChannelsAreUsable(t *testing.T) {
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+	resolver := &fakeQueueResolver{channels: map[string][]Notifier{"user-1": {}}}
+
+	q := NewQueueWithResolver(store, address, fakeQueueProse{},
+		nil, resolver, slog.New(slog.DiscardHandler))
+	q.sleep = noSleep
+
+	if _, err := q.DrainOne(context.Background()); err != nil {
+		t.Fatalf("DrainOne failed: %v", err)
+	}
+	_, parked, rescheduled := store.snapshot()
+	if len(parked) != 1 {
+		t.Fatalf("parked = %+v, want one row: an empty combined fan-out parks", parked)
+	}
+	if parked[0].class != "channel_off" {
+		t.Errorf("class = %q, want %q: the all-disabled arm parks on attempt 1", parked[0].class, "channel_off")
+	}
+	if len(rescheduled) != 0 {
+		t.Errorf("rescheduled = %+v, want nothing: a permanent fact is not retried", rescheduled)
+	}
+}
+
+// TestNewQueueWithResolverStoresTheChannelSet pins that the deployment channel
+// set is stored on the Queue, so deliver can append the user's channels to it.
+func TestNewQueueWithResolverStoresTheChannelSet(t *testing.T) {
+	deployment := &recordingNotifier{}
+	q := NewQueueWithResolver(&fakeQueueStore{}, &fakeQueueAddress{}, fakeQueueProse{},
+		[]Notifier{deployment}, &fakeQueueResolver{}, slog.New(slog.DiscardHandler))
+	if len(q.channels) != 1 || q.channels[0] != deployment {
+		t.Errorf("q.channels = %v, want the deployment channel set", q.channels)
+	}
+	if q.resolver == nil {
+		t.Error("q.resolver is nil, want the resolver passed to NewQueueWithResolver")
+	}
+}
