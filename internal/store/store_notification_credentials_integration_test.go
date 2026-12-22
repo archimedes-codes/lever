@@ -5,6 +5,7 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -39,6 +40,16 @@ import (
 // bytes and internal/notifycred decides what they are, so the store's tests may
 // push anything JSON that jsonb will accept. That is the store's boundary, and
 // the tests pin it rather than crossing it.
+//
+// JSONB NORMALISATION: PostgreSQL's jsonb type stores JSON in a normalised
+// form — object keys are reordered and a space follows each colon. The store
+// returns this normalised form as-is (it does NOT re-serialise in Go), which is
+// correct for an opaque jsonb column. Tests therefore compare JSON
+// SEMANTICALLY (via credJSONEqual) rather than byte-for-byte. The settings
+// integration test (TestJSONBNormalisationIsTheDatabaseNotTheStore) pins the
+// exact normalised bytes for its own document; this file pins semantic
+// equality because the credential values are opaque and their exact byte
+// representation is the database's business, not the store's.
 
 const (
 	// credentialA is one channel's sealed value for user A.
@@ -58,6 +69,28 @@ const (
 // package, and two test binaries sharing one package cannot declare the same
 // helper twice.
 func credJSON(raw string) json.RawMessage { return json.RawMessage(raw) }
+
+// credJSONEqual asserts that two JSON documents are semantically equal. It
+// exists because PostgreSQL's jsonb type NORMALISES the JSON it stores:
+// object keys come back in the database's order (not the client's), and a
+// space follows each colon. A byte-for-byte string comparison would fail
+// against every correctly-stored row, so the tests compare parsed values
+// instead. The production store does NOT re-serialise in Go — it returns
+// PostgreSQL's normalisation as-is, which is the correct behaviour for an
+// opaque jsonb column.
+func credJSONEqual(t *testing.T, got, want json.RawMessage, what string) {
+	t.Helper()
+	var gotVal, wantVal interface{}
+	if err := json.Unmarshal(got, &gotVal); err != nil {
+		t.Fatalf("%s: got is not valid JSON: %v\nGot: %s", what, err, got)
+	}
+	if err := json.Unmarshal(want, &wantVal); err != nil {
+		t.Fatalf("%s: want is not valid JSON: %v\nWant: %s", what, err, want)
+	}
+	if !reflect.DeepEqual(gotVal, wantVal) {
+		t.Errorf("%s: got %s, want %s (semantic JSON equality)", what, got, want)
+	}
+}
 
 // credTestUser provisions a user through the store's own writer and returns the
 // id. The id is gen_random_uuid()::text, the house spelling, so a fixture
@@ -109,10 +142,7 @@ func TestCredentialFirstWriteCreatesTheRowAtVersionOne(t *testing.T) {
 	if !row.Enabled {
 		t.Error("read enabled = false, want true: the write said enabled")
 	}
-	if string(row.Sealed) != credentialA {
-		t.Errorf("read sealed = %s, want %s — the store must round-trip the opaque value byte for byte",
-			row.Sealed, credentialA)
-	}
+	credJSONEqual(t, row.Sealed, credJSON(credentialA), "read sealed")
 	if row.UserID != userID || row.Channel != "discord" {
 		t.Errorf("read row addresses (%q, %q), want (%q, discord)", row.UserID, row.Channel, userID)
 	}
@@ -153,10 +183,7 @@ func TestCredentialReadReturnsEnabledAndDisabledRows(t *testing.T) {
 	if row.Version != 2 {
 		t.Errorf("read version = %d, want 2 (the disable write bumped it)", row.Version)
 	}
-	if string(row.Sealed) != credentialB {
-		t.Errorf("disabled row's sealed = %s, want %s preserved: disabling must not destroy the credential",
-			row.Sealed, credentialB)
-	}
+	credJSONEqual(t, row.Sealed, credJSON(credentialB), "disabled row's sealed")
 }
 
 // TestCredentialReadMissingReturnsFoundFalse pins the miss arm: no row is not
@@ -212,16 +239,15 @@ func TestCredentialOwnershipPredicateKeepsUsersApart(t *testing.T) {
 	if err != nil || !foundA {
 		t.Fatalf("user A's row after user B's write: found=%v err=%v", foundA, err)
 	}
-	if string(rowA.Sealed) != credentialA || rowA.Version != 1 {
-		t.Errorf("user A's row was touched by user B's write: sealed=%s version=%d", rowA.Sealed, rowA.Version)
+	if rowA.Version != 1 {
+		t.Errorf("user A's row was touched by user B's write: version=%d", rowA.Version)
 	}
+	credJSONEqual(t, rowA.Sealed, credJSON(credentialA), "user A's row sealed")
 	rowB, foundB, err := p.ReadNotificationCredential(ctx, userB, "discord")
 	if err != nil || !foundB {
 		t.Fatalf("user B's row after its own write: found=%v err=%v", foundB, err)
 	}
-	if string(rowB.Sealed) != credentialB {
-		t.Errorf("user B's row holds %s, want %s", rowB.Sealed, credentialB)
-	}
+	credJSONEqual(t, rowB.Sealed, credJSON(credentialB), "user B's row sealed")
 }
 
 // TestCredentialCASUpdateIncrementsTheVersion pins the update half: a write at
@@ -249,9 +275,7 @@ func TestCredentialCASUpdateIncrementsTheVersion(t *testing.T) {
 	if row.Version != 2 || row.Enabled {
 		t.Errorf("row after the CAS write: version=%d enabled=%v, want 2/false", row.Version, row.Enabled)
 	}
-	if string(row.Sealed) != credentialC {
-		t.Errorf("row after the CAS write holds %s, want %s", row.Sealed, credentialC)
-	}
+	credJSONEqual(t, row.Sealed, credJSON(credentialC), "row after the CAS write")
 }
 
 // TestCredentialStaleWriteIsAConflict pins the stale arm: a write at a version
@@ -277,16 +301,18 @@ func TestCredentialStaleWriteIsAConflict(t *testing.T) {
 		t.Fatalf("stale write err = %v, want ErrNotificationCredentialConflict", err)
 	}
 
-	// And the stored value is byte-identical: the CAS refused before it could
-	// write, so nothing was touched.
+	// And the stored value is unchanged: the CAS refused before it could
+	// write, so nothing was touched. (jsonb normalises, so we compare
+	// semantically rather than byte-for-byte.)
 	row, found, err := p.ReadNotificationCredential(ctx, userID, "discord")
 	if err != nil || !found {
 		t.Fatalf("read after the stale write: found=%v err=%v", found, err)
 	}
-	if row.Version != 2 || string(row.Sealed) != credentialC || !row.Enabled {
-		t.Errorf("row after the stale write: version=%d sealed=%s enabled=%v — the stale write must not have landed",
-			row.Version, row.Sealed, row.Enabled)
+	if row.Version != 2 || !row.Enabled {
+		t.Errorf("row after the stale write: version=%d enabled=%v — the stale write must not have landed",
+			row.Version, row.Enabled)
 	}
+	credJSONEqual(t, row.Sealed, credJSON(credentialC), "row after the stale write")
 
 	// A write at a version that NEVER existed is the same answer: missing and
 	// stale are indistinguishable on the update path.
@@ -320,9 +346,7 @@ func TestCredentialConflictingInsertIsAConflict(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("read after the conflicting insert: found=%v err=%v", found, err)
 	}
-	if string(row.Sealed) != credentialA {
-		t.Errorf("row after the conflicting insert holds %s, want the winner %s", row.Sealed, credentialA)
-	}
+	credJSONEqual(t, row.Sealed, credJSON(credentialA), "row after the conflicting insert")
 }
 
 // TestCredentialDeleteThreeArms pins the delete matrix: deleted=true on success,
@@ -362,10 +386,10 @@ func TestCredentialDeleteThreeArms(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("read after the stale delete: found=%v err=%v", found, err)
 	}
-	if row.Version != 2 || string(row.Sealed) != credentialC {
-		t.Errorf("row after the stale delete: version=%d sealed=%s — the stale delete must not have landed",
-			row.Version, row.Sealed)
+	if row.Version != 2 {
+		t.Errorf("row after the stale delete: version=%d — the stale delete must not have landed", row.Version)
 	}
+	credJSONEqual(t, row.Sealed, credJSON(credentialC), "row after the stale delete")
 
 	// Arm 2/1: a delete at the CURRENT version 2 succeeds and the row is gone.
 	deleted, err = p.DeleteNotificationCredential(ctx, userID, "discord", 2)
