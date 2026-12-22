@@ -289,3 +289,12 @@ func buildNotifyCredentialService(cfg *config.Config) *notifycred.Service {
 	}
 	return notifycred.New(key)
 }
+
+// Task 4 wires buildNotifyCredentialService into the preferences routes; until
+// that wiring lands there is no caller to keep the compiler from reporting the
+// builder as unused. This package-level reference is the pin: it names the
+// builder's exact signature (func(*config.Config) *notifycred.Service) so a
+// signature change breaks the build here instead of at Task 4's call site, and
+// it changes no behavior — Task 4's planned wiring and every public signature
+// stay exactly as approved.
+var _ func(*config.Config) *notifycred.Service = buildNotifyCredentialService
