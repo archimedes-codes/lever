@@ -23,8 +23,10 @@ package notify
 //     infrastructure accounting;
 //   - the provider cap and provider policy read send_attempts, never
 //     attempts: a row claimed far past the old cap with a fresh provider
-//     budget is sent, and a row whose provider budget is spent parks with
-//     the provider's class rather than "attempts_exhausted".
+//     budget is sent; a row claimed with its provider budget already spent
+//     parks as "attempts_exhausted" without another send; and the max-th
+//     provider failure itself parks with the provider's cause through
+//     QueueNext rule 8 rather than "attempts_exhausted".
 //
 // Nothing here needs a database or an environment variable: the store is the
 // in-memory fake from queue_fake_test.go, and the sleeps are counted rather
@@ -364,8 +366,10 @@ func TestDrainOneDoesNotPauseForInfrastructureBackoff(t *testing.T) {
 // TestDrainOneProviderCapReadsSendAttemptsNotAttempts is the accounting split
 // stated at the loop: the park decision reads the durable PROVIDER budget, not
 // the claim counter. A row claimed far past the old cap with a fresh provider
-// budget is delivered; a row whose provider budget is spent parks with the
-// provider's class, never "attempts_exhausted" because of claims.
+// budget is delivered; a row claimed with its provider budget already spent
+// parks as "attempts_exhausted" without another send, and the max-th provider
+// failure itself parks with the provider's class through QueueNext rule 8 —
+// never "attempts_exhausted", because the row reached the cap by being sent.
 func TestDrainOneProviderCapReadsSendAttemptsNotAttempts(t *testing.T) {
 	t.Run("a row claimed past the old cap with a fresh budget is sent", func(t *testing.T) {
 		// attempts = QueueMaxAttempts+5 would have parked under the old rule;

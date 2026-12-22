@@ -117,6 +117,50 @@ func TestDrainOneAllowsExactlyOneSendBelowTheProviderCap(t *testing.T) {
 			t.Errorf("rescheduled = %+v, want nothing: the budget is spent", rescheduled)
 		}
 	})
+
+	t.Run("a row claimed with the budget already spent gets no ninth send", func(t *testing.T) {
+		// send_attempts = max: the provider budget (QueueMaxAttempts sends,
+		// first send included) is already spent when the row is claimed — the
+		// eighth send happened, and its outcome write (park, complete, or
+		// reschedule) never landed, so the row was reclaimed. The cap check in
+		// DrainOne parks it as "attempts_exhausted" WITHOUT a send: a ninth
+		// send would exceed the documented budget and, when the eighth send
+		// was in fact accepted by the provider but its completion write
+		// failed, would duplicate a notification the user already received.
+		// QueueNext rule 8 is the parking arm for the eighth failure itself
+		// (post-send count reaches max); this arm covers the reclaim of a row
+		// whose budget is spent. The notifier succeeds on purpose: the sharp
+		// edge is a row whose last send may have been accepted, and the only
+		// safe answer at a spent budget is to park, not to send again.
+		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", QueueMaxAttempts+3, QueueMaxAttempts)}}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		inner := &recordingNotifier{}
+		q := newTestQueue(store, address, inner)
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		if inner.count() != 0 {
+			t.Errorf("inner.Send was reached %d time(s), want 0: a row claimed with a spent provider budget parks without a ninth send", inner.count())
+		}
+		if len(store.marked) != 0 {
+			t.Errorf("MarkSendAttempted was called %d time(s), want 0: no send is authorized at a spent budget", len(store.marked))
+		}
+		if address.calls != 0 {
+			t.Errorf("NotifyAddress was reached %d time(s), want 0: the cap check runs before address resolution", address.calls)
+		}
+		_, parked, rescheduled := store.snapshot()
+		if len(parked) != 1 {
+			t.Fatalf("parked = %+v, want one row: the spent budget parks", parked)
+		}
+		if parked[0].class != "attempts_exhausted" {
+			t.Errorf("class = %q, want %q: a row claimed with a spent provider budget parks as attempts_exhausted",
+				parked[0].class, "attempts_exhausted")
+		}
+		if len(rescheduled) != 0 {
+			t.Errorf("rescheduled = %+v, want nothing: the budget is spent", rescheduled)
+		}
+	})
 }
 
 // fakeQueueResolver is a QueueChannelResolver double. It returns the channels

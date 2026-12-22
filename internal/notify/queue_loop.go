@@ -219,11 +219,22 @@ func (q *Queue) DrainOne(ctx context.Context) (int, error) {
 		// address or touching a channel. A row claimed many times with
 		// send_attempts still zero has spent no provider budget at all and is
 		// delivered: repeated claims are the fence's business, not the budget's.
-		// A row at exactly the cap is NOT parked here: it gets one final send,
-		// and its outcome decides — QueueNext's rule 8 parks a failure with the
-		// provider's cause, a success completes. The claim SQL does NOT exclude
-		// capped rows; this single check covers every way a row arrives with a
-		// spent budget.
+		// THE BOUNDARY IS `>=`, NOT THE ORIGINAL `attempts > max`: the old counter
+		// counted CLAIMS, so a row at attempts == max had often been sent fewer
+		// times than that and deserved one final send. send_attempts counts
+		// authorized provider sends, so a row claimed at send_attempts == max has
+		// spent its whole budget — QueueMaxAttempts sends, first send included —
+		// and parks here without another send. The final send is the max-th one,
+		// claimed at send_attempts == max-1 (below the cap): its outcome decides,
+		// because deliver passes the post-send count to QueueNext, whose rule 8
+		// parks a failure at that count with the provider's cause and lets a
+		// success complete. A row reclaimed at send_attempts == max — the eighth
+		// send's outcome write never landed, or a crash after the authorization —
+		// is parked rather than sent a ninth time: the budget is spent, and when
+		// the eighth send was accepted but its completion write failed, another
+		// send would duplicate a notification the user already received. The
+		// claim SQL does NOT exclude capped rows; this single check covers every
+		// way a row arrives with a spent budget.
 		if row.SendAttempts >= q.max {
 			q.park(ctx, row, "attempts_exhausted")
 			continue
