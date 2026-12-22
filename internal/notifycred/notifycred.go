@@ -24,8 +24,9 @@
 // kept apart by the HKDF salt and info and by the purpose bound into the AAD:
 // a ciphertext sealed for settings cannot be opened here, and a notification
 // credential cannot be opened by the settings cipher.
-// TestWrongPurposeCannotOpen proves it in both directions' favour — the
-// notification side is the one asserted here.
+// TestWrongPurposeCannotOpen pins the settings→notifycred direction here, and
+// TestSettingsCipherCannotOpenANotificationCredential pins the reverse, so both
+// directions are asserted.
 //
 // WHAT THIS BUYS, AND WHAT IT CANNOT. A leak of the storage layer yields
 // ciphertext and therefore yields nothing, provided the key is not also

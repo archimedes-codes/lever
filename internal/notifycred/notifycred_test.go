@@ -248,6 +248,14 @@ func TestSealAndOpenRejectAnUnconfiguredService(t *testing.T) {
 // notification domain, and vice versa. The two packages derive their DEKs
 // from different HKDF salt/info, so the same master key yields different
 // keys per domain — and a settings-sealed blob opened here fails GCM.
+//
+// BOTH DIRECTIONS ARE ASSERTED. The first half (settings-sealed opened by the
+// notification cipher) is below. The reverse — a notification-sealed blob
+// opened by the settings cipher — is in
+// TestSettingsCipherCannotOpenANotificationCredential, because the settings
+// package's own test file is the natural home for an assertion about the
+// settings cipher's Open. ADR 0016 names both directions; this file and that
+// one together pin them.
 func TestWrongPurposeCannotOpen(t *testing.T) {
 	ctx := context.Background()
 
@@ -264,6 +272,32 @@ func TestWrongPurposeCannotOpen(t *testing.T) {
 	notifyCipher := notifycred.New([]byte(testMasterKey))
 	if _, err := notifyCipher.Open(ctx, "user-1", notifycred.ChannelDiscord, sealed); !errors.Is(err, notifycred.ErrUndecryptable) {
 		t.Errorf("Open of a settings-domain ciphertext = %v, want ErrUndecryptable: the purposes must be domain-separated", err)
+	}
+}
+
+// TestSettingsCipherCannotOpenANotificationCredential pins the REVERSE
+// direction of ADR 0016's domain separation: a blob sealed by the
+// notification cipher must not open with the settings cipher. The two
+// packages derive their DEKs from different HKDF salt/info and bind different
+// purposes into the AAD, so the same master key yields different keys per
+// domain and GCM authentication fails.
+//
+// This test lives in the notifycred package's test file because it needs both
+// ciphers; the settings package's own test file cannot import notifycred
+// without creating the import edge the architecture forbids. The assertion is
+// about the settings cipher's Open, so it is named for that direction.
+func TestSettingsCipherCannotOpenANotificationCredential(t *testing.T) {
+	ctx := context.Background()
+
+	notifyCipher := notifycred.New([]byte(testMasterKey))
+	sealed, err := notifyCipher.Seal(ctx, "user-1", notifycred.ChannelDiscord, []byte(plaintext))
+	if err != nil {
+		t.Fatalf("notifycred seal returned an error: %v", err)
+	}
+
+	settingsCipher := settings.New([]byte(testMasterKey))
+	if _, err := settingsCipher.Open(ctx, "user-1", sealed); !errors.Is(err, settings.ErrUndecryptable) {
+		t.Errorf("settings Open of a notification-domain ciphertext = %v, want settings.ErrUndecryptable: the purposes must be domain-separated in both directions", err)
 	}
 }
 
