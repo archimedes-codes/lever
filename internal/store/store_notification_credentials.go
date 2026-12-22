@@ -403,6 +403,7 @@ func (p *PG) ReadNotificationCredential(ctx context.Context, userID, channel str
 // a row that exists has been written.
 //
 // Returns ErrDisabled when no pool exists.
+
 // ListNotificationCredentialsAfter returns up to limit rows from
 // (user_id, channel) AFTER the composite cursor, in (user_id, channel) order,
 // and is the ONLY notification-credentials statement in this package with no
