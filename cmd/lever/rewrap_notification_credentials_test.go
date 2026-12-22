@@ -111,9 +111,9 @@ func rewrapCredentialRow(userID, channel string, sealed json.RawMessage, enabled
 
 // rewrapSealCredentialUnder seals a plaintext credential under the named key
 // for (user, channel), the way the website's save action would.
-func rewrapSealCredentialUnder(t *testing.T, userID string, channel notifycred.Channel, masterKey []byte, plaintext string) json.RawMessage {
+func rewrapSealCredentialUnder(ctx context.Context, t *testing.T, userID string, channel notifycred.Channel, masterKey []byte, plaintext string) json.RawMessage {
 	t.Helper()
-	sealed, err := notifycred.New(masterKey).Seal(t.Context(), userID, channel, []byte(plaintext))
+	sealed, err := notifycred.New(masterKey).Seal(ctx, userID, channel, []byte(plaintext))
 	if err != nil {
 		t.Fatalf("sealing the fixture credential: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestRewrapNotificationCredentialMovesBetweenKeysWithoutLosingItsPlaintext(t
 	oldKey, newKey := rewrapCredentialFixtureKeys(t)
 
 	const userID = "user-rewrap-cred-1"
-	original := rewrapSealCredentialUnder(t, userID, notifycred.ChannelDiscord, oldKey, testRewrapCredentialDoc)
+	original := rewrapSealCredentialUnder(ctx, t, userID, notifycred.ChannelDiscord, oldKey, testRewrapCredentialDoc)
 	writer := &rewrapFakeCredentialWriter{mode: rewrapFakeModeOK}
 	counters := &rewrapCounters{}
 	handler := &notificationRewrapRowHandler{
@@ -199,7 +199,7 @@ func TestRewrapNotificationCredentialSkipsCurrentAndFailsUndecryptable(t *testin
 
 	t.Run("already current is skipped", func(t *testing.T) {
 		const userID = "user-rewrap-cred-2"
-		current := rewrapSealCredentialUnder(t, userID, notifycred.ChannelSlack, newKey, testRewrapCredentialDoc)
+		current := rewrapSealCredentialUnder(ctx, t, userID, notifycred.ChannelSlack, newKey, testRewrapCredentialDoc)
 		writer := &rewrapFakeCredentialWriter{mode: rewrapFakeModeOK}
 		counters := &rewrapCounters{}
 		handler := &notificationRewrapRowHandler{
@@ -244,7 +244,7 @@ func TestRewrapNotificationCredentialDryRunConflictAndHardError(t *testing.T) {
 	ctx := t.Context()
 	oldKey, newKey := rewrapCredentialFixtureKeys(t)
 	const userID = "user-rewrap-cred-4"
-	doc := rewrapSealCredentialUnder(t, userID, notifycred.ChannelPushover, oldKey, testRewrapCredentialDoc)
+	doc := rewrapSealCredentialUnder(ctx, t, userID, notifycred.ChannelPushover, oldKey, testRewrapCredentialDoc)
 
 	tests := []struct {
 		name    string
@@ -305,7 +305,7 @@ func TestRewrapNotificationCredentialsWalkAdvancesTheCompositeCursor(t *testing.
 	oldKey, newKey := rewrapCredentialFixtureKeys(t)
 
 	garbage := json.RawMessage(`"bm90LWEta2V5LWJ1dC1hLXZhbGlkLWJsb2ItZm9ybWF0` + strings.Repeat("A", 24) + `"`)
-	good := rewrapSealCredentialUnder(t, "user-a", notifycred.ChannelDiscord, oldKey, testRewrapCredentialDoc)
+	good := rewrapSealCredentialUnder(ctx, t, "user-a", notifycred.ChannelDiscord, oldKey, testRewrapCredentialDoc)
 	reader := &rewrapFakeCredentialReader{pages: [][]store.NotificationCredentialRow{
 		// Page one: a good row and a FAILED row. The cursor must still
 		// advance past both, or a resume would re-read this page forever.
@@ -313,7 +313,7 @@ func TestRewrapNotificationCredentialsWalkAdvancesTheCompositeCursor(t *testing.
 			rewrapCredentialRow("user-b", "slack", garbage, true, 1)},
 		// Page two: one row already current under the new key.
 		{rewrapCredentialRow("user-c", "pushover",
-			rewrapSealCredentialUnder(t, "user-c", notifycred.ChannelPushover, newKey, testRewrapCredentialDoc), true, 1)},
+			rewrapSealCredentialUnder(ctx, t, "user-c", notifycred.ChannelPushover, newKey, testRewrapCredentialDoc), true, 1)},
 	}}
 	writer := &rewrapFakeCredentialWriter{mode: rewrapFakeModeOK}
 	var stdout, stderr bytes.Buffer
@@ -403,7 +403,7 @@ func TestRewrapNotificationCredentialsNeverPrintAKeyPlaintextOrCiphertext(t *tes
 	oldKey, newKey := rewrapCredentialFixtureKeys(t)
 
 	garbage := json.RawMessage(`"bm90LWEta2V5LWJ1dC1hLXZhbGlkLWJsb2ItZm9ybWF0` + strings.Repeat("A", 24) + `"`)
-	sealedOld := rewrapSealCredentialUnder(t, "user-leak", notifycred.ChannelDiscord, oldKey, testRewrapCredentialDoc)
+	sealedOld := rewrapSealCredentialUnder(ctx, t, "user-leak", notifycred.ChannelDiscord, oldKey, testRewrapCredentialDoc)
 	reader := &rewrapFakeCredentialReader{pages: [][]store.NotificationCredentialRow{
 		{rewrapCredentialRow("user-leak", "discord", sealedOld, true, 1),
 			rewrapCredentialRow("user-leak-2", "slack", garbage, true, 1)},
@@ -463,10 +463,11 @@ func (rewrapFailingSettingsReader) ListUserSettingsAfter(ctx context.Context, cu
 // the settings walk has a hard error its summary has already printed, the
 // error is returned, and the notification walk is NEVER started.
 func TestRunRewrapWalksSettingsHardErrorStopsTheRun(t *testing.T) {
+	ctx := t.Context()
 	oldKey, newKey := rewrapCredentialFixtureKeys(t)
 	credReader := &rewrapFakeCredentialReader{pages: [][]store.NotificationCredentialRow{
 		{rewrapCredentialRow("user-a", "discord",
-			rewrapSealCredentialUnder(t, "user-a", notifycred.ChannelDiscord, oldKey, testRewrapCredentialDoc), true, 1)},
+			rewrapSealCredentialUnder(ctx, t, "user-a", notifycred.ChannelDiscord, oldKey, testRewrapCredentialDoc), true, 1)},
 	}}
 	var stdout, stderr bytes.Buffer
 	opts := &rewrapOptions{
@@ -499,12 +500,13 @@ func TestRunRewrapWalksSettingsHardErrorStopsTheRun(t *testing.T) {
 // summary and returns the error; row-level failures in either walk return a
 // non-nil error; two clean walks return nil.
 func TestRunRewrapWalksRunsBothWalksAndReportsPartialFailures(t *testing.T) {
+	ctx := t.Context()
 	oldKey, newKey := rewrapCredentialFixtureKeys(t)
 	garbageSettings := json.RawMessage(`"bm90LWEta2V5LWJ1dC1hLXZhbGlkLWJsb2ItZm9ybWF0` + strings.Repeat("A", 24) + `"`)
 	garbageCredential := json.RawMessage(`"bm90LWEta2V5LWJ1dC1hLXZhbGlkLWJsb2ItZm9ybWF0` + strings.Repeat("A", 24) + `"`)
 	goodCredential := func(userID string, channel notifycred.Channel) store.NotificationCredentialRow {
 		return rewrapCredentialRow(userID, string(channel),
-			rewrapSealCredentialUnder(t, userID, channel, oldKey, testRewrapCredentialDoc), true, 1)
+			rewrapSealCredentialUnder(ctx, t, userID, channel, oldKey, testRewrapCredentialDoc), true, 1)
 	}
 
 	tests := []struct {
