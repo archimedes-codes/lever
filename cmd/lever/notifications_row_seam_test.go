@@ -37,7 +37,7 @@ import (
 )
 
 // seamRowFields is the queue seam's contract, spelled as a literal so it is readable
-// without running anything: four fields, in this order, with these types.
+// without running anything: six fields, in this order, with these types.
 //
 // THE TYPES ARE `string` AND `int`, AND THERE IS NO notify.Kind ANYWHERE. notify.Kind is
 // `type Kind string`, which is NOT identical to string, so a Kind on one side of the seam
@@ -48,6 +48,8 @@ var seamRowFields = []struct{ name, kind string }{
 	{"UserID", "string"},
 	{"Kind", "string"},
 	{"Attempts", "int"},
+	{"SendAttempts", "int"},
+	{"InfraAttempts", "int"},
 }
 
 // TestQueueSeamRowShapesAgreeFieldByNameOrderAndType is the seam's pin, and the reason it
@@ -190,14 +192,16 @@ func TestQueueSeamIsUntypedOnPurpose(t *testing.T) {
 	}
 }
 
-// THE CONTRACT AS A LITERAL, for the reader who never runs the test: four fields, this
+// THE CONTRACT AS A LITERAL, for the reader who never runs the test: six fields, this
 // order, these types. It is asserted by TestQueueSeamRowShapesAgreeFieldByNameOrderAndType
 // through seamRowFields above, and restated here so the shape is visible in the file
 // rather than only in a diff.
 //
 //	store.NotificationRow / notify.QueueRow
-//	  ID       string
-//	  UserID   string
-//	  Kind     string   // notify.Kind on neither side
-//	  Attempts int
+//	  ID           string
+//	  UserID       string
+//	  Kind         string   // notify.Kind on neither side
+//	  Attempts     int
+//	  SendAttempts int
+//	  InfraAttempts int
 var _ = seamRowFields

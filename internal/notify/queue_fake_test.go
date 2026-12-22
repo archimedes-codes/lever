@@ -236,9 +236,18 @@ func newTestQueue(store QueueStore, address QueueAddress, inner Notifier) *Queue
 }
 
 // queueRow is one claimed row as the fixture hands it over, wrapped in an `any` so
-// the queue's type assertion is the real one.
-func queueRow(id, userID, kind string, attempts int) any {
-	return QueueRow{ID: id, UserID: userID, Kind: kind, Attempts: attempts}
+// the queue's type assertion is the real one. The optional counters keep existing
+// four-argument fixtures source-compatible while allowing recovery fixtures to
+// provide both durable counters.
+func queueRow(id, userID, kind string, attempts int, counters ...int) any {
+	row := QueueRow{ID: id, UserID: userID, Kind: kind, Attempts: attempts}
+	if len(counters) > 0 {
+		row.SendAttempts = counters[0]
+	}
+	if len(counters) > 1 {
+		row.InfraAttempts = counters[1]
+	}
+	return row
 }
 
 // fakePgError is the shape of a driver error whose SQLSTATE the queue reads. It is

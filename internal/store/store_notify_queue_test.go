@@ -77,6 +77,12 @@ func TestNotificationQueueMethodsRejectADisconnectedStore(t *testing.T) {
 	if _, err := p.RefreshNotificationLease(ctx, "row-1", 1, time.Minute); !errors.Is(err, ErrDisabled) {
 		t.Errorf("RefreshNotificationLease() err = %v, want ErrDisabled", err)
 	}
+	if _, err := p.MarkSendAttempted(ctx, "row-1", 1); !errors.Is(err, ErrDisabled) {
+		t.Errorf("MarkSendAttempted() err = %v, want ErrDisabled", err)
+	}
+	if err := p.RescheduleInfrastructure(ctx, "row-1", 1, time.Now(), 1, "infrastructure"); !errors.Is(err, ErrDisabled) {
+		t.Errorf("RescheduleInfrastructure() err = %v, want ErrDisabled", err)
+	}
 	if _, err := p.PurgeNotifications(ctx, time.Now()); !errors.Is(err, ErrDisabled) {
 		t.Errorf("PurgeNotifications() err = %v, want ErrDisabled", err)
 	}
@@ -117,7 +123,7 @@ func TestClaimNotificationsSQLIsACTEWithSkipLockedOverBothWorkableArms(t *testin
 		{"SKIP LOCKED, which is the work distribution rather than a correctness failure",
 			"FOR UPDATE SKIP LOCKED"},
 		{"the worker needs the row back, so the claim is the one statement with RETURNING",
-			"RETURNING q.id, q.user_id, q.kind, q.attempts"},
+			"RETURNING q.id, q.user_id, q.kind, q.attempts, q.send_attempts, q.infra_attempts"},
 	} {
 		if !strings.Contains(claimNotificationsSQL, want.needle) {
 			t.Errorf("claimNotificationsSQL is missing %s:\n%s", want.what, claimNotificationsSQL)
@@ -161,6 +167,8 @@ func TestOnlyTheClaimCarriesSkipLocked(t *testing.T) {
 		"rescheduleNotificationSQL":   rescheduleNotificationSQL,
 		"parkNotificationSQL":         parkNotificationSQL,
 		"refreshNotificationLeaseSQL": refreshNotificationLeaseSQL,
+		"markSendAttemptedSQL":        markSendAttemptedSQL,
+		"rescheduleInfrastructureSQL": rescheduleInfrastructureSQL,
 		"purgeNotificationsSQL":       purgeNotificationsSQL,
 	}
 
@@ -234,6 +242,8 @@ func TestOnlyTheClaimAndTheEnqueueReturnRows(t *testing.T) {
 		"rescheduleNotificationSQL":   rescheduleNotificationSQL,
 		"parkNotificationSQL":         parkNotificationSQL,
 		"refreshNotificationLeaseSQL": refreshNotificationLeaseSQL,
+		"markSendAttemptedSQL":        markSendAttemptedSQL,
+		"rescheduleInfrastructureSQL": rescheduleInfrastructureSQL,
 		"purgeNotificationsSQL":       purgeNotificationsSQL,
 	} {
 		wantReturning := name == "enqueueNotificationSQL" || name == "claimNotificationsSQL"
@@ -271,6 +281,8 @@ func TestTheThreeIdKeyedStatementsAreGatedOnTheSendingStatus(t *testing.T) {
 		"rescheduleNotificationSQL":   rescheduleNotificationSQL,
 		"parkNotificationSQL":         parkNotificationSQL,
 		"refreshNotificationLeaseSQL": refreshNotificationLeaseSQL,
+		"markSendAttemptedSQL":        markSendAttemptedSQL,
+		"rescheduleInfrastructureSQL": rescheduleInfrastructureSQL,
 	} {
 		if !strings.Contains(sql, "AND status = 'sending'") {
 			t.Errorf("%s is not gated on `status = 'sending'`, so a second worker's statement "+
@@ -375,8 +387,8 @@ func TestEnqueueNotificationBindsUserThenKindAndNamesNoDefaultedColumn(t *testin
 
 	// The column list must not name a column 0009 defaults, and `status` is the one
 	// whose omission is load-bearing rather than tidy.
-	for _, unwanted := range []string{"status", "not_before", "attempts", "max_attempts",
-		"locked_until", "finalized_at", "created_at"} {
+	for _, unwanted := range []string{"status", "not_before", "attempts", "send_attempts", "infra_attempts",
+		"max_attempts", "locked_until", "finalized_at", "created_at"} {
 		if strings.Contains(strings.Split(enqueueNotificationSQL, "VALUES")[0], unwanted) {
 			t.Errorf("enqueueNotificationSQL names %q in its column list, but 0009 defaults it "+
 				"and writing it by hand is a second place the default has to be right:\n%s",
@@ -402,6 +414,8 @@ func TestTheQueueStatementsCarryNoHandWrittenTransactionControl(t *testing.T) {
 		"rescheduleNotificationSQL":   rescheduleNotificationSQL,
 		"parkNotificationSQL":         parkNotificationSQL,
 		"refreshNotificationLeaseSQL": refreshNotificationLeaseSQL,
+		"markSendAttemptedSQL":        markSendAttemptedSQL,
+		"rescheduleInfrastructureSQL": rescheduleInfrastructureSQL,
 		"purgeNotificationsSQL":       purgeNotificationsSQL,
 	} {
 		for _, unwanted := range []string{"BEGIN", "COMMIT", "ROLLBACK"} {
@@ -466,6 +480,49 @@ func TestQueueMaxAttemptsMatchesTheMigrationDefault(t *testing.T) {
 	}
 }
 
+func TestRecoveryCounterStatementsAreFencedToTheCurrentClaim(t *testing.T) {
+	const wantSend = "UPDATE notification_queue SET send_attempts = send_attempts + 1 WHERE id = $1 AND status = 'sending' AND attempts = $2"
+	if markSendAttemptedSQL != wantSend {
+		t.Errorf("markSendAttemptedSQL = %q, want %q", markSendAttemptedSQL, wantSend)
+	}
+
+	const wantInfrastructure = `UPDATE notification_queue
+     SET status = 'pending',
+         not_before = $3,
+         infra_attempts = $4,
+         last_error_class = $5,
+         locked_until = NULL
+   WHERE id = $1
+     AND status = 'sending'
+     AND attempts = $2`
+	if rescheduleInfrastructureSQL != wantInfrastructure {
+		t.Errorf("rescheduleInfrastructureSQL = %q, want %q", rescheduleInfrastructureSQL, wantInfrastructure)
+	}
+
+	for name, sql := range map[string]string{
+		"markSendAttemptedSQL":        markSendAttemptedSQL,
+		"rescheduleInfrastructureSQL": rescheduleInfrastructureSQL,
+	} {
+		if strings.Contains(sql, "FOR UPDATE") || strings.Contains(sql, "SKIP LOCKED") {
+			t.Errorf("%s takes a row lock: the existing claim fence is the lock's replacement:\n%s", name, sql)
+		}
+	}
+	setClause := func(sql string) string {
+		set := strings.SplitN(sql, " SET ", 2)
+		if len(set) != 2 {
+			return ""
+		}
+		return strings.SplitN(set[1], " WHERE ", 2)[0]
+	}
+	if strings.Contains(setClause(markSendAttemptedSQL), " attempts = ") {
+		t.Errorf("markSendAttemptedSQL writes the claim fence in its SET list:\n%s", markSendAttemptedSQL)
+	}
+	if strings.Contains(setClause(rescheduleInfrastructureSQL), " attempts = ") ||
+		strings.Contains(setClause(rescheduleInfrastructureSQL), " send_attempts = ") {
+		t.Errorf("rescheduleInfrastructureSQL writes attempts or send_attempts:\n%s", rescheduleInfrastructureSQL)
+	}
+}
+
 // TestNotificationRowCarriesNoAddress is the at-rest property asserted on the Go type
 // rather than on the schema, and it is the assertion that survives a future card adding
 // a column to NotificationRow.
@@ -481,7 +538,7 @@ func TestQueueMaxAttemptsMatchesTheMigrationDefault(t *testing.T) {
 func TestNotificationRowCarriesNoAddress(t *testing.T) {
 	rowType := reflect.TypeOf(NotificationRow{})
 
-	wantFields := []string{"ID", "UserID", "Kind", "Attempts"}
+	wantFields := []string{"ID", "UserID", "Kind", "Attempts", "SendAttempts", "InfraAttempts"}
 	if rowType.NumField() != len(wantFields) {
 		t.Fatalf("NotificationRow has %d fields, want %d (%v): the row is an owner id and a kind "+
 			"and NOTHING a dump could read as a recipient", rowType.NumField(), len(wantFields),

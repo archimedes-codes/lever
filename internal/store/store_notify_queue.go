@@ -142,7 +142,7 @@ UPDATE notification_queue AS q
        attempts = q.attempts + 1
   FROM next
  WHERE q.id = next.id
-RETURNING q.id, q.user_id, q.kind, q.attempts`
+RETURNING q.id, q.user_id, q.kind, q.attempts, q.send_attempts, q.infra_attempts`
 
 // rescheduleNotificationSQL records one failed attempt, puts the row BACK IN THE
 // QUEUE, and says when to try again.
@@ -273,6 +273,23 @@ const refreshNotificationLeaseSQL = `UPDATE notification_queue
      AND status = 'sending'
      AND attempts = $3`
 
+// markSendAttemptedSQL authorizes one provider send for the claim that owns the
+// row. send_attempts is the provider budget; attempts remains the claim fence.
+const markSendAttemptedSQL = `UPDATE notification_queue SET send_attempts = send_attempts + 1 WHERE id = $1 AND status = 'sending' AND attempts = $2`
+
+// rescheduleInfrastructureSQL returns a row to pending after a confirmed
+// pre-send infrastructure failure. It records the infrastructure count and
+// backoff without consuming the provider budget or parking the row.
+const rescheduleInfrastructureSQL = `UPDATE notification_queue
+     SET status = 'pending',
+         not_before = $3,
+         infra_attempts = $4,
+         last_error_class = $5,
+         locked_until = NULL
+   WHERE id = $1
+     AND status = 'sending'
+     AND attempts = $2`
+
 // ClaimNotifications takes up to `limit` rows the queue owes — the DUE ones plus any
 // whose lease has EXPIRED — leases each for `lease`, and returns them. An empty slice
 // is a real answer — the queue is empty or everything due is already leased — and it
@@ -357,7 +374,7 @@ func (p *PG) ClaimNotifications(ctx context.Context, limit int, lease time.Durat
 	claimed := []any{}
 	for rows.Next() {
 		var row NotificationRow
-		if err := rows.Scan(&row.ID, &row.UserID, &row.Kind, &row.Attempts); err != nil {
+		if err := rows.Scan(&row.ID, &row.UserID, &row.Kind, &row.Attempts, &row.SendAttempts, &row.InfraAttempts); err != nil {
 			return nil, fmt.Errorf("store: claim notifications: scan: %w", err)
 		}
 		claimed = append(claimed, row)
@@ -440,4 +457,32 @@ func (p *PG) RefreshNotificationLease(ctx context.Context, id string, attempts i
 		return false, fmt.Errorf("store: refresh notification lease %s: %w", id, err)
 	}
 	return tag.RowsAffected() > 0, nil
+}
+
+// MarkSendAttempted authorizes one provider send while the row is still this
+// worker's claim. The boolean reports whether the fenced write changed a row.
+func (p *PG) MarkSendAttempted(ctx context.Context, id string, attempts int) (bool, error) {
+	if p.pool == nil {
+		return false, fmt.Errorf("store: mark send attempted: %w", ErrDisabled)
+	}
+
+	tag, err := p.pool.Exec(ctx, markSendAttemptedSQL, id, attempts)
+	if err != nil {
+		return false, fmt.Errorf("store: mark send attempted %s: %w", id, err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// RescheduleInfrastructure records a confirmed pre-send infrastructure failure
+// and returns the row to pending with infrastructure backoff. Zero rows affected
+// is a stale-outcome no-op, not an error.
+func (p *PG) RescheduleInfrastructure(ctx context.Context, id string, attempts int, notBefore time.Time, infraAttempts int, errorClass string) error {
+	if p.pool == nil {
+		return fmt.Errorf("store: reschedule infrastructure: %w", ErrDisabled)
+	}
+
+	if _, err := p.pool.Exec(ctx, rescheduleInfrastructureSQL, id, attempts, notBefore, infraAttempts, errorClass); err != nil {
+		return fmt.Errorf("store: reschedule infrastructure %s: %w", id, err)
+	}
+	return nil
 }

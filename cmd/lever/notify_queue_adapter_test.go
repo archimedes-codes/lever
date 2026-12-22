@@ -82,6 +82,12 @@ func TestQueueStoreAdapterDelegatesOutcomesToTheStore(t *testing.T) {
 	if _, err := adapter.RefreshNotificationLease(ctx, "row-1", 3, time.Minute); !errors.Is(err, store.ErrDisabled) {
 		t.Errorf("RefreshNotificationLease() err = %v, want ErrDisabled: the call did not reach the store", err)
 	}
+	if _, err := adapter.(*queueStoreAdapter).MarkSendAttempted(ctx, "row-1", 3); !errors.Is(err, store.ErrDisabled) {
+		t.Errorf("MarkSendAttempted() err = %v, want ErrDisabled: the call did not reach the store", err)
+	}
+	if err := adapter.(*queueStoreAdapter).RescheduleInfrastructure(ctx, "row-1", 3, time.Now(), 2, "infrastructure"); !errors.Is(err, store.ErrDisabled) {
+		t.Errorf("RescheduleInfrastructure() err = %v, want ErrDisabled: the call did not reach the store", err)
+	}
 	if _, err := adapter.PurgeNotifications(ctx, time.Now()); !errors.Is(err, store.ErrDisabled) {
 		t.Errorf("PurgeNotifications() err = %v, want ErrDisabled: the call did not reach the store", err)
 	}
@@ -95,7 +101,7 @@ func TestQueueStoreAdapterDelegatesOutcomesToTheStore(t *testing.T) {
 // and the result is the queue's OWN type — the queue's type assertion in
 // DrainOne is the real one, not a fixture's convenience.
 func TestQueueRowFromStoreConvertsAStoreRowToAQueueRow(t *testing.T) {
-	storeRow := store.NotificationRow{ID: "row-1", UserID: "user-1", Kind: "question", Attempts: 2}
+	storeRow := store.NotificationRow{ID: "row-1", UserID: "user-1", Kind: "question", Attempts: 2, SendAttempts: 3, InfraAttempts: 4}
 
 	converted := queueRowFromStore(storeRow)
 	queueRow, ok := converted.(notify.QueueRow)
@@ -103,7 +109,7 @@ func TestQueueRowFromStoreConvertsAStoreRowToAQueueRow(t *testing.T) {
 		t.Fatalf("queueRowFromStore(store.NotificationRow) = %T, want notify.QueueRow: the adapter must "+
 			"hand the queue its own row type, or DrainOne's assertion fails at runtime", converted)
 	}
-	want := notify.QueueRow{ID: "row-1", UserID: "user-1", Kind: "question", Attempts: 2}
+	want := notify.QueueRow{ID: "row-1", UserID: "user-1", Kind: "question", Attempts: 2, SendAttempts: 3, InfraAttempts: 4}
 	if queueRow != want {
 		t.Errorf("converted row = %+v, want %+v: the conversion must copy every field", queueRow, want)
 	}

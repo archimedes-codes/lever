@@ -22,7 +22,7 @@
 // preference here. A row is `user_id` and `kind`; the address is resolved at
 // DELIVERY through NotifyAddress, so a dump of this table yields no address and a
 // human who changed address between enqueue and send is notified at the new one.
-// NotificationRow therefore has four fields and none of them is a recipient.
+// NotificationRow therefore has six fields and none of them is a recipient.
 //
 // THE SEAM ACROSS internal/notify IS `any`, DELIBERATELY, and the whole argument is
 // on NotificationRow. It is the one thing in this file a reader is most likely to
@@ -91,11 +91,15 @@ type NotificationRow struct {
 	// Kind is notify.Kind's vocabulary as a plain string, for the reason on the
 	// type: it is the wire type across the seam, not the domain type.
 	Kind string
-	// Attempts is the count AFTER this claim incremented it, which is what tells a
-	// worker whether the next failure is the last one. A row a previous worker
-	// abandoned is claimed at 2 and not at 1, because the increment is
-	// unconditional and a reclaimed row gets no free attempt.
+	// Attempts is the monotonically increasing claim/fence counter, read after
+	// this claim incremented it. It is not the provider retry budget.
 	Attempts int
+	// SendAttempts is the durable provider-send budget, incremented only by a
+	// fenced send authorization immediately before a provider send.
+	SendAttempts int
+	// InfraAttempts is the durable pre-send infrastructure backoff counter.
+	// Infrastructure retries have no cap and no terminal state.
+	InfraAttempts int
 }
 
 // enqueueNotificationSQL inserts one row and returns its id.

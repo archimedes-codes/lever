@@ -106,17 +106,20 @@ const (
 // that interface's own doc for why it cannot return a typed slice without
 // importing internal/store), so DrainOne converts each element with a single type
 // assertion to THIS type and treats a failure as a store error rather than a row
-// error. store.NotificationRow's four fields are identical to these four, in this
+// error. store.NotificationRow's six fields are identical to these six, in this
 // order, and that is checked once at the wiring site rather than by the compiler.
 type QueueRow struct {
 	ID     string
 	UserID string
 	Kind   string
 	// Attempts is POST-increment: the claim's RETURNING reads the updated row, so
-	// the first claim reports 1, not 0. Every attempt-number rule in QueueNext
-	// (queue_policy.go) assumes this, which is why rules 1-3's "park on attempt 1"
-	// need no special case.
+	// the first claim reports 1, not 0. It remains the stale-worker fence and is
+	// not the provider retry budget.
 	Attempts int
+	// SendAttempts is the durable provider-send count used by provider policy.
+	SendAttempts int
+	// InfraAttempts is the durable pre-send infrastructure retry count.
+	InfraAttempts int
 }
 
 // QueueOutcome is one attempt's failure, ALREADY CLASSIFIED. QueueNext does not

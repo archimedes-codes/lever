@@ -56,7 +56,7 @@ func newQueueStoreAdapter(pg *store.PG) notify.QueueStore {
 // ClaimNotifications leases rows through the store and converts each
 // store.NotificationRow into a notify.QueueRow. The conversion is field for
 // field, in the order notifications_row_seam_test.go pins: ID, UserID, Kind,
-// Attempts. Kind stays a plain string on both sides — notify.Kind is
+// Attempts, SendAttempts, InfraAttempts. Kind stays a plain string on both sides — notify.Kind is
 // `type Kind string`, which is not identical to string, and the queue converts
 // with notify.Kind(row.Kind) at its own boundary.
 func (a *queueStoreAdapter) ClaimNotifications(ctx context.Context, limit int, lease time.Duration) ([]any, error) {
@@ -86,10 +86,12 @@ func queueRowFromStore(element any) any {
 		return element
 	}
 	return notify.QueueRow{
-		ID:       row.ID,
-		UserID:   row.UserID,
-		Kind:     row.Kind,
-		Attempts: row.Attempts,
+		ID:            row.ID,
+		UserID:        row.UserID,
+		Kind:          row.Kind,
+		Attempts:      row.Attempts,
+		SendAttempts:  row.SendAttempts,
+		InfraAttempts: row.InfraAttempts,
 	}
 }
 
@@ -115,6 +117,16 @@ func (a *queueStoreAdapter) ParkNotification(ctx context.Context, id string, att
 // false means the claim was lost, and the queue skips the send.
 func (a *queueStoreAdapter) RefreshNotificationLease(ctx context.Context, id string, attempts int, lease time.Duration) (bool, error) {
 	return a.pg.RefreshNotificationLease(ctx, id, attempts, lease)
+}
+
+// MarkSendAttempted delegates the fenced provider-send authorization.
+func (a *queueStoreAdapter) MarkSendAttempted(ctx context.Context, id string, attempts int) (bool, error) {
+	return a.pg.MarkSendAttempted(ctx, id, attempts)
+}
+
+// RescheduleInfrastructure delegates the fenced infrastructure reschedule.
+func (a *queueStoreAdapter) RescheduleInfrastructure(ctx context.Context, id string, attempts int, notBefore time.Time, infraAttempts int, errorClass string) error {
+	return a.pg.RescheduleInfrastructure(ctx, id, attempts, notBefore, infraAttempts, errorClass)
 }
 
 // PurgeNotifications delegates the retention sweep.
