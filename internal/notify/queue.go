@@ -56,6 +56,17 @@ var ErrQueueTableMissing = errors.New("notify: notification_queue table is missi
 // other side: it extends `locked_until` only while the row is still `sending`
 // at the attempts this worker claimed, and reports false when the claim was
 // lost, which is the worker's cue to skip the send.
+//
+// THE TWO RECOVERY METHODS SHARE THAT FENCE. MarkSendAttempted authorizes one
+// provider send while the row is still this claim: it increments send_attempts
+// only under `status='sending' AND attempts=$n`, and reports (false, nil) when
+// the claim was lost — no send occurs and no infrastructure failure is
+// recorded. RescheduleInfrastructure returns a row to pending after a
+// confirmed pre-send infrastructure failure, incrementing infra_attempts and
+// setting a full-jitter not_before; it never parks, and a zero-row write is a
+// stale-outcome no-op, not an error. Neither method touches attempts or
+// send_attempts beyond their own counter: the claim fence and the provider
+// budget stay separate.
 type QueueStore interface {
 	ClaimNotifications(ctx context.Context, limit int, lease time.Duration) ([]any, error)
 	CompleteNotification(ctx context.Context, id string, attempts int) error
@@ -67,6 +78,22 @@ type QueueStore interface {
 	// (true, nil) when the lease was extended. An error means the store could
 	// not answer at all, and the row is left for lease recovery.
 	RefreshNotificationLease(ctx context.Context, id string, attempts int, lease time.Duration) (bool, error)
+	// MarkSendAttempted authorizes one provider send for the claim that owns
+	// the row. It increments send_attempts only while the row is still
+	// `sending` at the claim's attempts value, and reports whether one row
+	// changed. (false, nil) means the claim was lost: the worker skips the send
+	// without recording any infrastructure failure. An error means the store
+	// could not answer, and the worker routes it through infrastructure
+	// recovery. A process crash between a successful mark and the send
+	// conservatively consumes one send attempt — the at-least-once window.
+	MarkSendAttempted(ctx context.Context, id string, attempts int) (bool, error)
+	// RescheduleInfrastructure records a confirmed pre-send infrastructure
+	// failure and returns the row to pending with full-jitter backoff. It sets
+	// status='pending', not_before, infra_attempts and last_error_class, clears
+	// the lease, and is fenced by the claim's attempts. There is no
+	// infrastructure cap and no infrastructure dead-letter class: zero rows
+	// affected is a stale-outcome no-op, not an error.
+	RescheduleInfrastructure(ctx context.Context, id string, attempts int, notBefore time.Time, infraAttempts int, errorClass string) error
 	PurgeNotifications(ctx context.Context, before time.Time) (int, error)
 }
 

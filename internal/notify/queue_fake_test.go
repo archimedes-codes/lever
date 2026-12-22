@@ -25,7 +25,7 @@ import (
 // memory, so the loop's tests need no Postgres and no environment variable.
 
 // fakeQueueStore is an in-memory QueueStore. It records every call, and each of
-// the five methods can be made to fail so a test can prove rule 6 — that a store
+// the methods can be made to fail so a test can prove rule 6 — that a store
 // error ends the pass WITHOUT parking the row.
 type fakeQueueStore struct {
 	mu sync.Mutex
@@ -39,6 +39,15 @@ type fakeQueueStore struct {
 	reschedule  error
 	parkErr     error
 	purgeErr    error
+
+	// markErr makes MarkSendAttempted fail; markLost makes it report that the
+	// claim was lost (false, nil), so the send is skipped without accounting.
+	// The zero value authorizes the send: (true, nil).
+	markErr  error
+	markLost bool
+
+	// infrastructureErr makes RescheduleInfrastructure fail.
+	infrastructureErr error
 
 	// claimCalls counts the claims, and lease is the last lease the claim asked
 	// for — the assertion behind QueueLease being passed rather than assumed. The
@@ -56,6 +65,12 @@ type fakeQueueStore struct {
 	purged     int
 	purgeCalls int
 
+	// marked records every MarkSendAttempted call, and infrastructure records
+	// every RescheduleInfrastructure call, so a test can assert the send was
+	// authorized exactly once and the infrastructure count moved by exactly one.
+	marked         []markedRow
+	infrastructure []infrastructureRowRecord
+
 	// refreshCalls counts RefreshNotificationLease calls, refreshLost makes the
 	// refresh report that the claim was lost (false, nil), and refreshErr makes it
 	// fail. The zero value is a current claim: (true, nil).
@@ -66,6 +81,7 @@ type fakeQueueStore struct {
 
 type rescheduledRow struct {
 	id        string
+	attempts  int
 	notBefore time.Time
 	class     string
 }
@@ -73,6 +89,23 @@ type rescheduledRow struct {
 type parkedRow struct {
 	id    string
 	class string
+}
+
+// markedRow is one MarkSendAttempted call: the row id and the claim fence it
+// carried.
+type markedRow struct {
+	id       string
+	attempts int
+}
+
+// infrastructureRowRecord is one RescheduleInfrastructure call: the row id, the
+// claim fence, the new infrastructure count, the backoff and the fixed class.
+type infrastructureRowRecord struct {
+	id            string
+	attempts      int
+	infraAttempts int
+	notBefore     time.Time
+	class         string
 }
 
 func (f *fakeQueueStore) ClaimNotifications(_ context.Context, limit int, lease time.Duration) ([]any, error) {
@@ -97,13 +130,13 @@ func (f *fakeQueueStore) CompleteNotification(_ context.Context, id string, _ in
 	return nil
 }
 
-func (f *fakeQueueStore) RescheduleNotification(_ context.Context, id string, _ int, notBefore time.Time, errorClass string) error {
+func (f *fakeQueueStore) RescheduleNotification(_ context.Context, id string, attempts int, notBefore time.Time, errorClass string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.reschedule != nil {
 		return f.reschedule
 	}
-	f.rescheduled = append(f.rescheduled, rescheduledRow{id: id, notBefore: notBefore, class: errorClass})
+	f.rescheduled = append(f.rescheduled, rescheduledRow{id: id, attempts: attempts, notBefore: notBefore, class: errorClass})
 	return nil
 }
 
@@ -128,6 +161,34 @@ func (f *fakeQueueStore) RefreshNotificationLease(_ context.Context, _ string, _
 		return false, f.refreshErr
 	}
 	return !f.refreshLost, nil
+}
+
+// MarkSendAttempted records the fenced send authorization. markErr makes it
+// fail; otherwise it answers markAuthorized — true authorizes the send, false
+// means the claim was lost and the send is skipped without any accounting.
+func (f *fakeQueueStore) MarkSendAttempted(_ context.Context, id string, attempts int) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.marked = append(f.marked, markedRow{id: id, attempts: attempts})
+	if f.markErr != nil {
+		return false, f.markErr
+	}
+	return !f.markLost, nil
+}
+
+// RescheduleInfrastructure records a confirmed pre-send infrastructure failure.
+// infrastructureErr makes the write fail; otherwise the call is recorded with
+// the new infrastructure count, the backoff and the fixed class.
+func (f *fakeQueueStore) RescheduleInfrastructure(_ context.Context, id string, attempts int, notBefore time.Time, infraAttempts int, errorClass string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.infrastructureErr != nil {
+		return f.infrastructureErr
+	}
+	f.infrastructure = append(f.infrastructure, infrastructureRowRecord{
+		id: id, attempts: attempts, infraAttempts: infraAttempts, notBefore: notBefore, class: errorClass,
+	})
+	return nil
 }
 
 func (f *fakeQueueStore) PurgeNotifications(_ context.Context, before time.Time) (int, error) {
@@ -288,9 +349,21 @@ func (f *flakyQueueStore) ParkNotification(context.Context, string, int, string)
 func (f *flakyQueueStore) RefreshNotificationLease(context.Context, string, int, time.Duration) (bool, error) {
 	return true, nil
 }
+func (f *flakyQueueStore) MarkSendAttempted(context.Context, string, int) (bool, error) {
+	return true, nil
+}
+func (f *flakyQueueStore) RescheduleInfrastructure(context.Context, string, int, time.Time, int, string) error {
+	return nil
+}
 func (f *flakyQueueStore) PurgeNotifications(context.Context, time.Time) (int, error) {
 	return 0, nil
 }
+
+// THE COMPILE-TIME PINS. Both fakes are handed to notify.NewQueue, which takes a
+// QueueStore, so a signature drift on either side fails here rather than at the
+// first DrainOne.
+var _ QueueStore = (*fakeQueueStore)(nil)
+var _ QueueStore = (*flakyQueueStore)(nil)
 
 func (f *flakyQueueStore) claims() int {
 	f.mu.Lock()

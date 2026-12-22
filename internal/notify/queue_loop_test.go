@@ -237,10 +237,15 @@ func TestDrainOneRetriesAnUnclassifiedFailure(t *testing.T) {
 	}
 }
 
-// TestDrainOneParksAtTheAttemptBudget is rule 8 end to end: a row on its last
-// attempt parks even when its cause is retryable.
-func TestDrainOneParksAtTheAttemptBudget(t *testing.T) {
-	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", QueueMaxAttempts)}}
+// TestDrainOneParksAtTheProviderBudget is the cap check end to end: a row
+// claimed with its durable provider budget already spent parks with class
+// "attempts_exhausted" without sending. The claim counter is irrelevant here —
+// the row is parked because send_attempts reached max, not because attempts
+// did. The eighth provider failure itself parks with its provider cause (see
+// TestDrainOneAllowsExactlyOneSendBelowTheProviderCap in
+// queue_loop_delivery_test.go).
+func TestDrainOneParksAtTheProviderBudget(t *testing.T) {
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", QueueMaxAttempts, QueueMaxAttempts)}}
 	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
 	inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP5xx}}}
 	q := newTestQueue(store, address, inner)
@@ -252,11 +257,15 @@ func TestDrainOneParksAtTheAttemptBudget(t *testing.T) {
 	if len(parked) != 1 {
 		t.Fatalf("parked = %+v, want one row", parked)
 	}
-	if parked[0].class != "http_5xx" {
-		t.Errorf("class = %q, want %q", parked[0].class, "http_5xx")
+	if parked[0].class != "attempts_exhausted" {
+		t.Errorf("class = %q, want %q: a row claimed with a spent provider budget parks as attempts_exhausted",
+			parked[0].class, "attempts_exhausted")
 	}
 	if len(rescheduled) != 0 {
 		t.Errorf("rescheduled = %+v, want nothing — the budget is spent", rescheduled)
+	}
+	if inner.count() != 0 {
+		t.Errorf("inner.Send was reached %d time(s), want 0: a spent budget parks without another send", inner.count())
 	}
 }
 
