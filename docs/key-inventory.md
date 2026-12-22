@@ -42,7 +42,10 @@ both classes, and the re-wrap now rotates both in one pass (`cmd/lever/rewrap_no
 The column is written only through the CAS (`WriteNotificationCredential`) and read only by the
 owner-scoped `ReadNotificationCredential`, the website's metadata-only preferences adapter and the
 operator-scoped `ListNotificationCredentialsAfter` walk — the store stores opaque bytes and never
-imports the cipher.
+imports the cipher. Since migration 0013, that CAS is keyed by **`(instance_id, version)`**, not by
+`version` alone: `instance_id` identifies the row incarnation, and `version` identifies its current
+revision. A create uses version zero with an empty expected id; every update or delete must match
+both values. ADR 0017 records the identity contract and its cutover consequences.
 
 **Rotation gate (both credential classes).** Before swapping the key or destroying the old one,
 require `failed == 0` **AND** `conflicted == 0` in **both** re-wrap summaries. A `conflicted` row

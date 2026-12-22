@@ -81,10 +81,10 @@ lever rewrap -notification-credentials
 `lever rewrap` opens every `user_settings` row under the old key, seals the plaintext under the new
 one, and writes it back at a version bump. **With `-notification-credentials` it then walks
 `notification_credentials` the same way** — every per-user credential is opened under the old key in
-the notification cipher domain, re-sealed under the new key, and CAS-written at the version read with
-its `enabled` flag preserved. Both walks share the old/new key resolution and the counters; the
-settings walk runs first, and a settings hard error stops the run before the notification walk
-starts. Flags: `-old-key` / `-new-key` (env fallbacks as above;
+the notification cipher domain, re-sealed under the new key, and CAS-written using the row's current
+`(instance_id, version)` snapshot with its `enabled` flag preserved. Both walks share the old/new
+key resolution and the counters; the settings walk runs first, and a settings hard error stops the
+run before the notification walk starts. Flags: `-old-key` / `-new-key` (env fallbacks as above;
 `-new-key` defaults to the configured `LEVER_SETTINGS_MASTER_KEY` when absent), `-limit` (default
 500 rows per page), `-cursor` (settings resume point), `-notification-cursor` (notification resume
 point, as `user_id/channel`), `-dry-run`. **`lever rewrap` runs before
