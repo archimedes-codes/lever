@@ -157,6 +157,17 @@ type pageData struct {
 	// It carries NO document — settings_view.go's header is why — so a template
 	// rendering it cannot leak user JSON into HTML.
 	Settings SettingsStatus
+	// Preferences is the notification-preferences page's per-channel metadata: one
+	// ChannelStatus per channel, in the fixed order the adapter returns. It carries
+	// NO credential — notification_preferences.go's header is why: no address, no
+	// ciphertext, no plaintext, no token, no URL, no user key — so a template
+	// rendering it cannot leak a bearer secret into HTML. It is a SLICE and a nil
+	// one is the normal case on a zero pageData, so every use of it in
+	// notification_preferences.html sits inside an {{if}} guard — for the reason
+	// Sync's doc gives about its own pointer: TestEveryTemplateParses renders a
+	// ZERO pageData over every page in its list, and an unguarded {{range}} over a
+	// field a handler did not fill is exactly the panic that test exists to catch.
+	Preferences []ChannelStatus
 	// Sync is the total-sync browser surface's manifest, and it is a POINTER for a
 	// reason a template author has to know about: a nil *SyncManifest is a legal
 	// value of this field, and {{range .Sync.Records}} outside a {{if .Sync}} guard

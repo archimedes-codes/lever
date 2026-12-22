@@ -50,6 +50,12 @@ const (
 	// metadata and its reset. The reset POSTS to settingsPath+"/reset", so the
 	// pair is declared together rather than as two unrelated literals.
 	settingsPath = "/settings"
+	// notificationPreferencesPath is the per-user notification preferences page:
+	// one row per channel with its metadata, and the save/disable/clear form. Both
+	// the GET and the POST register on this one path — the method-specific routes
+	// are what chi uses to tell them apart — so the constant is declared once and
+	// both registrations read it.
+	notificationPreferencesPath = "/settings/notifications"
 	// syncPath is the total-sync browser surface: the metadata table of the
 	// signed-in human's sealed records.
 	//
@@ -199,6 +205,16 @@ type WebsiteConfig struct {
 	// the server holds ciphertext it cannot open — cmd/lever's syncViewFor returns
 	// nil for the one cause and needs one argument rather than settings' three.
 	Sync SyncReader
+	// Preferences manages the signed-in human's per-user notification channels:
+	// the metadata page and the save/disable/clear writes. Nil means both routes
+	// answer 503.
+	//
+	// IT IS NIL IN EXACTLY THE CONFIGURATIONS cmd/lever's preferencesViewFor
+	// answers nil for — no database, no settings service, or no notification
+	// cipher — and the website answers 503 for all of them without telling them
+	// apart: this page has no way to say which, and a second message would put a
+	// hint about the deployment's key configuration in front of a browser.
+	Preferences NotificationPreferences
 	// Users provisions a user from a verified federated identity. Nil means the
 	// callback cannot complete a login and answers the indistinguishable
 	// failure response.
@@ -400,6 +416,13 @@ func NewRouter(cfg WebsiteConfig) http.Handler {
 	// signed in.
 	r.With(session).Get(settingsPath, settingsHandler(cfg))
 	r.With(session, csrf).Post(settingsPath+"/reset", resetSettingsHandler(cfg))
+	// The notification-preferences page and its write route. The middleware order
+	// is session THEN csrf on the POST, for the same reason as the reset: every
+	// mutation is keyed on the caller's user id, so it must not run for a browser
+	// that is not signed in. The GET and the POST share one path; chi's
+	// method-specific routes are what tell them apart.
+	r.With(session).Get(notificationPreferencesPath, preferencesHandler(cfg))
+	r.With(session, csrf).Post(notificationPreferencesPath, preferencesWriteHandler(cfg))
 	// The total-sync browser surface: the metadata table, the ciphertext download,
 	// and the one same-origin asset the page loads.
 	//

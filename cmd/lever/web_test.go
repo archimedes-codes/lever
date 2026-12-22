@@ -1145,3 +1145,102 @@ func TestBuildWebMountsTheControlOwnershipSeam(t *testing.T) {
 			"the unsafe ones.", rec.Code, rec.Body.String())
 	}
 }
+
+// TestBuildWebMountsThePreferencesSeam is the pin whose absence would let a real
+// defect through in the same shape as the control-ownership one: the preferences seam
+// was declared, adapted, compile-time pinned and tested — and if it were never MOUNTED
+// in buildWeb's WebsiteConfig literal, every test would pass because each built its
+// own WebsiteConfig and filled the field by hand. The composition root's literal is
+// the one place that would have caught it, and nothing observed it before this pin.
+//
+// It pins buildWeb's OUTPUT rather than its source, which is the presence_test.go and
+// control-ownership precedent: over a *store.PG with a settings service and a
+// configured master key, the preferences page must NOT answer 503 from a nil seam. A
+// nil seam answers 503 from the handler's first line, before anything is read, so the
+// two cases cannot be confused — a mounted seam answers 200 or a store error, a nil
+// one answers 503 with the fixed unavailable message.
+func TestBuildWebMountsThePreferencesSeam(t *testing.T) {
+	cfg := &config.Config{
+		BaseURL:           "http://127.0.0.1:0",
+		Env:               config.EnvDev,
+		SettingsMasterKey: strings.Repeat("k", 32),
+	}
+	sessions := web.NewSessionService(&pinSessionStore{}, web.SessionConfig{
+		TTL: time.Hour, BaseURL: cfg.BaseURL, Env: cfg.Env,
+	})
+	minted, err := sessions.SignIn(t.Context(), "user-pin")
+	if err != nil {
+		t.Fatalf("SignIn() = %v, want a session id", err)
+	}
+	settings := buildSettingsService(&store.PG{}, cfg)
+	if settings == nil {
+		t.Fatal("buildSettingsService returned nil for a *store.PG and a 32-byte key")
+	}
+
+	handler, err := buildWeb(&store.PG{}, sessions, nil, nil, settings, nil,
+		server.NewControlStreams(), nil, cfg, quietLogger())
+	if err != nil {
+		t.Fatalf("buildWeb() = %v, want no error over a *store.PG", err)
+	}
+	if handler == nil {
+		t.Fatal("buildWeb() over a *store.PG = nil, want the website")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/settings/notifications", nil)
+	req.AddCookie(&http.Cookie{Name: "lever_session", Value: minted})
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code == http.StatusServiceUnavailable {
+		t.Errorf("GET /settings/notifications = 503 (body %q): buildWeb's WebsiteConfig "+
+			"literal must carry a non-nil Preferences seam. A nil seam answers 503 from "+
+			"the handler's first line for EVERY caller rather than only the un-configured "+
+			"ones. Over a *store.PG with a settings service and a configured master key, "+
+			"the seam is built and the page renders (the pool-less store answers a wrapped "+
+			"store error as a 500, which is the mounted-and-working answer).",
+			rec.Body.String())
+	}
+	if rec.Code == http.StatusNotFound || rec.Code == http.StatusMethodNotAllowed {
+		t.Errorf("GET /settings/notifications = %d (body %q), want the route mounted: "+
+			"buildWeb must register the preferences routes through web.NewRouter",
+			rec.Code, rec.Body.String())
+	}
+}
+
+// TestBuildWebLeavesThePreferencesSeamNilWithoutAKey pins the other half of the mount:
+// a deployment with no LEVER_SETTINGS_MASTER_KEY cannot seal a credential, so the seam
+// is a real nil and the page answers 503 — not a typed-nil interface that would panic
+// on the first call. This is preferencesViewFor's nil branch seen through buildWeb.
+func TestBuildWebLeavesThePreferencesSeamNilWithoutAKey(t *testing.T) {
+	cfg := &config.Config{BaseURL: "http://127.0.0.1:0", Env: config.EnvDev}
+	sessions := web.NewSessionService(&pinSessionStore{}, web.SessionConfig{
+		TTL: time.Hour, BaseURL: cfg.BaseURL, Env: cfg.Env,
+	})
+	minted, err := sessions.SignIn(t.Context(), "user-pin")
+	if err != nil {
+		t.Fatalf("SignIn() = %v, want a session id", err)
+	}
+
+	handler, err := buildWeb(&store.PG{}, sessions, nil, nil, nil, nil,
+		server.NewControlStreams(), nil, cfg, quietLogger())
+	if err != nil {
+		t.Fatalf("buildWeb() = %v, want no error over a *store.PG", err)
+	}
+	if handler == nil {
+		t.Fatal("buildWeb() over a *store.PG = nil, want the website")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/settings/notifications", nil)
+	req.AddCookie(&http.Cookie{Name: "lever_session", Value: minted})
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("GET /settings/notifications with no master key = %d (body %q), want 503: "+
+			"a keyless deployment cannot seal a credential, and preferencesViewFor must "+
+			"return a real nil rather than a typed-nil interface that would panic",
+			rec.Code, rec.Body.String())
+	}
+}
