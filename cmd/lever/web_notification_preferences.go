@@ -161,6 +161,14 @@ func (a notificationPreferencesAdapter) preferenceDocument(ch notifycred.Channel
 		if url == "" {
 			return credentialJSON{}, fmt.Errorf("lever: save notification preference: the webhook URL is empty")
 		}
+		if !validWebhookCredentialURL(ch, url) {
+			// The save is rejected BEFORE anything is sealed or written: an
+			// invalid credential is never persisted, so a typo in a webhook
+			// URL cannot silently replace a working credential with a broken
+			// one. The error names no URL — for Discord and Slack the URL
+			// path IS the token.
+			return credentialJSON{}, fmt.Errorf("lever: save notification preference: the webhook URL is not a valid pinned-host https webhook")
+		}
 		doc.URL = url
 	case notifycred.ChannelPushover:
 		if token == "" || user == "" {

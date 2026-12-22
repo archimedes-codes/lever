@@ -127,6 +127,74 @@ func TestBuildFromRowSkipsMalformedAndIncompleteCredentials(t *testing.T) {
 	})
 }
 
+// TestBuildFromRowRejectsInvalidWebhookURLs pins that a stored Discord or Slack
+// credential whose URL is not a valid pinned-host HTTPS webhook is SKIPPED —
+// buildFromRow returns an error the caller logs by type and skips — rather than
+// constructing a notifier that would refuse the destination at send time or
+// post to the wrong host.
+//
+// The four shapes are the review finding's own: a wrong host, a suffix-host
+// bypass (discord.com.evil.tld), a plaintext http:// scheme, and a valid
+// pinned-host URL as the control.
+func TestBuildFromRowRejectsInvalidWebhookURLs(t *testing.T) {
+	resolver := &notifyCredentialResolver{cipher: notifycred.New(testMasterKey), logger: quietLogger()}
+
+	for _, tc := range []struct {
+		name    string
+		channel notifycred.Channel
+		url     string
+		wantErr bool
+	}{
+		// Valid pinned-host controls: must construct a notifier.
+		{"discord valid", notifycred.ChannelDiscord, "https://discord.com/api/webhooks/1/token", false},
+		{"slack valid", notifycred.ChannelSlack, "https://hooks.slack.com/services/T/B/X", false},
+		// Wrong host: must be rejected.
+		{"discord wrong host", notifycred.ChannelDiscord, "https://evil.tld/api/webhooks/1/token", true},
+		{"slack wrong host", notifycred.ChannelSlack, "https://evil.tld/services/T/B/X", true},
+		// Suffix-host bypass: must be rejected (exact hostname matching).
+		{"discord suffix host", notifycred.ChannelDiscord, "https://discord.com.evil.tld/api/webhooks/1/token", true},
+		{"slack suffix host", notifycred.ChannelSlack, "https://hooks.slack.com.evil.tld/services/T/B/X", true},
+		// Plaintext HTTP: must be rejected even on the pinned host.
+		{"discord http scheme", notifycred.ChannelDiscord, "http://discord.com/api/webhooks/1/token", true},
+		{"slack http scheme", notifycred.ChannelSlack, "http://hooks.slack.com/services/T/B/X", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sealed := sealCredential(t, "user-1", tc.channel, `{"url":"`+tc.url+`"}`)
+			n, err := resolver.buildFromRow(context.Background(), "user-1", tc.channel, sealed)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("buildFromRow accepted invalid URL %q: notifier = %T, want an error to skip", tc.url, n)
+				}
+				if n != nil {
+					t.Errorf("buildFromRow returned a notifier (%T) alongside the error for invalid URL %q", n, tc.url)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildFromRow rejected valid pinned-host URL %q: %v", tc.url, err)
+			}
+			if n == nil {
+				t.Errorf("buildFromRow returned a nil notifier for valid URL %q", tc.url)
+			}
+		})
+	}
+}
+
+// TestBuildFromRowPushoverUnchanged pins that Pushover's rule is unchanged:
+// token+user required, and no URL validation applies to it.
+func TestBuildFromRowPushoverUnchanged(t *testing.T) {
+	resolver := &notifyCredentialResolver{cipher: notifycred.New(testMasterKey), logger: quietLogger()}
+
+	sealed := sealCredential(t, "user-1", notifycred.ChannelPushover, `{"token":"tok","user":"usr"}`)
+	n, err := resolver.buildFromRow(context.Background(), "user-1", notifycred.ChannelPushover, sealed)
+	if err != nil {
+		t.Fatalf("buildFromRow(pushover) failed: %v", err)
+	}
+	if _, ok := n.(*notify.Pushover); !ok {
+		t.Errorf("notifier is %T, want *notify.Pushover", n)
+	}
+}
+
 // TestNewNotifyCredentialResolverReturnsRealNil pins that the resolver builder
 // returns a REAL nil — not a typed-nil interface — when there is no database,
 // no cipher, or no configured key. A typed nil would make the queue call

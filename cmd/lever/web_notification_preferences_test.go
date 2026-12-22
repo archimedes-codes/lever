@@ -216,6 +216,95 @@ func TestPreferenceDocumentRejectsAnIncompleteCredential(t *testing.T) {
 	}
 }
 
+// TestSavePreferenceRejectsInvalidWebhookURLs pins that the website save path
+// rejects a Discord or Slack credential whose URL is not a valid pinned-host
+// HTTPS webhook — BEFORE anything is sealed or written. The four shapes are
+// the review finding's own: a wrong host, a suffix-host bypass, a plaintext
+// http:// scheme, and valid pinned-host URLs as controls.
+//
+// The rejection must NOT wrap store.ErrDisabled: that proves the pool-less
+// store was never asked to write, i.e. the invalid credential was rejected
+// before the seal/write.
+func TestSavePreferenceRejectsInvalidWebhookURLs(t *testing.T) {
+	adapter := notificationPreferencesAdapter{pg: &store.PG{}, cipher: notifycred.New(testMasterKey)}
+
+	for _, tc := range []struct {
+		name    string
+		channel string
+		url     string
+		wantErr bool
+	}{
+		// Valid pinned-host controls: must pass validation (the store write
+		// then fails with ErrDisabled against a pool-less store, which proves
+		// validation passed and the seal ran).
+		{"discord valid", "discord", "https://discord.com/api/webhooks/1/token", false},
+		{"slack valid", "slack", "https://hooks.slack.com/services/T/B/X", false},
+		// Wrong host: must be rejected before the store.
+		{"discord wrong host", "discord", "https://evil.tld/api/webhooks/1/token", true},
+		{"slack wrong host", "slack", "https://evil.tld/services/T/B/X", true},
+		// Suffix-host bypass: must be rejected (exact hostname matching).
+		{"discord suffix host", "discord", "https://discord.com.evil.tld/api/webhooks/1/token", true},
+		{"slack suffix host", "slack", "https://hooks.slack.com.evil.tld/services/T/B/X", true},
+		// Plaintext HTTP: must be rejected even on the pinned host.
+		{"discord http scheme", "discord", "http://discord.com/api/webhooks/1/token", true},
+		{"slack http scheme", "slack", "http://hooks.slack.com/services/T/B/X", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := adapter.SavePreference(context.Background(), "user-1", tc.channel, 0, tc.url, "", "")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("SavePreference accepted invalid URL %q, want a rejection", tc.url)
+				}
+				if errors.Is(err, store.ErrDisabled) {
+					t.Errorf("the invalid credential reached the store: the error wraps store.ErrDisabled.\n" +
+						"An invalid credential must be rejected BEFORE anything is written.")
+				}
+				return
+			}
+			// A valid pinned-host URL passes validation: the seal runs and the
+			// pool-less store answers ErrDisabled, which is the expected shape.
+			if !errors.Is(err, store.ErrDisabled) {
+				t.Errorf("SavePreference with valid URL %q = %v, want it to wrap store.ErrDisabled "+
+					"(validation passed, the seal ran, the write failed)", tc.url, err)
+			}
+		})
+	}
+}
+
+// TestPreferenceDocumentRejectsInvalidWebhookURLs pins the field-selection
+// half's own rejection: preferenceDocument refuses a wrong-host, suffix-host,
+// or plaintext-HTTP webhook URL before the document is marshalled, and accepts
+// a valid pinned-host HTTPS URL.
+func TestPreferenceDocumentRejectsInvalidWebhookURLs(t *testing.T) {
+	adapter := notificationPreferencesAdapter{}
+
+	for _, tc := range []struct {
+		name    string
+		channel notifycred.Channel
+		url     string
+		wantErr bool
+	}{
+		{"discord valid", notifycred.ChannelDiscord, "https://discord.com/api/webhooks/1/token", false},
+		{"slack valid", notifycred.ChannelSlack, "https://hooks.slack.com/services/T/B/X", false},
+		{"discord wrong host", notifycred.ChannelDiscord, "https://evil.tld/api/webhooks/1/token", true},
+		{"slack wrong host", notifycred.ChannelSlack, "https://evil.tld/services/T/B/X", true},
+		{"discord suffix host", notifycred.ChannelDiscord, "https://discord.com.evil.tld/api/webhooks/1/token", true},
+		{"slack suffix host", notifycred.ChannelSlack, "https://hooks.slack.com.evil.tld/services/T/B/X", true},
+		{"discord http scheme", notifycred.ChannelDiscord, "http://discord.com/api/webhooks/1/token", true},
+		{"slack http scheme", notifycred.ChannelSlack, "http://hooks.slack.com/services/T/B/X", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := adapter.preferenceDocument(tc.channel, tc.url, "", "")
+			if tc.wantErr && err == nil {
+				t.Errorf("preferenceDocument accepted invalid URL %q, want a rejection", tc.url)
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("preferenceDocument rejected valid pinned-host URL %q: %v", tc.url, err)
+			}
+		})
+	}
+}
+
 // TestSavePreferenceMapsTheStoreConflict pins that the store's
 // ErrNotificationCredentialConflict is mapped onto web.ErrPreferenceConflict, so the
 // web handler's errors.Is branch fires. Against a pool-less store the write answers

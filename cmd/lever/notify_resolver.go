@@ -141,10 +141,21 @@ func (r *notifyCredentialResolver) buildFromRow(ctx context.Context, userID stri
 		if doc.URL == "" {
 			return nil, fmt.Errorf("notify: credential is missing url")
 		}
+		if !validWebhookCredentialURL(channel, doc.URL) {
+			// A stored credential whose URL is not a valid pinned-host HTTPS
+			// webhook is skipped, not constructed: the notifier would either
+			// refuse the destination at send time or post to the wrong host.
+			// The error names no URL — for Discord and Slack the URL path IS
+			// the token.
+			return nil, fmt.Errorf("notify: credential url is not a valid pinned-host https webhook")
+		}
 		return notify.NewDiscord(doc.URL), nil
 	case notifycred.ChannelSlack:
 		if doc.URL == "" {
 			return nil, fmt.Errorf("notify: credential is missing url")
+		}
+		if !validWebhookCredentialURL(channel, doc.URL) {
+			return nil, fmt.Errorf("notify: credential url is not a valid pinned-host https webhook")
 		}
 		return notify.NewSlack(doc.URL), nil
 	case notifycred.ChannelPushover:
