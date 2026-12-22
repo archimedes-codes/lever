@@ -131,8 +131,8 @@ func (f *Fanout) Send(ctx context.Context, msg Message) error {
 	// worst is the most severe per-channel cause seen so far, and it is CauseUnknown
 	// (the least severe) until a channel fails. It is what the all-failed arm carries,
 	// for the reason that arm's comment gives. worstWait is the maximum RetryAfter
-	// among the failed channels OF THAT SELECTED CAUSE: a 429's 65 s wait must
-	// survive the fan-out, or the queue would retry inside the rate limit.
+	// among the failed channels IN THE SELECTED CAUSE'S SEVERITY GROUP: a 429's 65 s
+	// wait must survive the fan-out, or the queue would retry inside the rate limit.
 	worst := CauseUnknown
 	var worstWait time.Duration
 	for _, channel := range f.channels {
@@ -159,15 +159,18 @@ func (f *Fanout) Send(ctx context.Context, msg Message) error {
 		// a failure's TEXT can carry the webhook URL, and that URL IS the credential.
 		// The class is what an operator acts on, and it is already on the row.
 		failed := outcomeFromError(err)
-		if causeSeverity(failed.Cause) > causeSeverity(worst) {
+		failedSeverity := causeSeverity(failed.Cause)
+		worstSeverity := causeSeverity(worst)
+		if failedSeverity > worstSeverity {
 			// A more severe cause replaces the aggregate's answer AND its wait:
 			// the wait belongs to the cause the aggregate reports, so a 429's
 			// wait is not carried alongside a 401's permanent verdict.
 			worst = failed.Cause
 			worstWait = failed.RetryAfter
-		} else if failed.Cause == worst && failed.RetryAfter > worstWait {
-			// Same cause, a larger wait: the maximum within the selected cause
-			// is the floor the queue must honour.
+		} else if failedSeverity == worstSeverity && failed.RetryAfter > worstWait {
+			// Equal severity, including a different cause with the same severity:
+			// the maximum wait in the selected cause's severity group is the floor
+			// the queue must honour. The selected cause itself does not change.
 			worstWait = failed.RetryAfter
 		}
 		f.logger.Error("notify: fanout: a channel failed",
@@ -247,10 +250,11 @@ type fanoutAllFailedErr struct {
 	enabled int
 	// cause is the most severe per-channel cause seen, by causeSeverity's ordering.
 	cause Cause
-	// retryAfter is the MAXIMUM RetryAfter among the failed channels OF THIS
-	// CAUSE. A fan-out used to drop every channel's wait, so a 429's 65 s became
-	// a jitter-only retry inside the rate limit. The wait is carried on the
-	// outcome, never in the error text, and QueueNext honours it as a floor.
+	// retryAfter is the MAXIMUM RetryAfter among the failed channels IN THIS
+	// CAUSE'S SEVERITY GROUP. A fan-out used to drop every channel's wait, so a
+	// 429's 65 s became a jitter-only retry inside the rate limit. The wait is
+	// carried on the outcome, never in the error text, and QueueNext honours it
+	// as a floor.
 	retryAfter time.Duration
 }
 
@@ -264,8 +268,9 @@ func (e *fanoutAllFailedErr) Error() string {
 // QueueOutcome implements outcomeCarrier, which is the whole reason this type is not a
 // fmt.Errorf. The Cause is the one the queue dispatches on: a permanent verdict parks
 // on attempt 1 under QueueNext rule 6, and a transient one retries under rule 5. The
-// RetryAfter is the maximum wait among the failed channels of this cause, preserved
-// so the queue's floor honours the vendor's own wait rather than the jitter alone.
+// RetryAfter is the maximum wait among the failed channels in this cause's
+// severity group, preserved so the queue's floor honours the vendor's own wait
+// rather than the jitter alone.
 func (e *fanoutAllFailedErr) QueueOutcome() QueueOutcome {
 	return QueueOutcome{Cause: e.cause, RetryAfter: e.retryAfter}
 }

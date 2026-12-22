@@ -395,9 +395,10 @@ func TestFanoutAllFailedCarriesNoChannelErrorText(t *testing.T) {
 
 // TestFanoutAllFailedPreservesTheMaximumRetryAfter pins the wait half of the
 // aggregate: when every enabled channel failed, the aggregate must carry the
-// MAXIMUM RetryAfter among the failed channels OF THE SELECTED CAUSE/SEVERITY,
-// so a 429's 65 s wait is not dropped on the way out of the fan-out. The cause
-// selection stays "most severe"; the wait is the maximum within that cause.
+// MAXIMUM RetryAfter among the failed channels IN THE SELECTED CAUSE'S SEVERITY
+// GROUP, so a 429's 65 s wait is not dropped on the way out of the fan-out. The
+// cause selection stays "most severe"; the wait is the maximum within that
+// severity group.
 func TestFanoutAllFailedPreservesTheMaximumRetryAfter(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -428,6 +429,21 @@ func TestFanoutAllFailedPreservesTheMaximumRetryAfter(t *testing.T) {
 					out:  QueueOutcome{Cause: CauseHTTP5xx, RetryAfter: 120 * time.Second},
 					text: "notify: slack: http 503 (http_5xx)"}},
 			},
+			wantCause:   CauseHTTP5xx,
+			wantAtLeast: 120 * time.Second,
+		},
+		{
+			name: "equal-severity retryable causes keep the longest wait without changing the selected cause",
+			channels: []Notifier{
+				&stubNotifier{err: &channelError{channel: "discord",
+					out:  QueueOutcome{Cause: CauseHTTP5xx, RetryAfter: 30 * time.Second},
+					text: "notify: discord: http 503 (http_5xx)"}},
+				&stubNotifier{err: &channelError{channel: "slack",
+					out:  QueueOutcome{Cause: CauseTimeout, RetryAfter: 120 * time.Second},
+					text: "notify: slack: timeout (timeout)"}},
+			},
+			// Both causes have severity 3. The first cause remains selected, but
+			// the second channel's longer wait belongs to the same severity group.
 			wantCause:   CauseHTTP5xx,
 			wantAtLeast: 120 * time.Second,
 		},
