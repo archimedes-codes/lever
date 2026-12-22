@@ -23,17 +23,6 @@ import (
 	"time"
 )
 
-// preferencesSentinel is the marker a credential's content would carry if the page
-// ever rendered or logged one. It is not a plausible webhook URL, token or user key,
-// so a hit anywhere in a response body or a log line means a secret reached it.
-const preferencesSentinel = "SENTINEL-WEBHOOK-TOKEN-MUST-NOT-LEAK https://discord.com/api/webhooks/999/s3cr3t-token"
-
-// preferencesTime returns the fixed timestamp the fixtures read at.
-// preferencesSentinel is the marker a credential's content would carry if the page
-// ever rendered or logged one. It is not a plausible webhook URL, token or user key,
-// so a hit anywhere in a response body or a log line means a secret reached it.
-const preferencesSentinel = "SENTINEL-WEBHOOK-TOKEN-MUST-NOT-LEAK https://discord.com/api/webhooks/999/s3cr3t-token"
-
 // TestPreferencesPageNeverRendersOrLogsASecret is the acceptance criterion that
 // matters: the view carries metadata and nothing else, so a credential's content
 // appears in no body, no redirect and no log. The sentinel is asserted absent from
