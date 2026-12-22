@@ -83,7 +83,10 @@ type notificationRewrapRowHandler struct {
 // notificationRewrapWalkResult is the notification walk's result: the shared
 // counters, the composite cursor as "user_id/channel", and a hardErr for
 // list/setup failures only. Row-level failures stay in the counters and are
-// never a hardErr, exactly as on the settings side.
+// never a hardErr, exactly as on the settings side. A list-failure hardErr is
+// a FIXED message, never a wrap of the driver error: main prints the returned
+// error with %v, so a wrapped driver error would leak a bound credential
+// value (a webhook URL) to process stderr.
 type notificationRewrapWalkResult struct {
 	counters *rewrapCounters
 	cursor   string
@@ -128,10 +131,17 @@ func rewrapNotificationCredentialsWalk(ctx context.Context, reader notificationC
 			_, _ = fmt.Fprintf(opts.stderr, "list notification credentials failed at cursor %s/%s after rows=%d: %s\n",
 				cursorUserID, cursorChannel, counters.rows, rewrapErrorType(err))
 			printNotificationRewrapSummary(opts.stdout, opts.dryRun, cursorUserID, cursorChannel, counters)
+			// THE HARD ERROR IS A FIXED MESSAGE, NOT A WRAP. main prints the
+			// returned error with %v (main.go's dispatch block), so wrapping
+			// the driver error here would put its text — potentially a bound
+			// credential value such as a webhook URL — on process stderr
+			// despite the type-only diagnostic above. The operator gets the
+			// failure and the composite cursor; the driver detail stays
+			// internal. The hard-error vs row-level distinction is unchanged.
 			return notificationRewrapWalkResult{
 				counters: counters,
 				cursor:   cursorUserID + "/" + cursorChannel,
-				hardErr:  fmt.Errorf("list notification credentials after cursor: %w", err),
+				hardErr:  fmt.Errorf("list notification credentials after cursor %s/%s failed (error type %s; driver detail withheld to keep credential values out of stderr)", cursorUserID, cursorChannel, rewrapErrorType(err)),
 			}
 		}
 		if len(rows) == 0 {

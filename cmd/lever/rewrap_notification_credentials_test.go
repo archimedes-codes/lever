@@ -364,6 +364,83 @@ func TestRewrapNotificationCredentialsWalkAdvancesTheCompositeCursor(t *testing.
 	}
 }
 
+// TestRewrapNotificationCredentialsWalkListFailureHardErrIsSecretFree pins
+// the review fix in rewrap_notification_credentials.go's list-failure arm:
+// the hardErr the walk RETURNS must be a fixed message with no driver text.
+// The stderr diagnostic logs the error's TYPE only, but main prints the
+// RETURNED error with %v — a wrapped driver error would leak a row value
+// (a sealed credential, a webhook URL) to process stderr.
+func TestRewrapNotificationCredentialsWalkListFailureHardErrIsSecretFree(t *testing.T) {
+	oldKey, newKey := rewrapCredentialFixtureKeys(t)
+
+	const rowValue = "https://discord.com/api/webhooks/123456789/test-secret-token"
+	listErr := errors.New("driver: row value " + rowValue + " rejected")
+	reader := &rewrapFakeCredentialReader{err: listErr}
+	var stdout, stderr bytes.Buffer
+	opts := &rewrapOptions{
+		oldKey: oldKey, newKey: newKey, limit: 10,
+		stdout: &stdout, stderr: &stderr,
+	}
+
+	result := rewrapNotificationCredentialsWalk(t.Context(), reader, &rewrapFakeCredentialWriter{}, opts, quietLogger())
+
+	if result.hardErr == nil {
+		t.Fatalf("a list failure must be a hard error, got none — the fix must not change hardErr behaviour")
+	}
+	if strings.Contains(result.hardErr.Error(), rowValue) ||
+		strings.Contains(result.hardErr.Error(), listErr.Error()) {
+		t.Errorf("hardErr must not carry driver text or a row value, got %q — main prints the returned error with %%v, so the leak reaches process stderr", result.hardErr.Error())
+	}
+	// The hard-error vs row-level distinction is preserved: failed/rows stay
+	// zero and the partial summary still prints.
+	if result.counters.failed != 0 || result.counters.rows != 0 {
+		t.Errorf("a list failure is not a row failure: failed and rows must stay zero, got %+v", result.counters)
+	}
+	if !strings.Contains(stdout.String(), "rewrap notification credentials complete") {
+		t.Errorf("the partial summary must still print on a hard error, got %q", stdout.String())
+	}
+}
+
+// TestRewrapNotificationListFailureErrorTextIsSecretFreeAtThePrintingSeam
+// drives the two-walk orchestration with a clean settings walk and a failing
+// notification list, and asserts on the error the way main prints it:
+// `fmt.Fprintf(os.Stderr, "rewrap: %v\n", err)` (main.go's dispatch block),
+// reproduced here WITHOUT spawning os.Exit. The notification walk's own
+// stderr diagnostic is already type-only; this test pins the RETURNED error,
+// which is what actually reaches process stderr.
+func TestRewrapNotificationListFailureErrorTextIsSecretFreeAtThePrintingSeam(t *testing.T) {
+	oldKey, newKey := rewrapCredentialFixtureKeys(t)
+
+	const rowValue = "https://discord.com/api/webhooks/123456789/test-secret-token"
+	settingsReader := &rewrapFakeReader{}
+	credReader := &rewrapFakeCredentialReader{err: errors.New("driver: row value " + rowValue + " rejected")}
+	var stdout, stderr bytes.Buffer
+	opts := &rewrapOptions{
+		oldKey: oldKey, newKey: newKey, limit: 10,
+		notificationCredentials: true,
+		stdout:                  &stdout, stderr: &stderr,
+	}
+
+	err := runRewrapWalks(t.Context(), settingsReader, &rewrapFakeWriter{},
+		credReader, &rewrapFakeCredentialWriter{}, opts, quietLogger())
+	if err == nil {
+		t.Fatalf("a notification list failure must fail the run, got nil")
+	}
+
+	printed := fmt.Sprintf("rewrap: %v\n", err)
+	if strings.Contains(printed, rowValue) {
+		t.Errorf("the error main prints must not contain the row value, got %q — this is the leak the fix removes", printed)
+	}
+	// Both summaries must still print: the settings walk finished cleanly and
+	// the notification walk printed its partial summary on the abort.
+	if !strings.Contains(stdout.String(), "rewrap complete") {
+		t.Errorf("the settings summary must print, got %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "rewrap notification credentials complete") {
+		t.Errorf("the notification partial summary must print on a hard error, got %q", stdout.String())
+	}
+}
+
 // TestRewrapNotificationCredentialsWalkListFailureIsHard pins the hard-error
 // arm: a list failure aborts the walk, prints the PARTIAL summary (so a
 // redirected stdout is never empty), and returns the error as hardErr — it is

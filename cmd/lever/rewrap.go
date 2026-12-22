@@ -176,8 +176,11 @@ func runRewrapIO(args []string, stdout, stderr io.Writer) error {
 // split is the card's requirement — a row-level failure (an undecryptable
 // row, a lost CAS, a write error) lives in the failed/conflicted counters and
 // is NEVER a hardErr, because it does not stop the walk and the operator can
-// resume from the cursor. rewrapWalkError is the adapter back to an error for
-// the settings-only path, which keeps the old exit-status behaviour exactly.
+// resume from the cursor. A list-failure hardErr is a FIXED message, never a
+// wrap of the driver error: main prints the returned error with %v, so a
+// wrapped driver error would leak a bound row value to process stderr.
+// rewrapWalkError is the adapter back to an error for the settings-only
+// path, which keeps the old exit-status behaviour exactly.
 type rewrapWalkResult struct {
 	counters *rewrapCounters
 	cursor   string
@@ -185,9 +188,10 @@ type rewrapWalkResult struct {
 }
 
 // rewrapWalkError converts a FINISHED settings walk into the run's error. A
-// hardErr is returned as-is; row-level failures become the partial-run error
-// the walk used to return itself, so a settings-only run keeps its old exit
-// status and message verbatim.
+// hardErr is returned as-is (it is already a fixed, secret-free message);
+// row-level failures become the partial-run error the walk used to return
+// itself, so a settings-only run keeps its old exit status and message
+// verbatim.
 func rewrapWalkError(r rewrapWalkResult) error {
 	if r.hardErr != nil {
 		return r.hardErr
@@ -382,7 +386,14 @@ func rewrapWalk(ctx context.Context, reader settingsRowReader, writer settingsRo
 			_, _ = fmt.Fprintf(opts.stderr, "list failed at cursor %s after rows=%d (rows walked so far, not rows that exist): %s\n",
 				cursor, counters.rows, rewrapErrorType(err))
 			printRewrapSummary(opts.stdout, opts.dryRun, cursor, counters)
-			return rewrapWalkResult{counters: counters, cursor: cursor, hardErr: fmt.Errorf("list rows after cursor: %w", err)}
+			// THE HARD ERROR IS A FIXED MESSAGE, NOT A WRAP. main prints the
+			// returned error with %v (main.go's dispatch block), so wrapping
+			// the driver error here would put its text — potentially a bound
+			// row value — on process stderr despite the type-only diagnostic
+			// above. The operator gets the failure and the cursor; the driver
+			// detail stays internal. The hard-error vs row-level distinction
+			// is unchanged: this is still a hardErr, still aborts the walk.
+			return rewrapWalkResult{counters: counters, cursor: cursor, hardErr: fmt.Errorf("list rows after cursor %s failed (error type %s; driver detail withheld to keep row values out of stderr)", cursor, rewrapErrorType(err))}
 		}
 		if len(rows) == 0 {
 			break
