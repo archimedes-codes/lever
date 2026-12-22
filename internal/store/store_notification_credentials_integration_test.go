@@ -7,6 +7,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // The notification-credentials store, against a real PostgreSQL: the CAS's
@@ -102,6 +103,41 @@ func credTestUser(t *testing.T, p *PG, issuer, subject string) string {
 	return user.ID
 }
 
+// credWriteFixture adapts the old version-only test calls to the identity-aware
+// API by reading the current row's id. It is a fixture helper, not a production
+// fallback: malformed or missing ids are tested directly below.
+func credWriteFixture(t *testing.T, p *PG, userID, channel string, expectedVersion int64, enabled bool, sealed json.RawMessage) (string, int64, time.Time, error) {
+	t.Helper()
+	if expectedVersion == 0 {
+		return p.WriteNotificationCredential(t.Context(), userID, channel, "", 0, enabled, sealed)
+	}
+	row, found, err := p.ReadNotificationCredential(t.Context(), userID, channel)
+	if err != nil {
+		return "", 0, time.Time{}, err
+	}
+	instanceID := "123e4567-e89b-42d3-a456-426614174000"
+	if found {
+		instanceID = row.InstanceID
+	}
+	return p.WriteNotificationCredential(t.Context(), userID, channel, instanceID, expectedVersion, enabled, sealed)
+}
+
+func credDeleteFixture(t *testing.T, p *PG, userID, channel string, expectedVersion int64) (bool, error) {
+	t.Helper()
+	if expectedVersion == 0 {
+		return p.DeleteNotificationCredential(t.Context(), userID, channel, "", 0)
+	}
+	row, found, err := p.ReadNotificationCredential(t.Context(), userID, channel)
+	if err != nil {
+		return false, err
+	}
+	instanceID := "123e4567-e89b-42d3-a456-426614174000"
+	if found {
+		instanceID = row.InstanceID
+	}
+	return p.DeleteNotificationCredential(t.Context(), userID, channel, instanceID, expectedVersion)
+}
+
 // TestCredentialFirstWriteCreatesTheRowAtVersionOne is the create-if-absent
 // half, and the fact it pins is the one a reader is most likely to get wrong: a
 // row created by the first write is at version 1, not 0.
@@ -115,7 +151,7 @@ func TestCredentialFirstWriteCreatesTheRowAtVersionOne(t *testing.T) {
 	ctx := t.Context()
 	userID := credTestUser(t, p, "cred-issuer-1", "cred-subject-1")
 
-	version, updatedAt, err := p.WriteNotificationCredential(ctx, userID, "discord", 0, true, credJSON(credentialA))
+	instanceID, version, updatedAt, err := p.WriteNotificationCredential(ctx, userID, "discord", "", 0, true, credJSON(credentialA))
 	if err != nil {
 		t.Fatalf("WriteNotificationCredential(expectedVersion=0) returned an error: %v", err)
 	}
@@ -125,6 +161,9 @@ func TestCredentialFirstWriteCreatesTheRowAtVersionOne(t *testing.T) {
 	}
 	if updatedAt.IsZero() {
 		t.Error("first write returned a zero updated_at, want the database's clock")
+	}
+	if instanceID == "" {
+		t.Error("first write returned an empty instance id")
 	}
 
 	row, found, err := p.ReadNotificationCredential(ctx, userID, "discord")
@@ -159,12 +198,12 @@ func TestCredentialReadReturnsEnabledAndDisabledRows(t *testing.T) {
 	ctx := t.Context()
 	userID := credTestUser(t, p, "cred-issuer-2", "cred-subject-2")
 
-	if _, _, err := p.WriteNotificationCredential(ctx, userID, "slack", 0, true, credJSON(credentialB)); err != nil {
+	if _, _, _, err := credWriteFixture(t, p, userID, "slack", 0, true, credJSON(credentialB)); err != nil {
 		t.Fatalf("first write returned an error: %v", err)
 	}
 	// Disable by writing at the current version with enabled=false. The sealed
 	// bytes are preserved — disabling is not clearing.
-	if _, _, err := p.WriteNotificationCredential(ctx, userID, "slack", 1, false, credJSON(credentialB)); err != nil {
+	if _, _, _, err := credWriteFixture(t, p, userID, "slack", 1, false, credJSON(credentialB)); err != nil {
 		t.Fatalf("disable write returned an error: %v", err)
 	}
 
@@ -214,7 +253,7 @@ func TestCredentialOwnershipPredicateKeepsUsersApart(t *testing.T) {
 	userA := credTestUser(t, p, "cred-issuer-4", "cred-subject-4a")
 	userB := credTestUser(t, p, "cred-issuer-4", "cred-subject-4b")
 
-	if _, _, err := p.WriteNotificationCredential(ctx, userA, "discord", 0, true, credJSON(credentialA)); err != nil {
+	if _, _, _, err := credWriteFixture(t, p, userA, "discord", 0, true, credJSON(credentialA)); err != nil {
 		t.Fatalf("user A's first write returned an error: %v", err)
 	}
 
@@ -230,7 +269,7 @@ func TestCredentialOwnershipPredicateKeepsUsersApart(t *testing.T) {
 
 	// User B writes the same channel at version 0: it creates user B's OWN row,
 	// it does not touch user A's.
-	if _, _, err := p.WriteNotificationCredential(ctx, userB, "discord", 0, true, credJSON(credentialB)); err != nil {
+	if _, _, _, err := credWriteFixture(t, p, userB, "discord", 0, true, credJSON(credentialB)); err != nil {
 		t.Fatalf("user B's first write returned an error: %v", err)
 	}
 	rowA, foundA, err := p.ReadNotificationCredential(ctx, userA, "discord")
@@ -256,10 +295,10 @@ func TestCredentialCASUpdateIncrementsTheVersion(t *testing.T) {
 	ctx := t.Context()
 	userID := credTestUser(t, p, "cred-issuer-5", "cred-subject-5")
 
-	if _, _, err := p.WriteNotificationCredential(ctx, userID, "discord", 0, true, credJSON(credentialA)); err != nil {
+	if _, _, _, err := credWriteFixture(t, p, userID, "discord", 0, true, credJSON(credentialA)); err != nil {
 		t.Fatalf("first write returned an error: %v", err)
 	}
-	version, _, err := p.WriteNotificationCredential(ctx, userID, "discord", 1, false, credJSON(credentialC))
+	_, version, _, err := credWriteFixture(t, p, userID, "discord", 1, false, credJSON(credentialC))
 	if err != nil {
 		t.Fatalf("CAS write at version 1 returned an error: %v", err)
 	}
@@ -285,16 +324,16 @@ func TestCredentialStaleWriteIsAConflict(t *testing.T) {
 	ctx := t.Context()
 	userID := credTestUser(t, p, "cred-issuer-6", "cred-subject-6")
 
-	if _, _, err := p.WriteNotificationCredential(ctx, userID, "discord", 0, true, credJSON(credentialA)); err != nil {
+	if _, _, _, err := credWriteFixture(t, p, userID, "discord", 0, true, credJSON(credentialA)); err != nil {
 		t.Fatalf("first write returned an error: %v", err)
 	}
 	// Move the row to version 2 with a legitimate write.
-	if _, _, err := p.WriteNotificationCredential(ctx, userID, "discord", 1, true, credJSON(credentialC)); err != nil {
+	if _, _, _, err := credWriteFixture(t, p, userID, "discord", 1, true, credJSON(credentialC)); err != nil {
 		t.Fatalf("second write returned an error: %v", err)
 	}
 
 	// Now write at the STALE version 1: the row is at 2.
-	_, _, err := p.WriteNotificationCredential(ctx, userID, "discord", 1, false, credJSON(credentialB))
+	_, _, _, err := credWriteFixture(t, p, userID, "discord", 1, false, credJSON(credentialB))
 	if !errors.Is(err, ErrNotificationCredentialConflict) {
 		t.Fatalf("stale write err = %v, want ErrNotificationCredentialConflict", err)
 	}
@@ -314,7 +353,7 @@ func TestCredentialStaleWriteIsAConflict(t *testing.T) {
 
 	// A write at a version that NEVER existed is the same answer: missing and
 	// stale are indistinguishable on the update path.
-	_, _, err = p.WriteNotificationCredential(ctx, userID, "slack", 7, true, credJSON(credentialB))
+	_, _, _, err = credWriteFixture(t, p, userID, "slack", 7, true, credJSON(credentialB))
 	if !errors.Is(err, ErrNotificationCredentialConflict) {
 		t.Errorf("write at a nonexistent version err = %v, want ErrNotificationCredentialConflict "+
 			"(missing and stale are one answer)", err)
@@ -329,12 +368,12 @@ func TestCredentialConflictingInsertIsAConflict(t *testing.T) {
 	ctx := t.Context()
 	userID := credTestUser(t, p, "cred-issuer-7", "cred-subject-7")
 
-	if _, _, err := p.WriteNotificationCredential(ctx, userID, "pushover", 0, true, credJSON(credentialA)); err != nil {
+	if _, _, _, err := credWriteFixture(t, p, userID, "pushover", 0, true, credJSON(credentialA)); err != nil {
 		t.Fatalf("first write returned an error: %v", err)
 	}
 	// A second create at version 0 against an EXISTING row is the conflicting
 	// insert: the primary key refuses it, and the matrix names that conflict.
-	_, _, err := p.WriteNotificationCredential(ctx, userID, "pushover", 0, true, credJSON(credentialB))
+	_, _, _, err := credWriteFixture(t, p, userID, "pushover", 0, true, credJSON(credentialB))
 	if !errors.Is(err, ErrNotificationCredentialConflict) {
 		t.Errorf("conflicting insert err = %v, want ErrNotificationCredentialConflict", err)
 	}
@@ -356,7 +395,7 @@ func TestCredentialDeleteThreeArms(t *testing.T) {
 	userID := credTestUser(t, p, "cred-issuer-8", "cred-subject-8")
 
 	// Arm 1: missing row is an idempotent no-op, not an error.
-	deleted, err := p.DeleteNotificationCredential(ctx, userID, "discord", 1)
+	deleted, err := credDeleteFixture(t, p, userID, "discord", 1)
 	if err != nil {
 		t.Fatalf("delete of a missing row returned an error: %v — missing is deleted=false, nil", err)
 	}
@@ -365,15 +404,15 @@ func TestCredentialDeleteThreeArms(t *testing.T) {
 	}
 
 	// Create at version 1, then move to version 2.
-	if _, _, err := p.WriteNotificationCredential(ctx, userID, "discord", 0, true, credJSON(credentialA)); err != nil {
+	if _, _, _, err := credWriteFixture(t, p, userID, "discord", 0, true, credJSON(credentialA)); err != nil {
 		t.Fatalf("first write returned an error: %v", err)
 	}
-	if _, _, err := p.WriteNotificationCredential(ctx, userID, "discord", 1, true, credJSON(credentialC)); err != nil {
+	if _, _, _, err := credWriteFixture(t, p, userID, "discord", 1, true, credJSON(credentialC)); err != nil {
 		t.Fatalf("second write returned an error: %v", err)
 	}
 
 	// Arm 3: a delete at the STALE version 1 conflicts — the row exists at 2.
-	deleted, err = p.DeleteNotificationCredential(ctx, userID, "discord", 1)
+	deleted, err = credDeleteFixture(t, p, userID, "discord", 1)
 	if !errors.Is(err, ErrNotificationCredentialConflict) {
 		t.Errorf("stale delete err = %v, want ErrNotificationCredentialConflict", err)
 	}
@@ -390,7 +429,7 @@ func TestCredentialDeleteThreeArms(t *testing.T) {
 	credJSONEqual(t, row.Sealed, credJSON(credentialC), "row after the stale delete")
 
 	// Arm 2/1: a delete at the CURRENT version 2 succeeds and the row is gone.
-	deleted, err = p.DeleteNotificationCredential(ctx, userID, "discord", 2)
+	deleted, err = credDeleteFixture(t, p, userID, "discord", 2)
 	if err != nil {
 		t.Fatalf("current-version delete returned an error: %v", err)
 	}
@@ -407,7 +446,7 @@ func TestCredentialDeleteThreeArms(t *testing.T) {
 
 	// And a second delete at the same version is now the missing arm again —
 	// idempotent, not an error.
-	deleted, err = p.DeleteNotificationCredential(ctx, userID, "discord", 2)
+	deleted, err = credDeleteFixture(t, p, userID, "discord", 2)
 	if err != nil || deleted {
 		t.Errorf("repeat delete: deleted=%v err=%v, want false/nil (the row is already gone)", deleted, err)
 	}

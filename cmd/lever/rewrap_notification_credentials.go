@@ -14,7 +14,7 @@
 //
 // THE SHAPE MIRRORS rewrap.go's settings walk, on purpose: the same counters
 // (rewrapCounters is shared), the same skip-if-already-current arm, the same
-// CAS at the version read, the same "never overwrite a row you cannot open"
+// CAS at the (instance_id, version) snapshot read, the same "never overwrite a row you cannot open"
 // refusal, the same summary-on-abort rule, and the same type-only logging
 // rule. The differences are the ones the store's API forces:
 //
@@ -65,7 +65,7 @@ type notificationCredentialReader interface {
 // re-wrap passes the flag it READ so a rotation cannot silently disable a
 // channel.
 type notificationCredentialWriter interface {
-	WriteNotificationCredential(ctx context.Context, userID, channel string, expectedVersion int64, enabled bool, sealed json.RawMessage) (int64, time.Time, error)
+	WriteNotificationCredential(ctx context.Context, userID, channel, expectedInstanceID string, expectedVersion int64, enabled bool, sealed json.RawMessage) (instanceID string, version int64, updatedAt time.Time, err error)
 }
 
 // notificationRewrapRowHandler is the notification-domain analogue of
@@ -193,8 +193,8 @@ func printNotificationRewrapSummary(w io.Writer, dryRun bool, cursorUserID, curs
 // rewrapOneRow is the notification-domain row handler, and its cases mirror
 // the settings handler's exactly:
 //
-//   - the old key opens → seal under the new key and CAS-write at the version
-//     READ, preserving the enabled flag (dry-run stops before the write and
+//   - the old key opens → seal under the new key and CAS-write at the (instance_id, version)
+//     snapshot READ, preserving the enabled flag (dry-run stops before the write and
 //     counts would-move);
 //   - the old key REFUSES but the new key opens → the row is already current,
 //     an interrupted earlier run: skipped, and the stored bytes are never
@@ -267,12 +267,12 @@ func (h *notificationRewrapRowHandler) rewrapOneRow(ctx context.Context, row sto
 		return
 	}
 
-	// THE CAS AT THE VERSION READ, WITH THE ENABLED FLAG PRESERVED. The
+	// THE CAS AT THE (INSTANCE_ID, VERSION) SNAPSHOT READ, WITH THE ENABLED FLAG PRESERVED. The
 	// enabled flag is the row's preference, not part of the cipher: a key
 	// rotation must not flip a channel off. WriteNotificationCredential's
 	// statement rewrites the whole row, so the flag it read is the flag it
 	// writes back.
-	_, _, err = h.writer.WriteNotificationCredential(ctx, row.UserID, row.Channel, row.Version, row.Enabled, sealed)
+	_, _, _, err = h.writer.WriteNotificationCredential(ctx, row.UserID, row.Channel, row.InstanceID, row.Version, row.Enabled, sealed)
 	switch {
 	case err == nil:
 		h.counters.moved++

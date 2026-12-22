@@ -313,6 +313,59 @@ there does not satisfy §3's rule, because the rule reads the URL only (limit 1)
 
 ---
 
+## Notification credential instance-id cutover
+
+ADR 0017 gives every `notification_credentials` row a random incarnation id alongside its CAS
+`version`. The store now requires the pair `(instance_id, version)` for an update or delete, so a
+deployment cannot be cut over by starting the new binary over the old schema or by leaving old
+writers running beside it. Use the following order.
+
+1. **Announce the maintenance window.** Stop every old writer process, including any operator
+   `lever rewrap` run. Confirm that no old serving, queue, re-wrap, or other writer process remains.
+2. **Install or deploy the new binary without starting it.** Do not start a serving, queue, website,
+   or writer process yet.
+3. **Apply the schema while nothing is writing.** Run `./bin/lever -migrate up`, or `make migrate-up`
+   when that target's `DATABASE_URL` is the intended database. Confirm that
+   `0013_notification_credential_instance_ids.sql` is recorded in `schema_migrations` and that the
+   migration completed successfully. Migration 0013 adds and backfills the
+   `notification_credentials.instance_id` column, adds its unique constraint, and makes the column
+   `NOT NULL`; it does not rewrite the sealed credential, `enabled`, `version`, or timestamps of
+   existing rows.
+4. **Only now start the new binary.** Smoke-test the website and run a dry-run re-wrap. Reload the
+   old website forms so they carry the current `(instance_id, version)` snapshot, and restart the old
+   re-wrap from a fresh list with empty cursors. A pre-cutover form or re-wrap list has stale
+   identity state and must not be reused.
+5. **Resume service only with the new binary and migrated schema active.** Do not return to old
+   writers.
+
+**Do not start the new server before migration 0013.** Its SQL references the `instance_id` column,
+so starting first fails closed with an undefined-column error and no row mutation. Separately, old
+writers must be stopped before applying 0013: once the column exists, their version-only CAS remains
+unsafe because it cannot distinguish deleted and recreated incarnations. There is **no safe rolling
+or zero-downtime sequence with old writers**, and there is no version-only fallback: version alone
+cannot distinguish a deleted-and-recreated incarnation from the row an old form last read. The
+cutover order above is an operator procedure, not something the repository enforces automatically.
+Old and new processes must not overlap during the window.
+
+Two recovery limits matter:
+
+- **Deleted historical rows cannot be backfilled.** Migration 0013 assigns ids only to rows that
+  exist when it runs. A row deleted before the cutover has no incarnation to recover, and recreating
+  it creates a new identity rather than reviving the deleted one.
+- **Pre-cutover snapshots fail closed without mutating a replacement.** Saves and disables carrying
+  an old, missing, or malformed `(instance_id, version)` pair are rejected or conflict rather than
+  falling back to a version-only match. A delete with an old or missing valid pair returns the fixed
+  missing/no-op response when no row exists, or conflicts when a replacement row exists; a malformed
+  or otherwise invalid pair is rejected before a delete. In neither case can a replacement be
+  mutated. After 0013 backfills live rows, any writer or re-wrap must perform fresh reads and use
+  the ids returned by those reads; a cached pre-cutover snapshot is not a fallback source.
+
+The key-rotation procedure in `docs/runbooks/settings-key-compromise.md` remains the procedure for
+rotating the shared master key. When a re-wrap is part of this cutover, stop old writers first and
+use the fresh-read and cursor rules above as well as that runbook's rotation gates.
+
+---
+
 ## Where to go next
 
 - **ADR 0013** — the decision, the four options considered, the `require`-is-not-the-floor section,

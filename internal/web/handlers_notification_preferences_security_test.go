@@ -30,7 +30,7 @@ import (
 // places a leak could live.
 func TestPreferencesPageNeverRendersOrLogsASecret(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
-	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 4, UpdatedAt: preferencesTime()})
+	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 4, InstanceID: preferencesTestInstanceID, UpdatedAt: preferencesTime()})
 
 	router, cookie, logBuf := preferencesRouter(t, prefs, "user-1")
 
@@ -49,7 +49,7 @@ func TestPreferencesPageNeverRendersOrLogsASecret(t *testing.T) {
 	// The save writes no body of its own, so the sentinel cannot appear in one —
 	// which is asserted rather than assumed, because the alternative failure is a
 	// redirect whose Location or log record carries the submitted credential.
-	post := preferencesPost("channel=discord&action=save&version=4&url=" +
+	post := preferencesPost("channel=discord&action=save&version=4&instance_id=" + preferencesTestInstanceID + "&url=" +
 		"https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F999%2Fs3cr3t-token")
 	post.AddCookie(cookie)
 	rec2 := httptest.NewRecorder()
@@ -82,17 +82,17 @@ func (f failingNotificationPreferences) PreferencesFor(context.Context, string) 
 }
 
 // SavePreference fails on the save half.
-func (f failingNotificationPreferences) SavePreference(context.Context, string, string, int64, string, string, string) (int64, time.Time, error) {
-	return 0, time.Time{}, f.saveErr
+func (f failingNotificationPreferences) SavePreference(context.Context, string, string, string, int64, string, string, string) (string, int64, time.Time, error) {
+	return "", 0, time.Time{}, f.saveErr
 }
 
 // DisablePreference fails on the disable half.
-func (f failingNotificationPreferences) DisablePreference(context.Context, string, string, int64) error {
+func (f failingNotificationPreferences) DisablePreference(context.Context, string, string, string, int64) error {
 	return f.saveErr
 }
 
 // ClearPreference fails on the clear half.
-func (f failingNotificationPreferences) ClearPreference(context.Context, string, string, int64) (bool, error) {
+func (f failingNotificationPreferences) ClearPreference(context.Context, string, string, string, int64) (bool, error) {
 	return false, f.saveErr
 }
 
@@ -275,7 +275,7 @@ func TestSaveReadsEveryPreferenceFieldFromThePostBody(t *testing.T) {
 		// must win, so the request disables and never saves.
 		{
 			name:  "query action does not steer the write",
-			form:  "channel=discord&action=disable&version=4",
+			form:  "channel=discord&action=disable&version=4&instance_id=" + preferencesTestInstanceID,
 			query: "action=save&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F999%2Fs3cr3t-token",
 		},
 		// The query carries a version while the body has none: a missing required
@@ -324,6 +324,29 @@ func TestSaveReadsEveryPreferenceFieldFromThePostBody(t *testing.T) {
 	}
 }
 
+func TestPreferencesIgnoreQueryOnlyInstanceIdentity(t *testing.T) {
+	prefs := newFakeNotificationPreferences()
+	router, cookie, logBuf := preferencesRouter(t, prefs, "user-1")
+
+	req := preferencesPost("channel=discord&action=save&version=0&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken")
+	req.URL.RawQuery = "instance_id=" + preferencesTestInstanceID
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST with query-only instance id = %d, want 303 (body %q)", rec.Code, rec.Body.String())
+	}
+	if len(prefs.saves) != 1 || prefs.saves[0].instanceID != "" || prefs.saves[0].expectedVersion != 0 {
+		t.Errorf("query-only instance id reached the adapter: %+v", prefs.saves)
+	}
+	if strings.Contains(rec.Header().Get("Location"), preferencesTestInstanceID) ||
+		strings.Contains(rec.Header().Get("Location"), "instance_id") ||
+		strings.Contains(logBuf.String(), preferencesTestInstanceID) {
+		t.Errorf("instance identity appeared in the redirect or logs")
+	}
+}
+
 // TestTheFormActionIgnoresAHostileHostHeader is the regression pin for the form
 // action's origin rule. The page's form action was rendered as
 // {{$.BaseURL}}/settings/notifications with BaseURL derived from r.Host, so a
@@ -334,7 +357,7 @@ func TestSaveReadsEveryPreferenceFieldFromThePostBody(t *testing.T) {
 func TestTheFormActionIgnoresAHostileHostHeader(t *testing.T) {
 	const hostileHost = "evil.example"
 	prefs := newFakeNotificationPreferences()
-	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 4, UpdatedAt: preferencesTime()})
+	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 4, InstanceID: preferencesTestInstanceID, UpdatedAt: preferencesTime()})
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
 
 	req := httptest.NewRequest(http.MethodGet, notificationPreferencesPath, nil)

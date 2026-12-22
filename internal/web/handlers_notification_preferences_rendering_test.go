@@ -1,5 +1,6 @@
 // The notification-preferences page's RENDERING tests: what the page shows about a
-// row's metadata — the channel, the CAS version, the updated-at timestamp, the
+// row's metadata — the channel, the (instance_id, version) snapshot, the
+// updated-at timestamp, the
 // password-type secret input, and the configured-but-unusable state.
 //
 // These tests moved out of handlers_notification_preferences_test.go in the same
@@ -24,7 +25,7 @@ func TestHumanSeesTheirOwnChannelMetadata(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
 	prefs.set("user-1", ChannelStatus{
 		Channel: "discord", Configured: true, Enabled: true, Usable: true,
-		Version: 7, UpdatedAt: preferencesTime(),
+		Version: 7, InstanceID: preferencesTestInstanceID, UpdatedAt: preferencesTime(),
 	})
 
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
@@ -41,7 +42,10 @@ func TestHumanSeesTheirOwnChannelMetadata(t *testing.T) {
 		t.Errorf("the page does not name the caller's channel:\n%s", body)
 	}
 	if !strings.Contains(body, `value="7"`) {
-		t.Errorf("the page does not carry the caller's CAS version in the form:\n%s", body)
+		t.Errorf("the page does not carry the caller's version in the form:\n%s", body)
+	}
+	if !strings.Contains(body, `name="instance_id" value="`+preferencesTestInstanceID+`"`) {
+		t.Errorf("the page does not carry the caller's instance id in the form:\n%s", body)
 	}
 	if !strings.Contains(body, preferencesTime().Format("2006-01-02 15:04")) {
 		t.Errorf("the page does not show the caller's last update at the template's layout:\n%s", body)
@@ -56,10 +60,10 @@ func TestHumanSeesTheirOwnChannelMetadata(t *testing.T) {
 // version is a value that appears nowhere on the page, which is the whole check.
 func TestASecondHumansPreferencesNeverSurface(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
-	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 3, UpdatedAt: preferencesTime()})
+	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 3, InstanceID: preferencesTestInstanceID, UpdatedAt: preferencesTime()})
 	// The neighbour's row exists in the "database" at a version the caller's page
 	// must never mention.
-	prefs.set("user-2", ChannelStatus{Channel: "slack", Configured: true, Enabled: true, Usable: true, Version: 9182, UpdatedAt: preferencesTime()})
+	prefs.set("user-2", ChannelStatus{Channel: "slack", Configured: true, Enabled: true, Usable: true, Version: 9182, InstanceID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", UpdatedAt: preferencesTime()})
 
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
 	req := httptest.NewRequest(http.MethodGet, notificationPreferencesPath, nil)
@@ -83,7 +87,7 @@ func TestASecondHumansPreferencesNeverSurface(t *testing.T) {
 // the handler gates on.
 func TestThePageOffersAPasswordTypeSecretInput(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
-	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 4, UpdatedAt: preferencesTime()})
+	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 4, InstanceID: preferencesTestInstanceID, UpdatedAt: preferencesTime()})
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
 
 	req := httptest.NewRequest(http.MethodGet, notificationPreferencesPath, nil)
@@ -110,13 +114,30 @@ func TestThePageOffersAPasswordTypeSecretInput(t *testing.T) {
 	}
 }
 
+func TestMissingRowRendersEmptyInstanceIdentity(t *testing.T) {
+	prefs := newFakeNotificationPreferences()
+	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
+	req := httptest.NewRequest(http.MethodGet, notificationPreferencesPath, nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200 (body %q)", notificationPreferencesPath, rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `name="instance_id" value=""`) || !strings.Contains(body, `name="version" value="0"`) {
+		t.Errorf("a missing row must render empty instance id and version zero:\n%s", body)
+	}
+}
+
 // TestThePageShowsAConfiguredButUnusableRowAsSuch: a row that exists but cannot be
 // opened (corrupt, re-keyed or incomplete) is shown as configured-but-unusable, never
 // as if it were fine — and the page still offers disable and clear against it, which
 // need no secret. The usable flag is metadata, and the template renders it as prose.
 func TestThePageShowsAConfiguredButUnusableRowAsSuch(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
-	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: false, Version: 4, UpdatedAt: preferencesTime()})
+	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: false, Version: 4, InstanceID: preferencesTestInstanceID, UpdatedAt: preferencesTime()})
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
 
 	req := httptest.NewRequest(http.MethodGet, notificationPreferencesPath, nil)

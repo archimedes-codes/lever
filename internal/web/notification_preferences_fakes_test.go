@@ -16,6 +16,15 @@ import (
 	"time"
 )
 
+// preferencesTestInstanceID is the canonical UUID used by existing-row fixtures.
+// Create fixtures deliberately leave InstanceID empty and use version zero.
+const preferencesTestInstanceID = "123e4567-e89b-42d3-a456-426614174000"
+
+// preferencesSavedInstanceID is deliberately different from the submitted
+// incarnation. The handler must not copy a SavePreference result into its PRG
+// redirect, even when the collaborator returns a new instance id.
+const preferencesSavedInstanceID = "saved-instance-id"
+
 // fakeNotificationPreferences is an in-memory NotificationPreferences. It is keyed
 // by owner and channel, because that is the shape of the real ownership predicate:
 // every statement carries `WHERE user_id = $1 AND channel = $2`, and a fake that
@@ -23,7 +32,7 @@ import (
 //
 // The fake records every call it receives, because several acceptance criteria are
 // about the ARGUMENTS the handler passes down: the save is scoped to the caller's id,
-// the disable and clear carry the CAS version the page showed, and a disable never
+// the disable and clear carry the (instance_id, version) snapshot the page showed, and a disable never
 // carries credential fields — the fake's disable call has no field for one, so a
 // handler that tried to pass replacement material could not even express it.
 type fakeNotificationPreferences struct {
@@ -40,6 +49,8 @@ type fakeNotificationPreferences struct {
 	deleted bool
 	// newVersion is the version SavePreference returns on success.
 	newVersion int64
+	// savedInstanceID is the distinct incarnation SavePreference returns on success.
+	savedInstanceID string
 	// statusErr, saveErr, disableErr and clearErr, when set, are returned instead.
 	statusErr  error
 	saveErr    error
@@ -54,6 +65,7 @@ type fakeNotificationPreferences struct {
 type preferenceSaveCall struct {
 	userID          string
 	channel         string
+	instanceID      string
 	expectedVersion int64
 	url             string
 	token           string
@@ -66,6 +78,7 @@ type preferenceSaveCall struct {
 type preferenceVersionCall struct {
 	userID          string
 	channel         string
+	instanceID      string
 	expectedVersion int64
 }
 
@@ -102,49 +115,49 @@ func (f *fakeNotificationPreferences) PreferencesFor(_ context.Context, userID s
 	return out, nil
 }
 
-// SavePreference records the request and answers the configured result. It does not
-// mutate the fake's map: whether the write landed is the adapter's and the store's
-// property, and the fake answers the way a successful store write does.
-func (f *fakeNotificationPreferences) SavePreference(_ context.Context, userID, channel string, expectedVersion int64, url, token, user string) (int64, time.Time, error) {
+// SavePreference records the request and returns a distinct saved incarnation and
+// the configured version. A create has an empty submitted instance id; an existing-row
+// fixture supplies the canonical UUID alongside its nonzero version.
+func (f *fakeNotificationPreferences) SavePreference(_ context.Context, userID, channel, instanceID string, expectedVersion int64, url, token, user string) (string, int64, time.Time, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.saveErr != nil {
-		return 0, time.Time{}, f.saveErr
+		return "", 0, time.Time{}, f.saveErr
 	}
 	f.saves = append(f.saves, preferenceSaveCall{
-		userID: userID, channel: channel, expectedVersion: expectedVersion,
+		userID: userID, channel: channel, instanceID: instanceID, expectedVersion: expectedVersion,
 		url: url, token: token, user: user,
 	})
 	version := f.newVersion
 	if version == 0 {
 		version = expectedVersion + 1
 	}
-	return version, preferencesTime(), nil
+	return f.savedInstanceID, version, preferencesTime(), nil
 }
 
-// DisablePreference records the request and answers the configured error. It answers
-// nil for EVERY request the way the real store does for an already-disabled row, so a
-// handler that branched on the answer could not tell the states apart even in
+// DisablePreference records the (instance_id, version) snapshot and answers the configured error.
+// It answers nil for EVERY request the way the real store does for an already-disabled row at the
+// same snapshot, so a handler that branched on the answer could not tell the states apart even in
 // principle.
-func (f *fakeNotificationPreferences) DisablePreference(_ context.Context, userID, channel string, expectedVersion int64) error {
+func (f *fakeNotificationPreferences) DisablePreference(_ context.Context, userID, channel, instanceID string, expectedVersion int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.disableErr != nil {
 		return f.disableErr
 	}
-	f.disables = append(f.disables, preferenceVersionCall{userID: userID, channel: channel, expectedVersion: expectedVersion})
+	f.disables = append(f.disables, preferenceVersionCall{userID: userID, channel: channel, instanceID: instanceID, expectedVersion: expectedVersion})
 	return nil
 }
 
 // ClearPreference records the request and answers the configured deleted flag and
 // error. A missing row is (false, nil) — the store's idempotent no-op — and the fake
 // answers it the same way.
-func (f *fakeNotificationPreferences) ClearPreference(_ context.Context, userID, channel string, expectedVersion int64) (bool, error) {
+func (f *fakeNotificationPreferences) ClearPreference(_ context.Context, userID, channel, instanceID string, expectedVersion int64) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.clearErr != nil {
 		return false, f.clearErr
 	}
-	f.clears = append(f.clears, preferenceVersionCall{userID: userID, channel: channel, expectedVersion: expectedVersion})
+	f.clears = append(f.clears, preferenceVersionCall{userID: userID, channel: channel, instanceID: instanceID, expectedVersion: expectedVersion})
 	return f.deleted, nil
 }

@@ -68,11 +68,12 @@ func (f *rewrapFakeCredentialReader) ListNotificationCredentialsAfter(ctx contex
 
 // rewrapFakeCredentialWrite records one WriteNotificationCredential call.
 type rewrapFakeCredentialWrite struct {
-	userID          string
-	channel         string
-	expectedVersion int64
-	enabled         bool
-	sealed          json.RawMessage
+	userID             string
+	channel            string
+	expectedInstanceID string
+	expectedVersion    int64
+	enabled            bool
+	sealed             json.RawMessage
 }
 
 // rewrapFakeCredentialWriter is the test double for
@@ -84,15 +85,15 @@ type rewrapFakeCredentialWriter struct {
 	writes []rewrapFakeCredentialWrite
 }
 
-func (f *rewrapFakeCredentialWriter) WriteNotificationCredential(ctx context.Context, userID, channel string, expectedVersion int64, enabled bool, sealed json.RawMessage) (int64, time.Time, error) {
-	f.writes = append(f.writes, rewrapFakeCredentialWrite{userID: userID, channel: channel, expectedVersion: expectedVersion, enabled: enabled, sealed: sealed})
+func (f *rewrapFakeCredentialWriter) WriteNotificationCredential(ctx context.Context, userID, channel, expectedInstanceID string, expectedVersion int64, enabled bool, sealed json.RawMessage) (string, int64, time.Time, error) {
+	f.writes = append(f.writes, rewrapFakeCredentialWrite{userID: userID, channel: channel, expectedInstanceID: expectedInstanceID, expectedVersion: expectedVersion, enabled: enabled, sealed: sealed})
 	switch f.mode {
 	case rewrapFakeModeConflict:
-		return 0, time.Time{}, fmt.Errorf("store: write notification credential: %w", store.ErrNotificationCredentialConflict)
+		return "", 0, time.Time{}, fmt.Errorf("store: write notification credential: %w", store.ErrNotificationCredentialConflict)
 	case rewrapFakeModeError:
-		return 0, time.Time{}, errors.New("connection reset by peer")
+		return "", 0, time.Time{}, errors.New("connection reset by peer")
 	default:
-		return expectedVersion + 1, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), nil
+		return expectedInstanceID, expectedVersion + 1, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), nil
 	}
 }
 
@@ -100,7 +101,8 @@ func (f *rewrapFakeCredentialWriter) WriteNotificationCredential(ctx context.Con
 // tests. The sealed value is whatever the caller sealed.
 func rewrapCredentialRow(userID, channel string, sealed json.RawMessage, enabled bool, version int64) store.NotificationCredentialRow {
 	return store.NotificationCredentialRow{
-		UserID: userID, Channel: channel, Sealed: sealed,
+		InstanceID: "123e4567-e89b-42d3-a456-426614174000",
+		UserID:     userID, Channel: channel, Sealed: sealed,
 		Enabled: enabled, Version: version, UpdatedAt: time.Now(),
 	}
 }
@@ -136,7 +138,7 @@ const testRewrapCredentialDoc = `{"url":"https://discord.com/api/webhooks/123456
 // TestRewrapNotificationCredentialMovesBetweenKeysWithoutLosingItsPlaintext
 // is the notification-domain analogue of the settings done-when test: the new
 // key opens the result, the plaintext is byte-identical, the old key refuses
-// it, and the CAS write lands at the version READ with the enabled flag
+// it, and the CAS write lands at the (instance_id, version) snapshot READ with the enabled flag
 // PRESERVED (a re-wrap must never flip a user's preference).
 func TestRewrapNotificationCredentialMovesBetweenKeysWithoutLosingItsPlaintext(t *testing.T) {
 	ctx := t.Context()
@@ -164,7 +166,10 @@ func TestRewrapNotificationCredentialMovesBetweenKeysWithoutLosingItsPlaintext(t
 	}
 	write := writer.writes[0]
 	if write.expectedVersion != 4 {
-		t.Errorf("the CAS must be at the version READ (4), got %d — the re-wrap introduces no new version semantics", write.expectedVersion)
+		t.Errorf("the CAS must be at the (instance_id, version) snapshot READ (4), got %d — the re-wrap introduces no new snapshot semantics", write.expectedVersion)
+	}
+	if write.expectedInstanceID != "123e4567-e89b-42d3-a456-426614174000" {
+		t.Errorf("the CAS must carry the row's instance id, got %q", write.expectedInstanceID)
 	}
 	if !write.enabled {
 		t.Errorf("the write must preserve the row's enabled flag — a re-wrap is not a preference change")
@@ -182,6 +187,52 @@ func TestRewrapNotificationCredentialMovesBetweenKeysWithoutLosingItsPlaintext(t
 	}
 	if _, err := notifycred.New(oldKey).Open(ctx, userID, notifycred.ChannelDiscord, write.sealed); !errors.Is(err, notifycred.ErrUndecryptable) {
 		t.Errorf("the old key must refuse the re-wrapped credential with ErrUndecryptable, got %v", err)
+	}
+}
+
+func TestRewrapNotificationCredentialPassesBothSnapshotFieldsAndDoesNotRetryConflicts(t *testing.T) {
+	ctx := t.Context()
+	oldKey, newKey := rewrapCredentialFixtureKeys(t)
+	const userID = "user-rewrap-identity"
+	sealed := rewrapSealCredentialUnder(ctx, t, userID, notifycred.ChannelDiscord, oldKey, testRewrapCredentialDoc)
+	row := rewrapCredentialRow(userID, "discord", sealed, false, 9)
+
+	for _, tc := range []struct {
+		name         string
+		mode         string
+		wantConflict int
+	}{
+		{name: "success passes both fields", mode: rewrapFakeModeOK},
+		{name: "conflict is counted once and not retried", mode: rewrapFakeModeConflict, wantConflict: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := &rewrapFakeCredentialWriter{mode: tc.mode}
+			counters := &rewrapCounters{}
+			handler := &notificationRewrapRowHandler{
+				oldSvc: notifycred.New(oldKey), newSvc: notifycred.New(newKey),
+				writer: writer, counters: counters, logger: quietLogger(),
+			}
+			handler.rewrapOneRow(ctx, row)
+
+			if len(writer.writes) != 1 {
+				t.Fatalf("writes = %d, want exactly 1 (conflicts are never retried)", len(writer.writes))
+			}
+			write := writer.writes[0]
+			if write.expectedInstanceID != row.InstanceID || write.expectedVersion != row.Version ||
+				write.enabled != row.Enabled {
+				t.Errorf("writer received %+v, want row instance=%q version=%d enabled=%v", write, row.InstanceID, row.Version, row.Enabled)
+			}
+			opened, err := notifycred.New(newKey).Open(ctx, userID, notifycred.ChannelDiscord, write.sealed)
+			if err != nil || !bytes.Equal(opened, []byte(testRewrapCredentialDoc)) {
+				t.Errorf("the re-wrap must pass newly sealed bytes that open under the new key: open error=%v plaintext=%q", err, opened)
+			}
+			if bytes.Equal(write.sealed, row.Sealed) {
+				t.Error("the re-wrap passed the old-key ciphertext instead of newly sealed bytes")
+			}
+			if counters.conflicted != tc.wantConflict {
+				t.Errorf("conflicted = %d, want %d", counters.conflicted, tc.wantConflict)
+			}
+		})
 	}
 }
 
