@@ -288,8 +288,18 @@ func preferencesWriteHandler(cfg WebsiteConfig) http.HandlerFunc {
 			return
 		}
 
-		channel := r.FormValue(preferencesFormChannel)
-		action := r.FormValue(preferencesFormAction)
+		// EVERY PREFERENCE FIELD IS READ FROM THE POST BODY ALONE. r.ParseForm
+		// merges the URL query into r.Form, and r.FormValue reads BOTH — so a
+		// FormValue-based handler would accept a credential that arrived in the
+		// query string, where infrastructure logs it, instead of refusing the
+		// form. The approved requirement is a secret-bearing POST form with the
+		// credentials accepted ONLY from the body: r.PostForm holds exactly the
+		// parsed body, and r.PostFormValue reads from it alone. A field that is
+		// missing from the body is therefore empty here even when the query
+		// string carries one — channel, action, version and the credential
+		// fields alike — and the fixed invalid response follows.
+		channel := r.PostFormValue(preferencesFormChannel)
+		action := r.PostFormValue(preferencesFormAction)
 		if !knownPreferenceChannel(channel) || !knownPreferenceAction(action) {
 			// One answer for one question: an unknown channel or action is "your
 			// form was invalid", and the handler never forwards a value it does not
@@ -298,7 +308,7 @@ func preferencesWriteHandler(cfg WebsiteConfig) http.HandlerFunc {
 			return
 		}
 
-		version, err := parsePreferenceVersion(r.FormValue(preferencesFormVersion))
+		version, err := parsePreferenceVersion(r.PostFormValue(preferencesFormVersion))
 		if err != nil {
 			respondHTML(w, http.StatusBadRequest, preferencesInvalidMessage)
 			return
@@ -330,9 +340,14 @@ func preferencesWriteHandler(cfg WebsiteConfig) http.HandlerFunc {
 // reaches the browser on the re-rendered page, which the adapter read back from the
 // row it wrote.
 func preferencesSave(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel string, version int64) {
-	urlField := r.FormValue(preferencesFormURL)
-	tokenField := r.FormValue(preferencesFormToken)
-	userField := r.FormValue(preferencesFormUser)
+	// THE CREDENTIAL FIELDS COME FROM THE POST BODY ALONE, like channel, action
+	// and version in preferencesWriteHandler: r.PostFormValue reads r.PostForm,
+	// which ParseForm fills from the body only. A credential waiting in the URL
+	// query string is never seen here — it cannot reach SavePreference, and it
+	// appears in no response, redirect or log line.
+	urlField := r.PostFormValue(preferencesFormURL)
+	tokenField := r.PostFormValue(preferencesFormToken)
+	userField := r.PostFormValue(preferencesFormUser)
 	if !validPreferenceCredential(channel, urlField, tokenField, userField) {
 		// The credential is invalid, so it is NEVER WRITTEN. The response is the
 		// fixed invalid message: it cannot say which field was wrong, because that

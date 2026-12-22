@@ -786,6 +786,221 @@ func TestPreferencesFailureLogsTheErrorClassAndNotItsText(t *testing.T) {
 	}
 }
 
+// TestSaveIgnoresCredentialsCarriedOnlyInTheQueryString is the regression pin for
+// the secret-in-the-URL rule. net/http's FormValue reads BOTH the URL query and the
+// POST body (the body wins on a collision), so a handler that reads FormValue
+// accepts a credential that arrived in the query string — where infrastructure
+// logs it — instead of refusing the form. The approved requirement is a secret-
+// bearing POST form with the credentials accepted ONLY from the body, so every
+// preference field (channel, action, version and the credential fields alike) is
+// read from r.PostForm after ParseForm.
+//
+// The case below carries the whole save in the query string and an EMPTY body:
+// a FormValue-reading handler would save, and a PostForm-reading one must answer
+// the fixed invalid response with NOTHING reaching the collaborator. The sentinel
+// is asserted absent from the response body, the redirect Location and the log
+// stream, because a query secret that reached any of them is a leak even when the
+// write was refused.
+func TestSaveIgnoresCredentialsCarriedOnlyInTheQueryString(t *testing.T) {
+	prefs := newFakeNotificationPreferences()
+	router, cookie, logBuf := preferencesRouter(t, prefs, "user-1")
+
+	// The complete save lives in the query string; the body carries no fields at
+	// all. A FormValue-reading handler would accept it and write the credential.
+	req := preferencesPost("")
+	req.URL.RawQuery = "channel=discord&action=save&version=0&url=" +
+		"https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F999%2Fs3cr3t-token"
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("POST with credentials only in the query string = %d, want 400 (body %q)",
+			rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), preferencesInvalidMessage) {
+		t.Errorf("the response does not carry the fixed invalid message:\n%s", rec.Body.String())
+	}
+	if len(prefs.saves) != 0 {
+		t.Errorf("a query-string credential reached SavePreference: %+v", prefs.saves)
+	}
+	// No query secret in the response, the redirect or the logs.
+	if strings.Contains(rec.Body.String(), "s3cr3t-token") {
+		t.Errorf("the response carried the query secret:\n%s", rec.Body.String())
+	}
+	if loc := rec.Header().Get("Location"); strings.Contains(loc, "s3cr3t-token") {
+		t.Errorf("the redirect carried the query secret: %q", loc)
+	}
+	if strings.Contains(logBuf.String(), "s3cr3t-token") {
+		t.Errorf("the log stream carried the query secret:\n%s", logBuf.String())
+	}
+}
+
+// TestSaveIgnoresAQueryStringCredentialWhenTheBodyCarriesTheFields is the second
+// half of the same rule: a body that carries channel/action/version but no url,
+// with a VALID credential waiting in the query string, must still be refused. A
+// handler that merges the query into the form would save the query's credential;
+// one that reads only the body answers invalid, because the save form is
+// incomplete without its credential field.
+func TestSaveIgnoresAQueryStringCredentialWhenTheBodyCarriesTheFields(t *testing.T) {
+	prefs := newFakeNotificationPreferences()
+	router, cookie, logBuf := preferencesRouter(t, prefs, "user-1")
+
+	req := preferencesPost("channel=discord&action=save&version=0")
+	req.URL.RawQuery = "url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F999%2Fs3cr3t-token"
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("POST with a query-only url = %d, want 400 (body %q)", rec.Code, rec.Body.String())
+	}
+	if len(prefs.saves) != 0 {
+		t.Errorf("a query-string credential reached SavePreference: %+v", prefs.saves)
+	}
+	if strings.Contains(rec.Body.String(), "s3cr3t-token") ||
+		strings.Contains(rec.Header().Get("Location"), "s3cr3t-token") ||
+		strings.Contains(logBuf.String(), "s3cr3t-token") {
+		t.Errorf("the query secret reached a response, a redirect or the log stream")
+	}
+}
+
+// TestSaveReadsEveryPreferenceFieldFromThePostBody pins the field-by-field half of
+// the rule: channel, action and version are preference fields too, and a handler
+// that read THOSE from FormValue would still let a query string steer the action
+// (for example, a body saying "disable" with the query saying "save"). Each case
+// below puts a conflicting or complete value in the query string and asserts the
+// body alone decides — and that a missing required body field is a 400, not a
+// query-supplied fallback.
+func TestSaveReadsEveryPreferenceFieldFromThePostBody(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		form  string
+		query string
+	}{
+		// The query names a different channel than the body: the body's channel
+		// must win, and the fake records which channel the save named.
+		{
+			name:  "query channel does not steer the save",
+			form:  validDiscordForm,
+			query: "channel=pushover&token=tok&user=usr",
+		},
+		// The query carries a save while the body says disable: the body's action
+		// must win, so the request disables and never saves.
+		{
+			name:  "query action does not steer the write",
+			form:  "channel=discord&action=disable&version=4",
+			query: "action=save&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F999%2Fs3cr3t-token",
+		},
+		// The query carries a version while the body has none: a missing required
+		// body field is a 400, not a query-supplied fallback.
+		{
+			name:  "a missing body version is not filled from the query",
+			form:  "channel=discord&action=save&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken",
+			query: "version=4",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefs := newFakeNotificationPreferences()
+			router, cookie, _ := preferencesRouter(t, prefs, "user-1")
+
+			req := preferencesPost(tc.form)
+			req.URL.RawQuery = tc.query
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			switch tc.name {
+			case "query channel does not steer the save":
+				if rec.Code != http.StatusSeeOther {
+					t.Fatalf("POST = %d, want 303 (body %q)", rec.Code, rec.Body.String())
+				}
+				if len(prefs.saves) != 1 || prefs.saves[0].channel != "discord" {
+					t.Errorf("the save did not follow the body's channel: %+v", prefs.saves)
+				}
+			case "query action does not steer the write":
+				if rec.Code != http.StatusSeeOther {
+					t.Fatalf("POST = %d, want 303 (body %q)", rec.Code, rec.Body.String())
+				}
+				if len(prefs.disables) != 1 || len(prefs.saves) != 0 {
+					t.Errorf("the write did not follow the body's action: saves %+v disables %+v",
+						prefs.saves, prefs.disables)
+				}
+			case "a missing body version is not filled from the query":
+				if rec.Code != http.StatusBadRequest {
+					t.Errorf("POST with a query-only version = %d, want 400 (body %q)", rec.Code, rec.Body.String())
+				}
+				if len(prefs.saves) != 0 {
+					t.Errorf("the query-supplied version reached the collaborator: %+v", prefs.saves)
+				}
+			}
+		})
+	}
+}
+
+// TestTheFormActionIgnoresAHostileHostHeader is the regression pin for the form
+// action's origin rule. The page's form action was rendered as
+// {{$.BaseURL}}/settings/notifications with BaseURL derived from r.Host, so a
+// request with a hostile Host header produced an attacker-controlled ABSOLUTE
+// form action — and, behind a proxy that terminates TLS, a plaintext http:// one.
+// The action must be the fixed same-origin relative path, so the rendered form
+// never names the request's host at all.
+func TestTheFormActionIgnoresAHostileHostHeader(t *testing.T) {
+	const hostileHost = "evil.example"
+	prefs := newFakeNotificationPreferences()
+	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 4, UpdatedAt: preferencesTime()})
+	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
+
+	req := httptest.NewRequest(http.MethodGet, notificationPreferencesPath, nil)
+	req.Host = hostileHost
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200 (body %q)", notificationPreferencesPath, rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	// The preferences form action is the fixed same-origin relative path — no
+	// scheme, no host, and nothing of the hostile Host header in the action
+	// itself. The shared base.html layout also renders {{.BaseURL}} links and a
+	// logout form, which are other pages' concern and stay unchanged; this test
+	// pins the preferences form's OWN action attribute. The preferences page
+	// renders one form per channel inside its content block, so every form whose
+	// action ends in the preferences path is one of those — and each must be the
+	// fixed relative path, never an absolute URL built from r.Host.
+	actionRE := regexp.MustCompile(`<form method="post" action="([^"]*)">`)
+	matches := actionRE.FindAllStringSubmatch(body, -1)
+	if len(matches) == 0 {
+		t.Fatalf("the page carries no post form at all:\n%s", body)
+	}
+	preferencesForms := 0
+	for _, m := range matches {
+		action := m[1]
+		if !strings.HasSuffix(action, notificationPreferencesPath) {
+			// Not a preferences form (the layout's logout form, for example):
+			// outside this test's scope.
+			continue
+		}
+		preferencesForms++
+		if action != notificationPreferencesPath {
+			t.Errorf("a preferences form action = %q, want the fixed same-origin relative path %q:\n%s",
+				action, notificationPreferencesPath, body)
+		}
+		if strings.Contains(action, hostileHost) || strings.HasPrefix(action, "http") {
+			t.Errorf("a preferences form action names the hostile host or an absolute URL: %q:\n%s", action, body)
+		}
+	}
+	if preferencesForms == 0 {
+		t.Errorf("no form posted to %s was found; the preferences form is missing:\n%s",
+			notificationPreferencesPath, body)
+	}
+	if !strings.Contains(body, `<form method="post" action="`+notificationPreferencesPath+`"`) {
+		t.Errorf("the preferences form action is not the fixed same-origin path %q:\n%s",
+			notificationPreferencesPath, body)
+	}
+}
+
 // TestThePageOffersAPasswordTypeSecretInput: the page is the management view, so the
 // credential fields are password-type inputs — a browser must not echo a webhook
 // token into a visible text field, into a URL bar or into a autocomplete suggestion.

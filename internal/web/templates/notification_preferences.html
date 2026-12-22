@@ -11,7 +11,7 @@
 {{else}}
 <p>Not configured.</p>
 {{end}}
-<form method="post" action="{{$.BaseURL}}/settings/notifications">
+<form method="post" action="/settings/notifications">
 <input type="hidden" name="channel" value="{{.Channel}}">
 <input type="hidden" name="version" value="{{.Version}}">
 {{if eq .Channel "pushover"}}
