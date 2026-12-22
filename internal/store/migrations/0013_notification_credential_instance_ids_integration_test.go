@@ -222,8 +222,11 @@ func TestInstanceIDMigrationBackfillsWithoutChangingRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Up() returned an error: %v", err)
 	}
-	if !reflect.DeepEqual(ran, []string{notificationCredentialInstanceIDsMigration}) {
-		t.Fatalf("Up() ran %v, want exactly [%s]", ran, notificationCredentialInstanceIDsMigration)
+	// Up() now applies both 0013 and 0014: the legacy helper stops at 0013,
+	// so the pending set is exactly those two migrations in order.
+	wantRan := []string{notificationCredentialInstanceIDsMigration, notificationQueueRecoveryAttemptsMigration}
+	if !reflect.DeepEqual(ran, wantRan) {
+		t.Fatalf("Up() ran %v, want exactly %v", ran, wantRan)
 	}
 
 	got := readInstanceIDRows(ctx, t, pool)
@@ -323,6 +326,23 @@ func TestInstanceIDMigrationFailureRollsBack(t *testing.T) {
 	}
 	if len(ran) != 0 {
 		t.Errorf("Up() ran %v before failing, want no completed migrations", ran)
+	}
+
+	// The forced 0013 failure must stop Up() before 0014 is attempted: 0014 is
+	// absent from the returned set and from schema_migrations.
+	for _, name := range ran {
+		if name == notificationQueueRecoveryAttemptsMigration {
+			t.Errorf("Up() ran %s after the forced 0013 failure, want it to stop before 0014", name)
+		}
+	}
+	var recoveryRecorded bool
+	if err := pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)`,
+		notificationQueueRecoveryAttemptsMigration).Scan(&recoveryRecorded); err != nil {
+		t.Fatalf("check schema_migrations for 0014: %v", err)
+	}
+	if recoveryRecorded {
+		t.Error("0014 was recorded in schema_migrations despite the forced 0013 failure")
 	}
 
 	var columnExists bool
