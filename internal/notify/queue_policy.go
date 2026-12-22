@@ -198,9 +198,9 @@ const (
 //	2  CauseValidate                                park, now  0
 //	3  CauseChannelDisabled                         park, now  0
 //	4  CauseHTTP429, wait named or not              retry      max(jitter, RetryAfter)
-//	5  CauseHTTP5xx, Timeout, DNS, Refused, TLS     retry      jitter
+//	5  CauseHTTP5xx, Timeout, DNS, Refused, TLS     retry      max(jitter, RetryAfter)
 //	6  CauseHTTP4xx (not 429), CauseRedirect        park, now  0
-//	7  CauseTransport, CauseUnknown                 retry      jitter
+//	7  CauseTransport, CauseUnknown                 retry      max(jitter, RetryAfter)
 //	8  ANY cause when attempt >= max                park       0
 //
 // Rule 8 is the override and it is a single check BEFORE the dispatch, so a
@@ -243,10 +243,13 @@ func QueueNext(attempt int, max int, out QueueOutcome) (decision QueueDecision, 
 		// jitter rather than a replacement for it.
 		return QueueRetry, maxDuration(fullJitter(QueueBackoffBase, attempt), out.RetryAfter), classOf(out.Cause)
 	case CauseHTTP5xx, CauseTimeout, CauseDNS, CauseRefused, CauseTLS:
-		// Rule 5: the transport failed and nothing about the message is wrong. A
-		// 5xx that carried a Retry-After has it recorded on the outcome and is
-		// honoured through the jitter, which is the direction that cannot under-wait.
-		return QueueRetry, fullJitter(QueueBackoffBase, attempt), classOf(out.Cause)
+		// Rule 5: the transport failed and nothing about the message is wrong.
+		// A 5xx that carried a Retry-After has it recorded on the outcome, and a
+		// channel's own minimum (Pushover's five seconds after a 5xx or no-reply)
+		// rides there too. The wait is a FLOOR over the jitter for EVERY
+		// retryable arm, not only rule 4's 429: dropping it would retry inside
+		// the vendor's own named wait.
+		return QueueRetry, maxDuration(fullJitter(QueueBackoffBase, attempt), out.RetryAfter), classOf(out.Cause)
 	case CauseHTTP4xx, CauseRedirect:
 		// Rule 6. A 4xx other than 429 is a verdict about THIS request — a bad
 		// token, a bad payload, a webhook that no longer exists — and a redirect
@@ -256,14 +259,16 @@ func QueueNext(attempt int, max int, out QueueOutcome) (decision QueueDecision, 
 	case CauseTransport, CauseUnknown:
 		// Rule 7, the at-least-once flip: an error the transport could not
 		// classify is retried, and the mitigation for the duplicate is the lease
-		// rather than a rule.
-		return QueueRetry, fullJitter(QueueBackoffBase, attempt), classOf(out.Cause)
+		// rather than a rule. A wait that DID arrive on the outcome is still a
+		// floor over the jitter, for the same reason rule 5 honours it.
+		return QueueRetry, maxDuration(fullJitter(QueueBackoffBase, attempt), out.RetryAfter), classOf(out.Cause)
 	default:
 		// Unreachable for the thirteen causes above, and it is here so an added
 		// Cause cannot silently fall out of the switch. It RETRIES rather than
 		// parks: an unrecognised cause is an unrecognised failure, and an
-		// unrecognised failure is what rule 7 exists for.
-		return QueueRetry, fullJitter(QueueBackoffBase, attempt), classOf(out.Cause)
+		// unrecognised failure is what rule 7 exists for. A wait on the outcome
+		// is honoured as a floor here too.
+		return QueueRetry, maxDuration(fullJitter(QueueBackoffBase, attempt), out.RetryAfter), classOf(out.Cause)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 )
 
 // Fanout delivers ONE message to every configured channel and succeeds if ANY of
@@ -116,7 +117,10 @@ func (f *Fanout) Send(ctx context.Context, msg Message) error {
 	// failure that is the CALLER's, and CauseValidate parks on attempt 1 rather than
 	// spending the budget on eight re-attempts of a message that cannot be sent.
 	if err := msg.Validate(); err != nil {
-		return err
+		// The validation failure carries its Cause on the error, never inferred
+		// from its text: a bare error would degrade to CauseTransport in
+		// outcomeFromError and the queue would RETRY a deterministic failure.
+		return &validateOutcomeErr{err: err}
 	}
 	if f.logger == nil {
 		f.logger = slog.Default()
@@ -126,8 +130,11 @@ func (f *Fanout) Send(ctx context.Context, msg Message) error {
 	delivered := 0
 	// worst is the most severe per-channel cause seen so far, and it is CauseUnknown
 	// (the least severe) until a channel fails. It is what the all-failed arm carries,
-	// for the reason that arm's comment gives.
+	// for the reason that arm's comment gives. worstWait is the maximum RetryAfter
+	// among the failed channels OF THAT SELECTED CAUSE: a 429's 65 s wait must
+	// survive the fan-out, or the queue would retry inside the rate limit.
 	worst := CauseUnknown
+	var worstWait time.Duration
 	for _, channel := range f.channels {
 		err := channel.Send(ctx, msg)
 		if err == nil {
@@ -151,12 +158,20 @@ func (f *Fanout) Send(ctx context.Context, msg Message) error {
 		// handlers_notifications.go's errLogNotifyFailed ground: for Discord and Slack
 		// a failure's TEXT can carry the webhook URL, and that URL IS the credential.
 		// The class is what an operator acts on, and it is already on the row.
-		failedCause := outcomeFromError(err).Cause
-		if causeSeverity(failedCause) > causeSeverity(worst) {
-			worst = failedCause
+		failed := outcomeFromError(err)
+		if causeSeverity(failed.Cause) > causeSeverity(worst) {
+			// A more severe cause replaces the aggregate's answer AND its wait:
+			// the wait belongs to the cause the aggregate reports, so a 429's
+			// wait is not carried alongside a 401's permanent verdict.
+			worst = failed.Cause
+			worstWait = failed.RetryAfter
+		} else if failed.Cause == worst && failed.RetryAfter > worstWait {
+			// Same cause, a larger wait: the maximum within the selected cause
+			// is the floor the queue must honour.
+			worstWait = failed.RetryAfter
 		}
 		f.logger.Error("notify: fanout: a channel failed",
-			"error", fmt.Errorf("notify: %T", err), "cause", classOf(failedCause))
+			"error", fmt.Errorf("notify: %T", err), "cause", classOf(failed.Cause))
 	}
 
 	if delivered > 0 {
@@ -207,8 +222,9 @@ func (f *Fanout) Send(ctx context.Context, msg Message) error {
 	// error-typed value, and this format applies %d to two ints and a string built
 	// from a Cause, so there is nothing for it to flag.
 	return &fanoutAllFailedErr{
-		enabled: enabled,
-		cause:   worst,
+		enabled:    enabled,
+		cause:      worst,
+		retryAfter: worstWait,
 	}
 }
 
@@ -231,6 +247,11 @@ type fanoutAllFailedErr struct {
 	enabled int
 	// cause is the most severe per-channel cause seen, by causeSeverity's ordering.
 	cause Cause
+	// retryAfter is the MAXIMUM RetryAfter among the failed channels OF THIS
+	// CAUSE. A fan-out used to drop every channel's wait, so a 429's 65 s became
+	// a jitter-only retry inside the rate limit. The wait is carried on the
+	// outcome, never in the error text, and QueueNext honours it as a floor.
+	retryAfter time.Duration
 }
 
 // Error implements the error interface. The text is built from two counts and a class
@@ -242,10 +263,37 @@ func (e *fanoutAllFailedErr) Error() string {
 
 // QueueOutcome implements outcomeCarrier, which is the whole reason this type is not a
 // fmt.Errorf. The Cause is the one the queue dispatches on: a permanent verdict parks
-// on attempt 1 under QueueNext rule 6, and a transient one retries under rule 5.
+// on attempt 1 under QueueNext rule 6, and a transient one retries under rule 5. The
+// RetryAfter is the maximum wait among the failed channels of this cause, preserved
+// so the queue's floor honours the vendor's own wait rather than the jitter alone.
 func (e *fanoutAllFailedErr) QueueOutcome() QueueOutcome {
-	return QueueOutcome{Cause: e.cause}
+	return QueueOutcome{Cause: e.cause, RetryAfter: e.retryAfter}
 }
+
+// validateOutcomeErr carries a Message.Validate() failure with its Cause, so the
+// queue PARKS on attempt 1 under QueueNext rule 2 rather than degrading to
+// CauseTransport and retrying a deterministic failure eight times. The cause is
+// carried on the error, never inferred from its text.
+//
+// The shape mirrors fanoutErr: a NAMED field rather than an embedded interface,
+// because an embedded error interface promotes Error and makes errors.As match
+// any interface target — the trap fanoutErr's own doc names. Unwrap keeps the
+// original validation error reachable through errors.Is/errors.As.
+type validateOutcomeErr struct {
+	err error
+}
+
+// QueueOutcome implements outcomeCarrier with CauseValidate.
+func (e *validateOutcomeErr) QueueOutcome() QueueOutcome {
+	return QueueOutcome{Err: e.err, Cause: CauseValidate}
+}
+
+// Error implements the error interface, delegating to the wrapped validation
+// error so the text a caller sees is the validator's own and nothing is added.
+func (e *validateOutcomeErr) Error() string { return e.err.Error() }
+
+// Unwrap exposes the wrapped validation error.
+func (e *validateOutcomeErr) Unwrap() error { return e.err }
 
 // causeSeverity orders the causes by how permanent they are, LARGEST FIRST, and it is
 // the ordering the fan-out's all-failed arm aggregates on: when the channels disagree,

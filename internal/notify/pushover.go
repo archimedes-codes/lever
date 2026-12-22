@@ -2,10 +2,12 @@ package notify
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // Pushover is the one channel of the three that can address a HUMAN rather than a
@@ -77,6 +79,15 @@ const pushoverPath = "/1/messages.json"
 // push, and neither is worth a duplicate.
 const pushoverPriority = 1
 
+// pushoverRetryFloor is the minimum wait after a transient Pushover failure — a
+// 5xx or a no-reply. Pushover's own guidance is that the same request may be
+// repeated "no sooner than 5 seconds" after a 5xx, and it publishes no Retry-After
+// header, so the minimum is recorded on the outcome by the channel rather than
+// parsed from a response. It is a FLOOR over the queue's jitter, not a replacement
+// for it, and it is named here because it is the one numeric this channel's docs
+// actually state.
+const pushoverRetryFloor = 5 * time.Second
+
 // NewPushover returns a Pushover notifier for the given application token and user
 // key.
 //
@@ -107,7 +118,20 @@ func NewPushover(token, user string) *Pushover {
 // delivered and with {status: 0} when the request was rejected for a reason of its
 // own, and its own words are that "repeating your same request will not work, no
 // matter how many times you retry it" — so a status other than 1 is a permanent
-// verdict and the row parks. verdict200 is what reads it.
+// verdict and the row parks.
+//
+// THE VERDICT IS STRICT AND LIVES HERE, NOT IN THE SHARED CLASSIFIER: delivery
+// requires HTTP 200 with an explicit JSON {"status": 1}. An empty body, "{}", a
+// missing status key, a non-1 status, and a 204 cannot mark delivery. The shared
+// verdict200 keeps its 204-is-success and "no verdict fields means success"
+// behaviour because Discord's legitimate wait=false 204 and its message-object
+// 200 rely on it; Pushover enforces its own 200 + status:1 rule in this method.
+//
+// THE FIVE-SECOND FLOOR: after a 5xx or a no-reply, Pushover's own guidance is
+// that the same request may be repeated "no sooner than 5 seconds". Pushover
+// publishes no Retry-After header, so this minimum is recorded on the outcome by
+// the channel rather than parsed from a response — it is a floor the queue
+// honours, not a constant a caller must guess.
 func (p *Pushover) Send(ctx context.Context, msg Message) error {
 	if err := msg.Validate(); err != nil {
 		return err
@@ -140,23 +164,75 @@ func (p *Pushover) Send(ctx context.Context, msg Message) error {
 	resp, body, err := httpPostWith(ctx, "pushover", pushoverHost, p.endpoint(),
 		"application/x-www-form-urlencoded", strings.NewReader(form.Encode()), p.httpClient())
 	if err != nil {
-		return err
+		// A transport failure (including the no-reply timeout) is transient, and
+		// the five-second minimum applies to it as well as to a 5xx.
+		return withPushoverRetryFloor(err)
 	}
 	// The response body is closed on EVERY path out of this function; see
 	// discord.go's note on the same defer.
 	defer func() { _ = resp.Body.Close() }()
-	// classifyTransport answers the transport's question (did the POST fail?) AND
-	// the channel's (does the BODY agree with the status?), because its 2xx arm
-	// calls verdict200 itself and returns the verdict's error. The second
-	// verdict200 call that used to sit here was dead code on every status/body
-	// pair: a 200 with status 0 had already come back as an error from the call
-	// above. The body is still the verdict on this channel — a 200 with status 0 is
-	// a rejection and not a delivery — and its `errors` array is still never decoded
-	// and never logged, because it names parameters.
+	// THE STRICT VERDICT, BEFORE any shared classification: Pushover accepts ONLY
+	// an HTTP 200 with an explicit JSON {"status": 1}. An empty body, "{}", a
+	// missing status key, a non-1 status, and a 204 cannot mark delivery. The
+	// shared verdict200 keeps its 204-is-success and "no verdict fields means
+	// success" behaviour because Discord's legitimate wait=false 204 and its
+	// message-object 200 rely on it; Pushover enforces its own 200 + status:1
+	// rule here, and an invalid verdict is the channel's own permanent cause
+	// (CauseHTTP4xx), which QueueNext parks on attempt 1.
+	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+		verdict, verdictErr := decodeVerdict(body)
+		if resp.StatusCode == http.StatusOK && verdictErr == nil &&
+			verdict.Status != nil && *verdict.Status == pushoverStatusDelivered {
+			return nil
+		}
+		// A 204 or any other non-200 2xx is not the documented success, and a
+		// 200 whose body is unreadable or carries no explicit status 1 is not
+		// a delivery either. An unreadable body is a transport-shaped
+		// ambiguity (the catch-all retries); a readable body without an
+		// explicit status 1 is Pushover's permanent rejection.
+		if verdictErr != nil {
+			return transportError("pushover", CauseTransport, resp.StatusCode)
+		}
+		return &channelError{
+			channel: "pushover",
+			out:     QueueOutcome{Cause: CauseHTTP4xx},
+			text:    fmt.Sprintf("notify: pushover: http %d did not carry status %d", resp.StatusCode, pushoverStatusDelivered),
+		}
+	}
 	if _, err := classifyTransport("pushover", resp, nil, body, resp.Header, CauseHTTP4xx); err != nil {
-		return err
+		return withPushoverRetryFloor(err)
 	}
 	return nil
+}
+
+// withPushoverRetryFloor records the five-second minimum on a transient
+// Pushover failure's outcome, preserving the error's dynamic type so
+// errors.As still finds the outcomeCarrier and the existing channel error
+// survives through %w. A permanent verdict (4xx, an invalid body verdict) is
+// left alone: there is nothing to wait for, and QueueNext parks it on attempt 1.
+//
+// The mutation is in place on the *channelError rather than a wrapper, because
+// a redundant wrapper would either hide the carrier from errors.As or add a
+// second error text to the log line — both things this package's privacy rules
+// forbid. A channelError carries its outcome by value, so the RetryAfter is
+// written onto the copy the error already holds.
+func withPushoverRetryFloor(err error) error {
+	var ce *channelError
+	if !errors.As(err, &ce) {
+		return err
+	}
+	out := ce.QueueOutcome()
+	switch out.Cause {
+	case CauseHTTP5xx, CauseTimeout, CauseDNS, CauseRefused, CauseTLS, CauseTransport:
+		// Transient: the vendor's five-second minimum is a floor over the
+		// jitter. A Retry-After header that arrived is larger and wins; the
+		// floor only fills the gap when no wait was named.
+		if out.RetryAfter < pushoverRetryFloor {
+			out.RetryAfter = pushoverRetryFloor
+			ce.out = out
+		}
+	}
+	return err
 }
 
 // httpClient is the client Send posts with: the one a test installed, or

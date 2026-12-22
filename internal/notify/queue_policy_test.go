@@ -267,6 +267,35 @@ func TestQueueNextDeadCausesParkOnAttemptOne(t *testing.T) {
 	}
 }
 
+// TestQueueNextRetryAfterIsAFloorOnEveryRetryableArm pins the floor rule for
+// EVERY retryable arm, not only rule 4's 429: rule 5 (5xx, timeout, DNS,
+// refused, TLS) and rule 7 (transport/unknown catch-all) must also honour
+// out.RetryAfter as a floor over the jitter. A 5xx that carried a Retry-After
+// header, or a Pushover transient failure with its five-second minimum, must
+// not have its wait dropped by the jitter alone.
+func TestQueueNextRetryAfterIsAFloorOnEveryRetryableArm(t *testing.T) {
+	retryableCauses := []Cause{
+		CauseHTTP429, CauseHTTP5xx, CauseTimeout, CauseDNS,
+		CauseRefused, CauseTLS, CauseTransport, CauseUnknown,
+	}
+	for _, cause := range retryableCauses {
+		for attempt := 1; attempt <= QueueMaxAttempts-1; attempt++ {
+			for _, retryAfter := range []time.Duration{65 * time.Second, 5 * time.Second, time.Nanosecond} {
+				decision, notBefore, _ := QueueNext(attempt, QueueMaxAttempts,
+					QueueOutcome{Cause: cause, RetryAfter: retryAfter})
+				if decision != QueueRetry {
+					t.Errorf("QueueNext(%d, %d, Cause=%v) decision = %v, want retry", attempt, QueueMaxAttempts, cause, decision)
+					continue
+				}
+				if notBefore < retryAfter {
+					t.Errorf("QueueNext(%d, …, Cause=%v, RetryAfter=%v) notBefore = %v, below the wait it must floor",
+						attempt, cause, retryAfter, notBefore)
+				}
+			}
+		}
+	}
+}
+
 // TestQueueNextRetryAfterIsAFloor pins the property that made the queue
 // necessary: Slack's documented Retry-After of 30 and Discord's of 65 are each
 // LONGER than the whole synchronous retry budget, so a channel-agnostic

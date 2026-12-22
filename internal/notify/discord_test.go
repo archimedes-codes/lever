@@ -84,6 +84,82 @@ func TestDiscordHappyPathIsA200WithAMessage(t *testing.T) {
 	}
 }
 
+// TestDiscordPositiveWaitIsNeverTruncatedToZero pins the rounding rule: Discord's
+// retry_after is a FLOATING-POINT number of seconds, and a positive value must
+// never be truncated to zero. The old code did `time.Duration(f * float64(time.Second))`,
+// which truncates toward zero — a wait of 1e-10 s became 0 nanoseconds and the
+// queue retried immediately, inside the rate limit, and a value like 65.4 lost its
+// fractional nanosecond. The fix rounds a positive wait UP with math.Ceil, so a
+// positive value is always at least one nanosecond and a fractional value is never
+// shortened.
+func TestDiscordPositiveWaitIsNeverTruncatedToZero(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		// want is the exact expected duration under math.Ceil(f * 1e9):
+		// a positive value rounds UP to the next nanosecond, an integral
+		// nanosecond count stays exact, a zero or negative one is 0.
+		want time.Duration
+	}{
+		{"a sub-second positive wait keeps its milliseconds", `{"retry_after":0.4}`, 400 * time.Millisecond},
+		{"a one-nanosecond wait stays one nanosecond", `{"retry_after":0.000000001}`, time.Nanosecond},
+		{"a sub-nanosecond positive wait rounds up to one nanosecond", `{"retry_after":0.0000000001}`, time.Nanosecond},
+		{"a half-second wait stays exact", `{"retry_after":1.5}`, 1500 * time.Millisecond},
+		{"an integral wait stays exact", `{"retry_after":65}`, 65 * time.Second},
+		{"a fractional wait rounds up past the truncated nanosecond", `{"retry_after":65.4}`, 65*time.Second + 400*time.Millisecond + time.Nanosecond},
+		{"a zero wait is zero", `{"retry_after":0}`, 0},
+		{"a negative wait is zero, never a negative floor", `{"retry_after":-5}`, 0},
+		{"a missing wait is zero", `{"message":"slow down"}`, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := verdict429([]byte(tc.body), 0)
+			if got != tc.want {
+				t.Errorf("verdict429(%q) = %v, want %v", tc.body, got, tc.want)
+			}
+			if got < 0 {
+				t.Errorf("verdict429(%q) = %v, must never be negative", tc.body, got)
+			}
+		})
+	}
+
+	// The case that used to truncate to ZERO: a positive wait below one
+	// nanosecond. The old code returned 0 and the queue retried at once.
+	if got := verdict429([]byte(`{"retry_after":0.0000000001}`), 0); got <= 0 {
+		t.Errorf("a positive sub-nanosecond wait truncated to %v, want at least 1ns", got)
+	}
+
+	// End to end through the classifier: a 429 whose only wait is a tiny
+	// fractional retry_after must produce a non-zero RetryAfter on the outcome,
+	// and QueueNext must honour it as a floor.
+	fake := newFakeChannel(t, fakeChannelResponse{
+		status: http.StatusTooManyRequests,
+		body:   `{"message":"You are being rate limited.","retry_after":0.0000000001}`,
+	})
+	channel := NewDiscord("https://discord.com/api/webhooks/1/" + secretFixture)
+	fake.serveDiscord(t, channel)
+
+	err := channel.Send(context.Background(), discordMessage())
+	if err == nil {
+		t.Fatal("Send over a 429 succeeded, want a failure")
+	}
+	out := outcomeFromError(err)
+	if out.Cause != CauseHTTP429 {
+		t.Errorf("Cause = %v, want CauseHTTP429", out.Cause)
+	}
+	if out.RetryAfter <= 0 {
+		t.Errorf("RetryAfter = %v, want a positive floor — a positive wait must never truncate to zero", out.RetryAfter)
+	}
+	decision, notBefore, _ := QueueNext(1, QueueMaxAttempts, out)
+	if decision != QueueRetry {
+		t.Errorf("QueueNext decided %v, want a retry", decision)
+	}
+	if notBefore < out.RetryAfter {
+		t.Errorf("notBefore = %v, below the RetryAfter floor %v", notBefore, out.RetryAfter)
+	}
+	assertNoSecrets(t, []error{err})
+}
+
 // TestDiscordRetryableStatuses covers the retryable row of Discord's verdict table:
 // a 429 with a wait, and a 5xx. Each must produce the right Cause and carry the
 // wait the response named.

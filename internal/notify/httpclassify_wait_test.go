@@ -60,9 +60,14 @@ func TestClassifyTransportReadsDiscordBodyRetryAfter(t *testing.T) {
 			wantAtLeast: 65 * time.Second,
 		},
 		{
-			name:        "a sub-second wait is truncated toward zero rather than rounded up",
+			name:        "a sub-second wait is rounded UP, never truncated to zero",
 			body:        `{"retry_after":0.4}`,
-			wantAtLeast: 0,
+			wantAtLeast: 400 * time.Millisecond,
+		},
+		{
+			name:        "a sub-nanosecond positive wait rounds up to one nanosecond",
+			body:        `{"retry_after":0.0000000001}`,
+			wantAtLeast: time.Nanosecond,
 		},
 		{
 			name:        "the header wins when both are present",

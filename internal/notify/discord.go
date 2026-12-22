@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"unicode/utf8"
 )
@@ -93,11 +94,16 @@ func NewDiscord(webhookURL string) *Discord {
 // verdict200 — which is where Discord's 204 is handled, because a wait=false
 // webhook returns no body at all and a body-parse failure on a 204 is not an error.
 //
-// The request is sent with wait=false implicitly: lever does not set the query
-// parameter, so Discord answers 204 with no body rather than waiting for the message
-// to be persisted. That is the right trade for a notification queue — the row is
-// completed on the 204, and a duplicate is the queue's stated cost rather than
-// something a second round trip would fix.
+// The request is sent with wait=false EXPLICITLY: lever sets the query parameter
+// to "false" rather than relying on the default, so the intent is visible at the
+// call site. Discord then answers 204 with no body, which means ACCEPTED WITHOUT
+// PERSISTENCE CONFIRMATION — the webhook accepted the message but did not wait
+// for it to be stored and delivered. That is the right trade for a notification
+// queue — the row is completed on the 204, and a duplicate is the queue's stated
+// cost rather than something a second round trip would fix. The 204 semantics are
+// documented here rather than left implicit, because "accepted" and "persisted"
+// are different answers and a reader should not have to guess which one a 204
+// means.
 func (d *Discord) Send(ctx context.Context, msg Message) error {
 	if err := msg.Validate(); err != nil {
 		return err
@@ -136,7 +142,7 @@ func (d *Discord) Send(ctx context.Context, msg Message) error {
 		}
 	}
 
-	resp, body, err := httpPostWith(ctx, "discord", discordHost, destination, "application/json",
+	resp, body, err := httpPostWith(ctx, "discord", discordHost, withWaitFalse(destination), "application/json",
 		strings.NewReader(string(payload)), d.httpClient())
 	if err != nil {
 		return err
@@ -164,6 +170,22 @@ func (d *Discord) Send(ctx context.Context, msg Message) error {
 		return err
 	}
 	return nil
+}
+
+// withWaitFalse returns the webhook URL with the wait=false query parameter
+// set explicitly. Discord's Execute Webhook defaults to wait=false, but relying
+// on the default hides the semantics: an explicit parameter says "accepted,
+// not persisted" at the call site, which is the honest reading of a 204. The
+// parameter is added with net/url so an existing query string is preserved.
+func withWaitFalse(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := u.Query()
+	q.Set("wait", "false")
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // httpClient is the client Send posts with: the one a test installed, or

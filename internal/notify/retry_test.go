@@ -322,6 +322,33 @@ func TestRetryNeverRepeatsErrNotConfigured(t *testing.T) {
 	}
 }
 
+// TestRetryValidationFailureCarriesCauseValidate pins the decorator's own
+// validation arm: a malformed message must come back with a QueueOutcome
+// carrier whose Cause is CauseValidate, so a queued caller parks on attempt 1
+// instead of degrading to CauseTransport and retrying. The cause is carried on
+// the error, never inferred from its text.
+func TestRetryValidationFailureCarriesCauseValidate(t *testing.T) {
+	inner := &recordingNotifier{}
+	r := newTestRetry(inner, 3)
+
+	err := r.Send(t.Context(), Message{To: "dev@example.com", Kind: KindQuestion})
+	if err == nil {
+		t.Fatal("Retry.Send() with an invalid message returned nil, want the validation error")
+	}
+	if got := inner.count(); got != 0 {
+		t.Errorf("inner was reached %d times with an invalid message, want 0: the decorator validates first", got)
+	}
+	outcome := outcomeFromError(err)
+	if outcome.Cause != CauseValidate {
+		t.Errorf("outcomeFromError(Send()).Cause = %v (%q), want CauseValidate: the queue would "+
+			"degrade to CauseTransport and RETRY a deterministic failure", outcome.Cause, classOf(outcome.Cause))
+	}
+	decision, notBefore, class := QueueNext(1, QueueMaxAttempts, outcome)
+	if decision != QueuePark || notBefore != 0 || class != "validate" {
+		t.Errorf("QueueNext = (%v, %v, %q), want (park, 0, \"validate\")", decision, notBefore, class)
+	}
+}
+
 // TestRetryNeverRepeatsAValidationError pins the deterministic row: a malformed
 // message fails the same way every time, and the decorator checks it before the
 // transport is reached at all — so a caller bug is never reported as three

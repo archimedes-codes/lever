@@ -393,6 +393,124 @@ func TestFanoutAllFailedCarriesNoChannelErrorText(t *testing.T) {
 	}
 }
 
+// TestFanoutAllFailedPreservesTheMaximumRetryAfter pins the wait half of the
+// aggregate: when every enabled channel failed, the aggregate must carry the
+// MAXIMUM RetryAfter among the failed channels OF THE SELECTED CAUSE/SEVERITY,
+// so a 429's 65 s wait is not dropped on the way out of the fan-out. The cause
+// selection stays "most severe"; the wait is the maximum within that cause.
+func TestFanoutAllFailedPreservesTheMaximumRetryAfter(t *testing.T) {
+	tests := []struct {
+		name        string
+		channels    []Notifier
+		wantCause   Cause
+		wantAtLeast time.Duration
+	}{
+		{
+			name: "a 429 with 65s beside a 429 with 30s keeps the 65s",
+			channels: []Notifier{
+				&stubNotifier{err: &channelError{channel: "discord",
+					out:  QueueOutcome{Cause: CauseHTTP429, RetryAfter: 30 * time.Second},
+					text: "notify: discord: http 429 (http_429)"}},
+				&stubNotifier{err: &channelError{channel: "slack",
+					out:  QueueOutcome{Cause: CauseHTTP429, RetryAfter: 65 * time.Second},
+					text: "notify: slack: http 429 (http_429)"}},
+			},
+			wantCause:   CauseHTTP429,
+			wantAtLeast: 65 * time.Second,
+		},
+		{
+			name: "a 503 carrying a wait beside a bare 503 keeps the wait",
+			channels: []Notifier{
+				&stubNotifier{err: &channelError{channel: "discord",
+					out:  QueueOutcome{Cause: CauseHTTP5xx},
+					text: "notify: discord: http 503 (http_5xx)"}},
+				&stubNotifier{err: &channelError{channel: "slack",
+					out:  QueueOutcome{Cause: CauseHTTP5xx, RetryAfter: 120 * time.Second},
+					text: "notify: slack: http 503 (http_5xx)"}},
+			},
+			wantCause:   CauseHTTP5xx,
+			wantAtLeast: 120 * time.Second,
+		},
+		{
+			name: "a permanent cause wins and its wait is preserved even beside a transient one",
+			channels: []Notifier{
+				&stubNotifier{err: &channelError{channel: "discord",
+					out:  QueueOutcome{Cause: CauseHTTP429, RetryAfter: 65 * time.Second},
+					text: "notify: discord: http 429 (http_429)"}},
+				&stubNotifier{err: &channelError{channel: "slack",
+					out:  QueueOutcome{Cause: CauseHTTP4xx},
+					text: "notify: slack: http 401 (http_4xx)"}},
+			},
+			// The 401 is more severe, so the aggregate carries CauseHTTP4xx;
+			// the 429's wait belongs to a DIFFERENT cause and is not carried.
+			wantCause:   CauseHTTP4xx,
+			wantAtLeast: 0,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			fanout := NewFanout(newTestLogger(&buf), tc.channels...)
+
+			err := fanout.Send(t.Context(), testMessage())
+			if err == nil {
+				t.Fatal("Send() = nil with every enabled channel failing, want an error")
+			}
+			outcome := outcomeFromError(err)
+			if outcome.Cause != tc.wantCause {
+				t.Errorf("Cause = %v, want %v", outcome.Cause, tc.wantCause)
+			}
+			if tc.wantAtLeast > 0 && outcome.RetryAfter < tc.wantAtLeast {
+				t.Errorf("RetryAfter = %v, want at least %v: the fan-out dropped a channel's wait", outcome.RetryAfter, tc.wantAtLeast)
+			}
+			decision, notBefore, _ := QueueNext(1, QueueMaxAttempts, outcome)
+			if tc.wantCause == CauseHTTP4xx {
+				if decision != QueuePark {
+					t.Errorf("QueueNext decided %v, want park", decision)
+				}
+			} else {
+				if decision != QueueRetry {
+					t.Errorf("QueueNext decided %v, want retry", decision)
+				}
+				if notBefore < tc.wantAtLeast {
+					t.Errorf("notBefore = %v, below the preserved wait %v", notBefore, tc.wantAtLeast)
+				}
+			}
+			// The aggregate still carries no channel error text.
+			if strings.Contains(err.Error(), fakeToken) || strings.Contains(err.Error(), "hooks.slack.com") {
+				t.Errorf("the aggregate error carries a credential or a host: %q", err.Error())
+			}
+		})
+	}
+}
+
+// TestFanoutValidationFailureCarriesCauseValidate pins the validation arm: a
+// malformed message must come back with a QueueOutcome carrier whose Cause is
+// CauseValidate, so the queue PARKS on attempt 1 instead of degrading to
+// CauseTransport and retrying eight times. The cause is carried on the error,
+// never inferred from its text.
+func TestFanoutValidationFailureCarriesCauseValidate(t *testing.T) {
+	channel := &stubNotifier{}
+	fanout := NewFanout(newTestLogger(&bytes.Buffer{}), channel)
+
+	err := fanout.Send(t.Context(), Message{Kind: KindQuestion})
+	if err == nil {
+		t.Fatal("Send() = nil for a message with no To, Subject or Body")
+	}
+	if channel.callCount() != 0 {
+		t.Errorf("a channel was called %d time(s) for an invalid message, want 0", channel.callCount())
+	}
+	outcome := outcomeFromError(err)
+	if outcome.Cause != CauseValidate {
+		t.Errorf("outcomeFromError(Send()).Cause = %v (%q), want CauseValidate: the queue would "+
+			"degrade to CauseTransport and RETRY a deterministic failure", outcome.Cause, classOf(outcome.Cause))
+	}
+	decision, notBefore, class := QueueNext(1, QueueMaxAttempts, outcome)
+	if decision != QueuePark || notBefore != 0 || class != "validate" {
+		t.Errorf("QueueNext = (%v, %v, %q), want (park, 0, \"validate\")", decision, notBefore, class)
+	}
+}
+
 // TestFanoutIsConcurrencySafe drives Send from eight goroutines at once, because
 // notifier.go requires it of every implementation and the queued path calls Send from
 // a worker goroutine while a request goroutine can call it at the same time.

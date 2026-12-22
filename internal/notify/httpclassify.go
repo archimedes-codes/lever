@@ -4,6 +4,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"syscall"
@@ -336,10 +337,15 @@ func verdict429(body []byte, headerWait time.Duration) time.Duration {
 	if err != nil || verdict.RetryAfter == nil || *verdict.RetryAfter <= 0 {
 		return 0
 	}
-	// The float is truncated toward zero, which is the conservative direction: a
-	// fractional 0.5 s becomes 0 and the jitter decides, rather than a wait the
-	// queue would round UP into a longer pause than the vendor asked for.
-	return time.Duration(*verdict.RetryAfter * float64(time.Second))
+	// Discord's retry_after is a FLOATING-POINT number of seconds, and a positive
+	// value must never be truncated to zero: the old code converted with
+	// time.Duration(f * float64(time.Second)), which truncates toward zero — a
+	// sub-nanosecond positive wait became 0 and the queue retried INSIDE the rate
+	// limit, and a value like 65.4 lost its fractional nanosecond. math.Ceil
+	// rounds a positive wait UP to the next nanosecond, which is the direction
+	// that cannot under-wait: a retry that comes too early is inside the limit,
+	// a retry that comes a nanosecond late is not.
+	return time.Duration(math.Ceil(*verdict.RetryAfter * float64(time.Second)))
 }
 
 // verdict200 reports whether a 2xx response's BODY agrees with its status, and
