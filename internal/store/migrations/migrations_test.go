@@ -198,11 +198,11 @@ func TestProvisioningMigrationIsDiscovered(t *testing.T) {
 		t.Fatalf("Names() = %v, want it to include %s", names, provisioningMigration)
 	}
 
-	if len(names) != 12 {
-		t.Errorf("Names() has %d migrations (%v), want 12 — the schema is 0001..0012, and a "+
-			"file that is not in that run means a card landed out of order. Twelve is the "+
-			"expected count, not an anomaly: 0012_notification_credentials.sql is the twelfth file "+
-			"and the assertion moves with every card that adds a migration", len(names), names)
+	if len(names) != 13 {
+		t.Errorf("Names() has %d migrations (%v), want 13 — the schema is 0001..0013, and a "+
+			"file that is not in that run means a card landed out of order. Thirteen is the "+
+			"expected count, not an anomaly: 0013_notification_credential_instance_ids.sql is the thirteenth file "+
+			"and the newest file; the assertion moves with every card that adds a migration", len(names), names)
 	}
 }
 

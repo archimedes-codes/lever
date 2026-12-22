@@ -8,7 +8,7 @@
 // count (migrations_test.go's runner half, migrations_email_test.go,
 // migrations_queue_test.go, 0010_control_commands_test.go and
 // 0011_pairing_code_scope_test.go); this file pins THIS migration's identity,
-// its DDL and its position as the newest file.
+// its DDL, and the newest-file assertion now owned by 0013.
 
 package migrations
 
@@ -46,15 +46,15 @@ func TestNotificationCredentialsMigrationIsDiscovered(t *testing.T) {
 			names, notificationCredentialsMigration, migrationName)
 	}
 
-	// THE NEWEST-FILE PIN. 0012 is the newest migration today, and this
+	// THE NEWEST-FILE PIN. 0013 is the newest migration today, and this
 	// assertion is the one that catches a card that lands out of order. The
 	// COUNT is pinned in the five sibling files rather than here, so this test
 	// moves with the schema without having to know how many files exist.
-	if names[len(names)-1] != notificationCredentialsMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0012_notification_credentials.sql is the "+
+	if names[len(names)-1] != notificationCredentialInstanceIDsMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0013_notification_credential_instance_ids.sql is the "+
 			"newest migration until a card adds one, and a newest-file assertion that has not "+
 			"moved is a card that landed out of order — the full list is %v",
-			names[len(names)-1], notificationCredentialsMigration, names)
+			names[len(names)-1], notificationCredentialInstanceIDsMigration, names)
 	}
 }
 
