@@ -194,8 +194,10 @@ func printNotificationRewrapSummary(w io.Writer, dryRun bool, cursorUserID, curs
 //     the settings walk makes: an overwrite against a row you cannot open
 //     would destroy the one copy a key change might still have made readable;
 //   - the CAS loses → conflicted, no retry: the row moved between the read
-//     and the write, which means the website or another operator wrote
-//     through the ACTIVE key, so the row is already current under it.
+//     and the write, so it is an UNRESOLVED changed row — the competing
+//     writer may have preserved the old-key ciphertext while bumping the
+//     version, and the row is not known to be current under either key. The
+//     walk counts it and moves on; it never claims the row is current.
 //
 // THE PLAINTEXT NEVER LEAVES THIS FUNCTION. Every log line carries only the
 // user id, the channel and the error's TYPE — never a key, never the
@@ -265,12 +267,14 @@ func (h *notificationRewrapRowHandler) rewrapOneRow(ctx context.Context, row sto
 	case err == nil:
 		h.counters.moved++
 	case errors.Is(err, store.ErrNotificationCredentialConflict):
-		// The row moved between the read and the write — the website saved a
-		// new credential, or another operator re-wrapped. Counted, NOT
-		// retried: the writer wrote through the ACTIVE key, so the row is
-		// already current under it and a retry would fight the client.
+		// The row moved between the read and the write. Counted, NOT
+		// retried: a conflict is an UNRESOLVED changed row — the competing
+		// writer may have kept the old-key ciphertext while bumping the
+		// version, so the row is not known to be current under either key.
+		// The composite cursor advances past it; a fresh full walk is the
+		// remedy.
 		h.counters.conflicted++
-		h.logger.Warn("notification credential changed under us; already current under the active key",
+		h.logger.Warn("notification credential changed under the re-wrap; conflict unresolved, left for a fresh full walk",
 			"user_id", row.UserID, "channel", row.Channel)
 	default:
 		// A hard error. Type only: a pgx error can carry a row value, and on

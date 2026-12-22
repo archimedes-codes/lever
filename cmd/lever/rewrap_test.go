@@ -456,7 +456,7 @@ func TestRewrapCountsAConflictAndADatabaseFailure(t *testing.T) {
 			wantCnt: func(c *rewrapCounters) bool {
 				return c.conflicted == 1 && c.moved == 0 && c.failed == 0
 			},
-			wantWhy: "a CAS loss is a row that moved under us — already current under the active key — and must be counted conflicted, not failed",
+			wantWhy: "a CAS loss is a row that moved under us — an unresolved conflict that must be counted conflicted, not failed, and never claimed to be current under the active key",
 		},
 		{
 			name: "hard error",
@@ -569,4 +569,58 @@ func TestRewrapNeverPrintsAKeyOrAPlaintext(t *testing.T) {
 func rewrapB64(t *testing.T, key []byte) string {
 	t.Helper()
 	return base64.StdEncoding.EncodeToString(key)
+}
+
+// TestRewrapWalkListFailureDiagnosticLogsTheErrorTypeOnly pins the review
+// fix in rewrap.go's list-failure arm: the stderr diagnostic must carry the
+// error's TYPE (rewrapErrorType), never its raw text — a driver error can
+// carry a row value inside, and the row value on this route is the sealed
+// document. The hardErr behaviour is unchanged: the walk still returns the
+// error and still prints its partial summary.
+func TestRewrapWalkListFailureDiagnosticLogsTheErrorTypeOnly(t *testing.T) {
+	oldKey := decodeMasterKey(testRewrapOldKey)
+	newKey := decodeMasterKey(testRewrapNewKey)
+	if oldKey == nil || newKey == nil {
+		t.Fatalf("test fixture keys must decode")
+	}
+
+	// A driver-shaped error whose TEXT carries a row value: the exact shape
+	// the type-only rule exists to keep out of the logs.
+	const rowValue = "sealed-document-value-must-never-appear"
+	listErr := errors.New("driver: row value " + rowValue + " rejected")
+	reader := &rewrapFailingListReader{err: listErr}
+	var stdout, stderr bytes.Buffer
+	opts := &rewrapOptions{
+		oldKey: oldKey, newKey: newKey, limit: 10,
+		stdout: &stdout, stderr: &stderr,
+	}
+
+	result := rewrapWalk(t.Context(), reader, &rewrapFakeWriter{}, opts, quietLogger())
+
+	if result.hardErr == nil {
+		t.Fatalf("a list failure must remain a hard error, got none — the fix must not change hardErr behaviour")
+	}
+	diag := stderr.String()
+	if !strings.Contains(diag, "list failed at cursor") {
+		t.Errorf("the list-failure diagnostic must still go to stderr, got %q", diag)
+	}
+	if !strings.Contains(diag, rewrapErrorType(listErr)) {
+		t.Errorf("the diagnostic must log the error's TYPE (%s), got %q", rewrapErrorType(listErr), diag)
+	}
+	if strings.Contains(diag, listErr.Error()) || strings.Contains(diag, rowValue) {
+		t.Errorf("the diagnostic must NOT carry the raw error text or any row value, got %q — the type-only logging rule is the leak boundary", diag)
+	}
+	if !strings.Contains(stdout.String(), "rewrap complete") {
+		t.Errorf("the partial summary must still print on a hard error, got %q", stdout.String())
+	}
+}
+
+// rewrapFailingListReader is a settingsRowReader whose list always fails
+// with the error it was built with.
+type rewrapFailingListReader struct {
+	err error
+}
+
+func (f *rewrapFailingListReader) ListUserSettingsAfter(ctx context.Context, cursor string, limit int) ([]store.UserSettingsRow, error) {
+	return nil, f.err
 }

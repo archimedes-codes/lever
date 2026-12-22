@@ -313,16 +313,28 @@ func runRewrapWalks(ctx context.Context,
 		return credResult.hardErr
 	}
 
-	// Both walks finished. A failure in EITHER makes the run partial and
-	// non-zero; a clean run of both returns nil. The settings partial-run
-	// error is preferred when both have row-level failures, so the message
-	// names the settings counters the operator reads first.
+	// Both walks finished. A failure OR a conflict in EITHER walk makes the
+	// run partial and non-zero; a clean run of both returns nil. A conflict
+	// is UNRESOLVED — the competing writer may have preserved the old-key
+	// ciphertext while bumping the version, so a conflicted row is not known
+	// to be current under either key and the run must not report success.
+	// The settings partial-run error is preferred when both have row-level
+	// failures, so the message names the settings counters the operator
+	// reads first.
 	if err := rewrapWalkError(settingsResult); err != nil {
 		return err
+	}
+	if settingsResult.counters.conflicted > 0 {
+		return fmt.Errorf("%d settings row(s) conflicted; the run is partial (a conflict is unresolved: the row changed under the walk and is not known to be current under either key)",
+			settingsResult.counters.conflicted)
 	}
 	if credResult.counters.failed > 0 {
 		return fmt.Errorf("%d notification credential row(s) failed; the run is partial (re-running is safe: a row already under the new key is skipped)",
 			credResult.counters.failed)
+	}
+	if credResult.counters.conflicted > 0 {
+		return fmt.Errorf("%d notification credential row(s) conflicted; the run is partial (a conflict is unresolved: the row changed under the walk and is not known to be current under either key)",
+			credResult.counters.conflicted)
 	}
 	return nil
 }
@@ -364,8 +376,11 @@ func rewrapWalk(ctx context.Context, reader settingsRowReader, writer settingsRo
 			// "rows=" is the tally from the pages ALREADY walked, not a count
 			// of the rows that exist: this page's rows never arrived, so
 			// rows=0 here means "the first page failed", not "no rows exist".
-			_, _ = fmt.Fprintf(opts.stderr, "list failed at cursor %s after rows=%d (rows walked so far, not rows that exist): %v\n",
-				cursor, counters.rows, err)
+			// The error's TYPE only, never its text: a driver error can carry
+			// a row value inside, and on this route the row value is the
+			// sealed document (rewrapErrorType's rule).
+			_, _ = fmt.Fprintf(opts.stderr, "list failed at cursor %s after rows=%d (rows walked so far, not rows that exist): %s\n",
+				cursor, counters.rows, rewrapErrorType(err))
 			printRewrapSummary(opts.stdout, opts.dryRun, cursor, counters)
 			return rewrapWalkResult{counters: counters, cursor: cursor, hardErr: fmt.Errorf("list rows after cursor: %w", err)}
 		}
@@ -434,9 +449,10 @@ func rewrapErrorType(err error) string {
 //     NOT AN EMPTY PAGE" paragraph: an overwrite against such a row would
 //     destroy the one copy that a key change might still have made readable;
 //   - the CAS loses → conflicted, no retry: the row moved between the read
-//     and the write, which means a device pushed, and whatever pushed wrote
-//     through buildSettings — i.e. the ACTIVE key — so the row is already
-//     current under it and retrying would fight the client.
+//     and the write, so it is an UNRESOLVED changed row — the competing
+//     writer may have preserved the old-key ciphertext while bumping the
+//     version, and the row is not known to be current under either key. The
+//     walk counts it and moves on; it never claims the row is current.
 //
 // WHAT IT DOES NOT DO TO version, AND WHY THAT IS THE WHOLE OF DECISION 3:
 // it calls WriteUserSettings(ctx, row.UserID, row.Version, sealed) — the
@@ -517,12 +533,13 @@ func (h *rewrapRowHandler) rewrapOneRow(ctx context.Context, row store.UserSetti
 	case err == nil:
 		h.counters.moved++
 	case errors.Is(err, store.ErrSettingsConflict):
-		// The row moved between the read and the write — a device pushed.
-		// Counted, NOT retried: the writer wrote through the ACTIVE key, so
-		// the row is already current under it and a retry would fight the
-		// client.
+		// The row moved between the read and the write. Counted, NOT
+		// retried: a conflict is an UNRESOLVED changed row — the competing
+		// writer may have kept the old-key ciphertext while bumping the
+		// version, so the row is not known to be current under either key.
+		// The cursor advances past it; a fresh full walk is the remedy.
 		h.counters.conflicted++
-		h.logger.Warn("row changed under us; already current under the active key",
+		h.logger.Warn("row changed under the re-wrap; conflict unresolved, left for a fresh full walk",
 			"user_id", row.UserID)
 	default:
 		// A hard error. Type only, per errLogSettingsFailed's rule: a pgx

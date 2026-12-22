@@ -101,25 +101,44 @@ reported it. When both walks run, **both summaries print** — a separate
 `rewrap notification credentials complete:` line with its own composite cursor and counters — and
 diagnostics stay on stderr.
 
-### 6. Re-run until `failed == 0`.
+**A `conflicted` row is UNRESOLVED, not current.** A CAS loss means the row changed between the
+read and the write; the competing writer may have preserved the old-key ciphertext while bumping
+the version, so the row is not known to be current under either key. A conflict never proves
+new-key currency. And because both walks advance their cursors past failed **and** conflicted
+rows, a resume from the printed cursor skips those rows — after any partial run, start a **fresh
+full walk with empty cursors** (`-cursor` and `-notification-cursor` unset) rather than resuming.
 
-The exit code is non-zero when `failed > 0` in EITHER walk. **A non-zero exit with `moved > 0` is
-still safe to re-run**: the walks are idempotent, because a row already under the new key is
-`skipped`. A row neither key opens is counted in `failed` and left byte-untouched — the tool reports,
-it never overwrites what it cannot read (ADR 0010, Decision 4, applied to both cipher domains by
-ADR 0016); investigate such rows before declaring success. With both walks run, check **both**
-summaries' `failed` counters: a settings row-level failure does not stop the notification walk, and
-a notification hard list error prints its partial summary and returns an error after the settings
-summary has already printed.
+### 6. Re-run until `failed == 0` **and** `conflicted == 0` in BOTH summaries.
+
+The exit code is non-zero when `failed > 0` or `conflicted > 0` in EITHER walk (when both walks
+run). **A non-zero exit with `moved > 0` is still safe to re-run**: the walks are idempotent,
+because a row already under the new key is `skipped`. A row neither key opens is counted in
+`failed` and left byte-untouched — the tool reports, it never overwrites what it cannot read
+(ADR 0010, Decision 4, applied to both cipher domains by ADR 0016); investigate such rows before
+declaring success. **A `conflicted` row is unresolved**: the competing writer may have kept the
+old-key ciphertext while bumping the version, so a conflict does not prove the row is current
+under the new key. With both walks run, check **both** summaries' `failed` **and** `conflicted`
+counters: a settings row-level failure does not stop the notification walk, and a notification
+hard list error prints its partial summary and returns an error after the settings summary has
+already printed.
+
+**After any partial run, do a fresh full walk with empty cursors** — unset `-cursor` and
+`-notification-cursor`. Both walks advance their cursors past failed and conflicted rows (a
+resume must not loop on a page it already read), so resuming from the printed cursor would skip
+the very rows that need attention. The fresh walk starts from the beginning and re-visits them.
+A run is clean only when both summaries report `failed == 0` AND `conflicted == 0`; the walks
+converge on re-run only from a clean slate, and a conflict by itself never certifies convergence.
 
 ### 7. THEN swap the env file.
 
-Only after `failed == 0`: put the new key in as `LEVER_SETTINGS_MASTER_KEY` in
-`/etc/lever/lever.env`, unset `LEVER_SETTINGS_PREVIOUS_MASTER_KEY` and
-`LEVER_SETTINGS_REWRAP_NEW_KEY` from wherever the re-wrap read them, and restart lever. **Both keys
-must remain valid until the re-wrap is complete** — this is Azure's rule for key rotation stated as
-a hard requirement ("both old and new key versions must remain enabled until re-wrapping is
-complete"), and lever's two slots (ACTIVE / PREVIOUS, ADR 0010 Decision 2) exist to honour it.
+Only after `failed == 0` **AND** `conflicted == 0` in **both** summaries: put the new key in as
+`LEVER_SETTINGS_MASTER_KEY` in `/etc/lever/lever.env`, unset `LEVER_SETTINGS_PREVIOUS_MASTER_KEY`
+and `LEVER_SETTINGS_REWRAP_NEW_KEY` from wherever the re-wrap read them, and restart lever. **Both
+keys must remain valid until the re-wrap is complete** — this is Azure's rule for key rotation
+stated as a hard requirement ("both old and new key versions must remain enabled until re-wrapping
+is complete"), and lever's two slots (ACTIVE / PREVIOUS, ADR 0010 Decision 2) exist to honour it.
+A `conflicted` row is unresolved — do not swap the key over a conflict, because the row may still
+be sealed under the old key; a conflict never proves new-key currency.
 
 Expect client-visible 412s after the swap: a device holding the pre-re-wrap version as its
 `If-Match` gets one 412 per pending push, indistinguishable on the wire from an ordinary two-device
@@ -128,10 +147,12 @@ unverified (client unbuilt, `tsk_bd76f5f9`); do not assume a device will silentl
 
 ### 8. Destroy the old key.
 
-Once `failed == 0` and the swap is done and verified, destroy the leaked key — from your secret
-store, your shell history, the operator's memory of it. **Destroying it is the point at which the
-leaked copy stops being useful.** Until then, anyone holding it can still read every document and
-forge new ones (step 9).
+Once `failed == 0` and `conflicted == 0` in both summaries, the swap is done and verified,
+destroy the leaked key — from your secret store, your shell history, the operator's memory of it.
+**Destroying it is the point at which the leaked copy stops being useful.** Until then, anyone
+holding it can still read every document and forge new ones (step 9). Do not destroy the old key
+while any summary still reports a conflict: an unresolved conflict means a row may still depend
+on the old key.
 
 ### 9. Say what rotation did NOT do.
 

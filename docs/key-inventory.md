@@ -44,6 +44,14 @@ owner-scoped `ReadNotificationCredential`, the website's metadata-only preferenc
 operator-scoped `ListNotificationCredentialsAfter` walk — the store stores opaque bytes and never
 imports the cipher.
 
+**Rotation gate (both credential classes).** Before swapping the key or destroying the old one,
+require `failed == 0` **AND** `conflicted == 0` in **both** re-wrap summaries. A `conflicted` row
+is an unresolved changed row — the competing writer may have kept the old-key ciphertext while
+bumping the version — so a conflict never proves the row is current under the new key. Both walks
+advance their cursors past failed and conflicted rows, so after a partial run start a **fresh full
+walk with empty cursors** rather than resuming from the printed cursor. The rotation procedure and
+its ordering live in `docs/runbooks/settings-key-compromise.md`.
+
 ### Key roles — which keys exist and what each protects
 
 The two-slot model is decided in ADR 0010

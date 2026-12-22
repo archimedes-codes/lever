@@ -264,7 +264,7 @@ func TestRewrapNotificationCredentialDryRunConflictAndHardError(t *testing.T) {
 			name: "a CAS loss is conflicted",
 			mode: rewrapFakeModeConflict, writes: 1,
 			wantCnt: func(c *rewrapCounters) bool { return c.conflicted == 1 && c.moved == 0 && c.failed == 0 },
-			wantWhy: "the row moved under us — already current under the active key — and is not retried",
+			wantWhy: "the row moved under us — an unresolved conflict that is counted and not retried, never claimed to be current under the active key",
 		},
 		{
 			name: "a hard write error is failed",
@@ -582,6 +582,144 @@ func TestRunRewrapWalksRunsBothWalksAndReportsPartialFailures(t *testing.T) {
 			}
 			if tc.wantCredSum && !strings.Contains(out, "rewrap notification credentials complete") {
 				t.Errorf("%s: the notification summary must print, got %q", tc.name, out)
+			}
+		})
+	}
+}
+
+// TestRunRewrapWalksConflictsMakeTheRunPartial pins the review fix: when
+// BOTH walks run, a conflicted row in EITHER walk makes the run return a
+// partial-run error after both required summaries have printed. A conflict
+// is UNRESOLVED — the competing writer may have preserved the old-key
+// ciphertext while bumping the version, so the row is not known to be
+// current under either key — and the run must not report success. The
+// settings-only path is the documented exception: with no notification walk
+// requested the old behaviour is preserved verbatim, including
+// conflicted-only success. No read-back or retry is added, and the cursors
+// keep advancing past failed/conflicted rows exactly as before.
+func TestRunRewrapWalksConflictsMakeTheRunPartial(t *testing.T) {
+	ctx := t.Context()
+	oldKey, newKey := rewrapCredentialFixtureKeys(t)
+
+	settingsConflictRow := func(userID string) store.UserSettingsRow {
+		return rewrapRowRow(userID, rewrapSealUnder(t, userID, oldKey, testRewrapDoc), 1)
+	}
+	credConflictRow := func(userID string, channel notifycred.Channel) store.NotificationCredentialRow {
+		return rewrapCredentialRow(userID, string(channel),
+			rewrapSealCredentialUnder(ctx, t, userID, channel, oldKey, testRewrapCredentialDoc), true, 1)
+	}
+
+	tests := []struct {
+		name             string
+		settingsRows     []store.UserSettingsRow
+		settingsMode     string
+		credPages        [][]store.NotificationCredentialRow
+		credMode         string
+		notificationWalk bool
+		wantErr          bool
+		wantCredCalls    int
+		wantWhy          string
+	}{
+		{
+			name:         "a settings conflict with both walks running returns an error",
+			settingsRows: []store.UserSettingsRow{settingsConflictRow("user-s")},
+			settingsMode: rewrapFakeModeConflict,
+			credPages: [][]store.NotificationCredentialRow{
+				{credConflictRow("user-a", notifycred.ChannelDiscord)},
+			},
+			credMode:         rewrapFakeModeOK,
+			notificationWalk: true,
+			wantErr:          true,
+			wantCredCalls:    2,
+			wantWhy:          "a settings conflict is unresolved — the competing writer may have preserved the old-key ciphertext while bumping the version — so the run must not report success; the notification walk still runs and both summaries still print",
+		},
+		{
+			name:         "a notification conflict with both walks running returns an error",
+			settingsRows: nil,
+			settingsMode: rewrapFakeModeOK,
+			credPages: [][]store.NotificationCredentialRow{
+				{credConflictRow("user-a", notifycred.ChannelDiscord)},
+			},
+			credMode:         rewrapFakeModeConflict,
+			notificationWalk: true,
+			wantErr:          true,
+			wantCredCalls:    2,
+			wantWhy:          "a notification conflict is unresolved and must not be reported as success",
+		},
+		{
+			name:         "a settings-only conflict keeps the old conflicted-only success",
+			settingsRows: []store.UserSettingsRow{settingsConflictRow("user-s")},
+			settingsMode: rewrapFakeModeConflict,
+			credPages:    nil,
+			credMode:     rewrapFakeModeOK,
+			// No notification flag and no notification cursor: the OLD
+			// settings-only behaviour, verbatim.
+			notificationWalk: false,
+			wantErr:          false,
+			wantCredCalls:    0,
+			wantWhy:          "the settings-only path preserves its existing behaviour exactly, including conflicted-only success; the notification reader must never be called",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			opts := &rewrapOptions{
+				oldKey: oldKey, newKey: newKey, limit: 10,
+				notificationCredentials: tc.notificationWalk,
+				stdout:                  &stdout, stderr: &stderr,
+			}
+			credReader := &rewrapFakeCredentialReader{pages: tc.credPages}
+
+			err := runRewrapWalks(ctx,
+				&rewrapFakeReader{rows: tc.settingsRows}, &rewrapFakeWriter{mode: tc.settingsMode},
+				credReader, &rewrapFakeCredentialWriter{mode: tc.credMode},
+				opts, quietLogger())
+
+			if (err != nil) != tc.wantErr {
+				t.Errorf("%s: wantErr=%v, got err=%v — %s", tc.name, tc.wantErr, err, tc.wantWhy)
+			}
+			if len(credReader.calls) != tc.wantCredCalls {
+				t.Errorf("%s: expected %d notification list calls, got %d — %s",
+					tc.name, tc.wantCredCalls, len(credReader.calls), tc.wantWhy)
+			}
+			out := stdout.String()
+			if !strings.Contains(out, "rewrap complete") {
+				t.Errorf("%s: the settings summary must print, got %q", tc.name, out)
+			}
+			if tc.notificationWalk && !strings.Contains(out, "rewrap notification credentials complete") {
+				t.Errorf("%s: the notification summary must print when both walks run, got %q", tc.name, out)
+			}
+			if !tc.notificationWalk && strings.Contains(out, "rewrap notification credentials complete") {
+				t.Errorf("%s: no notification summary may print in a settings-only run, got %q", tc.name, out)
+			}
+
+			// THE LEAK BOUNDARY ON THIS PATH: no key, no base64 key and no
+			// plaintext fragment may appear in the error, stdout or stderr.
+			needles := []string{
+				testRewrapOldKey, testRewrapNewKey,
+				base64.StdEncoding.EncodeToString(oldKey),
+				base64.StdEncoding.EncodeToString(newKey),
+				testRewrapDoc, `"theme"`, `"dark"`,
+				testRewrapCredentialDoc, "test-secret-token",
+			}
+			streams := []struct {
+				name string
+				text string
+			}{{"stdout", out}, {"stderr", stderr.String()}}
+			if err != nil {
+				streams = append(streams, struct {
+					name string
+					text string
+				}{"error", err.Error()})
+			}
+			for _, stream := range streams {
+				for _, needle := range needles {
+					if strings.Contains(stream.text, needle) {
+						t.Errorf("%s: needle %q must never appear in %s, got %q — a key or a plaintext in any stream or the error crosses the at-rest boundary",
+							tc.name, needle, stream.name, stream.text)
+					}
+				}
 			}
 		})
 	}
