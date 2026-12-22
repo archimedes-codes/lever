@@ -47,14 +47,25 @@ func TestNotificationCredentialIdentitySQLIncludesIncarnation(t *testing.T) {
 			t.Errorf("%s projection must return instance_id::text: %s", name, sql)
 		}
 	}
+	predicateBlock := func(sql string) string {
+		normalized := strings.Join(strings.Fields(sql), " ")
+		start := strings.Index(normalized, "WHERE ")
+		if start < 0 {
+			return ""
+		}
+		block := normalized[start:]
+		if end := strings.Index(block, " RETURNING "); end >= 0 {
+			block = block[:end]
+		}
+		return block
+	}
+	want := "WHERE user_id = $1 AND channel = $2 AND instance_id = $3 AND version = $4"
 	for name, sql := range map[string]string{
 		"write":  writeNotificationCredentialSQL,
 		"delete": deleteNotificationCredentialSQL,
 	} {
-		for _, predicate := range []string{"user_id = $1", "channel = $2", "instance_id = $3", "version = $4"} {
-			if !strings.Contains(sql, predicate) {
-				t.Errorf("%s must contain %q: %s", name, predicate, sql)
-			}
+		if got := predicateBlock(sql); got != want {
+			t.Errorf("%s predicate block = %q, want %q; got statement:\n%s", name, got, want, sql)
 		}
 	}
 	if !strings.Contains(firstWriteSQL, "gen_random_uuid()") {

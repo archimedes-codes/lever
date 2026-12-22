@@ -172,7 +172,7 @@ func TestCredentialWalkSeesEveryUsersRows(t *testing.T) {
 // TestCredentialMissingOwnerIsAnOrdinaryError pins that a first write whose
 // owner does not exist is NOT ErrNotificationCredentialConflict: the
 // missing-owner arm is a server-side fact (SQLSTATE 23503), and labelling it as
-// a stale version would lie about a state the store can see. The insert's other
+// a stale snapshot conflict would lie about a state the store can see. The insert's other
 // failure — the conflicting primary key — IS the conflict, and
 // TestCredentialConflictingInsertIsAConflict pins that arm.
 func TestCredentialMissingOwnerIsAnOrdinaryError(t *testing.T) {
@@ -188,7 +188,7 @@ func TestCredentialMissingOwnerIsAnOrdinaryError(t *testing.T) {
 	}
 	if errors.Is(err, ErrNotificationCredentialConflict) {
 		t.Errorf("missing-owner write err = %v, want an ordinary wrapped error, NOT ErrNotificationCredentialConflict: "+
-			"the missing-owner arm is a server-side fact, and labelling it as a stale version would lie", err)
+			"the missing-owner arm is a server-side fact, and labelling it as a stale snapshot conflict would lie", err)
 	}
 }
 

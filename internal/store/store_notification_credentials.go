@@ -1,5 +1,5 @@
 // The notification-credentials store: one opaque sealed credential per
-// (user, channel), a CAS write, a version-checked delete, and an
+// (user, channel), an (instance_id, version) snapshot CAS write and delete, and an
 // operator-scoped keyset walk for the re-wrap.
 //
 // FOUR METHODS, AND THEY ARE ON *PG AND NOT ON THE FOUR-METHOD store.Store
@@ -57,10 +57,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// ErrNotificationCredentialConflict means a compare-and-swap lost: the row was
-// written at a newer version between the reader's read and this write, or a
-// conflicting insert won the primary key. Zero rows affected is the signal, and
-// it is the same mechanism claimSQL documents — PostgreSQL re-evaluates the
+// ErrNotificationCredentialConflict means a compare-and-swap on the expected
+// (instance_id, version) snapshot lost: the row was written at a newer snapshot between the
+// reader's read and this write, or a conflicting insert won the primary key. Zero rows affected is
+// the signal, and it is the same mechanism claimSQL documents — PostgreSQL re-evaluates the
 // WHERE clause against the newest committed tuple version (EvalPlanQual).
 //
 // It is declared HERE rather than in store_errors.go because this card owns
@@ -72,8 +72,8 @@ import (
 // IT IS NOT THE LABEL FOR EVERY FAILED WRITE. A first write whose owner does
 // not exist arrives as SQLSTATE 23503 and is returned as an ordinary wrapped
 // error, not as this sentinel: the missing-owner arm is a server-side fact, and
-// labelling it as a stale version would lie about a state the store can see.
-var ErrNotificationCredentialConflict = errors.New("store: notification credential version conflict")
+// labelling it as a stale snapshot conflict would lie about a state the store can see.
+var ErrNotificationCredentialConflict = errors.New("store: notification credential snapshot conflict")
 
 // NotificationCredentialRow is one notification_credentials row as the store
 // reads it: the owner and channel alongside the sealed value, the enabled
@@ -105,7 +105,8 @@ type NotificationCredentialRow struct {
 	// require the secret again — and ReadNotificationCredential returns it.
 	Enabled bool
 	// Version is the row's CAS version, so a write can compare-and-swap against
-	// the version it last read.
+	// the (instance_id, version) snapshot it last read. The instance id is stored
+	// beside it in InstanceID.
 	Version int64
 	// UpdatedAt is when the row was last written, the database's clock (now()
 	// in both the insert and the update), so it cannot disagree with the
@@ -137,20 +138,20 @@ const readNotificationCredentialSQL = `SELECT instance_id::text, credential, ena
   WHERE user_id = $1
     AND channel = $2`
 
-// writeSQL is the CAS: one (user, channel) row, at the version the caller last
-// read, or nothing.
+// writeNotificationCredentialSQL is the (instance_id, version) snapshot CAS: one (user, channel)
+// row at the exact snapshot the caller last read, or nothing.
 //
-// THE OWNERSHIP PREDICATE IS THIS STATEMENT'S SECURITY BOUNDARY, on the rule
-// revokeOwnedDeviceSQL states — `WHERE user_id = $1 AND channel = $2 AND
-// version = $3`, the ownership clauses first and the version last. It lives in
-// the SQL rather than in a Go check the next caller can forget, and here it is
-// the whole of the concurrency story: without `AND version = $3` this is an
-// unconditional write and two devices would silently overwrite each other.
+// THE OWNERSHIP AND SNAPSHOT PREDICATES ARE THIS STATEMENT'S SECURITY BOUNDARY, on the rule
+// revokeOwnedDeviceSQL states — `WHERE user_id = $1 AND channel = $2 AND instance_id = $3 AND
+// version = $4`, the ownership clauses first and the snapshot last. It lives in the SQL rather than
+// in a Go check the next caller can forget, and here it is the whole of the concurrency story:
+// without `AND instance_id = $3 AND version = $4` this is an unconditional or version-only write and
+// two writers or incarnations could silently overwrite each other.
 //
 // ZERO ROWS AFFECTED IS THE LOSS SIGNAL, NOT AN ERROR, and the mechanism is
 // claimSQL's verbatim: PostgreSQL re-evaluates this WHERE clause against the
 // newest committed tuple version (EvalPlanQual), so two concurrent writes of
-// one version cannot both succeed. What is NOT an error is what distinguishes
+// one snapshot cannot both succeed. What is NOT an error is what distinguishes
 // this file from a retry loop; what the zero rows MEAN is decided in
 // WriteNotificationCredential, because zero rows has two causes there and one
 // of them is a first write.
@@ -171,10 +172,10 @@ const readNotificationCredentialSQL = `SELECT instance_id::text, credential, ena
 // about when the row moved.
 //
 // THE PLACEHOLDER NUMBERING starts at the first BOUND parameter, per
-// deviceSQL's warning: $1 is the owner, $2 the channel, $3 the expected version
-// and $4 the sealed value. There is no expression occupying a slot ahead of
+// deviceSQL's warning: $1 is the owner, $2 the channel, $3 the expected instance id, $4 the expected
+// version, $5 the sealed value and $6 the enabled flag. There is no expression occupying a slot ahead of
 // them the way gen_random_uuid()::text does in deviceSQL and upsertUserSQL, so
-// $1..$4 is simply "numbering starts at the first bound parameter" — and the
+// $1..$6 is simply "numbering starts at the first bound parameter" — and the
 // failure of getting that wrong (an untyped leftover) is SQLSTATE 42P18, which
 // appears only against a real database. store_sql_placeholders_test.go's AST
 // walk checks the contiguity automatically.
@@ -228,16 +229,15 @@ const firstWriteSQL = `INSERT INTO notification_credentials
      VALUES ($1, $2, gen_random_uuid(), $4, $3, 1, now())
 RETURNING instance_id::text, version, updated_at`
 
-// deleteSQL is the conditional delete: the (user, channel) row goes away ONLY
-// IF it is at the version the caller last read.
+// deleteNotificationCredentialSQL is the conditional delete: the (user, channel) row goes away ONLY
+// IF it matches the exact (instance_id, version) snapshot the caller last read.
 //
-// THE OWNERSHIP PREDICATE IS THIS STATEMENT'S SECURITY BOUNDARY, on the rule
+// THE OWNERSHIP AND SNAPSHOT PREDICATES ARE THIS STATEMENT'S SECURITY BOUNDARY, on the rule
 // revokeOwnedDeviceSQL states, and it is the same shape as writeNotificationCredentialSQL's:
-// `WHERE user_id = $1 AND channel = $2 AND version = $3`. A delete that
-// matched only the owner and channel would be an unconditional delete, and a
-// caller who read a stale version would delete a credential somebody else just
-// wrote. The version predicate is the whole of the concurrency story, for the
-// same EvalPlanQual reason writeSQL gives.
+// `WHERE user_id = $1 AND channel = $2 AND instance_id = $3 AND version = $4`. A delete that
+// matched only the owner and channel would be an unconditional delete, and a caller who read a stale
+// snapshot would delete a credential somebody else just wrote. The snapshot predicate is the whole of
+// the concurrency story, for the same EvalPlanQual reason writeNotificationCredentialSQL gives.
 //
 // It is a DELETE and not a stamp, for the reason ADR 0003 gives for sessions:
 // a credential has no audit history to keep, and 0012 keys the table on its
@@ -247,21 +247,21 @@ RETURNING instance_id::text, version, updated_at`
 //
 // No credential content and no version is named in any error from this
 // statement, and none may be added: the statement binds identity (user, channel)
-// and an integer, and the sealed value itself must never reach a log line.
+// and the (instance_id, version) snapshot, and the sealed value itself must never reach a log line.
 const deleteNotificationCredentialSQL = `DELETE FROM notification_credentials
  WHERE user_id = $1
    AND channel = $2
    AND instance_id = $3
    AND version = $4`
 
-// deleteProbeSQL reads back ONLY the version of a (user, channel) row, for the
+// deleteProbeSQL reads back the version of a (user, channel) row, solely for the
 // one purpose DeleteNotificationCredential has: to tell "no row" apart from
-// "a row at another version" AFTER the conditional delete matched zero rows.
+// "a row at another snapshot" AFTER the conditional delete matched zero rows.
 //
 // IT RETURNS NO TENANT DATA. The projection is the version alone — not the
-// sealed value, not the enabled flag, not the timestamp — because the caller
+// instance id, not the sealed value, not the enabled flag, not the timestamp — because the caller
 // already knows the (user, channel) it asked about and the only fact it needs
-// is whether a row exists at another version. Returning the credential here
+// is whether a row exists at another snapshot. Returning the credential here
 // would put ciphertext into a code path whose only job is to classify a
 // conflict, which is the enumeration defence revokeOwnedDeviceSQL states: a
 // caller must not be able to probe which users have credentials by watching
@@ -311,7 +311,7 @@ const listNotificationCredentialsAfterSQL = `SELECT user_id, channel, instance_i
   LIMIT $3`
 
 // ReadNotificationCredential returns the (userID, channel) row's sealed value,
-// its enabled flag, its version and when it was written. found is false when
+// its enabled flag, its (instance_id, version) snapshot and when it was written. found is false when
 // the user has no row for that channel, and that is not an error: it is the
 // state a first write arrives in.
 //
@@ -347,62 +347,6 @@ func (p *PG) ReadNotificationCredential(ctx context.Context, userID, channel str
 	}
 	return row, true, nil
 }
-
-// WriteNotificationCredential stores sealed for (userID, channel) under a
-// compare-and-swap on expectedVersion, and returns the version and timestamp
-// the row landed at.
-//
-// THE BRANCH ORDER IS THE CONTRACT, and the arms answer different states, so
-// they are spelled out here rather than left to be inferred. They are numbered
-// steps rather than a godoc list on purpose: gofmt reflows a list item's
-// continuation lines, which would make this paragraph's shape depend on the
-// formatter rather than on the reader.
-//
-//  1. No pool: ErrDisabled, every method, matching the other methods.
-//
-//  2. writeNotificationCredentialSQL runs. A row comes back — the CAS WON — and its returned version
-//     and updated_at are the answer.
-//
-//  3. pgx.ErrNoRows on the scan means writeNotificationCredentialSQL matched zero rows, which has
-//     exactly two causes, and the version the caller asked for decides which:
-//     (a) expectedVersion == 0: the caller is CREATING, and a miss is the
-//     expected shape of a first write (nothing has been written, so there is
-//     no row at version 0). Fall through to step 4.
-//     (b) expectedVersion != 0: a row should exist at that version and either
-//     never did or has moved. Both are the same answer to the client — "your
-//     version is stale, re-read" — so this returns
-//     ErrNotificationCredentialConflict. Telling "no row" apart from "row
-//     moved" would let a caller probe which users have credentials, which is
-//     revokeOwnedDeviceSQL's enumeration defence applied to a version.
-//
-//  4. firstWriteSQL runs. It is an INSERT, so it either succeeds or returns an
-//     error — it cannot "miss" — and both of its error shapes are returned
-//     WRAPPED AND UNLABELLED, deliberately NOT as
-//     ErrNotificationCredentialConflict: a conflicting insert (two writers both
-//     creating at version 0) arrives as SQLSTATE 23505 and IS the conflict, and
-//     a first write whose owner does not exist arrives as 23503 and is an
-//     ordinary wrapped error — the missing-owner arm is a server-side fact, not
-//     a stale version, and labelling it as one would lie.
-//
-// WHY THE TWO INSERT FAILURES ARE TOLD APART HERE AND NOT IN
-// WriteUserSettings, which collapses both 23503s: this table's primary key is
-// (user_id, channel), so a conflicting insert is 23505 (unique_violation) and a
-// missing owner is 23503 (foreign_key_violation) — two DIFFERENT SQLSTATEs, and
-// the conflict one is the state the caller can act on by re-reading. The
-// settings table's single-column key made the two arms indistinguishable by
-// SQLSTATE; here they are distinguishable, and the matrix says so. The check is
-// by SQLSTATE, never by constraint name, because a constraint name is schema
-// text and the SQLSTATE is the failure class.
-//
-// The stored value is BYTE-IDENTICAL after a conflict: the CAS's WHERE clause
-// refuses the statement before it can write, so nothing is touched.
-// errors.Is is how a caller tells this from any other failure — never a string
-// comparison.
-//
-// THE FIRST VERSION IS 1, NOT 0: version 0 means "no row" (0012 section 5), and
-// a row that exists has been written.
-//
-// Returns ErrDisabled when no pool exists.
 
 // ListNotificationCredentialsAfter returns up to limit rows from
 // (user_id, channel) AFTER the composite cursor, in (user_id, channel) order,
@@ -447,7 +391,7 @@ func (p *PG) ReadNotificationCredential(ctx context.Context, userID, channel str
 // this statement returns, not only the caller's own. This package must NEVER
 // import internal/notifycred to find out what the bytes mean — the direction is
 // notifycred over store, never the reverse (ARCHITECTURE.md) — so a re-wrap
-// here is a move of opaque bytes plus a version, and the caller decides what
+// here is a move of opaque bytes plus an (instance_id, version) snapshot, and the caller decides what
 // re-sealing them means.
 //
 // Returns ErrDisabled when no pool exists, after the limit check: a bad limit is

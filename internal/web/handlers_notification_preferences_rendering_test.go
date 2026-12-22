@@ -1,5 +1,6 @@
 // The notification-preferences page's RENDERING tests: what the page shows about a
-// row's metadata — the channel, the CAS version, the updated-at timestamp, the
+// row's metadata — the channel, the (instance_id, version) snapshot, the
+// updated-at timestamp, the
 // password-type secret input, and the configured-but-unusable state.
 //
 // These tests moved out of handlers_notification_preferences_test.go in the same
@@ -41,7 +42,7 @@ func TestHumanSeesTheirOwnChannelMetadata(t *testing.T) {
 		t.Errorf("the page does not name the caller's channel:\n%s", body)
 	}
 	if !strings.Contains(body, `value="7"`) {
-		t.Errorf("the page does not carry the caller's CAS version in the form:\n%s", body)
+		t.Errorf("the page does not carry the caller's version in the form:\n%s", body)
 	}
 	if !strings.Contains(body, `name="instance_id" value="`+preferencesTestInstanceID+`"`) {
 		t.Errorf("the page does not carry the caller's instance id in the form:\n%s", body)

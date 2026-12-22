@@ -21,23 +21,23 @@
 //
 // THE ACTION MATRIX, AND THE REASONS FOR ITS SHAPE:
 //
-//   - save requires valid nonempty credential fields, a CAS version and a writable
-//     row. Discord and Slack require one valid pinned-host webhook; Pushover requires
+//   - save requires valid nonempty credential fields, an (instance_id, version) snapshot and a
+//     writable row. Discord and Slack require one valid pinned-host webhook; Pushover requires
 //     both token and user. The adapter validates before it seals, so an invalid
-//     credential is never written. A missing row at version 0 creates; a stale
-//     version is a conflict. A successful save sets enabled=true and returns the new
-//     version via PRG metadata.
-//   - disable requires an existing row and a valid CAS version. It NEVER requires or
+//     credential is never written. A missing row at the empty-id/version-zero create snapshot
+//     creates; a stale or mismatched snapshot is a conflict. A successful save sets enabled=true
+//     and returns the new version via PRG metadata.
+//   - disable requires an existing row and a valid (instance_id, version) snapshot. It NEVER requires or
 //     accepts replacement secret material: it flips only enabled=false, preserving
-//     the sealed bytes. A missing row is a fixed not-found/no-op response; a stale
-//     version is a conflict; an already-disabled row at the current version is an
+//     the sealed bytes. A missing row is a fixed not-found/no-op response; a stale or mismatched
+//     snapshot is a conflict; an already-disabled row at the current snapshot is an
 //     idempotent success.
-//   - clear requires an existing row and a valid CAS version, and deletes with
-//     ownership and version checks. A missing row is an idempotent no-op; a stale
-//     version is a conflict.
+//   - clear requires an existing row and a valid (instance_id, version) snapshot, and deletes with
+//     ownership and snapshot checks. A missing row is an idempotent no-op; a stale or mismatched
+//     snapshot is a conflict.
 //
 // An existing undecryptable or malformed row can be DISABLED or CLEARED with its
-// current version — the row can be removed without ever being opened — but it cannot
+// current snapshot — the row can be removed without ever being opened — but it cannot
 // be ENABLED by save without replacing the credential, because save always writes
 // fresh sealed bytes.
 //
@@ -77,10 +77,10 @@ const (
 	// can name a host, a constraint or a statement, and a cipher error is a
 	// server-side fact rather than a client one.
 	preferencesInternalMessage = "your notification preferences could not be updated"
-	// preferencesConflictMessage answers a stale CAS version. It is a FIXED response
-	// rather than the re-read version: telling the browser which version the row is
+	// preferencesConflictMessage answers a stale or mismatched (instance_id, version) snapshot. It is a FIXED response
+	// rather than the re-read snapshot: telling the browser which snapshot the row is
 	// at would be a second answer to a question that has one, and the human re-reads
-	// the page to get the current version.
+	// the page to get the current snapshot.
 	preferencesConflictMessage = "your notification preferences changed elsewhere; reload the page and try again"
 	// preferencesInvalidMessage answers an unknown channel or action, a malformed
 	// form, an empty or invalid credential, and a version that is not a number. ONE
@@ -104,7 +104,7 @@ const (
 	preferencesFormChannel = "channel"
 	// preferencesFormAction is the action: save, disable or clear.
 	preferencesFormAction = "action"
-	// preferencesFormVersion is the CAS version the page last showed.
+	// preferencesFormVersion is the version half of the (instance_id, version) snapshot the page last showed.
 	preferencesFormVersion = "version"
 	// preferencesFormInstanceID is the row incarnation the page last showed.
 	preferencesFormInstanceID = "instance_id"
@@ -165,7 +165,7 @@ const maxPreferencesFormBytes = 16 * 1024
 // VALUE, and on this table the credential column IS the sealed secret — so an error
 // shape that echoed a bound parameter would put ciphertext in the journal. The
 // boundary logs the CLASS: %T still says "the database refused", "the row could not
-// be opened" or "the version conflicted", which is what makes the record actionable,
+// be opened" or "the snapshot conflicted", which is what makes the record actionable,
 // while no text of any error reaches the journal.
 //
 // It takes only an error, and that is not carelessness about the shape of the rule:
@@ -252,7 +252,7 @@ func preferencesHandler(cfg WebsiteConfig) http.HandlerFunc {
 //     constraint would refuse it anyway and the response would be a 500 for a
 //     client fact.
 //  5. The version is parsed as a non-negative integer, then the instance id is
-//     validated against it. A missing or malformed version, a missing id at a
+//     validated against it to form the (instance_id, version) snapshot. A missing or malformed version, a missing id at a
 //     nonzero version, an id at version zero, or malformed UUID text is
 //     preferencesInvalidMessage. Identity is read from the POST body alone.
 //  6. The action runs. A snapshot conflict is preferencesConflictMessage; a missing
@@ -334,7 +334,7 @@ func preferencesWriteHandler(cfg WebsiteConfig) http.HandlerFunc {
 }
 
 // preferencesSave applies the save action: validate the credential fields, seal and
-// write at the expected version, and PRG back to the page.
+// write at the submitted (instance_id, version) snapshot, and PRG back to the page.
 //
 // THE VALIDATION IS THE GATE, and it runs BEFORE anything is written: an empty or
 // invalid credential is rejected and never written, so a typo in a webhook URL
@@ -343,10 +343,9 @@ func preferencesWriteHandler(cfg WebsiteConfig) http.HandlerFunc {
 // user. The validation is web-owned (see the pinned-host constants' doc) because
 // this package cannot import internal/notify.
 //
-// A successful save sets enabled=true and the adapter returns the new version; the
-// PRG carries no secret — the redirect is the bare page path, and the new version
-// reaches the browser on the re-rendered page, which the adapter read back from the
-// row it wrote.
+// A successful save sets enabled=true and the adapter returns the new version and instance id;
+// the PRG carries no secret and no instance identity — the redirect is the page path plus the new
+// version, and the re-rendered page supplies the next full snapshot from the row the adapter wrote.
 func preferencesSave(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel, instanceID string, version int64) {
 	// THE CREDENTIAL FIELDS COME FROM THE POST BODY ALONE, like channel, action
 	// and version in preferencesWriteHandler: r.PostFormValue reads r.PostForm,
@@ -382,15 +381,16 @@ func preferencesSave(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, 
 		"route", notificationPreferencesPath,
 		"remote", r.RemoteAddr,
 	)
-	// The PRG carries the new version as metadata: the adapter returned it from the
-	// write, and the redirect hands it to the browser so the next CAS write names
-	// the version the save actually landed at. It is METADATA, not a secret — the
-	// submitted credential fields never appear in the redirect.
+	// The PRG carries only the new version as metadata: the adapter returned it from the
+	// write, and the redirect hands it to the browser for the re-rendered page. Instance
+	// identity is deliberately not carried in the redirect; the next snapshot is read from
+	// the page. It is METADATA, not a secret — the submitted credential fields never appear
+	// in the redirect.
 	http.Redirect(w, r, notificationPreferencesPath+"?version="+strconv.FormatInt(version, 10), http.StatusSeeOther)
 }
 
 // preferencesDisable applies the disable action: flip enabled=false at the expected
-// version, preserving the sealed bytes.
+// (instance_id, version) snapshot, preserving the sealed bytes.
 //
 // DISABLE NEVER REQUIRES OR ACCEPTS REPLACEMENT SECRET MATERIAL, and that is
 // deliberate rather than an omission: a human who wants to turn a channel off must
@@ -399,8 +399,8 @@ func preferencesSave(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, 
 // arm — the submitted url, token and user values, if any, are IGNORED, so a disable
 // can never overwrite a credential with replacement material.
 //
-// A missing row is the fixed not-found/no-op response; a stale version is the
-// conflict; an already-disabled row at the current version is an idempotent success
+// A missing row is the fixed not-found/no-op response; a stale or mismatched snapshot is the
+// conflict; an already-disabled row at the current snapshot is an idempotent success
 // — the write is a no-op the store answers nil for, and the redirect is the same.
 func preferencesDisable(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel, instanceID string, version int64) {
 	if err := cfg.Preferences.DisablePreference(r.Context(), userID, channel, instanceID, version); err != nil {
@@ -417,13 +417,14 @@ func preferencesDisable(w http.ResponseWriter, r *http.Request, cfg WebsiteConfi
 	http.Redirect(w, r, notificationPreferencesPath, http.StatusSeeOther)
 }
 
-// preferencesClear applies the clear action: delete the row at the expected version.
+// preferencesClear applies the clear action: delete the row at the expected
+// (instance_id, version) snapshot.
 //
 // A missing row is an idempotent no-op — the fixed not-found/no-op response, which
 // is the enumeration defence in this matrix's shape: clearing a row that never
 // existed and clearing one that did answer the SAME response, so a caller cannot
-// probe which channels a user has configured by watching the answers. A stale
-// version is the conflict: the row moved under the reader, and the delete must not
+// probe which channels a user has configured by watching the answers. A stale or mismatched
+// snapshot is the conflict: the row moved under the reader, and the delete must not
 // land on somebody else's newer write.
 func preferencesClear(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig, userID, channel, instanceID string, version int64) {
 	deleted, err := cfg.Preferences.ClearPreference(r.Context(), userID, channel, instanceID, version)
@@ -455,7 +456,7 @@ func preferencesClear(w http.ResponseWriter, r *http.Request, cfg WebsiteConfig,
 // preferencesWriteFailed maps a write failure onto the matrix's fixed responses and
 // logs the error's TYPE.
 //
-// THE BRANCH ORDER IS THE CONTRACT: a version conflict and a missing row are CLIENT
+// THE BRANCH ORDER IS THE CONTRACT: a snapshot conflict and a missing row are CLIENT
 // facts with their own fixed responses; every other failure — a store blink, a
 // cipher failure, a disabled store — is a server fact and answers 500 with the error
 // logged by type and never by text. errors.Is is how the sentinels are told apart,
@@ -482,10 +483,10 @@ func preferencesWriteFailed(w http.ResponseWriter, cfg WebsiteConfig, logMessage
 // be able to return them; the handler branches on them with errors.Is, never on a
 // string.
 var (
-	// ErrPreferenceConflict means the compare-and-swap lost: the row moved to a
-	// newer version between the page's read and this write. The handler answers
-	// the fixed conflict response.
-	ErrPreferenceConflict = errors.New("web: notification preference version conflict")
+	// ErrPreferenceConflict means the compare-and-swap on the expected (instance_id, version)
+	// snapshot lost: the row moved to a newer snapshot between the page's read and this write, or
+	// the submitted pair did not match it. The handler answers the fixed conflict response.
+	ErrPreferenceConflict = errors.New("web: notification preference snapshot conflict")
 	// ErrPreferenceNotFound means the row the action named does not exist. Disable
 	// against a missing row answers the fixed not-found response; clear against a
 	// missing row is an idempotent no-op and does NOT return this sentinel — the
@@ -515,8 +516,8 @@ func knownPreferenceAction(action string) bool {
 	return false
 }
 
-// parsePreferenceVersion parses the form's CAS version. A missing, malformed or
-// negative value is an error: the CAS needs a non-negative integer, and version 0
+// parsePreferenceVersion parses the version half of the form's (instance_id, version) snapshot. A missing, malformed or
+// negative value is an error: the snapshot needs a non-negative integer, and version 0
 // means "no row" everywhere in this package and in the store.
 func parsePreferenceVersion(raw string) (int64, error) {
 	if raw == "" {

@@ -43,8 +43,8 @@ func notificationCredentialConflict(operation string) error {
 }
 
 // WriteNotificationCredential writes one credential incarnation at one exact
-// revision. A create is version zero with an empty expected id; every other
-// write must name a valid incarnation and can never insert.
+// (instance_id, version) snapshot revision. A create is version zero with an empty expected id;
+// every other write must name a valid incarnation and version snapshot and can never insert.
 func (p *PG) WriteNotificationCredential(ctx context.Context, userID, channel, expectedInstanceID string, expectedVersion int64, enabled bool, sealed json.RawMessage) (instanceID string, version int64, updatedAt time.Time, err error) {
 	if p.pool == nil {
 		return "", 0, time.Time{}, fmt.Errorf("store: write notification credential: %w", ErrDisabled)
@@ -83,7 +83,7 @@ func (p *PG) WriteNotificationCredential(ctx context.Context, userID, channel, e
 	return instanceID, version, updatedAt, nil
 }
 
-// DeleteNotificationCredential deletes only the named incarnation and revision.
+// DeleteNotificationCredential deletes only the named (instance_id, version) snapshot.
 // The version-zero empty-id arm is a probe, never a delete or a create.
 func (p *PG) DeleteNotificationCredential(ctx context.Context, userID, channel, expectedInstanceID string, expectedVersion int64) (deleted bool, err error) {
 	if p.pool == nil {

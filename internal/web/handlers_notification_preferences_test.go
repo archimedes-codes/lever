@@ -192,10 +192,9 @@ func TestSaveIsScopedToTheCaller(t *testing.T) {
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 
-	// PRG: the response is a redirect back to the preferences page, carrying the new
-	// version as metadata — the adapter returned it from the write, and the redirect
-	// hands it to the browser so the next CAS write names the version the save
-	// actually landed at. It is METADATA, not a secret.
+	// PRG: the response is a redirect back to the preferences page, carrying only the new
+	// version as metadata. Instance identity is deliberately not carried in the redirect;
+	// the next snapshot is read from the re-rendered page.
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST %s = %d, want 303 (body %q)", notificationPreferencesPath, rec.Code, rec.Body.String())
 	}
@@ -220,12 +219,12 @@ func TestSaveIsScopedToTheCaller(t *testing.T) {
 }
 
 // TestSaveCreatesAMissingRowAtVersionZero: a first save carries version 0 and no row
-// exists, so the adapter creates. The fake answers the new version, and the PRG
-// redirect carries that new version as metadata — the version the save landed at,
-// never the submitted credential.
+// exists, so the adapter creates. The fake answers a new version and a distinct saved
+// incarnation; the PRG redirect carries only the new version, never instance identity.
 func TestSaveCreatesAMissingRowAtVersionZero(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
 	prefs.newVersion = 1
+	prefs.savedInstanceID = preferencesSavedInstanceID
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
 
 	req := preferencesPost(validDiscordForm)
@@ -241,6 +240,10 @@ func TestSaveCreatesAMissingRowAtVersionZero(t *testing.T) {
 	}
 	if got := rec.Header().Get("Location"); got != notificationPreferencesPath+"?version=1" {
 		t.Errorf("Location = %q, want the preferences page with the new version as metadata", got)
+	}
+	location := rec.Header().Get("Location")
+	if strings.Contains(location, preferencesSavedInstanceID) || strings.Contains(location, "instance_id") {
+		t.Errorf("the redirect carries saved instance identity: %q", location)
 	}
 	if strings.Contains(rec.Header().Get("Location"), "s3cr3t") ||
 		strings.Contains(rec.Header().Get("Location"), "token") {
@@ -325,9 +328,9 @@ func TestSaveAcceptsAValidPinnedWebhookAndAPushoverPair(t *testing.T) {
 	}
 }
 
-// TestSaveReportsAStaleVersionAsTheFixedConflict: a CAS loss is a client fact with
-// its own fixed response — the human re-reads the page rather than being told which
-// version the row is at. The response carries no version and no secret.
+// TestSaveReportsAStaleVersionAsTheFixedConflict: a stale or mismatched snapshot is a client fact
+// with its own fixed response — the human re-reads the page rather than being told which
+// snapshot the row is at. The response carries no snapshot and no secret.
 func TestSaveReportsAStaleVersionAsTheFixedConflict(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
 	prefs.saveErr = fmt.Errorf("lever: save notification preference: %w", ErrPreferenceConflict)
@@ -339,19 +342,19 @@ func TestSaveReportsAStaleVersionAsTheFixedConflict(t *testing.T) {
 	router.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusConflict {
-		t.Errorf("POST %s with a stale version = %d, want 409 (body %q)", notificationPreferencesPath, rec.Code, rec.Body.String())
+		t.Errorf("POST %s with a stale or mismatched snapshot = %d, want 409 (body %q)", notificationPreferencesPath, rec.Code, rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), preferencesConflictMessage) {
 		t.Errorf("the response does not carry the fixed conflict message:\n%s", rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "version 3") {
-		t.Errorf("the conflict response carries the row's current version:\n%s", rec.Body.String())
+		t.Errorf("the conflict response carries the row's current snapshot:\n%s", rec.Body.String())
 	}
 }
 
 // TestDisableFlipsOnlyTheEnabledFlag: the disable arm never requires or accepts
 // replacement secret material. The form may carry url/token/user values and they are
-// IGNORED — the collaborator is asked only for the (user, channel, version), so a
+// IGNORED — the collaborator is asked only for the (user, channel, instance_id, version) snapshot, so a
 // disable can never overwrite a credential with replacement material.
 func TestDisableFlipsOnlyTheEnabledFlag(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
@@ -402,7 +405,7 @@ func TestDisableAMissingRowIsTheFixedNotFoundResponse(t *testing.T) {
 }
 
 // TestDisableAnAlreadyDisabledRowIsAnIdempotentSuccess: an already-disabled row at
-// the current version is an idempotent success — the store answers nil for the
+// the current snapshot is an idempotent success — the store answers nil for the
 // no-op write, and the redirect is the same as any other disable.
 func TestDisableAnAlreadyDisabledRowIsAnIdempotentSuccess(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
@@ -424,7 +427,7 @@ func TestDisableAnAlreadyDisabledRowIsAnIdempotentSuccess(t *testing.T) {
 	}
 }
 
-// TestDisableReportsAStaleVersionAsTheFixedConflict: a stale version on disable is
+// TestDisableReportsAStaleVersionAsTheFixedConflict: a stale or mismatched snapshot on disable is
 // the conflict response, and the sealed bytes are untouched — the CAS refused the
 // write before it could flip anything.
 func TestDisableReportsAStaleVersionAsTheFixedConflict(t *testing.T) {
@@ -438,7 +441,7 @@ func TestDisableReportsAStaleVersionAsTheFixedConflict(t *testing.T) {
 	router.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusConflict {
-		t.Errorf("POST %s disable with a stale version = %d, want 409 (body %q)", notificationPreferencesPath, rec.Code, rec.Body.String())
+		t.Errorf("POST %s disable with a stale or mismatched snapshot = %d, want 409 (body %q)", notificationPreferencesPath, rec.Code, rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), preferencesConflictMessage) {
 		t.Errorf("the response does not carry the fixed conflict message:\n%s", rec.Body.String())
@@ -446,7 +449,7 @@ func TestDisableReportsAStaleVersionAsTheFixedConflict(t *testing.T) {
 }
 
 // TestClearDeletesTheCallersRow: the clear arm reaches the collaborator with the
-// caller's id, the channel and the version, and a successful delete is a PRG 303.
+// caller's id, the channel and the (instance_id, version) snapshot, and a successful delete is a PRG 303.
 func TestClearDeletesTheCallersRow(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
 	prefs.deleted = true
@@ -473,7 +476,7 @@ func TestClearDeletesTheCallersRow(t *testing.T) {
 // DeleteNotificationCredential answers (false, nil) for it, and the website answers
 // that with the fixed not-found message rather than an error. The two states —
 // "nothing to clear" and "cleared" — are told apart only by this fixed message,
-// which names no channel and no version, so it reveals nothing about any other row.
+// which names no channel and no snapshot, so it reveals nothing about any other row.
 func TestClearAMissingRowIsAnIdempotentNoOp(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
 	prefs.deleted = false
@@ -492,7 +495,7 @@ func TestClearAMissingRowIsAnIdempotentNoOp(t *testing.T) {
 	}
 }
 
-// TestClearReportsAStaleVersionAsTheFixedConflict: a stale version on clear is the
+// TestClearReportsAStaleVersionAsTheFixedConflict: a stale or mismatched snapshot on clear is the
 // conflict response — the row moved under the reader, and the delete must not land
 // on somebody else's newer write.
 func TestClearReportsAStaleVersionAsTheFixedConflict(t *testing.T) {
@@ -506,7 +509,7 @@ func TestClearReportsAStaleVersionAsTheFixedConflict(t *testing.T) {
 	router.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusConflict {
-		t.Errorf("POST %s clear with a stale version = %d, want 409 (body %q)", notificationPreferencesPath, rec.Code, rec.Body.String())
+		t.Errorf("POST %s clear with a stale or mismatched snapshot = %d, want 409 (body %q)", notificationPreferencesPath, rec.Code, rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), preferencesConflictMessage) {
 		t.Errorf("the response does not carry the fixed conflict message:\n%s", rec.Body.String())
@@ -521,6 +524,9 @@ func TestPreferencesRejectMalformedOrMissingIdentityBeforeTheAdapter(t *testing.
 		{name: "nonzero version without id", form: "channel=discord&action=save&version=4&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken"},
 		{name: "version zero with id", form: "channel=discord&action=save&version=0&instance_id=" + preferencesTestInstanceID + "&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken"},
 		{name: "malformed id", form: "channel=discord&action=save&version=4&instance_id=not-a-uuid&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken"},
+		{name: "missing UUID hyphens", form: "channel=discord&action=save&version=4&instance_id=123e4567e89b42d3a456426614174000&url=https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F1%2Ftoken"},
+		{name: "non hexadecimal UUID", form: "channel=discord&action=disable&version=4&instance_id=123e4567-e89b-42d3-a456-42661417400g"},
+		{name: "braced UUID", form: "channel=discord&action=clear&version=4&instance_id=%7B123e4567-e89b-42d3-a456-426614174000%7D"},
 		{name: "nil UUID", form: "channel=discord&action=disable&version=4&instance_id=00000000-0000-0000-0000-000000000000"},
 		{name: "wrong UUID length", form: "channel=discord&action=clear&version=4&instance_id=123e4567-e89b-42d3-a456"},
 	} {

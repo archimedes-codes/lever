@@ -138,7 +138,7 @@ const testRewrapCredentialDoc = `{"url":"https://discord.com/api/webhooks/123456
 // TestRewrapNotificationCredentialMovesBetweenKeysWithoutLosingItsPlaintext
 // is the notification-domain analogue of the settings done-when test: the new
 // key opens the result, the plaintext is byte-identical, the old key refuses
-// it, and the CAS write lands at the version READ with the enabled flag
+// it, and the CAS write lands at the (instance_id, version) snapshot READ with the enabled flag
 // PRESERVED (a re-wrap must never flip a user's preference).
 func TestRewrapNotificationCredentialMovesBetweenKeysWithoutLosingItsPlaintext(t *testing.T) {
 	ctx := t.Context()
@@ -166,7 +166,7 @@ func TestRewrapNotificationCredentialMovesBetweenKeysWithoutLosingItsPlaintext(t
 	}
 	write := writer.writes[0]
 	if write.expectedVersion != 4 {
-		t.Errorf("the CAS must be at the version READ (4), got %d — the re-wrap introduces no new version semantics", write.expectedVersion)
+		t.Errorf("the CAS must be at the (instance_id, version) snapshot READ (4), got %d — the re-wrap introduces no new snapshot semantics", write.expectedVersion)
 	}
 	if write.expectedInstanceID != "123e4567-e89b-42d3-a456-426614174000" {
 		t.Errorf("the CAS must carry the row's instance id, got %q", write.expectedInstanceID)

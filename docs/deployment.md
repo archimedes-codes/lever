@@ -338,25 +338,27 @@ writers running beside it. Use the following order.
 5. **Resume service only with the new binary and migrated schema active.** Do not return to old
    writers.
 
-**Do not start the new server before migration 0013.** Its SQL projections and writes require the
-`instance_id` column; starting first can fail or make an unsafe write attempt.
-
-There is **no safe rolling or zero-downtime sequence with old writers**, and there is no
-version-only fallback: version alone cannot distinguish a deleted-and-recreated incarnation from the
-row an old form last read. The cutover order above is an operator procedure, not something the
-repository enforces automatically. Old and new processes must not overlap during the window.
+**Do not start the new server before migration 0013.** Its SQL references the `instance_id` column,
+so starting first fails closed with an undefined-column error and no row mutation. Separately, old
+writers must be stopped before applying 0013: once the column exists, their version-only CAS remains
+unsafe because it cannot distinguish deleted and recreated incarnations. There is **no safe rolling
+or zero-downtime sequence with old writers**, and there is no version-only fallback: version alone
+cannot distinguish a deleted-and-recreated incarnation from the row an old form last read. The
+cutover order above is an operator procedure, not something the repository enforces automatically.
+Old and new processes must not overlap during the window.
 
 Two recovery limits matter:
 
 - **Deleted historical rows cannot be backfilled.** Migration 0013 assigns ids only to rows that
   exist when it runs. A row deleted before the cutover has no incarnation to recover, and recreating
   it creates a new identity rather than reviving the deleted one.
-- **Pre-cutover snapshots fail closed.** A write carrying an old or missing `(instance_id, version)`
-  pair does not fall back to a version-only match; it conflicts instead of modifying another
-  incarnation. A delete carrying such a pair cannot remove a replacement incarnation; deleting an
-  already-absent row remains an idempotent no-op. After 0013 backfills live rows, any writer or
-  re-wrap must perform fresh reads and use the ids returned by those reads; a cached pre-cutover
-  snapshot is not a fallback source.
+- **Pre-cutover snapshots fail closed without mutating a replacement.** Saves and disables carrying
+  an old, missing, or malformed `(instance_id, version)` pair are rejected or conflict rather than
+  falling back to a version-only match. A delete with an old or missing valid pair returns the fixed
+  missing/no-op response when no row exists, or conflicts when a replacement row exists; a malformed
+  or otherwise invalid pair is rejected before a delete. In neither case can a replacement be
+  mutated. After 0013 backfills live rows, any writer or re-wrap must perform fresh reads and use
+  the ids returned by those reads; a cached pre-cutover snapshot is not a fallback source.
 
 The key-rotation procedure in `docs/runbooks/settings-key-compromise.md` remains the procedure for
 rotating the shared master key. When a re-wrap is part of this cutover, stop old writers first and

@@ -71,8 +71,9 @@ type notificationPreferencesAdapter struct {
 }
 
 // preferenceStore is the store half of the notification-preferences adapter.
-// *store.PG satisfies it in production; tests use a recording fake to assert the
-// separate instance and version arguments without a database.
+// Its write and delete methods take the exact (instance_id, version) snapshot;
+// *store.PG satisfies it in production; tests use a recording fake to assert both
+// snapshot fields without a database.
 type preferenceStore interface {
 	ReadNotificationCredential(ctx context.Context, userID, channel string) (store.NotificationCredentialRow, bool, error)
 	WriteNotificationCredential(ctx context.Context, userID, channel, expectedInstanceID string, expectedVersion int64, enabled bool, sealed json.RawMessage) (instanceID string, version int64, updatedAt time.Time, err error)
@@ -193,7 +194,7 @@ func (a notificationPreferencesAdapter) preferenceDocument(ch notifycred.Channel
 }
 
 // SavePreference validates, seals and writes the credential at the submitted
-// instance incarnation and expectedVersion, and returns the instance id, version
+// (instance_id, version) snapshot, and returns the instance id, version
 // and timestamp the row landed at. A successful save sets enabled=true; a missing
 // row at version 0 with an empty id creates; a stale or mismatched snapshot is
 // mapped onto web.ErrPreferenceConflict.
@@ -251,8 +252,8 @@ func (a notificationPreferencesAdapter) SavePreference(ctx context.Context, user
 	return savedInstanceID, version, updatedAt, nil
 }
 
-// DisablePreference flips the row to enabled=false only when both the submitted
-// instance id and expectedVersion match the row read from the store, preserving
+// DisablePreference flips the row to enabled=false only when the submitted
+// (instance_id, version) snapshot matches the row read from the store, preserving
 // the sealed bytes. It never requires or accepts replacement secret material: the
 // store's write is called with the row's own sealed value read back, so a disable
 // cannot overwrite a credential. A missing row is mapped onto
@@ -296,9 +297,9 @@ func (a notificationPreferencesAdapter) DisablePreference(ctx context.Context, u
 	return nil
 }
 
-// ClearPreference deletes the row at expectedVersion and reports whether it deleted
+// ClearPreference deletes the row at the expected (instance_id, version) snapshot and reports whether it deleted
 // anything. A missing row is (false, nil) — the store's idempotent no-op — and a
-// stale version is mapped onto web.ErrPreferenceConflict.
+// stale or mismatched snapshot is mapped onto web.ErrPreferenceConflict.
 func (a notificationPreferencesAdapter) ClearPreference(ctx context.Context, userID, channel, instanceID string, expectedVersion int64) (bool, error) {
 	deleted, err := a.pg.DeleteNotificationCredential(ctx, userID, channel, instanceID, expectedVersion)
 	if err != nil {

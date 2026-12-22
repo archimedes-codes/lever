@@ -8,10 +8,10 @@ superseded-by:
 # Notification credential identity is a random incarnation UUID plus a CAS version, with a maintenance-window cutover
 
 **Scope and relationship to earlier records.** This record owns the incarnation identity of
-`notification_credentials` and the deployment consequence of that identity. Its evidence base is the
-research record `docs/research/notification-credential-instance-identity.md` on
-`feature/notification-credential-identity` at `c61a17f`; that record is a design input and is not
-added or edited here. ADR 0016
+`notification_credentials` and the deployment consequence of that identity. Its evidence base is the external design input
+`c61a17f:docs/research/notification-credential-instance-identity.md` on
+`feature/notification-credential-identity`; that commit-qualified path is not present on this
+branch. The record is a design input and is not added or edited here. ADR 0016
 (`0016-notification-credentials-and-queued-routing.md`) remains the accepted record for key custody,
 cipher domains, and queued routing; this record extends its schema contract without editing or
 rewriting that history. The executable contract is migration 0013
@@ -97,15 +97,20 @@ sealed JSON, `enabled`, `version`, and timestamps untouched. **Rows deleted befo
 be backfilled**: there is no row for the migration to assign an id to, and recreating one is a new
 incarnation, not recovery of the deleted identity.
 
-A pre-cutover snapshot has no valid incarnation id for the new write path. It is rejected or
-conflicts rather than falling back to a version-only match. After the backfill, live rows require
-fresh reads so that the operator and the website obtain the ids that 0013 assigned; cached forms and
-re-wrap lists from before the cutover are not valid identity sources.
+A pre-cutover snapshot has no valid incarnation id for the new write path. Saves and disables
+with an old, missing, or malformed pair are rejected or conflict rather than falling back to a
+version-only match. A delete with an old or missing valid pair returns the fixed missing/no-op
+response when no row exists, or conflicts when a replacement row exists; a malformed or otherwise
+invalid pair is rejected before a delete. In neither case can a replacement be mutated. After the
+backfill, live rows require fresh reads so that the operator and the website obtain the ids that
+0013 assigned; cached forms and re-wrap lists from before the cutover are not valid identity sources.
 
 **6. The deployment consequence is a maintenance window with an explicit order.**
 
-Do not start the new server before migration 0013: the new SQL projections and writes require the
-`instance_id` column. Do not run old writers beside the new binary. The required order is:
+Do not start the new server before migration 0013: starting first makes its SQL reference the
+undefined `instance_id` column, so the statement fails closed without mutating a row. Old writers
+must still be stopped before applying 0013: after the column exists, their version-only CAS remains
+unsafe because it cannot distinguish an incarnation. The required order is:
 
 1. Announce the maintenance window; stop all old writer processes and operator re-wrap runs.
 2. Install or deploy the new binary without starting any serving or writer process.
@@ -125,10 +130,11 @@ instance-id cutover”.
 - **Old forms and pre-cutover re-wrap state must be discarded.** They may carry a version but no
   valid incarnation id. Fresh reads are required after migration; resuming an old list is not a safe
   substitute.
-- **A stale or mismatched snapshot fails closed.** The new store path returns a conflict instead of
-  writing through a version-only match when another row exists. This includes the delete-and-recreate
-  case where the new row happens to have the same version as the old one. Deleting an already-absent
-  row remains an idempotent no-op; that does not permit mutation of a replacement incarnation.
+- **A stale or mismatched snapshot fails closed.** Saves and disables return a conflict instead of
+  writing through a version-only match. Deletes with an old or missing pair return the fixed
+  missing/no-op response when no row exists, or conflict when a replacement row exists; in neither
+  case can a replacement incarnation be mutated. This includes the delete-and-recreate case where
+  the new row happens to have the same version as the old one.
 - **Deleted historical rows have no recoverable incarnation.** Migration 0013 can assign ids only to
   rows present at migration time; it cannot reconstruct identities for rows already deleted.
 - **The cutover requires downtime for writers.** Old serving, queue, website, and re-wrap writers
