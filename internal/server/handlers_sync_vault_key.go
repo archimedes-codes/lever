@@ -54,6 +54,13 @@ import (
 // their own copy of the middleware — the behaviour must not drift.
 const syncVaultKeyNoStore = "no-store"
 
+// syncVaultKeyPath is the flat route pattern of the vault-key delivery leaf.
+// It is declared here in PRODUCTION code (not in a test file) because the
+// root-level path-scoped middleware vaultKeyPathNoStoreMiddleware compares
+// r.URL.Path against it at request time — a test-only constant would be
+// undefined in the production build.
+const syncVaultKeyPath = "/v1/sync/vault/key"
+
 // vaultKeyNoStoreMiddleware returns middleware that sets Cache-Control:
 // no-store on every response that passes through it, whatever status line or
 // body the next handler or middleware writes.
@@ -73,6 +80,51 @@ const syncVaultKeyNoStore = "no-store"
 func vaultKeyNoStoreMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", syncVaultKeyNoStore)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// vaultKeyPathNoStoreMiddleware is a PATH-SCOPED no-store middleware mounted at
+// the ROOT of the router, before any route registration. It sets
+// Cache-Control: no-store on EVERY response whose request path is exactly
+// /v1/sync/vault/key, regardless of the HTTP method or whether the request
+// matched a registered route.
+//
+// WHY THIS EXISTS AND WHY THE GROUP-LEVEL MIDDLEWARE IS NOT ENOUGH:
+//
+// The route's own group mounts vaultKeyNoStoreMiddleware as its outermost
+// middleware (no-store → throttle → device auth → handler), which covers every
+// response that flows through the group's chain: the handler's 200/500/503,
+// the throttle's 429, and the auth middleware's 401/403/503. That chain is
+// correct and load-bearing.
+//
+// BUT chi resolves the method NOT ALLOWED (405) and NOT FOUND (404) answers at
+// the mux level, BEFORE any route-group middleware runs. A POST to
+// /v1/sync/vault/key matches the path but no registered method, so chi answers
+// 405 from methodNotAllowedHandler — which is wired as the mux's
+// MethodNotAllowed handler and runs inside the ROOT middleware chain only, not
+// inside any route group's chain. The same is true for a path that matches no
+// route at all when the website is mounted: the fallback may answer 404 without
+// the header.
+//
+// The approved contract says EVERY response from this path carries no-store —
+// that is an absolute statement about the path, not about the route group. A
+// group-level middleware cannot express it because chi never dispatches
+// wrong-method or fallback requests through a group. The only place that can
+// is the root chain, and the only way to scope it to this one path without
+// touching sibling routes is a path check in a root-level middleware.
+//
+// This middleware therefore runs at the root, before buildMiddlewareChain and
+// GetHead, and sets the header whenever r.URL.Path == syncVaultKeyPath. It does
+// NOT alter any other path: every sibling route keeps its own cache policy.
+// The group-level vaultKeyNoStoreMiddleware remains in place — it is the one
+// that covers the throttle's 429 and the auth arms inside the group — and this
+// root-level one is the backstop that makes the path-level contract absolute.
+func vaultKeyPathNoStoreMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == syncVaultKeyPath {
+			w.Header().Set("Cache-Control", syncVaultKeyNoStore)
+		}
 		next.ServeHTTP(w, r)
 	})
 }

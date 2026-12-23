@@ -483,10 +483,14 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 				"routeScopes", key)
 		}
 	}
-	// THE NINETEEN, which is the eleven this test used to demand plus the seven
-	// /v1/control rows routeControl added and the new sync key-delivery leaf. The
-	// number is a hardcode on purpose and the plan names it as one of the pins
-	// that must move in the same commit: a
+	// THE NINETEEN, and the arithmetic is stated explicitly because the
+	// intermediate baseline matters: before the sync key-delivery leaf landed,
+	// this test already demanded EIGHTEEN rows — the eleven it originally
+	// demanded (devices 2, notifications 2, settings 2, sync 5) plus the seven
+	// /v1/control rows routeControl added. The new sync key-delivery leaf is
+	// the ONE additional row that took the count from eighteen to nineteen.
+	// The number is a hardcode on purpose and the plan names it as one of the
+	// pins that must move in the same commit: a
 	// website route that became readable as protected would show up HERE as a
 	// count change, which is a louder failure than the prefix loop above produces
 	// when a route is added to the /v1 side rather than to the website's.

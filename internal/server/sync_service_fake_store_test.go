@@ -74,12 +74,14 @@ const (
 	syncTestUserA = "user-sync-test-a"
 	syncTestUserB = "user-sync-test-b"
 
-	// The four route paths.
+	// The route paths. syncVaultKeyPath is declared in production code
+	// (handlers_sync_vault_key.go) because the root-level path-scoped
+	// middleware needs it at request time; the others stay here as test
+	// fixtures.
 	syncPushPath     = "/v1/sync/records"
 	syncPullPath     = "/v1/sync/records"
 	syncManifestPath = "/v1/sync/manifest"
 	syncVaultPath    = "/v1/sync/vault"
-	syncVaultKeyPath = "/v1/sync/vault/key"
 )
 
 // syncTestPayload is the record blob the fixtures move: opaque bytes with a

@@ -31,13 +31,24 @@ func (s *Server) buildRouter() http.Handler {
 	r := chi.NewRouter()
 
 	// chi panics if Use is called after the first route, so the whole global
-	// stack is declared up front. GetHead belongs here rather than beside the
-	// routes it serves: chi registers GET only, so without it a HEAD probe of
-	// /healthz gets a 405 for a route that plainly exists.
+	// The vault-key delivery path carries an ABSOLUTE no-store contract: every
+	// response whose request path is /v1/sync/vault/key must carry
+	// Cache-Control: no-store, whatever the method and whatever the router
+	// answers. chi resolves wrong-method 405s and not-found 404s at the mux
+	// level, before any route-group middleware runs, so the route group's own
+	// no-store middleware (mounted inside routeSync's key-delivery group) cannot
+	// cover them. vaultKeyPathNoStoreMiddleware is mounted at the ROOT, before
+	// every other middleware, and sets the header for this one path only — no
+	// sibling route's cache policy changes.
+	r.Use(vaultKeyPathNoStoreMiddleware)
+
+	// The trusted-proxy allowlist reaches the chain here and nowhere else:
+	// it is the one piece of config the client-address rule is parameterised
+	// by, and an empty slice is the default that trusts nothing.
+	// GetHead belongs here rather than beside the routes it serves: chi
+	// registers GET only, so without it a HEAD probe of /healthz gets a 405 for
+	// a route that plainly exists.
 	r.Use(
-		// The trusted-proxy allowlist reaches the chain here and nowhere else:
-		// it is the one piece of config the client-address rule is parameterised
-		// by, and an empty slice is the default that trusts nothing.
 		buildMiddlewareChain(s.logger, s.cfg.TrustedProxies),
 		chimw.GetHead,
 	)

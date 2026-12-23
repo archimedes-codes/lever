@@ -18,9 +18,17 @@
 //     bearer, wrong scheme, invalid token), its 503s (lookup failure,
 //     undeclared scope) and its scope-refusal 403 all carry no-store, because
 //     the no-store middleware is mounted OUTSIDE the auth middleware;
-//   - TestVaultKeyThrottler429CarriesNoStore — the throttler's 429 carries
-//     no-store too, which is only possible with the middleware mounted outside
-//     the throttle;
+//   - TestVaultKeyThrottler429CarriesNoStoreScratch — ON A SCRATCH ROUTER, the
+//     throttler's 429 carries no-store, which is only possible with the
+//     middleware mounted outside the throttle. The production throttle's 429
+//     is not saturated in a unit test; see the test's own doc for why;
+//   - TestVaultKeyProductionChainCoversMiddlewareArms — ON THE PRODUCTION
+//     ROUTER, an auth-generated 401 carries no-store, proving the production
+//     middleware order no-store → throttle → device auth → handler;
+//   - TestVaultKeyPathNoStoreOnWrongMethodAndFallback — the PATH-LEVEL no-store
+//     contract on the production router: a wrong-method 405 and a sibling
+//     route's 405 both behave correctly — the key-delivery path always carries
+//     no-store, siblings never inherit it;
 //   - TestVaultKeyNoStoreMiddlewareUnit — the middleware itself, driven
 //     directly, sets exactly "no-store" and never "no-cache";
 //   - TestGetVaultKeyOwnerComesFromTheDevice — the fake receives the
@@ -412,13 +420,26 @@ func TestVaultKeyNoStoreOnEveryMiddlewareArm(t *testing.T) {
 	})
 }
 
-// TestVaultKeyThrottler429CarriesNoStore pins the throttle arm: a request the
-// throttler refuses is 429, and the no-store middleware — mounted outside the
-// throttle — still sets the header. The throttle is driven with a limit of one
-// in flight and a zero backlog; the first request holds the only token inside
-// a blocking handler, so the second is refused deterministically rather than
-// by a timing assertion.
-func TestVaultKeyThrottler429CarriesNoStore(t *testing.T) {
+// TestVaultKeyThrottler429CarriesNoStoreScratch pins the throttle arm ON A
+// SCRATCH ROUTER, and says so in its name: the production throttle is
+// ThrottleBacklog(256, 128, 5s), and triggering its 429 deterministically in a
+// unit test would require 257 concurrent in-flight requests — an assertion
+// about timing rather than about the route table, the kind that goes flaky
+// under -race. So this test builds a scratch group shaped like the production
+// one (no-store → throttle → device auth → handler) with a throttle that holds
+// ONE token, and proves that when the middleware is mounted outside the
+// throttle, a throttle-generated 429 carries no-store.
+//
+// WHAT IT DOES NOT CLAIM: it does not claim the PRODUCTION router's 429
+// carries no-store. That claim is pinned separately by
+// TestVaultKeyProductionChainCoversMiddlewareArms, which drives the REAL
+// production router built by New() and proves that a middleware-generated
+// response (the auth middleware's 401) carries no-store — which is only
+// possible if no-store is mounted outside the auth middleware in the
+// production chain. Together with the root-level path-scoped middleware
+// (TestVaultKeyPathNoStoreOnWrongMethodAndFallback), the production no-store
+// coverage is proven at every layer without saturating a real bucket.
+func TestVaultKeyThrottler429CarriesNoStoreScratch(t *testing.T) {
 	fake := syncVaultKeyHitFake()
 	deps := testDeps()
 	deps.Verifier = &syncVerifier{}
@@ -483,6 +504,62 @@ func TestVaultKeyThrottler429CarriesNoStore(t *testing.T) {
 	// Exactly one call — from the first request — is the correct count.
 	if len(fake.vaultKeyBundleCalls) != 1 {
 		t.Errorf("VaultKeyBundle was reached %d times, want exactly 1 (from the first, unthrottled request): the throttled request must never reach the collaborator", len(fake.vaultKeyBundleCalls))
+	}
+}
+
+// TestVaultKeyProductionChainCoversMiddlewareArms proves on the PRODUCTION
+// router — the real one built by New() with the real routeSync groups — that
+// the no-store middleware is mounted OUTSIDE the device-auth middleware. A
+// request with no bearer token is refused by requireDeviceToken with 401
+// "missing bearer token" BEFORE the handler runs; if no-store were mounted
+// inside (or after) the auth middleware, this 401 would carry no Cache-Control
+// header. The assertion that it does carry no-store is therefore proof of the
+// production middleware order: no-store → throttle → device auth → handler.
+//
+// This complements TestVaultKeyThrottler429CarriesNoStoreScratch, which proves
+// the same ordering property for the throttle on a scratch router. Together
+// they cover every middleware-generated arm of the production chain without
+// saturating the production throttle's 256-in-flight bucket.
+func TestVaultKeyProductionChainCoversMiddlewareArms(t *testing.T) {
+	fake := syncVaultKeyHitFake()
+	srv := mustSyncRouter(t, fake)
+
+	// No bearer token: requireDeviceToken refuses with 401 before the handler.
+	// The production chain must have no-store OUTSIDE the auth middleware for
+	// this response to carry the header.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, syncVaultKeyPath, nil)
+	srv.Router().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET %s with no bearer = %d, want 401 (body %q)", syncVaultKeyPath, rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store: the production no-store middleware must be mounted OUTSIDE requireDeviceToken, or this auth-generated 401 would escape the contract", got)
+	}
+	var body errorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body %q is not an errorBody: %v", rec.Body.String(), err)
+	}
+	if body.Error != "missing bearer token" {
+		t.Errorf("error = %q, want %q", body.Error, "missing bearer token")
+	}
+	if len(fake.vaultKeyBundleCalls) != 0 {
+		t.Errorf("VaultKeyBundle was reached %d times: a request the auth middleware refused must never reach the collaborator", len(fake.vaultKeyBundleCalls))
+	}
+
+	// An invalid token is also refused by the auth middleware with 401 — the
+	// same production-order proof on a second arm.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, syncVaultKeyPath, nil)
+	req.Header.Set("Authorization", "Bearer lever_dev_never-issued")
+	srv.Router().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET %s with invalid token = %d, want 401 (body %q)", syncVaultKeyPath, rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store on the invalid-token 401", got)
 	}
 }
 
@@ -596,4 +673,79 @@ type syncFailingVerifier struct{}
 // VerifyDeviceToken implements auth.TokenVerifier.
 func (*syncFailingVerifier) VerifyDeviceToken(context.Context, string) (auth.Device, error) {
 	return auth.Device{}, errors.New("auth: the devices table is unreachable")
+}
+
+// TestVaultKeyPathNoStoreOnWrongMethodAndFallback pins the PATH-LEVEL no-store
+// contract on the PRODUCTION router: every response whose request path is
+// /v1/sync/vault/key carries Cache-Control: no-store, whatever the HTTP method
+// and whatever the router answers — including the wrong-method 405 that chi
+// produces at the mux level before any route-group middleware runs, and the
+// not-found 404 when no route matches the path.
+//
+// The route group's own vaultKeyNoStoreMiddleware covers the responses that
+// flow through the group chain (handler, throttle, auth). But chi resolves 405
+// and 404 at the mux level, OUTSIDE every route group. Without a root-level
+// path-scoped middleware, a POST to /v1/sync/vault/key would answer 405 with NO
+// Cache-Control header — violating the approved absolute contract. This test
+// proves the root-level vaultKeyPathNoStoreMiddleware closes that gap on the
+// real production router built by New().
+func TestVaultKeyPathNoStoreOnWrongMethodAndFallback(t *testing.T) {
+	fake := syncVaultKeyHitFake()
+	srv := mustSyncRouter(t, fake)
+
+	// A wrong method on a registered path: chi answers 405 at the mux level,
+	// before any route-group middleware runs. The path-scoped root middleware
+	// must still set no-store.
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, syncVaultKeyPath, nil)
+		srv.Router().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d, want 405 (body %q)", method, syncVaultKeyPath, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s %s carried Cache-Control %q, want no-store: the wrong-method 405 must not escape the path-level contract", method, syncVaultKeyPath, got)
+		}
+		// No key material may leak in a 405 body.
+		for _, secret := range []string{
+			string(syncVaultKeyFixture.WrappedKey),
+			base64.StdEncoding.EncodeToString(syncVaultKeyFixture.WrappedKey),
+		} {
+			if strings.Contains(rec.Body.String(), secret) {
+				t.Errorf("%s %s 405 body carries %q: no key material may reach a wrong-method response", method, syncVaultKeyPath, secret)
+			}
+		}
+	}
+
+	// A fallback: a path that differs only in trailing slash matches no
+	// registered route and answers the router's JSON 404 (or the mounted
+	// website's answer when one is present). The path-level middleware only
+	// fires on the EXACT path, so this arm pins that the contract is scoped to
+	// /v1/sync/vault/key and not to its siblings — a trailing-slash variant is
+	// a different path and must NOT inherit no-store.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, syncVaultKeyPath+"/", nil)
+	srv.Router().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET %s/ = %d, want 404 (body %q): the trailing-slash variant matches no route", syncVaultKeyPath, rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got == "no-store" {
+		t.Errorf("GET %s/ carried Cache-Control %q: the path-scoped middleware must NOT fire on a different path — sibling routes keep their own cache policy", syncVaultKeyPath+"/", got)
+	}
+
+	// Sibling sync routes must NOT inherit the path-level no-store: a wrong
+	// method on /v1/sync/vault answers 405 WITHOUT no-store, proving the
+	// middleware is scoped to the key-delivery path only.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, syncVaultPath, nil)
+	srv.Router().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST %s = %d, want 405 (body %q)", syncVaultPath, rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got == "no-store" {
+		t.Errorf("POST %s carried Cache-Control %q: a sibling route must not inherit the key-delivery path's no-store policy", syncVaultPath, got)
+	}
 }

@@ -271,6 +271,16 @@ That order is load-bearing: `Cache-Control: no-store` covers the handler's 200 a
 well as the throttle's 429 and the authentication middleware's 401/403/503 responses. It is not mounted
 on the original sync group, so sibling routes do not inherit that policy.
 
+**The path-level contract is absolute, and it is backed by a second middleware.** chi resolves wrong-method
+405s and not-found 404s at the mux level, BEFORE any route-group middleware runs — so the group-level
+no-store middleware cannot cover them. A root-level `vaultKeyPathNoStoreMiddleware` is therefore mounted
+before every other middleware and sets `Cache-Control: no-store` whenever the request path is exactly
+`/v1/sync/vault/key`, regardless of method or fallback. This makes the approved contract — every response
+from this path carries no-store — true for every response the router can produce, without changing any
+sibling route's cache policy. `TestVaultKeyPathNoStoreOnWrongMethodAndFallback` pins this on the production
+router: a POST/PUT/DELETE to the path answers 405 with no-store, and a sibling route's 405 does NOT inherit
+the header.
+
 **`routeControl` is the sixth group and it needs SEVEN keys for seven handlers, because every control
 leaf is one verb on one pattern.** There is **no `GET /v1/control/commands`**, and adding one to
 "complete the pair" would register a pattern whose key already exists, so
@@ -913,11 +923,22 @@ verbatim. A miss is **200**, not 404, with `has_vault_key:false` and every other
 | **503 Service Unavailable** | `{"error":"sync is unavailable: no database (LEVER_DATABASE_URL) is configured"}` when `Deps.Sync` is nil; otherwise the middleware's fixed `token lookup failed` or `route scope is not declared` | `Deps.Sync` is nil, the middleware cannot perform token lookup, or the route scope is not declared. |
 
 **Every response from this route, including authentication, throttling, scope, and handler failures,
-carries `Cache-Control: no-store`.** The leaf-specific middleware is mounted outermost on its own
-flat group, before the throttle and `requireDeviceToken`; the handler does not rely on setting the
-header itself. This is intentionally different from the `no-cache` policy on other routes: `no-store`
+carries `Cache-Control: no-store`.** Two middleware layers enforce this:
+
+1. **The group-level middleware** (`vaultKeyNoStoreMiddleware`) is mounted outermost on the route's own
+   flat group, before the throttle and `requireDeviceToken`. It covers the handler's 200/500/503, the
+   throttle's 429, and the auth middleware's 401/403/503 — every response that flows through the group
+   chain. The handler does not rely on setting the header itself.
+2. **The root-level path-scoped middleware** (`vaultKeyPathNoStoreMiddleware`) is mounted before every
+   other middleware and sets `Cache-Control: no-store` whenever the request path is exactly
+   `/v1/sync/vault/key`, regardless of method. This covers the wrong-method 405 and not-found 404 that
+   chi answers at the mux level, BEFORE any route-group middleware runs. Without it, a POST to the path
+   would answer 405 with no Cache-Control header, violating the absolute contract.
+
+This is intentionally different from the `no-cache` policy on other routes: `no-store`
 forbids retaining the response, while `no-cache` permits a stored copy to be revalidated. Sibling
-sync routes do not inherit this middleware.
+sync routes do not inherit this middleware — `TestVaultKeyPathNoStoreOnWrongMethodAndFallback` pins
+that a sibling route's 405 does NOT carry no-store.
 
 ## 11. `PUT /v1/sync/vault`
 
@@ -1931,7 +1952,7 @@ control surface's. Read a bullet as covering only the surface it names.
 | The document's shape and the version's meaning | `internal/store/migrations/0006_settings_sync.sql`, `internal/store/store_settings.go` |
 | The design, its rejected options and its two corrections | `docs/decisions/0006-settings-sync.md` |
 | **The six sync routes' handlers, their degrade order and their fixed messages** | `internal/server/handlers_sync.go`, `internal/server/handlers_sync_vault.go`, `internal/server/handlers_sync_vault_key.go`, `internal/server/sync_service.go` (the `SyncStore` seam, and the absence of a cipher field in it) |
-| The sync group's flat registration, its own throttle, and the key-delivery group's `no-store → throttle → device auth → handler` order | `internal/server/routes.go` (`routeSync`), `internal/server/handlers_sync_vault_key.go` (`vaultKeyNoStoreMiddleware`), `internal/server/scope_resolver.go` |
+| The sync group's flat registration, its own throttle, the key-delivery group's `no-store → throttle → device auth → handler` order, and the root-level path-scoped no-store backstop | `internal/server/routes.go` (`routeSync`, `buildRouter`), `internal/server/handlers_sync_vault_key.go` (`vaultKeyNoStoreMiddleware`, `vaultKeyPathNoStoreMiddleware`), `internal/server/scope_resolver.go` |
 | The four `/v1/sync*` scope keys, that each names a TWO-MEMBER set, and that no route was narrowed | `internal/server/scope_resolver.go` (`routeScopes`' four entries), `internal/server/scope_resolver_test.go` (`TestResolverResolvesEachProtectedRoute` — **the test that asserts a VALUE**: all six `POST`/`GET`/`PUT` sync rows against `auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}`. ⚠️ `TestEveryProtectedRouteHasADeclaredScope`'s pinned route list proves PRESENCE only — that a key exists — so it is not proof of a value and is not cited for one), `internal/server/scope_widening_test.go` (`TestASyncOnlyDeviceIsAdmittedByEverySyncRoute` and `TestASyncOnlyDeviceIsRefusedByANonSyncRoute` — the admitted/refused pair, which is what "widened and not narrowed" means observably), `internal/auth/service.go` (`MintPairingCode`'s THREE parameters after `ctx`, with `scope` last), `internal/auth/scope.go` (`ScopeSync`), `internal/store/migrations/0011_pairing_code_scope.sql`, `docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md` |
 | The push's 4 MiB bound, its 413 and its 400 taxonomy | `TestPushOversizedBodyIs413`, `TestPushRejectsAMalformedBody`, `TestPushReturnsTheAllocatedVersions` |
 | The push's 4,096-record bound, that crossing it is a **400 and not a 413**, and that exactly 4,096 is accepted | `TestPushWithMoreRecordsThanTheBoundIs400`, `internal/server/handlers_sync.go` (`maxSyncRecordsPerPush`, the statement-count reason it exists) |
@@ -1950,7 +1971,7 @@ control surface's. Read a bullet as covering only the surface it names.
 | A store failure after authentication is 500 and never 401 | `TestStoreFailureIs500AndNever401` |
 | The owner comes from the device's row and not from a body field | `TestAPushingDeviceCannotNameAnotherUsersRecords` |
 | The vault GET's four-key body and that the wrapped key never appears | `TestVaultGetNeverReturnsTheWrappedKey`, `TestVaultKeyRowHasNoWrappedKeyField`, `TestVaultKeyReadSelectsTheDerivationInputsAndNotTheWrappedKey` |
-| The vault-key delivery route's exact five-key hit/miss bodies, owner derivation, and `no-store` on every response | `internal/server/handlers_sync_vault_key.go`, `internal/server/handlers_sync_vault_key_test.go` (`TestGetVaultKeyDeliversTheBundle`, `TestGetVaultKeyMissIs200Not404`, `TestVaultKeyNoStoreOnEveryMiddlewareArm`, `TestVaultKeyThrottler429CarriesNoStore`) |
+| The vault-key delivery route's exact five-key hit/miss bodies, owner derivation, and `no-store` on every response | `internal/server/handlers_sync_vault_key.go`, `internal/server/handlers_sync_vault_key_test.go` (`TestGetVaultKeyDeliversTheBundle`, `TestGetVaultKeyMissIs200Not404`, `TestVaultKeyNoStoreOnEveryMiddlewareArm`, `TestVaultKeyThrottler429CarriesNoStoreScratch` — scratch router, labelled as such, `TestVaultKeyProductionChainCoversMiddlewareArms` — production router proves the middleware order, `TestVaultKeyPathNoStoreOnWrongMethodAndFallback` — production router proves the path-level contract on wrong-method 405) |
 | The atomic wrapped-key/KDF bundle read | `internal/store/store_sync_vault.go` (`VaultKeyBundle`, `selectVaultKeyBundleSQL`, `ReadVaultKeyBundle`), `internal/server/sync_service.go` (`SyncService.VaultKeyBundle`) |
 | The vault GET's miss is 200 with the inputs zeroed, not a 404 | `TestVaultGetWithoutAKeyIsFalseNotNullFound` |
 | The vault PUT's 204, its decoded key and verbatim `kdf_params` | `TestVaultPutStoresTheDecodedKeyAndAnswers204` |
