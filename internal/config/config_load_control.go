@@ -13,12 +13,11 @@
 //
 // THE SEAM IS THE SUBJECT, not the line count: config_load.go's load() names
 // every variable it accepts, and the control family (presence TTL, presence
-// sweep, re-check interval, command burst, and now the command window) is one
-// family with its own defaults and its own validation shape — durations that
-// refuse zero, an int that accepts zero as "disabled". Keeping them in one file
-// means a reader looking for "how long before a revoked Target loses its
-// stream" finds one file rather than a section in the middle of the general
-// loader.
+// sweep, re-check interval, command burst, and now the command window) has its
+// own defaults and its own validation shape — durations that refuse zero, an int
+// that accepts zero as "disabled". This file holds the command window's key,
+// default and registration, plus the command burst parser used by config_load.go;
+// the other control keys' registrations remain in config_load.go.
 //
 // WHAT STAYS IN config_load.go: the general defaults literal entries for the
 // control keys (they are part of the one Config literal load() builds), and the

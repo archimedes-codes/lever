@@ -9,11 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/notify"
 	"github.com/archimedes-codes/lever/internal/presence"
+	"github.com/archimedes-codes/lever/internal/ratelimit"
 )
 
-// THE FIFTH BACKGROUND GOROUTINE'S LIFECYCLE PINS, one test per rule on runNotifyQueue's
+// THE SIXTH BACKGROUND GOROUTINE'S LIFECYCLE PINS, one test per rule on runNotifyQueue's
 // doc, plus the two pins that are about the goroutine rather than about one rule: the
 // shutdown drain's budget, and the count of goroutines the join leaves behind.
 //
@@ -127,8 +129,8 @@ func TestRunNotifyQueueWithAZeroIntervalDoesNotPanicAndStillDrains(t *testing.T)
 // assertion itself is the one 4f option (b) asks for: snapshot runtime.NumGoroutine()
 // before and after, with a bounded retry, and prove the delta returns to baseline.
 //
-// WHY THE COUNT RATHER THAN A FIFTH FIELD ENUMERATION. The existing pin enumerates four
-// fixed fields, so a SIXTH sweeper added unjoined leaves it green: the test passes while
+// WHY THE COUNT RATHER THAN AN EIGHTH FIELD ENUMERATION. The existing pin enumerates four
+// fixed fields, so a NINTH sweeper added unjoined leaves it green: the test passes while
 // a goroutine leaks. The goroutine count is the only observable the test has that the
 // struct does not already spell out, and it is therefore the only version that survives
 // the next card.
@@ -140,9 +142,11 @@ func TestRunNotifyQueueWithAZeroIntervalDoesNotPanicAndStillDrains(t *testing.T)
 // next sweeper ships unjoined unless the collaborator is added HERE by hand. That is
 // what the `presence` field below is: not coverage of the presence sweeper (that is
 // sweeper_background_test.go's per-sweeper pin and presence_test.go's own tests), but
-// the sixth goroutine in the count, so a missing joinSweeper line for IT reddens this.
-// The `storage` field is the same addition for the seventh, and the storage card's own
-// note on it is what the paragraph above predicted.
+// the seventh goroutine in the count, so a missing joinSweeper line for IT reddens this.
+// The `control` field is the same addition for the third budget, and the `storage` field is
+// the same addition for the eighth, and the storage card's own note on it is what the
+// paragraph above predicted. This literal offers only a subset of the full set, so it is
+// a regression pin for the collaborators it names rather than proof that every sweeper ran.
 //
 // The interval is short for the same reason the queue's is: the property under test is
 // that the goroutine is started AND reaped, and a 15 s sweep period would leave this
@@ -158,13 +162,14 @@ func TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline(t *testing.T) {
 	startAndJoinSweepers(ctx, backgroundSweepers{
 		queue:         notify.NewQueue(&blockingStore{entered: make(chan struct{})}, &blockingStore{entered: make(chan struct{})}, notify.Prose{}, notify.NewLog(quietLogger()), quietLogger()),
 		queueInterval: 5 * time.Millisecond,
-		// THE SIXTH, and it is the real registry rather than a double: the goroutine
+		control:       ratelimit.New(config.AttemptBudget{Burst: 1, Interval: time.Hour}),
+		// THE SEVENTH, and it is the real registry rather than a double: the goroutine
 		// under test is runBackgroundSweepers' own, and what this pin counts is that
 		// goroutine and the one inside runPresenceSweeper. A fake would prove the
 		// same thing about a type this package does not start.
 		presence:         presence.New(),
 		presenceInterval: 5 * time.Millisecond,
-		// THE SEVENTH, and for the reason the sixth is here rather than for coverage of
+		// THE EIGHTH, and for the reason the seventh is here rather than for coverage of
 		// the sweeper (that is sweeper_background_test.go's per-sweeper pin and
 		// sweeper_storage_loop_test.go's own tests): a COUNT can only see a goroutine that was
 		// STARTED, so a literal that omits a collaborator starts none and this pin stays

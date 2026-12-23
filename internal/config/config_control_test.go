@@ -23,8 +23,8 @@ import (
 // zero-that-disables case, a Safe() render and the empty-value-keeps-the-default case.
 
 func TestLoadDefaultsForControl(t *testing.T) {
-	// THE BOOTS-WITH-NOTHING-CONFIGURED PROPERTY again, for both keys: an empty
-	// environment must load cleanly, and neither key is required, so AGENTS.md's
+	// THE BOOTS-WITH-NOTHING-CONFIGURED PROPERTY again, for all three control keys: an empty
+	// environment must load cleanly, and none of the keys is required, so AGENTS.md's
 	// "the server runs with no Postgres and no SMTP configured" survives this card.
 	cfg, err := load(fakeEnv(map[string]string{}))
 	if err != nil {
@@ -112,7 +112,7 @@ func TestLoadReadsTheControlCommandBurst(t *testing.T) {
 	}
 }
 
-// TestControlCommandIntervalMustBePositive is the rejection table for the one control
+// TestControlRecheckIntervalMustBePositive is the rejection table for the one control
 // duration, and the row that matters is zero.
 //
 // ZERO IS REJECTED, and the reading it would get is the fail-open one ADR 0012 argues
@@ -152,19 +152,6 @@ func TestControlRecheckIntervalMustBePositive(t *testing.T) {
 				t.Errorf("the rendered error does not name the variable: %v", err)
 			}
 		})
-	}
-}
-
-// TestConfigControlCommandWindowDefault pins the default for the command window's
-// refill period. The rejection table for zero, negative and non-numeric values is
-// below.
-func TestConfigControlCommandWindowDefault(t *testing.T) {
-	cfg, err := load(fakeEnv(map[string]string{}))
-	if err != nil {
-		t.Fatalf("load() with an empty environment returned an error: %v", err)
-	}
-	if cfg.ControlCommandWindow != time.Minute {
-		t.Errorf("ControlCommandWindow = %v, want the default 1m", cfg.ControlCommandWindow)
 	}
 }
 

@@ -166,11 +166,10 @@ func joinSweeper(done <-chan error, what string, logger *slog.Logger) {
 // hang the process rather than go unobserved.
 //
 // THE ORDER IS queue, claim, login, control command budget, SYNC STORAGE, session, pairing,
-// presence, and the
-// argument for it — whoever can still be blocked on something outside this process or on
-// a lock joins first, the registry last, the probe third because it carries a deadline —
-// is in startBackgroundSweepers' comment in sweepers.go, cited there by paragraph name
-// rather than by line for the reason this file's header gives.
+// presence. The argument for it — whoever can still be blocked on something outside this
+// process or on a lock joins first, the registry last, the probe third because it carries a
+// deadline — is in startBackgroundSweepers' comment in sweepers.go, cited there by paragraph
+// name rather than by line for the reason this file's header gives.
 func joinBackgroundSweepers(logger *slog.Logger,
 	claimDone, loginDone, controlDone, sessionDone, pairingDone, queueDone, presenceDone, storageDone chan error,
 	joined chan<- string,
