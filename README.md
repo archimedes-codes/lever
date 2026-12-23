@@ -45,7 +45,12 @@ Three features, in build order:
    "it was sent" (ADR 0009). The queue makes bounded attempts, not an unconditional delivery
    guarantee: retryable failures use full-jitter backoff up to the attempt cap, permanent failures
    park immediately, and a retry after an uncertain send can produce a duplicate within ADR 0009's
-   channel/duplicate-window semantics.
+   channel/duplicate-window semantics. **The attempt cap means provider sends, not claims** (ADR
+   0018): the queue tracks `attempts` (claim/fence), `send_attempts` (provider budget), and
+   `infra_attempts` (pre-send infrastructure) as three separate counters, and only `send_attempts`
+   is compared against the cap. A credential resolver or store outage reschedules the row with
+   infrastructure backoff and never parks it — repeated claims cannot exhaust the provider budget
+   without a provider having been tried.
    `POST /v1/notifications/test` is the operator probe: it takes an address in
    its body and always sends synchronously, because a probe has no owner to queue.
    It is NOT an SMTP check — the address is handed to the whole notifier, which is a
@@ -500,7 +505,7 @@ worker pauses. The backoff is `fullJitter` in `internal/notify/queue_policy.go`:
 `[0, min(QueueBackoffCap, QueueBackoffBase*2^(attempt-1))]`. **Only a 429 uses `Retry-After` as a
 floor**, so its wait is `max(jitter, RetryAfter)`; a 5xx's `RetryAfter` is recorded on the outcome but
 is not used as that floor. The row is retried up to the attempt cap (8), which `notify.QueueMaxAttempts`
-— the number the WORKER compares the claim's attempt count against — and the migration's
+— the number the WORKER compares the durable `send_attempts` counter against — and the migration's
 `max_attempts` default both spell, and then PARKED, which is the `dead_letters: N` boot count and the
 parked-row ERROR line — so "retried rather than dropped" means "retried up to a cap and then
 dead-lettered where an operator can see it", never "dropped silently" or guaranteed delivered. A
@@ -509,13 +514,29 @@ rather than burning the budget on an answer that cannot change. A row whose work
 reclaimed once its lease expires, at the attempt count it had already reached rather than with a
 fresh budget.
 
+**THE ATTEMPT CAP MEANS PROVIDER SENDS, NOT CLAIMS (ADR 0018).** The queue carries three counters:
+`attempts` (the claim/fence counter, incremented on every claim including reclamation), `send_attempts`
+(the provider-send budget, incremented only by the fenced `MarkSendAttempted` authorization immediately
+before a provider send), and `infra_attempts` (the pre-send infrastructure count). Only `send_attempts`
+is compared against the cap. A confirmed pre-send infrastructure failure — an address lookup, per-user
+resolver, lease refresh, or send-authorization error — reschedules the row with full-jitter
+infrastructure backoff and increments `infra_attempts`, never `send_attempts`, and never parks the row:
+there is no infrastructure cap and no infrastructure dead-letter class. Repeated claims during a
+credential resolver outage therefore cannot park an accepted notification as `attempts_exhausted`
+without a provider having been tried. A process crash between a successful send authorization and the
+provider send conservatively consumes one send attempt — the unavoidable at-least-once window.
+
 **WHAT A RETRY CANNOT DO, and the limit is structural rather than a gap.** ADR 0009's narrower
 claim is at-least-once **to the channel, with a duplicate window on a worker crash**, not an
 unconditional end-to-end delivery guarantee: a crash between the claim and the terminal statement
 means the row is claimed again by the next process and MAY be delivered twice. None of the three
 channels offers an idempotency key (Discord's nonce is a Create-Message field rather than a webhook
 field, Pushover's timestamp is display-only, and Slack has neither). The attempt cap also bounds the
-retry: a channel that is down for longer than eight attempts' worth of backoff still ends parked.
+retry: a channel that is down for longer than eight provider sends' worth of backoff still ends
+parked. Infrastructure-only retries are different: they have no cap and never park a row, and
+infrastructure-only rows are not covered by the 14-day terminal purge — a row stuck in `pending` or
+`sending` during a prolonged outage is never purged and is invisible to the `dead_letters: N` boot
+count. No new operator route or manual replay is introduced.
 
 To check the transport independently of all that, `POST /v1/notifications/test` takes an address in
 its request body and sends SYNCHRONOUSLY, so it needs no provisioned human and no verified `users`

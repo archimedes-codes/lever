@@ -237,6 +237,22 @@ otherwise reverse by accident:
   duplicate window on a worker crash**, because none of the three webhook channels offers an
   idempotency key and the mitigation is the claim's lease rather than a rule.
 
+  **AMENDED WITH QUEUE RECOVERY (ADR 0018), deliberately and with a record.** The queue now carries
+  THREE counters with three separate jobs, because one counter could not serve all three: `attempts`
+  is the monotonically increasing **claim/fence** counter that every outcome statement is fenced on
+  (`status='sending' AND attempts=$n`); `send_attempts` is the **provider-send budget** — the only
+  value used for provider budget checks and provider retry backoff; and `infra_attempts` is the
+  durable **pre-send infrastructure** count that drives nonterminal infrastructure backoff. A
+  confirmed pre-send address/resolver/lease/send-authorization failure is rescheduled with
+  full-jitter infrastructure backoff and **never parks a row** — there is no infrastructure cap and
+  no infrastructure dead-letter class. The pre-delivery cap check is `send_attempts >= max`, so the
+  "attempt cap" means **provider sends, not claims**: a row claimed many times with `send_attempts`
+  still zero has spent no provider budget and is delivered. A process crash between a successful
+  send authorization (`MarkSendAttempted`) and the provider send conservatively consumes one send
+  attempt — the unavoidable at-least-once window, recorded in ADR 0018. Existing rows start both
+  new counters at zero (migration 0014), which can grant a fresh provider budget and can duplicate
+  a prior ambiguous send, consistent with the at-least-once contract.
+
   **The last sentence of this property asserted, as a fact about the tree, that lever had no
   durable outbox and therefore no `202` to offer. IT IS HEREBY AMENDED, deliberately and with a
   record** — the same mechanism this entry used for "There are no passwords anywhere". The sentence
