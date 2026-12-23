@@ -29,7 +29,7 @@ import (
 // DOES satisfy it, which is the half that reddens when web.DecisionRelayer or
 // server.ControlStreams moves.
 //
-// IT SITS BESIDE TestDeviceListAdapterIsNotStructural in web_devices_test.go FOR THE
+// IT BELONGS WITH TestDeviceListAdapterIsNotStructural in web_devices_test.go FOR THE
 // REASON presence_test.go's TestPresenceRegistryAdapterIsNotStructural does: the
 // assertion that a seam is not satisfied by accident belongs with the other assertions
 // about seams, not scattered through the adapters' own test files.

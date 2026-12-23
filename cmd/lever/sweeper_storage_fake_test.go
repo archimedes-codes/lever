@@ -1,8 +1,9 @@
-// Shared test double for the storage sweeper, in its own file because four test files
-// in this package instantiate it: sweeper_background_test.go,
-// notify_worker_lifecycle_test.go, notify_worker_missing_table_test.go and
-// presence_test.go. It is a helper, not a subject — the sweep/record tests and the
-// loop/wiring tests live in sweeper_storage_test.go and sweeper_storage_loop_test.go.
+// Shared test double for the storage sweeper, in its own file because six other test
+// files in this package instantiate it: sweeper_background_test.go,
+// notify_worker_lifecycle_test.go, notify_worker_missing_table_test.go, presence_test.go,
+// sweeper_storage_test.go and sweeper_storage_loop_test.go. It is a helper, not a subject —
+// the sweep/record tests and the loop/wiring tests live in sweeper_storage_test.go and
+// sweeper_storage_loop_test.go.
 package main
 
 import (

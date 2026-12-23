@@ -183,7 +183,7 @@ func TestBuildSettingsDecodesEitherSpellingOfTheKey(t *testing.T) {
 // an exact nil comparison, not a Configured() probe.
 //
 // The website-facing behavior of the same service (settingsViewFor and friends) is
-// covered in settings_adapter_test.go by Task 1 and is deliberately NOT repeated
+// covered in web_settings_test.go by Task 1 and is deliberately NOT repeated
 // here.
 func TestBuildSettingsServiceLeavesNilWithoutAStoreOrAKey(t *testing.T) {
 	t.Run("a non-PG store", func(t *testing.T) {

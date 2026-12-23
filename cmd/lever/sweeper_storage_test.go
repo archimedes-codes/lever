@@ -14,7 +14,8 @@
 // number in a comment unless a test drives it, and this package has already shipped a
 // knob that was "parsed, validated, rendered in the startup line and read by nothing".
 // TestSweepStorageStatDoesNotOutliveItsDeadline is the difference between a bound and a
-// sentence about a bound: the double below blocks until its context is done, which is
+// sentence about a bound: the shared fakeStorageSweeper double in
+// sweeper_storage_fake_test.go blocks until its context is done, which is
 // exactly what a pg_relation_size call blocked behind ACCESS EXCLUSIVE does.
 //
 // THE LOOP AND CONFIG-WIRING PINS live in sweeper_storage_loop_test.go, and the shared

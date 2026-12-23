@@ -1,9 +1,11 @@
 // cmd/lever is the composition root: the package that can name the website and
 // its collaborators at once. This file holds the website's BUILD tests — what
 // gets built, under which conditions, and why — mirroring cmd/lever/web.go's
-// builders. The adapters have their own files beside this one, named for the
-// production file each one exercises: web_adapters_test.go, web_devices_test.go,
-// web_settings_test.go, web_decisions_test.go and web_mount_test.go.
+// builders. The adapter tests have their own files beside this one, grouped by
+// subject around the production seam each one exercises: web_adapters_test.go and
+// web_mount_test.go collect related adapter and mount pins, while web_devices_test.go,
+// web_settings_test.go and web_decisions_test.go follow their corresponding production
+// files.
 //
 // The boot-property test at the bottom uses the real-socket harness in
 // main_test.go (startApp, waitReady, mustGet) rather than httptest, because the
