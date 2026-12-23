@@ -115,6 +115,12 @@ type recoveryLegacyRow struct {
 	createdAt time.Time
 }
 
+const (
+	recoveryLegacyRowA = "00000000-0000-0000-0000-000000000001"
+	recoveryLegacyRowB = "00000000-0000-0000-0000-000000000002"
+	recoveryNewRow     = "00000000-0000-0000-0000-000000000003"
+)
+
 // seedRecoveryLegacyRows inserts queue rows using only the pre-0014 columns,
 // with non-zero attempts values so the test can prove 0014 preserves them.
 func seedRecoveryLegacyRows(ctx context.Context, t *testing.T, pool *pgxpool.Pool) []recoveryLegacyRow {
@@ -130,12 +136,12 @@ func seedRecoveryLegacyRows(ctx context.Context, t *testing.T, pool *pgxpool.Poo
 
 	rows := []recoveryLegacyRow{
 		{
-			id: "recovery-legacy-row-a", userID: "recovery-legacy-user-a", kind: "question",
+			id: recoveryLegacyRowA, userID: "recovery-legacy-user-a", kind: "question",
 			status: "sending", attempts: 3, max: 8,
 			createdAt: time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC),
 		},
 		{
-			id: "recovery-legacy-row-b", userID: "recovery-legacy-user-b", kind: "finished",
+			id: recoveryLegacyRowB, userID: "recovery-legacy-user-b", kind: "finished",
 			status: "pending", attempts: 7, max: 8,
 			createdAt: time.Date(2024, 2, 3, 4, 5, 6, 0, time.UTC),
 		},
@@ -232,13 +238,13 @@ func TestQueueRecoveryAttemptsMigrationBackfillsWithoutChangingRows(t *testing.T
 	if _, err := pool.Exec(ctx,
 		`INSERT INTO notification_queue (id, user_id, kind)
 		     VALUES ($1, $2, $3)`,
-		"recovery-new-row", "recovery-legacy-user-a", "question"); err != nil {
+		recoveryNewRow, "recovery-legacy-user-a", "question"); err != nil {
 		t.Fatalf("insert new queue row: %v", err)
 	}
 	var sendAttempts, infraAttempts int
 	if err := pool.QueryRow(ctx,
 		`SELECT send_attempts, infra_attempts FROM notification_queue WHERE id = $1`,
-		"recovery-new-row").Scan(&sendAttempts, &infraAttempts); err != nil {
+		recoveryNewRow).Scan(&sendAttempts, &infraAttempts); err != nil {
 		t.Fatalf("read new row counters: %v", err)
 	}
 	if sendAttempts != 0 || infraAttempts != 0 {
@@ -319,7 +325,7 @@ func TestQueueRecoveryAttemptsMigrationFailureRollsBack(t *testing.T) {
 	}
 	if err := pool.QueryRow(ctx,
 		`SELECT infra_attempts FROM notification_queue WHERE id = $1`,
-		"recovery-legacy-row-a").Scan(&infraValue); err != nil {
+		recoveryLegacyRowA).Scan(&infraValue); err != nil {
 		t.Fatalf("read pre-existing infra_attempts value: %v", err)
 	}
 	if infraValue != "pre-existing" {
