@@ -24,11 +24,13 @@ import (
 //
 // This map is the ONLY place a protected route's requirement is declared. The
 // file that registers the routes is internal/server/routes.go, and it says
-// nothing about scopes: routeNotifications, routeDevices, routeSettings, routeSync
-// and routeControl each mount s.requireDeviceToken() on their group, and a leaf
-// added under any of the FIVE is protected the moment it is registered. If that
-// leaf has no entry here it answers 503 "route scope is not declared" to EVERY
-// caller, including one holding a perfectly valid token.
+// nothing about scopes: routeNotifications, routeDevices, routeSettings,
+// routeSync (TWO groups — the original sync group and the key-delivery group
+// that carries the no-store middleware) and routeControl each mount
+// s.requireDeviceToken() on their group, and a leaf added under any of the SIX
+// is protected the moment it is registered. If that leaf has no entry here it
+// answers 503 "route scope is not declared" to EVERY caller, including one
+// holding a perfectly valid token.
 //
 // The 503 is deliberate. It is the fail-closed branch of ADR 0005's 401/403/503
 // split, and it exists so that forgetting this table degrades into a loud refusal
@@ -62,12 +64,13 @@ import (
 // # This is device-token scope and nothing else
 //
 // The table is consulted by auth.RequireDeviceToken ALONE, which is mounted on
-// FIVE groups in this package — routeNotifications, routeDevices, routeSettings,
-// routeSync and routeControl — and nowhere else. (The count read "four" with
-// routeSync as the last one and "three" further down this file; both were one
-// feature stale, which is the reason the count is now dated by naming the groups
-// rather than by a number alone. The fifth s.requireDeviceToken() call site is in
-// routes.go and this sentence is what a reader checks it against.)
+// SIX groups in this package — routeNotifications, routeDevices, routeSettings,
+// routeSync's original group, routeSync's key-delivery group and routeControl —
+// and nowhere else. (The count read "four" with routeSync as the last one and
+// "three" further down this file; both were one feature stale, which is the
+// reason the count is now dated by naming the groups rather than by a number
+// alone. The sixth s.requireDeviceToken() call site is in routes.go and this
+// sentence is what a reader checks it against.)
 // internal/web is mounted at
 // "/" and registers its own five routes
 // (GET /, GET /devices, POST /devices/revoke, GET /mint, POST /mint) behind
@@ -77,29 +80,29 @@ import (
 // worse, it invites the next reader to invent a device scope for a browser. Do
 // not add one.
 //
-// # Thirteen of fourteen entries are {auth.ScopeDevice}, and the sync three also
-// accept ScopeSync
+// # Four of fifteen entries are {auth.ScopeDevice, auth.ScopeSync}, and the
+// rest are {auth.ScopeDevice}
 //
 // The protected routes are self-scoped by construction — the device id comes
 // from the request context, never from a path, the settings document is addressed
 // by the authenticated device's OWNER id, which comes from the same place, every
-// /v1/sync leaf moves the owner's own sealed records, and the notification route
-// mails the OWNER of the authenticating device rather than anything the request
-// names. (The sentence this used to end with — "and the notifications route is a
-// 501 seam" — stopped being true when the notifications card built it; the
-// argument is unchanged, because a built route is exactly when the temptation to
-// narrow its scope arrives.) Do NOT "finish the job" by splitting them into
-// devices:read, devices:revoke or a dedicated notifications scope: every device
-// in existence holds lever:device, so declaring a narrower scope on one of those
-// routes would make DELETE /v1/devices/current answer 403 for every real caller —
-// a live lockout, invisible to the middleware's own tests because those hand
-// back a scope.
+// /v1/sync leaf moves the owner's own sealed records or the owner's own wrapped
+// key, and the notification route mails the OWNER of the authenticating device
+// rather than anything the request names. (The sentence this used to end with —
+// "and the notifications route is a 501 seam" — stopped being true when the
+// notifications card built it; the argument is unchanged, because a built route
+// is exactly when the temptation to narrow its scope arrives.) Do NOT "finish the
+// job" by splitting them into devices:read, devices:revoke or a dedicated
+// notifications scope: every device in existence holds lever:device, so declaring
+// a narrower scope on one of those routes would make DELETE /v1/devices/current
+// answer 403 for every real caller — a live lockout, invisible to the middleware's
+// own tests because those hand back a scope.
 //
-// The ONE exception is the three /v1/sync* keys at the bottom of this table, and
+// The ONE exception is the four /v1/sync* keys at the bottom of this table, and
 // they WIDENED rather than narrowed. The claim can now carry a scope — card #39
 // gave the mint path a scope parameter, 0011_pairing_code_scope.sql a
 // pairing_codes.scope column and auth.ScopeSync the second member of the
-// vocabulary — so those three have a second value to offer and the other eleven
+// vocabulary — so those four have a second value to offer and the other eleven
 // have one. What stops the widening becoming a per-route scope is the CREDENTIAL
 // side: Device.Scope is ONE string, nothing in the tree splits it, and no device
 // holds two values, so a route demanding {auth.ScopeSync} alone would 403 the
@@ -147,7 +150,7 @@ var routeScopes = map[string]auth.ScopeSet{
 	"/v1/settings": {auth.ScopeDevice},
 
 	// THE SEVEN /v1/control* KEYS, one per flat pattern, and the group that
-	// registers them is routes.go's routeControl — the fifth group behind
+	// registers them is routes.go's routeControl — the sixth group behind
 	// RequireDeviceToken.
 	//
 	// A CONTROL SCOPE IS NOT DECLARED, and this is the same fork the two entries
@@ -161,7 +164,7 @@ var routeScopes = map[string]auth.ScopeSet{
 	// Decision 3 records the fork being taken for the third time (ADR 0005's
 	// reopening trigger fired on this route, and ADR 0006 had already read it),
 	// and card #39 delivered the widening this fork was waiting on — the mint path
-	// takes a scope, and the three /v1/sync* keys below took theirs. These seven
+	// takes a scope, and the four /v1/sync* keys below took theirs. These seven
 	// did not, and what carries their isolation is the SQL owner check on
 	// ControlAuthorizer.OwnsTarget, which is a different axis from the vocabulary:
 	// "not yours" and "not found" are ONE answer, so a Target that is not the
@@ -190,19 +193,19 @@ var routeScopes = map[string]auth.ScopeSet{
 	// than the 403 that says what is actually true: a human must answer this.
 	"/v1/control/decisions": {auth.ScopeDevice},
 
-	// THE THREE /v1/sync* KEYS, one per flat pattern, and FIVE HANDERS NEED
-	// THREE KEYS AND THAT IS NOT AN OVERSIGHT TO "FIX". routeScopes is keyed on
+	// THE FOUR /v1/sync* KEYS, one per flat pattern, and SIX HANDERS NEED
+	// FOUR KEYS AND THAT IS NOT AN OVERSIGHT TO "FIX". routeScopes is keyed on
 	// the PATTERN, not the pattern plus a method — the rule this file's
 	// "The key is a PATTERN, not a pattern plus a method" section states, and
 	// the GET/PUT /v1/settings pair above is the precedent. POST and GET
 	// /v1/sync/records share one key and GET and PUT /v1/sync/vault share one,
 	// because chi's Find returns the same pattern for both verbs of each.
 	//
-	// THESE THREE WIDEN, AND THEY ARE THE ONLY THREE THAT DO. A minted pairing
+	// THESE FOUR WIDEN, AND THEY ARE THE ONLY FOUR THAT DO. A minted pairing
 	// code can carry a scope of its own since card #39 — 0011_pairing_code_scope.sql
 	// gives pairing_codes a scope column and auth.ScopeSync gives the vocabulary a
 	// second member — so the claim can copy something other than lever:device onto
-	// the device row it creates, and each of these three keys names a TWO-MEMBER set
+	// the device row it creates, and each of these four keys names a TWO-MEMBER set
 	// of auth.ScopeDevice and auth.ScopeSync rather than the one. A device holding
 	// EITHER value passes, which is all ScopeSet.Covers needs: it is exact set
 	// membership over the requirement, compared against the ONE string a Device
@@ -213,16 +216,17 @@ var routeScopes = map[string]auth.ScopeSet{
 	// device cannot hold two values and an {auth.ScopeSync}-only entry here would
 	// 403 every device minted today — the live lockout this file's header and
 	// ADRs 0005, 0006 and 0012 all warn against. A device that IS minted
-	// lever:sync-only passes these five leaves and is refused everywhere else,
+	// lever:sync-only passes these six leaves and is refused everywhere else,
 	// which is ADR 0014's "What this decision does NOT close" and is why the
 	// widening stopped here rather than at a per-route scope.
 	//
 	// The keys are the FLAT patterns, for routeSettings' stated reason: a
 	// nested r.Route("/v1/sync") would make chi.Walk report trailing-slash
 	// patterns that are not these keys.
-	"/v1/sync/records":  {auth.ScopeDevice, auth.ScopeSync},
-	"/v1/sync/manifest": {auth.ScopeDevice, auth.ScopeSync},
-	"/v1/sync/vault":    {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/records":   {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/manifest":  {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/vault":     {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/vault/key": {auth.ScopeDevice, auth.ScopeSync},
 }
 
 // resolveRouteScopes is the auth.ScopeResolver RequireDeviceToken is handed: it
@@ -231,7 +235,7 @@ var routeScopes = map[string]auth.ScopeSet{
 //
 // The resolution runs on a SCRATCH route context, which is the only shape that
 // does not corrupt the request. Three findings, measured on a router shaped like
-// this one — a GROUP-level r.Use, which is how all five protected groups mount
+// this one — a GROUP-level r.Use, which is how all six protected groups mount
 // the middleware — and re-verified against chi v5.5.0 (the current pin) by the scope
 // card's first task on 2026-12-13. Symbols are cited by name, not by line: chi
 // is a third-party module and its pin has already moved once.

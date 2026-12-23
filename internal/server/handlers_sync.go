@@ -45,7 +45,7 @@
 //     story with no key to stand behind it, and sync_service.go's file header
 //     is the doc-comment guard against the "helpfully" addition.
 //
-//   - NO PER-ROUTE NARROWING. The five routes accept a device holding EITHER
+//   - NO PER-ROUTE NARROWING. The six routes accept a device holding EITHER
 //     lever:device or lever:sync — the two-member set each /v1/sync* key in
 //     scope_resolver.go's routeScopes names — and nothing narrower. A
 //     sync-only entry would 403 every device minted today, because
@@ -185,7 +185,7 @@ const (
 	// authenticated and correctly scoped, and the resource does not exist FOR
 	// THEM.
 	syncUnownedMessage = "the device has no user, so it cannot sync records"
-	// syncInternalMessage is the catch-all on all five routes. The underlying
+	// syncInternalMessage is the catch-all on all six routes. The underlying
 	// error is logged — by TYPE, never by text — and never sent.
 	syncInternalMessage = "the sync records could not be read or written"
 	// syncMalformedBodyMessage answers a body that is not the shape the route
@@ -210,8 +210,8 @@ const (
 	// wrong is the COUNT, and a client that has to split its push needs to be told
 	// that rather than sent to re-read its JSON.
 	syncTooManyRecordsMessage = "a push carries more records than one push may carry"
-	// syncServiceFailedMsg is the fixed message of the 500 log line on all five
-	// routes. A constant rather than five literals so the leak sweep's negative
+	// syncServiceFailedMsg is the fixed message of the 500 log line on all six
+	// routes. A constant rather than six literals so the leak sweep's negative
 	// control has one thing to look for.
 	syncServiceFailedMsg = "sync: service call failed"
 )

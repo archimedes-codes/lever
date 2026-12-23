@@ -43,7 +43,7 @@
 // the response-side pin and selectVaultKeySQL is the statement-side one. The key
 // leaves the table only through a path that explicitly asks for it.
 //
-// THE OWNERSHIP PREDICATE IS IN ALL THREE STATEMENTS, on revokeOwnedDeviceSQL's rule
+// THE OWNERSHIP PREDICATE IS IN ALL FOUR STATEMENTS, on revokeOwnedDeviceSQL's rule
 // store_sync.go's header states: it lives in the SQL rather than in a Go check
 // the next caller can forget. `user_id` is the primary key here, so
 // `WHERE user_id = $1` addresses at most the caller's one row.
@@ -110,6 +110,44 @@ type VaultKeyRow struct {
 	// can derive the same key, and it is safe to render, log and return. See the
 	// file header for why treating it as a secret is worse than returning it.
 	KDFSalt []byte
+}
+
+// VaultKeyBundle is a wrapped vault key together with all three derivation
+// inputs, read from ONE row version in ONE query.
+//
+// THIS TYPE IS THE DEVICE'S COUNTERPART TO VaultKeyRow, and the two are
+// deliberately separate: VaultKeyRow is what `GET /v1/sync/vault` answers from
+// and must NEVER carry a wrapped key (0007 section 8, pinned by
+// TestVaultKeyRowHasNoWrappedKeyField), while a native device that restores a
+// vault key on a second device or after a restart needs the wrap AND the inputs
+// that open it. Combining them would put key material one field away from the
+// metadata-only route; keeping them apart keeps each route's contract in its own
+// type.
+//
+// THE FOUR FIELDS TRAVEL TOGETHER BECAUSE A PARTIAL BUNDLE IS UNOPENABLE, and
+// that is why the read is one atomic query rather than ReadVaultKey plus
+// ReadWrappedVaultKey: two queries could observe different row versions during
+// a replacement, returning the new key beside the old salt. A single statement
+// over the primary key cannot.
+//
+// THE SALT IS NOT A SECRET (see the file header): it is returned on purpose so
+// the device can derive the key. The wrapped key is the one value whose
+// disclosure matters, and it leaves the table only through reads that ask for
+// it by name — this one and ReadWrappedVaultKey.
+type VaultKeyBundle struct {
+	// KDFParams is the row's `kdf_params` JSON VERBATIM, the same field
+	// VaultKeyRow carries. The store never parses it.
+	KDFParams string
+	// KDFVersion is which KDF generation produced the row, the same field
+	// VaultKeyRow carries.
+	KDFVersion int16
+	// KDFSalt is the per-user salt the key is derived from. NOT A SECRET: public
+	// by design, and the device needs it to derive the key.
+	KDFSalt []byte
+	// WrappedKey is the password-wrapped random vault key. It unlocks the user's
+	// corpus for anyone presenting a valid device credential, which is why no
+	// error in this file ever names its bytes.
+	WrappedKey []byte
 }
 
 // ReadVaultKey returns the user's derivation inputs and whether the row exists
@@ -182,6 +220,50 @@ func (p *PG) ReadWrappedVaultKey(ctx context.Context, userID string) (wrappedKey
 		return nil, false, fmt.Errorf("store: read wrapped vault key: %w", err)
 	}
 	return wrappedKey, true, nil
+}
+
+// ReadVaultKeyBundle returns the user's wrapped recovery key together with all
+// three derivation inputs, from ONE row version, and whether the row exists at
+// all.
+//
+// THIS IS THE DEVICE'S READ, and it is deliberately a third path rather than a
+// combination of ReadVaultKey and ReadWrappedVaultKey: the metadata read serves
+// `GET /v1/sync/vault`, which must never answer with the key (0007 section 8),
+// and the wrapped-only read serves the browser's unlock. A native device that
+// restores its vault key on a second device or after a restart needs the wrap
+// AND the inputs in one response — and two separate queries could observe
+// different row versions during a replacement, returning the new key beside the
+// old salt. One statement over the primary key cannot.
+//
+// FOUND IS FALSE WHEN THE USER HAS NEVER STORED A VAULT KEY, AND THAT IS NOT AN
+// ERROR: it is the same miss shape as ReadVaultKey and ReadUserSettings. The
+// bool is a value rather than a sentinel or a nil check, because the consuming
+// package may import neither pgx's ErrNoRows nor a store sentinel — and because
+// the route answers a miss with 200 and has_vault_key:false, not a 404.
+//
+// THE OWNERSHIP PREDICATE IS `WHERE user_id = $1` ON THE PRIMARY KEY, so the
+// statement addresses at most the caller's one row. No salt, params or
+// wrapped-key byte is named in any error's text; the wraps carry the operation
+// name only.
+//
+// Returns ErrDisabled when no pool exists.
+func (p *PG) ReadVaultKeyBundle(
+	ctx context.Context,
+	userID string,
+) (bundle VaultKeyBundle, found bool, err error) {
+	if p.pool == nil {
+		return VaultKeyBundle{}, false, fmt.Errorf("store: read vault key bundle: %w", ErrDisabled)
+	}
+
+	err = p.pool.QueryRow(ctx, selectVaultKeyBundleSQL, userID).Scan(
+		&bundle.KDFParams, &bundle.KDFVersion, &bundle.KDFSalt, &bundle.WrappedKey)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return VaultKeyBundle{}, false, nil
+	}
+	if err != nil {
+		return VaultKeyBundle{}, false, fmt.Errorf("store: read vault key bundle: %w", err)
+	}
+	return bundle, true, nil
 }
 
 // WriteVaultKey stores the user's wrapped recovery key together with the three
@@ -259,6 +341,22 @@ const selectVaultKeySQL = `SELECT kdf_params, kdf_version, kdf_salt
 // THE OWNERSHIP PREDICATE IS THE PRIMARY KEY: user_id is the key, so the
 // statement addresses at most the caller's one row.
 const selectWrappedVaultKeySQL = `SELECT wrapped_key
+     FROM sync_vault_keys
+     WHERE user_id = $1`
+
+// selectVaultKeyBundleSQL reads the wrapped key AND all three derivation inputs
+// for the row owned by userID, in ONE statement.
+//
+// THIS IS THE DEVICE'S STATEMENT, the explicit counterpart to both
+// selectVaultKeySQL's no-key projection and selectWrappedVaultKeySQL's
+// key-only projection: a native device restoring its vault key needs the wrap
+// and the inputs together, and reading them in one query guarantees they come
+// from the same row version even while another write replaces the row.
+//
+// THE PROJECTION ORDER IS PARAMS, VERSION, SALT, KEY — the scan order
+// ReadVaultKeyBundle uses — and the ownership predicate is the primary key:
+// user_id is the key, so the statement addresses at most the caller's one row.
+const selectVaultKeyBundleSQL = `SELECT kdf_params, kdf_version, kdf_salt, wrapped_key
      FROM sync_vault_keys
      WHERE user_id = $1`
 
