@@ -125,7 +125,7 @@ func TestPresenceRegistryAdapterMapsEveryField(t *testing.T) {
 // TestPresenceRegistryAdapterIsNotStructuralIsTheAssertionTaskSixsContextNamed: nothing
 // in the tree proved web.PresenceReader was not satisfied by accident, so a rename on
 // either side would fail at a SEAM rather than at the composition root. This is the same
-// complaint web_test.go's TestDeviceListAdapterIsNotStructural makes about the device
+// complaint web_devices_test.go's TestDeviceListAdapterIsNotStructural makes about the device
 // lister, and it sits beside that test in spirit for the same reason.
 //
 // THE TWO ASSERTIONS ARE NOT REDUNDANT. The first says the registry does NOT satisfy the

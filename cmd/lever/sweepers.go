@@ -60,7 +60,7 @@
 // (backgroundSweepers, startBackgroundSweepers) and the session sweeper, whose shape the
 // pairing loop copies line for line. The storage tripwire's four declarations are in
 // sweeper_storage.go by the same rule, and the storage sweeper's own tests are in
-// sweeper_storage_test.go.
+// sweeper_storage_test.go and sweeper_storage_loop_test.go.
 package main
 
 import (

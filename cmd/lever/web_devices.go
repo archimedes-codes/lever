@@ -14,7 +14,7 @@
 //
 // WHAT MOVES AND WHAT DOES NOT. The TYPE and its two methods, unchanged and with
 // every word of their docs. Nothing about the mapping is re-decided here, and
-// web_test.go's TestDeviceListAdapterIsNotStructural still pins the premise it
+// web_devices_test.go's TestDeviceListAdapterIsNotStructural still pins the premise it
 // exists for — the store's row type is not the website's view type, so the mapping
 // cannot be structural.
 //
@@ -40,7 +40,7 @@ import (
 // store.DevicesForUser returns []store.DeviceRow while web.DeviceLister wants
 // []web.Device: same four fields, DIFFERENT TYPES, so Go will not accept *store.PG
 // structurally — internal/web's own doc comment records the check, and
-// web_test.go asserts it. The mapping is four field copies and nothing else, and
+// web_devices_test.go asserts it. The mapping is four field copies and nothing else, and
 // it belongs here because internal/web may not import internal/store to make the
 // types line up.
 type deviceListAdapter struct {

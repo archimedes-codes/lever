@@ -29,7 +29,7 @@ import (
 // exist; the pointer went stale in the commit that split the queue's tests out of an
 // 853-line file. Same correction as the one inside TestRunBackgroundSweepersJoinsEvery-
 // Goroutine's doc, and it is a comment fix with no assertion behind it.) The SEVENTH's
-// tests are in sweeper_storage_test.go, by the same rule.
+// tests are in sweeper_storage_loop_test.go and sweeper_storage_test.go, by the same rule.
 //
 // THE COUNTS IN COMMENTS HAVE BEEN WRONG BEFORE, so the ones above are checked against the
 // tree rather than against the sentence they replace. It takes TWO greps and not one, for
@@ -341,7 +341,7 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	// of the mistake: its post-cancel observation "cannot tell the two apart — MEASURED,
 	// with the joinSweeper line deleted, this assertion stayed green".
 	//
-	// The delta itself is pinned in sweeper_storage_test.go's
+	// The delta itself is pinned in sweeper_storage_loop_test.go's
 	// TestRunStorageStatLoopSweepsOnEachTickAndOnTheWayOut, where the loop's own ticker is
 	// the only thing running and "exactly one more probe after the cancel" is a fact rather
 	// than a race with a 5 ms ticker. What is asserted HERE is the half this layer can see:
