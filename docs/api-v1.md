@@ -11,7 +11,7 @@ json-schema'` over the repo finds exactly one hit, a research note that mentions
 generator would be a toolchain for a document no code reads, and the settled four-direct-dependency
 count in `AGENTS.md` would move for nothing. **The executable half of the contract is the tests**, and
 the key-set assertions are the ones to trust when this file and the code disagree:
-`TestCurrentDeviceCarriesExactlyFourKeys` is the idiom, decoding a response into
+`TestCurrentDeviceCarriesExactlyFiveKeys` is the idiom, decoding a response into
 `map[string]json.RawMessage` rather than a struct, because **a struct cannot notice a key it has no
 field for**. Its settings siblings are `TestSettingsGetCarriesExactlyThreeKeys` and
 `TestSettingsPutCarriesExactlyTwoKeys`.
@@ -324,11 +324,11 @@ front of the handler can still answer one; see below this section's status table
 
 **Request.** No body and no parameters. `Authorization: Bearer <token>` is the whole request.
 
-**Response — exactly four keys**, asserted by `TestCurrentDeviceCarriesExactlyFourKeys`, which also
-asserts `revoked_at` and `id` are ABSENT by name:
+**Response — exactly five keys**, asserted by `TestCurrentDeviceCarriesExactlyFiveKeys`, which also
+asserts `revoked_at` is ABSENT by name:
 
 ```json
-{"name":"my laptop","created_at":"2026-12-14T01:52:00Z","last_used_at":"2026-12-14T02:10:31Z","owner_id":"usr_9f2c1a"}
+{"id":"dev_7c2a","name":"my laptop","created_at":"2026-12-14T01:52:00Z","last_used_at":"2026-12-14T02:10:31Z","owner_id":"usr_9f2c1a"}
 ```
 
 `last_used_at` is `null` when the device has never been seen since lever started recording it, and it
@@ -348,7 +348,7 @@ the assertion is non-vacuous.
 
 | Status | Body | When |
 | --- | --- | --- |
-| **200 OK** | the four keys above | The caller's own row. |
+| **200 OK** | the five keys above | The caller's own row. |
 | **401 Unauthorized** | `{"error":"invalid token"}` | The credential is missing, malformed, unknown, or belongs to a revoked device. The message is fixed: a revoked token and a never-minted one are the same answer, and the 401 path's header is pinned unchanged by `TestUnauthorizedHeaderIsUnchangedByScope` (a bare `WWW-Authenticate: Bearer`, no attributes). |
 | **500 Internal Server Error** | `{"error":"the device could not be read"}` | A driver failure or a cancelled context. Never a 401. |
 | **503 Service Unavailable** | `{"error":"device management is unavailable: no database is configured"}` | No database, so `Deps.Devices` is nil. |
@@ -1280,11 +1280,11 @@ optional key:
   the guessing the will exists to avoid. `busy` is the one a Controller most needs before it offers a
   prompt, because "here and occupied" is a different fact from "not here".
 - `lan_addrs` is **OPTIONAL** — at most 8 entries, each at most 64 bytes, each a valid `host:port`
-  whose host is an RFC1918 IPv4 address, an IPv6 link-local address in `fe80::/10`, or an IPv6 ULA in
-  `fd00::/8`. Public addresses, loopback-only addresses, IPv4 link-local (`169.254/16`) and malformed
-  values are refused with **400**. The hints are the Target's own declaration for a LAN-direct data
-  path (ADR 0012's LAN-desktop addendum); the LAN tier is an optimisation that may silently not
-  happen, so a lease without hints reads exactly like one whose Target declared none. The hints are
+  whose port is decimal and in `1..65535`, and whose host is an RFC1918 IPv4 address, an IPv6 link-local address in
+  `fe80::/10`, or an IPv6 ULA in `fd00::/8`. Public addresses, loopback-only addresses, IPv4 link-local (`169.254/16`),
+  a missing or non-numeric port, and out-of-range ports such as `0` and `65536` are refused with **400**. The hints are
+  the Target's own declaration for a LAN-direct data path (ADR 0012's wire-hints addendum); the LAN tier is an optimisation
+  that may silently not happen, so a lease without hints reads exactly like one whose Target declared none. The hints are
   returned by `GET /v1/control/targets` as `lan_addrs` on each target.
 - The body is bounded at **`maxControlBodyBytes` = 512**, one bound for every control route rather
   than one per route, and 512 is `maxNotificationBodyBytes`' number: the largest body on this surface
@@ -1844,14 +1844,13 @@ control surface's. Read a bullet as covering only the surface it names.
   waits for `lease`, `event` or `decision-request` is waiting for a frame nothing sends. They are
   declared because **a vocabulary cannot be widened later for free**, and the count of five is the
   count ADR 0012 records rather than a claim about traffic.
-- **The control command limiter is NOT WIRED, and the absence is a filed gap rather than an
-  oversight.** `ControlDeps.Rate` is left nil by `cmd/lever`'s `buildControlDeps`, because the
-  limiter needs a PERIOD as well as `LEVER_CONTROL_COMMAND_BURST` and no config key supplies one —
-  so **step (3) is skipped and the 429-with-`Retry-After` row in section 17's table cannot arise on a
-  default deployment.** What DOES apply is step (0)'s bound of 32 recorded-but-undelivered commands per
-  controller, which is a package constant rather than a knob. `LEVER_CONTROL_COMMAND_BURST` is parsed,
-  bounded and rendered in `README.md`'s table today and reaches no collaborator; a reader who sets it
-  and sees no effect is not misreading the docs.
+- **The control command limiter is wired by the composition root.** `cmd/lever`'s `buildApp` builds
+  one limiter from `LEVER_CONTROL_COMMAND_BURST` and `LEVER_CONTROL_COMMAND_WINDOW`, passes it to
+  `buildControlDeps` for `ControlDeps.Rate`, and stores the same value for `run()` to hand to the
+  background sweeper. The default pair is burst 10 over a one-minute window; a non-positive burst
+  disables the limiter for a hand-built `Config`, while `config.Load` refuses a negative burst and
+  a non-positive window. Step (3)'s 429-with-`Retry-After` row in section 17's table is therefore a
+  live production path, not only a handler-level test arm.
 - **A dropped connection is a deny, and the cost of that rule is on the Controller.** lever departs
   from the durable-first precedent on purpose and says so: **a Controller whose connection blinks
   after answering has answered NOTHING and must answer again**, because R4 makes a command
@@ -1876,7 +1875,7 @@ control surface's. Read a bullet as covering only the surface it names.
 | --- | --- |
 | The claim status taxonomy and its four store sentinels | `internal/server/handlers_pairing.go`, `internal/server/handlers_pairing_test.go` |
 | The claim attempt budget and its 429 | `internal/server/claim_budget.go`, `internal/server/claim_budget_test.go` |
-| The device routes' four-key body and the absent keys | `internal/server/handlers_devices.go`, `TestCurrentDeviceCarriesExactlyFourKeys` |
+| The device routes' five-key body and the absent keys | `internal/server/handlers_devices.go`, `TestCurrentDeviceCarriesExactlyFiveKeys` |
 | The 204 with no body | `internal/server/respond.go` (the 204 arm), `cmd/lever/devices_test.go` end to end |
 | The settings key sets, headers and the conditional GET | `internal/server/handlers_settings.go`, `internal/server/handlers_settings_test.go` |
 | 428 / 400 / 413 request validation | `internal/server/settings_put_validation_test.go` |
@@ -1980,9 +1979,9 @@ database. The two exceptions are the ledger's own SQL, which is integration-gate
 route, which is proved in `internal/web/handlers_control_decisions_test.go` and is **not** part of
 this file's contract (section 19). `TestControlCommandOverRateIsA429CarryingRetryAfter` reads
 `Retry-After` off `rec.Result().Header` rather than off the recorder's code, which is the mistake
-`respondRetryAfter`'s doc exists to prevent — but note that the test wires a limiter the composition
-root does not, so it proves the handler's arm and not the deployment's (see the "not a guarantee"
-bullet above).
+`respondRetryAfter`'s doc exists to prevent. The production composition root also builds and shares
+that limiter through `ControlDeps.Rate` and the background sweeper; this handler test proves the
+route's refusal arm, while `cmd/lever`'s wiring tests prove the shared-limiter construction.
 
 | The seven control routes' registrations and their flat patterns, and the seven current scope values | `internal/server/routes.go` (`routeControl`), `internal/server/scope_resolver.go` (`routeScopes` — the source for the current values, which remain `{auth.ScopeDevice}` and are NOT widened by ADR 0014), `internal/server/scope_resolver_test.go` (`TestEveryProtectedRouteHasADeclaredScope`'s pinned list — **eighteen** method+path rows, the claim route being unauthenticated — for PRESENCE, and `TestUndeclaredRouteScopeTableHasNoWebEntries`) |
 | **The closed event vocabulary (five names) and that only `command` and `revoked` are written** | `internal/server/control_wire.go`, `TestControlEventNamesAreTheClosedSet`, and the two `writeSSE` call sites in `internal/server/handlers_control_stream.go` |
@@ -1995,7 +1994,7 @@ bullet above).
 | **A command to a non-live Target is a 409 and not a queue entry** | `TestControlCommandToANonLiveTargetIsA409AndNotAQueueEntry`, step (2) of `handleControlCommand` |
 | "Not yours" and "not found" are ONE answer | `TestControlCommandToAnotherUsersTargetIsTheSameAnswerAsAMissingOne`, `controlNotYoursMessage` |
 | Same key with identical content is a replay; same key with different content is a **409** | `TestControlCommandRepeatsTheSameKeyOnceAndRecordsItOnce`, `TestControlCommandRepeatsTheSameKeyWithADifferentVerbIsRefused`, `store.ErrCommandConflict` |
-| The 429 carries `Retry-After` read off the RESPONSE, and the ledger holds no row | `TestControlCommandOverRateIsA429CarryingRetryAfter` (`rec.Result().Header`), `respondRetryAfter`'s own doc — and note `cmd/lever` wires no limiter today, so this proves the handler's arm |
+| The 429 carries `Retry-After` read off the RESPONSE, and the ledger holds no row | `TestControlCommandOverRateIsA429CarryingRetryAfter` (`rec.Result().Header`), `respondRetryAfter`'s own doc; `cmd/lever` builds the production limiter from `LEVER_CONTROL_COMMAND_BURST` and `LEVER_CONTROL_COMMAND_WINDOW` and shares it with the sweeper |
 | No stream open is a **202** with the key still recorded; a failed write is a **502** and not a 202 | `TestControlCommandWithNoStreamIsA202AndTheKeyStaysRecorded`, `TestControlCommandToAnUnreadableStreamIsA502AndNotA202` |
 | The outstanding-command bound is 32 per CONTROLLER and is not an outbox | `internal/server/control_commands_bound.go`, `TestControlCommandBoundRefusesAnUnacknowledgedBacklog`, `TestControlCommandIsSafeUnderConcurrentDispatch` |
 | A body that could carry a payload is refused | `TestControlCommandRefusesABodyThatCouldCarryAPayload`, `maxControlBodyBytes` = 512, `decodeControlBody`'s `DisallowUnknownFields` |
@@ -2008,6 +2007,6 @@ bullet above).
 | **`POST /v1/control/decisions` answers 403 on the device-token side, with and without a database** | `internal/server/handlers_control_decisions_denied.go`, `TestControlDecisionsIsForbiddenForADeviceToken` |
 | **The route that ACCEPTS is `POST /control/decisions`, behind `RequireHumanSession`, and it is NOT under `/v1`** | `internal/web/routes.go` (`controlDecisionPath`), `internal/web/handlers_control_decisions.go`, `TestControlDecisionIsNotAPathUnderV1`, `TestControlDecisionUndeliveredIsAConflictAndNotAnApproval`, `TestControlDecisionRelayFailureIsABadGateway` |
 | **The two paths are one rename apart and the shadow is silent** | both handlers' headers, `TestControlDecisionIsNotAPathUnderV1`, and `internal/web/render_test.go`'s route-count pin — chi does not panic on a duplicate method+pattern (MEASURED) |
-| The four config keys and where each one lands, including the one that reaches no collaborator | `internal/config/config_load.go`, `cmd/lever/presence_control_deps.go` (`buildControlDeps`), `README.md`'s variable table |
+| The five config keys and where each one lands | `internal/config/config_load.go`, `cmd/lever/presence_control_deps.go` (`buildControlDeps`), `README.md`'s variable table |
 | **The lease TTL is the CONFIGURED one and not a constant** | `ControlDeps.controlPresenceTTL`, `TestControlBeatUsesTheConfiguredPresenceTTL` (a 5 m value reaches the registry), `TestControlBeatWithNoConfiguredPresenceTTLUsesFortyFiveSeconds` (an unset one is the documented 45 s), `TestBuildControlDepsIsZeroWithoutADatabase` (`cmd/lever`, the field is filled from config) |
 | **The registry ticks at `LEVER_PRESENCE_SWEEP_INTERVAL`, and the package derives no period of its own** | `cmd/lever`'s `runPresenceSweepLoop`, `TestRunPresenceSweepLoopSweepsAtTheConfiguredInterval`, `internal/presence/deleted_sweeper.go` (what was removed and why) |

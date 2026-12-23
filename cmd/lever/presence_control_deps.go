@@ -37,7 +37,7 @@ import (
 )
 
 // buildControlCommandLimiter builds the control command rate limiter from
-// configuration, or returns nil when the burst is zero (disabled).
+// configuration, or returns nil when the burst is non-positive (disabled).
 //
 // IT IS A THIRD ratelimit.New INSTANCE, NOT THE CLAIM OR LOGIN BUDGET'S, and the
 // reason is the same as login_budget.go's: each budget is keyed on a different
@@ -56,8 +56,8 @@ func buildControlCommandLimiter(cfg *config.Config, logger *slog.Logger) ratelim
 		window = time.Minute
 	}
 	budget := config.AttemptBudget{Burst: cfg.ControlCommandBurst, Interval: window}
-	if budget.Burst == 0 {
-		logger.Info("control command budget: disabled (LEVER_CONTROL_COMMAND_BURST is zero)")
+	if budget.Burst <= 0 {
+		logger.Info("control command budget: disabled (LEVER_CONTROL_COMMAND_BURST is not positive)")
 		return nil
 	}
 	logger.Info("control command budget: enabled", "burst", budget.Burst, "interval", budget.Interval.String())

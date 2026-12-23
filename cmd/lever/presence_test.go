@@ -34,6 +34,7 @@ import (
 
 	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/presence"
+	"github.com/archimedes-codes/lever/internal/ratelimit"
 	"github.com/archimedes-codes/lever/internal/server"
 	"github.com/archimedes-codes/lever/internal/store"
 	"github.com/archimedes-codes/lever/internal/web"
@@ -295,7 +296,7 @@ func TestRunPresenceSweeperIsJoinedBeforeItReturns(t *testing.T) {
 	}
 }
 
-// TestRunBackgroundSweepersPresenceJoinTerminates: the sixth sweeper's OUTER goroutine
+// TestRunBackgroundSweepersPresenceJoinTerminates: the presence sweeper's OUTER goroutine
 // reports its own join rather than a context error, and the join therefore terminates
 // even when nobody cancels the context it was handed.
 //
@@ -319,11 +320,11 @@ func TestRunBackgroundSweepersPresenceJoinTerminates(t *testing.T) {
 	startAndJoinSweepers(ctx, backgroundSweepers{
 		presence:         presence.New(),
 		presenceInterval: time.Hour,
-		// THE SEVENTH IS OFFERED HERE TOO, and not for coverage: this test is about a join
+		// The storage collaborator is offered here too, and not for coverage: this test is about a join
 		// TERMINATING, and the storage goroutine is the other member of the set whose join
 		// this run of joinSweeper calls performs. A literal that omitted it would leave the
-		// seventh join waiting on a nil channel — which returns immediately — and the
-		// property under test would be asserted over six joins rather than seven.
+		// storage join waiting on a nil channel — which returns immediately — and the
+		// property under test would be asserted over only the presence join.
 		storage:         &fakeStorageSweeper{},
 		storageInterval: time.Hour,
 		logger:          quietLogger(),
@@ -469,6 +470,92 @@ func TestSweepPresenceLeasesLogsTheCountAndNothingElse(t *testing.T) {
 // ---------------------------------------------------------------------------
 // THE COLLABORATOR SET
 // ---------------------------------------------------------------------------
+
+// TestControlBuildCommandLimiterNonPositiveBurstDisablesIt pins the hand-built
+// Config case: a zero or negative burst must not reach ratelimit.New as an
+// enabled budget. config.Load refuses a negative operator value, but this
+// builder is also called with hand-built configurations in tests and callers.
+func TestControlBuildCommandLimiterNonPositiveBurstDisablesIt(t *testing.T) {
+	for _, burst := range []int{0, -1} {
+		cfg := &config.Config{
+			ControlCommandBurst:  burst,
+			ControlCommandWindow: time.Minute,
+		}
+		if limiter := buildControlCommandLimiter(cfg, quietLogger()); limiter != nil {
+			t.Errorf("buildControlCommandLimiter(burst=%d) returned a limiter, want nil (disabled)", burst)
+		}
+	}
+}
+
+// TestControlBuildCommandLimiterUsesConfiguredWindow checks that the duration
+// half of the budget reaches the limiter, rather than leaving the burst as a
+// one-shot allowance with an implicit period.
+func TestControlBuildCommandLimiterUsesConfiguredWindow(t *testing.T) {
+	cfg := &config.Config{
+		ControlCommandBurst:  1,
+		ControlCommandWindow: time.Hour,
+	}
+	limiter := buildControlCommandLimiter(cfg, quietLogger())
+	if limiter == nil {
+		t.Fatal("buildControlCommandLimiter returned nil for a positive burst")
+	}
+
+	decision, err := limiter.Allow(t.Context(), "controller-1", time.Now())
+	if err != nil {
+		t.Fatalf("first Allow returned an error: %v", err)
+	}
+	if !decision.Allowed {
+		t.Fatal("the first command was refused by a fresh limiter")
+	}
+	decision, err = limiter.Allow(t.Context(), "controller-1", time.Now())
+	if err != nil {
+		t.Fatalf("second Allow returned an error: %v", err)
+	}
+	if decision.Allowed || decision.RetryAfter <= 0 {
+		t.Errorf("second Allow = %+v, want a refusal with a positive RetryAfter for burst=1", decision)
+	}
+}
+
+// TestControlCommandLimiterIsSharedByControlDepsAndSweeper pins the production
+// wiring shape at the composition-root seam: buildApp builds one limiter, passes
+// it to buildControlDeps for ControlDeps.Rate, and stores that same value on app
+// for run() to hand to backgroundSweepers.control.
+func TestControlCommandLimiterIsSharedByControlDepsAndSweeper(t *testing.T) {
+	mainSource := productionSource(t, "main.go")
+	for _, snippet := range []string{
+		"controlCommandLimiter := buildControlCommandLimiter(cfg, logger)",
+		"buildControlDeps(st, presenceRegistry, controlStreams, cfg, controlCommandLimiter)",
+		"controlCommandLimiter: controlCommandLimiter,",
+		"control:         a.controlCommandLimiter,",
+	} {
+		if !strings.Contains(mainSource, snippet) {
+			t.Errorf("main.go does not contain the shared-limiter wiring %q", snippet)
+		}
+	}
+
+	depsSource := productionSource(t, "presence_control_deps.go")
+	if !strings.Contains(depsSource, "Rate: commandLimiter") {
+		t.Error("buildControlDeps does not assign the supplied limiter to ControlDeps.Rate")
+	}
+
+	cfg := &config.Config{ControlCommandBurst: 2, ControlCommandWindow: time.Minute}
+	limiter := buildControlCommandLimiter(cfg, quietLogger())
+	if limiter == nil {
+		t.Fatal("buildControlCommandLimiter returned nil for a positive burst")
+	}
+	deps := buildControlDeps(&store.PG{}, presence.New(), server.NewControlStreams(), cfg, limiter)
+	if any(deps.Rate) != any(limiter) {
+		t.Error("ControlDeps.Rate is not the limiter instance supplied by the composition root")
+	}
+	sweeperLimiter, ok := deps.Rate.(ratelimit.Limiter)
+	if !ok {
+		t.Fatal("ControlDeps.Rate does not implement ratelimit.Limiter")
+	}
+	sweepers := backgroundSweepers{control: sweeperLimiter}
+	if sweepers.control != limiter {
+		t.Error("the background sweeper does not receive the same limiter instance as ControlDeps.Rate")
+	}
+}
 
 // TestBuildControlDepsIsZeroWithoutADatabase: the no-database answer is a ZERO set, so
 // controlReady reports false and every /v1/control route answers 503 rather than

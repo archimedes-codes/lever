@@ -70,6 +70,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"time"
 
 	"github.com/archimedes-codes/lever/internal/auth"
@@ -197,12 +198,13 @@ type controlBeatRequest struct {
 	// three controlWill* members.
 	Will string `json:"will"`
 	// LANAddrs are the Target's own host:port hints for a LAN-direct data path,
-	// OPTIONAL. Each entry must be a valid host:port whose host is an RFC1918
-	// IPv4 address, an IPv6 link-local address in fe80::/10, or an IPv6 ULA in
-	// fd00::/8. At most 8 entries, each at most 64 bytes. Public addresses,
-	// loopback-only addresses, IPv4 link-local (169.254/16) and malformed values
-	// are refused with 400. The slice is validated here, not in internal/presence,
-	// because the package is a stdlib-only leaf and this is a wire policy.
+	// OPTIONAL. Each entry must be a valid host:port whose port is numeric and in
+	// 1..65535 and whose host is an RFC1918 IPv4 address, an IPv6 link-local address
+	// in fe80::/10, or an IPv6 ULA in fd00::/8. At most 8 entries, each at most 64
+	// bytes. Public addresses, loopback-only addresses, IPv4 link-local
+	// (169.254/16) and malformed values are refused with 400. The slice is validated
+	// here, not in internal/presence, because the package is a stdlib-only leaf and
+	// this is a wire policy.
 	LANAddrs []string `json:"lan_addrs,omitempty"`
 }
 
@@ -223,13 +225,14 @@ const controlLANAddrsMax = 8
 const controlLANAddrMaxBytes = 64
 
 // controlLANAddrRequiredMessage answers a beat whose lan_addrs entry is malformed,
-// oversized, or not a private address the LAN tier can use.
+// has a missing, non-numeric, or out-of-range port, is oversized, or is not a
+// private address the LAN tier can use.
 //
 // ONE message for the whole class, on controlWillRequiredMessage's stated rule:
 // the vocabulary is named in the MESSAGE so a client sending a public address
 // knows it is outside what the LAN tier accepts, rather than being told only that
 // the value was invalid.
-const controlLANAddrRequiredMessage = `each "lan_addrs" entry must be a host:port on an RFC1918 IPv4, ` +
+const controlLANAddrRequiredMessage = `each "lan_addrs" entry must be a host:port with a numeric port in 1..65535 on an RFC1918 IPv4, ` +
 	`IPv6 link-local (fe80::/10) or IPv6 ULA (fd00::/8) address, at most 8 entries of at most 64 bytes`
 
 // controlBeatResponse is what the beat answers: the expiry the lease now carries.
@@ -291,6 +294,15 @@ type controlTargetsResponse struct {
 	Truncated bool `json:"truncated"`
 }
 
+// controlLANLinkLocalPrefix and controlLANUniqueLocalPrefix are the two IPv6
+// ranges the LAN-direct tier accepts. Parsing them once at package load keeps
+// validation independent of string parsing on every beat; the prefixes are
+// constants by construction, so the MustParse panic is unreachable.
+var (
+	controlLANLinkLocalPrefix   = netip.MustParsePrefix("fe80::/10")
+	controlLANUniqueLocalPrefix = netip.MustParsePrefix("fd00::/8")
+)
+
 // controlLANAddrsValid validates the beat's LAN hints against the LAN tier's
 // address policy and reports whether every entry is acceptable.
 //
@@ -305,8 +317,13 @@ type controlTargetsResponse struct {
 //
 // Each entry must be a valid host:port (net.SplitHostPort), at most
 // controlLANAddrMaxBytes bytes, and there may be at most controlLANAddrsMax
-// entries. The host is parsed with netip.ParseAddr and checked against the three
-// allowed ranges.
+// entries. The port is not decorative: it must contain only ASCII digits and
+// its numeric value must be in 1..65535. net.SplitHostPort can return a
+// non-numeric port without an error (for example, "192.168.1.1:abc"), so the
+// port is parsed and range-checked explicitly. Bracketed IPv6 values with
+// trailing garbage, such as "[fd00::1]:evil:8080", are refused by the split or
+// the port check. The host is parsed with netip.ParseAddr and checked against
+// the three allowed ranges.
 func controlLANAddrsValid(addrs []string) bool {
 	if len(addrs) > controlLANAddrsMax {
 		return false
@@ -315,8 +332,11 @@ func controlLANAddrsValid(addrs []string) bool {
 		if len(addr) == 0 || len(addr) > controlLANAddrMaxBytes {
 			return false
 		}
-		host, _, err := net.SplitHostPort(addr)
+		host, portText, err := net.SplitHostPort(addr)
 		if err != nil {
+			return false
+		}
+		if !controlLANPortValid(portText) {
 			return false
 		}
 		ip, err := netip.ParseAddr(host)
@@ -328,6 +348,23 @@ func controlLANAddrsValid(addrs []string) bool {
 		}
 	}
 	return true
+}
+
+// controlLANPortValid reports whether portText is a decimal TCP port in the
+// range 1..65535. Splitting a host:port validates its shape but not its port:
+// SplitHostPort returns ":abc" and similar values without an error, so this
+// helper is the wire policy's numeric half.
+func controlLANPortValid(portText string) bool {
+	if portText == "" {
+		return false
+	}
+	for _, r := range portText {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	port, err := strconv.Atoi(portText)
+	return err == nil && port >= 1 && port <= 65535
 }
 
 // controlLANAddrAllowed reports whether ip is one of the three address ranges the
@@ -346,21 +383,9 @@ func controlLANAddrAllowed(ip netip.Addr) bool {
 	}
 	// IPv6: link-local fe80::/10 or ULA fd00::/8.
 	if ip.Is6() {
-		return controlLANAddrInPrefix(ip, "fe80::/10") || controlLANAddrInPrefix(ip, "fd00::/8")
+		return controlLANLinkLocalPrefix.Contains(ip) || controlLANUniqueLocalPrefix.Contains(ip)
 	}
 	return false
-}
-
-// controlLANAddrInPrefix reports whether ip is inside prefix.
-//
-// It is a helper rather than an inline netip.Prefix.Contains because the prefixes
-// are parsed once at package load and the check is a method call either way.
-func controlLANAddrInPrefix(ip netip.Addr, prefix string) bool {
-	p, err := netip.ParsePrefix(prefix)
-	if err != nil {
-		return false
-	}
-	return p.Contains(ip)
 }
 
 // handleControlBeat answers POST /v1/control/beat: refresh this device's lease and

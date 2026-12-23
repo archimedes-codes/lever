@@ -644,6 +644,32 @@ func TestControlBeatAcceptsValidPrivateLANHints(t *testing.T) {
 	}
 }
 
+// TestControlLANAddrsValidPortBoundaries pins both sides of the numeric port
+// contract without going through the router: 1 and 65535 are valid TCP ports,
+// while zero, 65536 and non-decimal spellings are not LAN hints.
+func TestControlLANAddrsValidPortBoundaries(t *testing.T) {
+	tests := []struct {
+		name string
+		addr string
+		want bool
+	}{
+		{"first port", "192.168.1.1:1", true},
+		{"last port", "[fd00::1]:65535", true},
+		{"zero port", "192.168.1.1:0", false},
+		{"port above range", "192.168.1.1:65536", false},
+		{"non-numeric port", "192.168.1.1:abc", false},
+		{"empty port", "192.168.1.1:", false},
+		{"garbage after bracketed IPv6", "[fd00::1]:evil:8080", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := controlLANAddrsValid([]string{tc.addr}); got != tc.want {
+				t.Errorf("controlLANAddrsValid(%q) = %v, want %v", tc.addr, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestControlBeatRejectsInvalidLANHints is the refusal table: public addresses,
 // loopback-only, IPv4 link-local, malformed host:port, oversized entries and too
 // many entries are all refused with 400, and no lease is written.
@@ -659,6 +685,12 @@ func TestControlBeatRejectsInvalidLANHints(t *testing.T) {
 		{"public IPv6", `{"will":"offline","lan_addrs":["[2001:db8::1]:8080"]}`},
 		{"malformed host:port", `{"will":"offline","lan_addrs":["not-an-address"]}`},
 		{"missing port", `{"will":"offline","lan_addrs":["192.168.1.1"]}`},
+		{"non-numeric port", `{"will":"offline","lan_addrs":["192.168.1.1:abc"]}`},
+		{"empty port", `{"will":"offline","lan_addrs":["192.168.1.1:"]}`},
+		{"zero port", `{"will":"offline","lan_addrs":["192.168.1.1:0"]}`},
+		{"port above the TCP range", `{"will":"offline","lan_addrs":["192.168.1.1:65536"]}`},
+		{"bracketed IPv6 with a garbage port", `{"will":"offline","lan_addrs":["[fd00::1]:evil:8080"]}`},
+		{"signed port", `{"will":"offline","lan_addrs":["192.168.1.1:+80"]}`},
 		{"empty entry", `{"will":"offline","lan_addrs":[""]}`},
 		{"oversized entry", `{"will":"offline","lan_addrs":["` + strings.Repeat("a", 100) + `:80"]}`},
 		{"too many entries", `{"will":"offline","lan_addrs":["192.168.1.1:80","192.168.1.2:80","192.168.1.3:80","192.168.1.4:80","192.168.1.5:80","192.168.1.6:80","192.168.1.7:80","192.168.1.8:80","192.168.1.9:80"]}`},

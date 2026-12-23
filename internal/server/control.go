@@ -337,6 +337,11 @@ func controlCommandFrame(command store.CommandRow) (ControlFrame, error) {
 // SendFrame hands one typed frame to every open stream for targetID that can take it, and
 // reports whether a stream was open at all.
 //
+// DATA IS TRUSTED-INTERNAL-ONLY. SendFrame validates Event against the closed event
+// vocabulary, but it does not constrain Data for CR/LF. Callers must pass JSON produced
+// by controlCommandFrame or another fixed server-side body, never request-supplied text;
+// writeSSE is the only place that spells the SSE framing.
+//
 // IT IS THE GENERALISED FORM OF SendCommand: SendCommand builds a CommandEnvelope and calls
 // this with EventCommand, and any future frame — a lease notice, a decision-request, a revoked
 // body — goes through the same path. The frame's event name is validated against the closed

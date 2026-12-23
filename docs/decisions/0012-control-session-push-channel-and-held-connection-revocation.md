@@ -526,19 +526,21 @@ Named so it is not read as covered here.
   eviction and TTLs; command-ledger retention; the mDNS stub; and the notification queue's
   at-least-once semantics, which R4 deliberately does not extend to a control channel.
 
-## Addendum: LAN-desktop R3 — the Target declares its LAN hints, and the answer rides the wire
+## Addendum: LAN-desktop wire hints and decision shape — R1–R4 and R3 are unchanged
 
 This addendum records two narrow widenings of the control surface, both of which were explicitly
-out of scope when this ADR was first written. Neither changes R1–R4; both are additions inside the
-existing vocabulary.
+out of scope when this ADR was first written. **R1–R4 and R3 are unchanged**: this addendum only
+records wire hints and decision shape. Neither changes those authority rules; both are additions
+inside the existing vocabulary.
 
 ### The Target declares `lan_addrs` at beat time
 
 **`POST /v1/control/beat` accepts an optional `lan_addrs` array** — at most 8 entries, each at most
-64 bytes, each a valid `host:port` whose host is an RFC1918 IPv4 address, an IPv6 link-local address
-in `fe80::/10`, or an IPv6 ULA in `fd00::/8`. Public addresses, loopback-only addresses, IPv4
-link-local (`169.254/16`) and malformed values are refused with **400**. The hints are stored on the
-presence lease and returned by `GET /v1/control/targets` as `lan_addrs` on each target.
+64 bytes, each a valid `host:port` whose port is decimal and in `1..65535`, and whose host is an
+RFC1918 IPv4 address, an IPv6 link-local address in `fe80::/10`, or an IPv6 ULA in `fd00::/8`.
+Public addresses, loopback-only addresses, IPv4 link-local (`169.254/16`), missing or non-numeric
+ports, and out-of-range ports such as `0` and `65536` are refused with **400**. The hints are stored
+on the presence lease and returned by `GET /v1/control/targets` as `lan_addrs` on each target.
 
 **Why this is narrow and why it is safe.** The LAN-direct tier is an optimisation that may silently
 not happen (`docs/research/remote-control-design.md`): two desktops on one subnet need no STUN, no

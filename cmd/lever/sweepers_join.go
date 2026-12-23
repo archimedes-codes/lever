@@ -9,7 +9,7 @@
 // wait, the eight joins themselves (joinBackgroundSweepers), joinSweeper's one-channel
 // read, and the test-side pair that performs both in the order a test has to perform them
 // in. What stays in sweepers.go is what happens BEFORE them: the collaborator set
-// (backgroundSweepers, seventeen fields, eight of them collaborators), the function that
+// (backgroundSweepers, eighteen fields, eight of them collaborators), the function that
 // STARTS the goroutines and declares their channels (startBackgroundSweepers), the join
 // ORDER's argument, and the session sweeper's own three functions. The split is not by
 // length — both halves are mostly comment — it is that "which collaborators exist", "in
@@ -119,7 +119,7 @@ func startAndJoinSweepers(ctx context.Context, sweepers backgroundSweepers,
 //
 // IT WAITS WITH NO TIMEOUT, which is the fact the join-order argument in
 // startBackgroundSweepers' comment turns on: a join is either answered or waited for
-// forever, so the eighth sweeper's probe carries a deadline of its own
+// forever, so the storage sweeper's probe carries a deadline of its own
 // (storageStatTimeout, in sweeper_storage.go) and every OTHER sweeper in the set is safe
 // here only because its work is a bounded statement. Cited by symbol rather than by line
 // for the reason this file's header gives.

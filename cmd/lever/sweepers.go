@@ -33,9 +33,9 @@
 // server package would outlive the store it sweeps, which is a use-after-close
 // rather than a leak — and no health check shows it.
 //
-// THE SET IS EIGHT NOW, AND THE EIGHTH IS THE STORAGE TRIPWIRE (sweeper_storage.go). It
-// is the only one of the eight whose subject is a CATALOG READ rather than a row or a
-// piece of memory, and the only one that carries a DEADLINE of its own
+// THE SET IS EIGHT NOW, AND THE STORAGE TRIPWIRE (sweeper_storage.go) IS THE
+// CATALOG-READ MEMBER: it is the only one of the eight whose subject is a CATALOG READ
+// rather than a row or a piece of memory, and the only one that carries a DEADLINE of its own
 // (storageStatTimeout), because pg_relation_size takes ACCESS SHARE and so blocks behind
 // any ACCESS EXCLUSIVE holder. The presence registry remains the only one that sweeps
 // memory rather than a table, and the only one whose goroutine is started and joined by a
@@ -196,7 +196,7 @@ type sessionSweeper interface {
 // `pairing` and `pairingInterval` fields, exactly as it starts this file's session loop.
 
 // backgroundSweepers are the EIGHT goroutines run() starts and joins. They are one
-// struct rather than six call sites because the JOIN ORDER is the property being
+// struct rather than eight call sites because the JOIN ORDER is the property being
 // owned: every sweeper has to be stopped and waited for before the store is
 // closed, and one function is one place to read that off.
 //
@@ -227,7 +227,7 @@ type backgroundSweepers struct {
 	login ratelimit.Limiter
 	// control is the control command budget's limiter — a THIRD instance, keyed on
 	// the controller device id rather than the client address. Nil when the burst
-	// is zero (disabled). It is the SAME value Deps.Control.Rate holds, so the
+	// is non-positive (disabled). It is the SAME value Deps.Control.Rate holds, so the
 	// route's bound and the sweeper's eviction are one limiter rather than two.
 	control ratelimit.Limiter
 	// queue drains the notification outbox. Nil when there is no database, and the nil
@@ -259,8 +259,8 @@ type backgroundSweepers struct {
 	// struct departs from notifyQueueFor's rule and the departure is deliberate:
 	// the value is built by ONE constructor (presence.New) that can only return a
 	// usable registry, so there is no typed-nil conversion to guard, and taking the
-	// interface keeps the JOIN free of internal/presence — the SET's other six
-	// collaborators are named by their own packages and the registry is the only one
+	// interface keeps the JOIN free of internal/presence — the other collaborators
+	// are named by their own packages and the registry is the only one
 	// reached through a capability rather than a concrete type. runPresenceSweeper
 	// checks for nil at its own top, so a nil here is one Info line and no goroutine.
 	presence presence.Registry
@@ -317,9 +317,9 @@ type backgroundSweepers struct {
 	//
 	// Production leaves it NIL and run() — the only caller — never fills it, so every
 	// send is guarded by a nil check: an unguarded send to a nil channel blocks forever,
-	// which would hang the process rather than go unobserved. The field is the sixth seam
-	// of this struct that a test fills (sessionsEntered is the first) and the only one
-	// whose whole purpose is the ORDER rather than a single sweeper's exit.
+	// which would hang the process rather than go unobserved. This is a test-only seam on
+	// this struct and the only one whose whole purpose is the ORDER rather than a single
+	// sweeper's exit.
 	joined chan<- string
 	// sessionsEntered, when non-nil, is closed when the session sweeper's
 	// goroutine starts. It exists so a test can prove the goroutine was started
@@ -348,7 +348,7 @@ type backgroundSweepers struct {
 // IT STARTS THE GOROUTINES AND IT DOES NOT WAIT FOR THEM, and the split is the
 // difference between a sweeper that runs and a sweeper that runs at shutdown. The
 // work used to be one function called as `defer startBackgroundSweepers(...)`: a defer
-// runs its function when the enclosing function RETURNS, so all six goroutines were
+// runs its function when the enclosing function RETURNS, so all eight goroutines were
 // started on the way out and none of them swept while the server served — the
 // notification outbox drained only once the process was already going away, and the
 // presence leases this card added never expired at all. Start and join are two
@@ -373,7 +373,7 @@ func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) b
 	//
 	// THERE IS NO `defer stopSweep()` IN THIS FUNCTION, and its absence is half of the fix
 	// this file exists for. A defer in a function that STARTS goroutines cancels them the
-	// moment the function RETURNS, which is before any of them has swept: the six goroutines
+	// moment the function RETURNS, which is before any of them has swept: the eight goroutines
 	// were born into an already-cancelled context, took the ctx.Done() arm of their own
 	// loops on their first select, and never ticked. MEASURED, with a log line at the top
 	// of the notify worker's goroutine: sweepCtx.Err() was `context canceled` when the
@@ -426,15 +426,9 @@ func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) b
 	// WHAT IS PINNED INSTEAD, and it does not touch the clock:
 	// TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder observes the eight
 	// joinSweeper calls through the `joined` seam on backgroundSweepers and asserts the
-	// sequence queue, claim, login, SYNC STORAGE, session, pairing, presence. MEASURED by
-	// mutation on this tree: deleting the presence join line — together with its
-	// announcement, which is the only way the seam can see a join that is not there —
-	// reddens it at -count=5 under -race with "runBackgroundSweepers made 5 joins, want 6",
-	// and swapping the claim and login joins reddens it with "join 2 of 6 was \"login
-	// budget\", want \"claim budget\"". Both mutations were restored, and the storage join
-	// was measured the same way by the card that added it: deleting
-	// `join("sync storage sweeper", storageDone)` reddens the pin with "made 6 joins, want
-	// 7", and moving it after the presence join reddens it with the sequence.
+	// sequence queue, claim, login, control command budget, SYNC STORAGE, session, pairing, presence.
+	// Deleting a join or swapping two joins reddens this pin because the observed
+	// sequence no longer matches the documented one.
 	//
 	// WHAT THAT PIN DOES NOT SAY, recorded rather than papered over: it cannot express
 	// "this join waits for a slow collaborator", because the observation is the join's
@@ -443,24 +437,19 @@ func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) b
 	// accident; the duration property is the one the measurement above shows no test can
 	// hold.
 	//
-	// WHAT A LATER CARD CLOSED HERE, and what it left. The six joins used to be an
+	// WHAT A LATER CARD CLOSED HERE, and what it left. The joins used to be an
 	// `if joined != nil { joined <- name }` guard followed by its joinSweeper, and that
 	// PAIR was only a proxy for the sequence: a joinSweeper moved above its announcement,
-	// the six announcements batched ahead of the joins, or the pairs factored into a helper
+	// the announcements batched ahead of the joins, or the pairs factored into a helper
 	// taking the name once all left the pin GREEN while the documented join no longer
-	// happened at that point. MEASURED, the first of them: with the pairs restored to the
-	// old shape and the presence joinSweeper moved ABOVE its announcement, the pin reported
-	// `ok` at -count=5 under -race — the false green is real, not hypothetical. announce+join
-	// is one closure call now (`join(name, done)` sends and then joins), so the pairing is
-	// no longer something a reader has to check and each sweeper's name is spelled once
-	// instead of twice.
+	// happened at that point. announce+join is one closure call now (`join(name, done)`
+	// sends and then joins), so the pairing is no longer something a reader has to check
+	// and each sweeper's name is spelled once instead of twice.
 	//
-	// WHAT THE REFACTOR STILL PINS, re-measured on the new shape: deleting one `join(...)`
-	// line reddens the pin at -count=5 under -race with "runBackgroundSweepers made 5 joins,
-	// want 6", and swapping the claim and login lines reddens it with "join 2 of 6 was
-	// \"login budget\", want \"claim budget\"". Both mutations were restored. WHAT REMAINS
-	// UNPINNED is the DURATION gap above; the pairing hole is closed rather than documented,
-	// and the absent-collaborator route at the end of this block is still open.
+	// WHAT THE REFACTOR STILL PINS: deleting one `join(...)` line or swapping two joins
+	// reddens the pin because the observed sequence changes. WHAT REMAINS UNPINNED is the
+	// DURATION gap above; the pairing hole is closed rather than documented, and the
+	// absent-collaborator route at the end of this block is still open.
 	//
 	// The absent-collaborator route is still not covered by any of them: a
 	// field left out of a test literal starts nothing, joins nothing and reddens nothing,
@@ -526,11 +515,11 @@ func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) b
 		}()
 	}
 	if sweepers.presence != nil {
-		// The sixth, and the only one whose goroutine owns a join of ITS OWN as well as
+		// The presence registry, and the only one whose goroutine owns a join of ITS OWN as well as
 		// the one this function performs: runPresenceSweeper starts the ticker goroutine
 		// and waits for it before returning, so the goroutine below wraps that join and
-		// presenceDone is what makes the OUTER goroutine joinable like the other five
-		// (the storage sweeper, started below this one, is the eighth).
+		// presenceDone is what makes the OUTER goroutine joinable like the other collaborators
+		// (the storage sweeper, started below this one, is also in the set).
 		// Both waits are real: the inner one stops the ticker before it returns, and the
 		// outer one is what a missing joinSweeper line would leak.
 		//
@@ -564,7 +553,7 @@ func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) b
 		// property is a KNOWN GAP recorded in the hand-declared-group block above rather
 		// than a pin that passes for the wrong reason.
 		//
-		// The nil check here is the same guard the other five take. runPresenceSweeper
+		// The nil check here is the same guard the other collaborators take. runPresenceSweeper
 		// answers a nil registry with one Info line and no goroutine, so the two agree
 		// on what a nil means rather than disagreeing about who says so.
 		presenceDone = make(chan error, 1)
@@ -584,7 +573,7 @@ func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) b
 		}()
 	}
 	if sweepers.storage != nil {
-		// THE EIGHTH, STARTED LAST AND JOINED THIRD, and the two orders are not the same
+		// The storage collaborator is started last and joined third, and the two orders are not the same
 		// fact: the start order is append-at-the-end because nothing depends on it, and the
 		// join order puts this entry third because its statement can still be WAITING ON A
 		// LOCK when the join begins, which puts it with the entries whose work is still in
@@ -689,7 +678,7 @@ func startBackgroundSweepers(ctx context.Context, sweepers backgroundSweepers) b
 	// the slowest one ahead of them rather than waiting for each independently.
 	// AGENTS.md's "no goroutine may outlive the process" is about the process, and this
 	// is the same rule pointed at the shutdown: whoever is joined first is the one whose
-	// wait cannot hold up the six behind it, and the entries that can still be mid-sweep
+	// wait cannot hold up the seven behind it, and the entries that can still be mid-sweep
 	// or mid-wait are the ones that go first. The budgets are joined SECOND and THIRD —
 	// not first — so "the front of the list" is not a rule a reader can derive from the
 	// starts, and that is the whole reason the order is written out.
