@@ -917,7 +917,8 @@ verbatim. A miss is **200**, not 404, with `has_vault_key:false` and every other
 | --- | --- | --- |
 | **200 OK** | the five keys above | The row exists, or the miss shape above when it does not. |
 | **401 Unauthorized** | the middleware's fixed authentication error | No bearer token, wrong scheme, or invalid token. |
-| **403 Forbidden** | `{"error":"the device has no user, so it cannot sync records"}` | The authenticated device has no owner. A production scope-refusal 403 is not reachable here because both vocabulary members are admitted. |
+| **403 Forbidden** | `{"error":"the device has no user, so it cannot sync records"}` | The authenticated device has no owner and its scope covers the route; answered by the handler. |
+| **403 Forbidden** | `{"error":"insufficient scope"}` with `WWW-Authenticate: Bearer, error="insufficient_scope", scope="lever:device lever:sync"` | The token is valid but its scope is not one of the two admitted values; answered by the middleware before the handler runs. |
 | **429 Too Many Requests** | the throttle's fixed error | The route's concurrency throttle refuses the request. |
 | **500 Internal Server Error** | `{"error":"the sync records could not be read or written"}` | The bundle read failed. The log carries the error type only, never the response body or key material. |
 | **503 Service Unavailable** | `{"error":"sync is unavailable: no database (LEVER_DATABASE_URL) is configured"}` when `Deps.Sync` is nil; otherwise the middleware's fixed `token lookup failed` or `route scope is not declared` | `Deps.Sync` is nil, the middleware cannot perform token lookup, or the route scope is not declared. |
