@@ -45,6 +45,16 @@ to the existing 14-day dead-letter retention. These delivery outcomes do **not**
 reverse or redeliver the skipped channel after credentials are repaired. A key change without a
 re-wrap therefore strands BOTH classes, and the re-wrap must cover both.
 
+**Current queued-delivery addendum (2026-12-23).** ADR 0016 remains accepted history; its
+per-channel wording is read together with this current operational contract. A broken per-user
+credential skips only that channel and logs an error record with the user id, channel and error
+type. If another channel accepts the message, the queue row completes. If no usable destination
+remains, the empty fan-out produces `CauseChannelDisabled`, the queue parks the row with class
+`channel_off`, and the parking path logs `notify: queue parked a row` with the kind, user id,
+attempt count and class. Parked rows remain subject to the existing 14-day dead-letter retention.
+Operators must therefore inspect both the per-channel skip records and the parking record when no
+destination remains; a skipped channel is not itself a successful delivery.
+
 ### 3. The safe action available with zero new code is to UNSET the key and restart.
 
 If you need to stop the exposure NOW, before a re-wrap can be arranged: remove
