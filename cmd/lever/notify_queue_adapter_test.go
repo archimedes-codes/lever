@@ -97,8 +97,9 @@ func TestQueueStoreAdapterDelegatesOutcomesToTheStore(t *testing.T) {
 }
 
 // TestQueueRowFromStoreConvertsAStoreRowToAQueueRow pins rule 1: a
-// store.NotificationRow becomes a notify.QueueRow with the same four fields,
-// and the result is the queue's OWN type — the queue's type assertion in
+// store.NotificationRow becomes a notify.QueueRow with the same row fields
+// (id, user id, kind, attempts, send_attempts, infra_attempts), and the result
+// is the queue's OWN type — the queue's type assertion in
 // DrainOne is the real one, not a fixture's convenience.
 func TestQueueRowFromStoreConvertsAStoreRowToAQueueRow(t *testing.T) {
 	storeRow := store.NotificationRow{ID: "row-1", UserID: "user-1", Kind: "question", Attempts: 2, SendAttempts: 3, InfraAttempts: 4}

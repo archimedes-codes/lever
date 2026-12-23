@@ -83,7 +83,9 @@ type Queue struct {
 	sleep QueueSleep
 	// batch is how many rows one claim takes; zero means QueueBatchLimit.
 	batch int
-	// max is the attempt budget; zero means QueueMaxAttempts.
+	// max is the PROVIDER-SEND budget; zero means QueueMaxAttempts. It caps
+	// send_attempts, never the claim counter attempts — a row claimed many
+	// times with send_attempts still zero has spent no provider budget.
 	max int
 }
 
@@ -472,11 +474,14 @@ func (q *Queue) recoverInfrastructure(ctx context.Context, row QueueRow) {
 
 // park dead-letters one row and logs the ONE line that describes it.
 //
-// THE LINE CARRIES THE KIND, THE USER ID, THE ATTEMPT COUNT AND THE CLASS, AND NO
-// ADDRESS AND NO ERROR TEXT. Both omissions are the same decision seen from two sides:
-// a retained dead row is durable PII in a tree that already flags recipient addresses in
-// logs as a problem, and url.Error.Error() embeds the full request URL — which for
-// Discord and Slack IS the token.
+// THE LINE CARRIES THE KIND, THE USER ID, THE THREE COUNTERS (attempts,
+// send_attempts, infra_attempts) AND THE CLASS, AND NO ADDRESS AND NO ERROR
+// TEXT. Both omissions are the same decision seen from two sides: a retained
+// dead row is durable PII in a tree that already flags recipient addresses in
+// logs as a problem, and url.Error.Error() embeds the full request URL — which
+// for Discord and Slack IS the token. The counters are the operator's
+// vocabulary per ADR 0018 decision 5: attempts is the claim fence, send_attempts
+// is the provider budget, infra_attempts is the pre-send infrastructure count.
 func (q *Queue) park(ctx context.Context, row QueueRow, class string) {
 	if err := q.store.ParkNotification(ctx, row.ID, row.Attempts, class); err != nil {
 		q.logger.Error("notify: queue could not park a row",
@@ -484,7 +489,8 @@ func (q *Queue) park(ctx context.Context, row QueueRow, class string) {
 		return
 	}
 	q.logger.Error("notify: queue parked a row",
-		"kind", row.Kind, "user_id", row.UserID, "attempts", row.Attempts, "class", class)
+		"kind", row.Kind, "user_id", row.UserID, "attempts", row.Attempts,
+		"send_attempts", row.SendAttempts, "infra_attempts", row.InfraAttempts, "class", class)
 }
 
 // pause is the queue's wait, and it is a method rather than a free function so a

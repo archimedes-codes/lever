@@ -15,9 +15,11 @@ import "context"
 // hand it a fake.
 //
 // A resolver that returns an error is a STORE/READ failure, not a row failure:
-// the queue logs the error's TYPE and leaves the row for lease recovery rather
-// than parking it. Broken credentials are skipped by the adapter itself (it
-// returns only the channels it could build), so the queue never sees them.
+// the queue logs the error's TYPE and routes the row through infrastructure
+// recovery (a reschedule with full-jitter backoff and the fixed class
+// "infrastructure") rather than parking it. Broken credentials are skipped by
+// the adapter itself (it returns only the channels it could build), so the
+// queue never sees them.
 type QueueChannelResolver interface {
 	// ChannelsForUser returns the notifiers for one user's enabled per-user
 	// channels, in a fixed order. An empty slice means the user has no usable

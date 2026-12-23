@@ -1042,9 +1042,12 @@ including expired-lease reclamation, and used by every outcome statement's
 only by the fenced `MarkSendAttempted` authorization immediately before a provider send, and the only
 value compared against the cap); and `infra_attempts` is the pre-send infrastructure count (incremented
 by `RescheduleInfrastructure` on confirmed pre-send address/resolver/lease/send-authorization errors).
+Migration 0014 adds `send_attempts` and `infra_attempts` as `integer NOT NULL DEFAULT 0`, and adds the
+new recovery methods `MarkSendAttempted`, `RescheduleInfrastructure`, and `RefreshNotificationLease`.
 A confirmed pre-send infrastructure failure reschedules the row to `pending` with full-jitter
 infrastructure backoff and the fixed class `infrastructure` — there is no infrastructure cap and no
-infrastructure dead-letter class, and the worker does not pause for it. Infrastructure-only rows are
+infrastructure dead-letter class, and the worker does not pause for it. The reschedule clears
+`locked_until` so the row is immediately claimable again. Infrastructure-only rows are
 not covered by the 14-day terminal purge (only terminal `sent`/`dead` rows are purged), and no new
 operator route or manual replay is introduced. A process crash between a successful send
 authorization and the provider send conservatively consumes one send attempt — the unavoidable

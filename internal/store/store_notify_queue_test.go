@@ -529,11 +529,11 @@ func TestRecoveryCounterStatementsAreFencedToTheCurrentClaim(t *testing.T) {
 //
 // 0009's section 2 is the argument: a `to` column would void the at-rest property for
 // ONE column, because a dump of this table would then yield every human's address. The
-// row's four fields are pinned by NAME so the assertion is about the set and not about
-// the count — a fifth field that is not an address fails on the name list rather than on
+// row's six fields are pinned by NAME so the assertion is about the set and not about
+// the count — a seventh field that is not an address fails on the name list rather than on
 // a length, and the failure message says which field appeared.
 //
-// cmd/lever's row-seam test pins the same four names PLUS their order and types against
+// cmd/lever's row-seam test pins the same six names PLUS their order and types against
 // notify.QueueRow; this one pins that none of them is a recipient.
 func TestNotificationRowCarriesNoAddress(t *testing.T) {
 	rowType := reflect.TypeOf(NotificationRow{})

@@ -154,7 +154,11 @@ func TestDrainOneRoutesPreSendInfrastructureErrorsThroughRescheduleInfrastructur
 // infrastructure reschedule: the row was rescheduled (not parked, not
 // completed) with the fixed class "infrastructure" and the claim's attempts
 // fence, and the reschedule carried infraAttempts+1 as the new infrastructure
-// count with a full-jitter not_before inside the documented bound.
+// count with a full-jitter not_before inside the documented bound. The lower
+// bound uses a small explicit tolerance: full jitter is never negative, but a
+// valid near-zero draw measured against "now" can read slightly negative after
+// the pass completes, so the tolerance absorbs that wall-clock skew without
+// weakening the ceiling proof.
 func assertInfrastructureReschedule(t *testing.T, store *fakeQueueStore, id string, attempts, priorInfra int) {
 	t.Helper()
 
@@ -186,11 +190,15 @@ func assertInfrastructureReschedule(t *testing.T, store *fakeQueueStore, id stri
 	}
 	// The backoff is full jitter over infraAttempts+1: it is inside
 	// min(QueueBackoffCap, QueueBackoffBase*2^priorInfra) and never negative.
+	// The ceiling is the proof; the lower bound allows a small explicit
+	// tolerance so a valid near-zero jitter draw cannot fail through the
+	// wall-clock time the pass took to reach this assertion.
+	const tolerance = 5 * time.Second
 	ceiling := min(QueueBackoffCap, QueueBackoffBase*time.Duration(int64(1)<<uint(priorInfra)))
 	wait := time.Until(got.notBefore)
-	if wait < 0 || wait > ceiling {
-		t.Errorf("not_before is %v from now, want a full-jitter wait inside [0, %v] for infra attempt %d",
-			wait, ceiling, priorInfra+1)
+	if wait < -tolerance || wait > ceiling {
+		t.Errorf("not_before is %v from now, want a full-jitter wait inside [-%v, %v] for infra attempt %d",
+			wait, tolerance, ceiling, priorInfra+1)
 	}
 }
 
@@ -423,8 +431,11 @@ func TestDrainOneProviderCapReadsSendAttemptsNotAttempts(t *testing.T) {
 			t.Errorf("class = %q, want %q: a row claimed with a spent provider budget parks as attempts_exhausted",
 				parked[0].class, "attempts_exhausted")
 		}
-		if len(rescheduled) != 0 && len(store.infrastructure) != 0 {
-			t.Errorf("rescheduled=%+v infrastructure=%+v, want neither: a spent provider budget parks", rescheduled, store.infrastructure)
+		if len(rescheduled) != 0 {
+			t.Errorf("rescheduled = %+v, want none: a spent provider budget parks without a provider reschedule", rescheduled)
+		}
+		if len(store.infrastructure) != 0 {
+			t.Errorf("infrastructure reschedules = %+v, want none: a spent provider budget parks without an infrastructure reschedule", store.infrastructure)
 		}
 		if address.calls != 0 {
 			t.Errorf("NotifyAddress was reached %d time(s), want 0: the cap check runs before address resolution", address.calls)
@@ -465,6 +476,11 @@ func TestDrainOneProviderCapReadsSendAttemptsNotAttempts(t *testing.T) {
 		inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP5xx}}}
 		q := newTestQueue(store, address, inner)
 
+		// The ceiling is the proof; the lower bound allows a small explicit
+		// tolerance so a valid near-zero jitter draw cannot fail through the
+		// wall-clock time the pass took to reach this assertion.
+		const tolerance = 5 * time.Second
+		ceiling := min(QueueBackoffCap, QueueBackoffBase*4)
 		if _, err := q.DrainOne(context.Background()); err != nil {
 			t.Fatalf("DrainOne failed: %v", err)
 		}
@@ -480,10 +496,10 @@ func TestDrainOneProviderCapReadsSendAttemptsNotAttempts(t *testing.T) {
 		// base*2^(3-1) = 4*base — the post-send count, not the pre-send row
 		// copy of 2. A ceiling of 2*base would mean the pre-send count leaked
 		// into provider policy.
-		ceiling := min(QueueBackoffCap, QueueBackoffBase*4)
 		wait := time.Until(rescheduled[0].notBefore)
-		if wait < 0 || wait > ceiling {
-			t.Errorf("not_before is %v from now, want a full-jitter wait inside [0, %v] for send attempt 3", wait, ceiling)
+		if wait < -tolerance || wait > ceiling {
+			t.Errorf("not_before is %v from now, want a full-jitter wait inside [-%v, %v] for send attempt 3",
+				wait, tolerance, ceiling)
 		}
 		// AND THE LOWER BOUND: a ceiling of base*2^(2-1) = 2*base would mean the
 		// pre-send count was used. The draw must be able to exceed 2*base, which

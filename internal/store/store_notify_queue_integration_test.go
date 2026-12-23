@@ -17,8 +17,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// The notification queue against a real PostgreSQL: the five claims only a database can
-// make. Its twin, store_notify_queue_test.go, covers the same six methods with no
+// The notification queue against a real PostgreSQL: the claims only a database can
+// make. Its twin, store_notify_queue_test.go, covers the same methods with no
 // database and pins the SQL's SHAPE; what is left for here is what a shape cannot say.
 //
 // Both files carry the `integration` build tag AND skip without LEVER_DATABASE_URL, so

@@ -37,16 +37,16 @@
 // WHAT IS NOT HERE: no worker, no sweeper, no LEVER_ variable and no retry policy.
 // The background goroutine that calls ClaimNotifications is cmd/lever's (a FIFTH
 // sweeper, joined by runBackgroundSweepers, per cmd/lever/sweepers.go's rule that
-// internal/server must never start one), and this file's half is the six statements
+// internal/server must never start one), and this file's half is the statements
 // it reaches through. 0009's section 8 is the map.
 //
-// THE SIX STATEMENTS ARE SPREAD OVER TWO FILES, and the split is AGENTS.md's 600-line
+// THE STATEMENTS ARE SPREAD OVER TWO FILES, and the split is AGENTS.md's 600-line
 // tripwire rather than a preference: this file crossed it in the same commit that gave
 // the claim its expired-lease arm and the reschedule its `status = 'pending'`. The seam
 // is the subject — store_notify_queue.go holds the CLAIM and the REQUEUE (the two
 // statements that move a row) plus the attempt cap the schema defaults to, and THIS
-// file holds the row's shape, the ENQUEUE and the three statements that take a row OUT
-// of the queue (complete, park, purge). Both are package-private, so the six methods'
+// file holds the row's shape, the ENQUEUE and the statements that take a row OUT
+// of the queue (complete, park, purge). Both are package-private, so the methods'
 // signatures and their caller's view of them are unchanged.
 package store
 

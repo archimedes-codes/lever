@@ -511,8 +511,9 @@ parked-row ERROR line — so "retried rather than dropped" means "retried up to 
 dead-lettered where an operator can see it", never "dropped silently" or guaranteed delivered. A
 PERMANENT verdict — a 4xx other than 429, a redirect, a revoked webhook — parks on the FIRST attempt
 rather than burning the budget on an answer that cannot change. A row whose worker died mid-send is
-reclaimed once its lease expires, at the attempt count it had already reached rather than with a
-fresh budget.
+reclaimed once its lease expires: the claim increments `attempts` as the claim fence while
+`send_attempts` carries forward the provider budget the row already spent, so reclamation does not
+grant a fresh provider budget.
 
 **THE ATTEMPT CAP MEANS PROVIDER SENDS, NOT CLAIMS (ADR 0018).** The queue carries three counters:
 `attempts` (the claim/fence counter, incremented on every claim including reclamation), `send_attempts`

@@ -19,8 +19,8 @@
 // the loop that actually runs (TestRunNotifyQueueTreatsAMissingTableAsDisabled, over
 // runBackgroundSweepers).
 //
-// THE SIX STATEMENTS DrainOne REACHES THROUGH ARE NOT HERE EITHER. Two of them — the
-// claim and the reschedule — live in internal/store/store_notify_queue.go and four in
+// THE EIGHT STATEMENTS DrainOne REACHES THROUGH ARE NOT HERE EITHER. Three of them — the
+// claim, the reschedule, and the send authorization — live in internal/store/store_notify_queue.go and five in
 // store_notify_queue_rows.go, split along that seam when the first file crossed
 // AGENTS.md's 600-line tripwire.
 //

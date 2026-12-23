@@ -30,8 +30,8 @@ import (
 // tooling picks, so the package's own argument — why the methods are on *PG rather
 // than on the Store interface, why the row carries no address, why the seam across
 // internal/notify is `any` and must not be typed — sits at the top of the file that
-// holds the row and the four statements a reader meets first. This file's doc is about
-// THIS file's two statements and the number the schema's cap defaults to.
+// holds the row and the statements a reader meets first. This file's doc is about
+// THIS file's statements and the number the schema's cap defaults to.
 
 // QueueMaxAttempts is how many times a queued notification is attempted before it is
 // parked.
@@ -176,7 +176,8 @@ RETURNING q.id, q.user_id, q.kind, q.attempts, q.send_attempts, q.infra_attempts
 // CLAIM increments the counter (claimNotificationsSQL's `attempts = q.attempts + 1`)
 // and it is the only statement that does; a second increment per attempt would
 // double-count and park a notification at half its budget. The counter is a property
-// of CLAIMS and not of outcomes, so this statement writes four columns and not five.
+// of CLAIMS and not of outcomes, so this statement writes only the columns the
+// reschedule needs and never the claim fence.
 //
 // `not_before` IS $2 AND IT IS THE CALLER'S. This is the one place in the tree where
 // a Go clock legitimately enters a timestamp column, and the difference from
