@@ -159,6 +159,14 @@ func TestFanoutMixedUnclassifiableRetriesBesidePermanent(t *testing.T) {
 				permanent(),
 			},
 		},
+		{
+			name:  "CauseUnknown with a RetryAfter beside a permanent 401",
+			cause: CauseUnknown,
+			channels: []Notifier{
+				permanent(),
+				mixedChannel("slack", QueueOutcome{Cause: CauseUnknown, RetryAfter: 65 * time.Second}, "notify: slack: an unknown failure with a wait"),
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
@@ -169,13 +177,20 @@ func TestFanoutMixedUnclassifiableRetriesBesidePermanent(t *testing.T) {
 				t.Fatal("Send() = nil with every enabled channel failing, want an error")
 			}
 			outcome := outcomeFromError(err)
+			if outcome.Cause != tc.cause {
+				t.Errorf("outcomeFromError(Send()).Cause = %v (%q), want %v (%q): the retryable "+
+					"channel's cause must survive beside a permanent one", outcome.Cause, classOf(outcome.Cause), tc.cause, classOf(tc.cause))
+			}
 			if got := causeDecision(outcome.Cause); got != QueueRetry {
 				t.Errorf("the aggregate cause %v (%q) is classified %v, want QueueRetry: an "+
 					"unclassifiable failure beside a permanent one must retry", outcome.Cause, classOf(outcome.Cause), got)
 			}
-			decision, _, _ := QueueNext(1, QueueMaxAttempts, outcome)
+			decision, notBefore, _ := QueueNext(1, QueueMaxAttempts, outcome)
 			if decision != QueueRetry {
 				t.Errorf("QueueNext decided %v, want QueueRetry", decision)
+			}
+			if outcome.RetryAfter == 65*time.Second && notBefore < 65*time.Second {
+				t.Errorf("notBefore = %v, below the preserved 65s RetryAfter floor", notBefore)
 			}
 		})
 	}

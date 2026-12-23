@@ -65,6 +65,7 @@ func TestDrainOneMixedFailureRetriesThenParksAtTheCap(t *testing.T) {
 	logger := newTestLogger(&buf)
 	fanout := NewFanout(logger, permanent, transient)
 	q := newTestQueue(store, address, fanout)
+	q.logger = logger
 
 	// Attempts 1-7: each provider failure reschedules under the transient
 	// cause, with the 65 s RetryAfter as a floor over the full-jitter backoff.
@@ -180,6 +181,9 @@ func TestDrainOneMixedFailureRetriesThenParksAtTheCap(t *testing.T) {
 	// recipient address, or channel error text. The direct aggregate-error
 	// assertions live in fanout_mixed_test.go.
 	logged := buf.String()
+	if !strings.Contains(logged, "notify: queue parked a row") {
+		t.Errorf("the queue worker's parked-row log is missing:\n%s", logged)
+	}
 	for _, forbidden := range []string{
 		fakeToken, discordHost, discordWebhookPath, "hooks.slack.com", "dev@example.com", "human@example.com",
 		"401 unauthorized", "http 401", "http 429",

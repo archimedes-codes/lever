@@ -101,7 +101,3 @@ The implementation is complete only when tests prove:
 - the exhausted mixed row retains the selected transient class and remains subject to the existing retention sweep;
 - aggregate errors and logs still contain no channel error text, recipient address, host, URL, or credential; and
 - existing validation, disabled-channel, infrastructure-recovery, and synchronous HTTP tests remain green.
-
-## Open questions / next step
-
-No design questions remain. The next session should produce an implementation plan from this document, using test-first changes in `internal/notify` and the scoped ADR 0018 amendment. It should also create any requested follow-up cards before merging PR #13; this design does not itself merge or modify PR #13.
