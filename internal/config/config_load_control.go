@@ -1,6 +1,15 @@
-// The control-session environment keys: LEVER_CONTROL_COMMAND_WINDOW and the
-// control family's loader registrations, split out of config_load.go when that
-// file crossed AGENTS.md's 600-line tripwire.
+// Package config loads lever's runtime configuration from environment
+// variables. It is a leaf package: everything may import it, it imports
+// nothing of ours.
+//
+// Every value has a default that lets lever boot with an empty environment,
+// because the local development loop and the automated tests must run without
+// PostgreSQL or SMTP. A missing or invalid value yields a typed *Error naming
+// the offending variable; this package never calls os.Exit or panic.
+//
+// This file holds the control-session environment keys: LEVER_CONTROL_COMMAND_
+// WINDOW and the control family's loader registrations, split out of
+// config_load.go when that file crossed AGENTS.md's 600-line tripwire.
 //
 // THE SEAM IS THE SUBJECT, not the line count: config_load.go's load() names
 // every variable it accepts, and the control family (presence TTL, presence
