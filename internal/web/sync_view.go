@@ -201,4 +201,23 @@ type SyncReader interface {
 	// An empty recordIDs may answer an empty slice; the handler answers 400 for
 	// that case itself and never asks.
 	SealedRecords(ctx context.Context, userID string, recordIDs []string) ([]SealedRecord, error)
+	// WrappedVaultKeyFor returns userID's wrapped recovery key and whether the
+	// row exists at all. A miss is ("", false, nil), the same miss shape
+	// store.ReadVaultKey gives, and is NOT an error: it is the state a human who
+	// never enrolled arrives in.
+	//
+	// THE KEY LEAVES THE STORE HERE AND NOW HERE: web.SyncManifest's HasVaultKey,
+	// KDFParams, KDFVersion and KDFSalt are the derivation inputs only, and
+	// store.ReadVaultKey selects them and NOT the key so that GET /v1/sync/vault
+	// never answers with it (0007 section 8). Browser unlock is the explicit
+	// counter-path — the human's own signed-in session asks for the wrapped key
+	// by name, and the ownership predicate in the store's SQL
+	// (`WHERE user_id = $1`) addresses at most the caller's one row. The user id
+	// comes from HumanFrom in the handler, never from the request.
+	//
+	// THE BYTES COME BACK BASE64'D, the same encoding the export's payload and
+	// the manifest's KDFSalt already use, so a browser has one decoder rather
+	// than two. NEITHER THIS METHOD NOR ITS ADAPTER DECRYPTS: there is no key in
+	// this process to do it with — see the file header.
+	WrappedVaultKeyFor(ctx context.Context, userID string) (wrappedKey string, found bool, err error)
 }

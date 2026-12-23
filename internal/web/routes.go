@@ -70,6 +70,15 @@ const (
 	// saved to the caller's own disk. It is a GET because it changes nothing
 	// server-side, so it carries no CSRF token — see handlers_sync.go's header.
 	syncExportPath = "/sync/export"
+	// syncVaultKeyPath is the browser vault-unlock delivery: JSON of the
+	// caller's own WRAPPED recovery key and whether a row exists. It is a GET
+	// because it changes nothing server-side, so it carries no CSRF token — see
+	// handlers_sync_vault_delivery.go's header. It is declared beside the other
+	// two sync paths, written out rather than derived, for the reason the
+	// comment above syncExportPath gives: chi panics at boot on a duplicate
+	// pattern, and a string operation between two registrations would turn a
+	// typo into a startup failure rather than a diff line.
+	syncVaultKeyPath = "/sync/vault-key"
 	// staticPath is the one same-origin JavaScript asset, served from the embedded
 	// tree by writeStaticJS.
 	//
@@ -193,12 +202,13 @@ type WebsiteConfig struct {
 	// the website and the API can never disagree about whether there is a
 	// settings collaborator.
 	Settings SettingsReader
-	// Sync reads the signed-in human's sealed-record metadata and their ciphertext,
-	// for the total-sync browser surface: GET /sync's metadata table and GET
-	// /sync/export's ciphertext download. Nil means both answer 503, and the asset
-	// route still serves the .js — the script is embedded and needs no
-	// collaborator, and a page that answers 503 must still be able to say so in
-	// its own status line rather than in a browser console.
+	// Sync reads the signed-in human's sealed-record metadata, their ciphertext,
+	// and their wrapped recovery key, for the total-sync browser surface: GET
+	// /sync's metadata table, GET /sync/export's ciphertext download and GET
+	// /sync/vault-key's wrapped-key delivery. Nil means all three answer 503,
+	// and the asset route still serves the .js — the script is embedded and
+	// needs no collaborator, and a page that answers 503 must still be able to
+	// say so in its own status line rather than in a browser console.
 	//
 	// IT IS NIL IN EXACTLY ONE CONFIGURATION, which is narrower than Settings is:
 	// there is no database. Total sync needs no master key and no cipher, because
@@ -424,20 +434,23 @@ func NewRouter(cfg WebsiteConfig) http.Handler {
 	r.With(session).Get(notificationPreferencesPath, preferencesHandler(cfg))
 	r.With(session, csrf).Post(notificationPreferencesPath, preferencesWriteHandler(cfg))
 	// The total-sync browser surface: the metadata table, the ciphertext download,
-	// and the one same-origin asset the page loads.
+	// the wrapped-key delivery, and the one same-origin asset the page loads.
 	//
-	// THE EXPORT IS A GET WITH NO CSRF MOUNT AND THAT IS CORRECT rather than an
-	// omission. It changes nothing server-side — it reads rows the caller owns and
-	// writes them to the caller's own disk — so there is no state to forge a request
-	// against, and the rule this file states ("any new state-changing route must
-	// carry csrf") does not reach it. The asset is a GET for the same reason twice
-	// over.
+	// THE EXPORT AND THE DELIVERY ARE GETS WITH NO CSRF MOUNT AND THAT IS CORRECT
+	// rather than an omission. Neither changes anything server-side — the export
+	// reads rows the caller owns and writes them to the caller's own disk, and
+	// the delivery reads the caller's own wrapped key — so there is no state to
+	// forge a request against, and the rule this file states ("any new
+	// state-changing route must carry csrf") does not reach either. The asset is
+	// a GET for the same reason twice over.
 	//
-	// ALL THREE SIT BEHIND session: the table is the human's own metadata, the
-	// download is the human's own ciphertext, and the script only ever does anything
-	// on a page that renders behind the session.
+	// ALL FOUR SIT BEHIND session: the table is the human's own metadata, the
+	// download is the human's own ciphertext, the delivery is the human's own
+	// wrapped key, and the script only ever does anything on a page that renders
+	// behind the session.
 	r.With(session).Get(syncPath, syncHandler(cfg))
 	r.With(session).Get(syncExportPath, syncExportHandler(cfg))
+	r.With(session).Get(syncVaultKeyPath, syncVaultKeyHandler(cfg))
 	r.With(session).Get(staticPath, syncStaticHandler())
 
 	// The remote-control human surface: the ONE route where a remote answer to a

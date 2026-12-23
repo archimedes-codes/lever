@@ -41,6 +41,16 @@
 // cmd/lever's settingsAdapter is the one that holds a key, and it holds it for a
 // different feature.
 //
+// THE ONE EXCEPTION IS WrappedVaultKeyFor, AND THE EXCEPTION IS THE ROUTE'S
+// WHOLE REASON TO EXIST. Browser unlock needs the owner's wrapped key through
+// a human session, not a device token, and the store's ReadWrappedVaultKey is
+// the explicit key-leaving path Task 1 added for exactly that. It is a SEPARATE
+// METHOD FROM SyncManifestFor on purpose: ReadVaultKey, which the manifest read
+// uses, still selects the derivation inputs and NOT the key, so GET
+// /v1/sync/vault keeps answering params, version, salt and has_vault_key and
+// never the key (0007 section 8). Widening ReadVaultKey's projection would
+// silently put the key on the API route — the exact trade 0007 section 8 made.
+//
 // THE COMPILE-TIME PIN FOR THIS ADAPTER IS ONE LINE IN web.go'S EXISTING var
 // BLOCK — `_ web.SyncReader = syncReaderAdapter{}` — and it is NOT DUPLICATED here,
 // for the mechanical reason its own note gives: a second declaration would compile
@@ -231,6 +241,48 @@ func (a syncReaderAdapter) SealedRecords(ctx context.Context, userID string, rec
 		})
 	}
 	return sealed, nil
+}
+
+// WrappedVaultKeyFor returns userID's wrapped recovery key, base64'd, and
+// whether the row exists at all.
+//
+// THIS IS THE ADAPTER'S ONE KEY-LEAVING READ, and the file header's "no key
+// bytes leave this table" sentence is narrowed by it on purpose. ReadVaultKey
+// still selects the derivation inputs and NOT the wrapped key, so GET
+// /v1/sync/vault keeps answering params, version, salt and has_vault_key and
+// never the key (0007 section 8). Browser unlock is the explicit counter-path:
+// the human's own signed-in session asks for the wrapped key by name, through
+// this method, and the store's `WHERE user_id = $1` predicate addresses at most
+// the caller's one row. The two reads are separate statements on purpose —
+// widening ReadVaultKey's projection would silently put the key on the API
+// route, which is exactly what 0007 section 8 traded away.
+//
+// THE BYTES COME BACK BASE64'D HERE AND NOT IN internal/web, for the same
+// reason the salt is base64'd in SyncManifestFor: the seam carries a STRING
+// (web.SyncReader.WrappedVaultKeyFor's wrappedKey) and bytes have to become
+// text somewhere, and base64 is the encoding the export's payload and the
+// manifest's KDFSalt already use, so a browser has one decoder rather than two.
+//
+// A MISS IS ("", false, nil), NOT AN ERROR: the same miss shape
+// store.ReadVaultKey gives, and the state a human who never enrolled arrives
+// in. A STORE FAILURE IS an error, wrapped with the operation name only — no
+// salt byte, no params and no wrapped-key byte in the text — so the handler
+// answers its fixed 500 rather than a delivery that looks like "no key".
+//
+// NOTHING IS DECRYPTED AND NOTHING IS LOGGED HERE: the adapter holds no key it
+// could open with, and the handler owns the audit record and the 500.
+func (a syncReaderAdapter) WrappedVaultKeyFor(ctx context.Context, userID string) (wrappedKey string, found bool, err error) {
+	key, found, err := a.pg.ReadWrappedVaultKey(ctx, userID)
+	if err != nil {
+		// The error's own text is the store's, which names the operation and
+		// nothing else — no wrapped-key byte, no salt, no params. It reaches a
+		// log line through the handler's type-only logger, not through this wrap.
+		return "", false, fmt.Errorf("lever: read wrapped vault key: %w", err)
+	}
+	if !found {
+		return "", false, nil
+	}
+	return base64.StdEncoding.EncodeToString(key), true, nil
 }
 
 // syncViewFor builds the website's total-sync seam over the store, or returns an

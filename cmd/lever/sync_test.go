@@ -22,7 +22,9 @@
 package main
 
 import (
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/archimedes-codes/lever/internal/store"
@@ -108,5 +110,42 @@ func TestSyncViewForRealStoreIsNotNil(t *testing.T) {
 	}
 	if _, ok := reader.(syncReaderAdapter); !ok {
 		t.Errorf("syncViewFor returned %T, want syncReaderAdapter", reader)
+	}
+}
+
+// TestSyncReaderAdapterWrappedVaultKeyPropagatesAStoreFailure pins the
+// delivery seam's failure half WITHOUT a database: a disconnected store must
+// answer an error, never a delivery that looks like "this human never
+// enrolled".
+//
+// WHY THIS TEST AND NOT THE INTEGRATION ONE. A zero *store.PG has no pool, so
+// ReadWrappedVaultKey answers store.ErrDisabled before any query — the cheapest
+// way to reach the failure arm, and the reason it needs no LEVER_DATABASE_URL.
+// The mapping half (base64 of a stored key) needs a real database and lives in
+// sync_vault_test.go behind `integration`, beside the manifest-mapping tests.
+//
+// THE ASSERTION IS errors.Is, NOT A STRING: the adapter wraps the store's error
+// with "lever: read wrapped vault key: %w", and the wrapped chain is what lets
+// a caller tell "the database is gone" from "no row". A delivery that swallowed
+// the error into ("", false, nil) would hide a dead database behind a miss and
+// the browser would offer an unlock control that cannot work — the exact failure
+// mode this adapter's doc warns about.
+func TestSyncReaderAdapterWrappedVaultKeyPropagatesAStoreFailure(t *testing.T) {
+	adapter := syncReaderAdapter{pg: &store.PG{}}
+
+	key, found, err := adapter.WrappedVaultKeyFor(t.Context(), "user-1")
+	if !errors.Is(err, store.ErrDisabled) {
+		t.Errorf("WrappedVaultKeyFor against a disconnected store = (%q, %v, %v), want ErrDisabled: "+
+			"a dead database must not read as \"this human never enrolled\"", key, found, err)
+	}
+	if key != "" || found {
+		t.Errorf("WrappedVaultKeyFor against a disconnected store returned (%q, %v) alongside the "+
+			"error, want \"\" and false: no key material may travel with a failure", key, found)
+	}
+	// The wrap names the operation and nothing else — no key byte, no salt, no
+	// params. The handler logs the TYPE, but the adapter's own text must not
+	// grow a secret on its own account either.
+	if err == nil || !strings.Contains(err.Error(), "read wrapped vault key") {
+		t.Errorf("WrappedVaultKeyFor's error = %v, want it to name the wrapped-key read", err)
 	}
 }

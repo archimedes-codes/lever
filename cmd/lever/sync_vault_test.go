@@ -225,6 +225,94 @@ func TestSyncReaderAdapterReadsTheManifestThroughTheFlagCarryingRead(t *testing.
 	}
 }
 
+// TestSyncReaderAdapterWrappedVaultKeyMapping is the delivery seam's mapping,
+// against a real database: the wrapped key's bytes come back base64'd, a miss
+// is ("", false, nil), and the read is scoped to the owner the caller names.
+//
+// WHY THIS TEST IS BEHIND `integration` AND NOT IN sync_test.go.
+// syncReaderAdapter holds a concrete *store.PG (ADR 0007 Decision 12), so a zero
+// value answers store.ErrDisabled and cannot exercise a happy path. The mapping
+// — store bytes to base64 text — is two store calls and neither can be faked
+// from this package, so it needs buildMigratedLiveApp, which skips without
+// LEVER_DATABASE_URL. The failure arm needs no database and lives in
+// sync_test.go beside the other nil-store pins.
+//
+// WHAT AN EMPTY MAPPING WOULD LOOK LIKE, so the assertions below are not read
+// as tautologies. Before this card the seam had no wrapped-key method at all:
+// the browser surface could render the unlock control and derive nothing,
+// because the one column the unlock needs never left the store. An adapter that
+// base64'd the wrong bytes, or answered a miss as an error, would keep the
+// page's render tests green while every unlock failed — which is why the
+// mapping needed a test of its own, against the real store.
+//
+// Nothing here imports internal/sync, and it must not: the adapter derives
+// nothing and this file must not start doing it either. The key bytes below are
+// TEST bytes, not a derivation.
+func TestSyncReaderAdapterWrappedVaultKeyMapping(t *testing.T) {
+	pg := buildMigratedLiveApp(t)
+	ctx := t.Context()
+
+	user := mustUpsertUser(ctx, t, pg, "lever-sync-adapter-wrapped-test", "lever-sync-adapter-wrapped")
+	// Distinct bytes per field so a swapped column or a wrong slice fails: the
+	// wrapped key is not the salt and not the params.
+	salt := []byte{0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11,
+		0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19}
+	const params = `{"iterations":600000}`
+	wrapped := []byte("wrapped-key-material-for-the-delivery-route")
+	if err := pg.WriteVaultKey(ctx, user, params, 1, salt, wrapped); err != nil {
+		t.Fatalf("WriteVaultKey returned an error: %v", err)
+	}
+
+	adapter := syncReaderAdapter{pg: pg}
+	key, found, err := adapter.WrappedVaultKeyFor(ctx, user)
+	if err != nil {
+		t.Fatalf("WrappedVaultKeyFor returned an error: %v", err)
+	}
+	if !found {
+		t.Fatal("WrappedVaultKeyFor found = false for a user with a wrapped-key row, so the " +
+			"delivery route would report has_vault_key false and hide the unlock")
+	}
+	want := base64.StdEncoding.EncodeToString(wrapped)
+	if key != want {
+		t.Errorf("WrappedVaultKeyFor key = %q, want the stored bytes base64'd as %q: the seam "+
+			"carries a string and the browser decodes base64", key, want)
+	}
+	// THE ROUND TRIP, so a wrong encoding fails rather than passing on a
+	// coincidentally matching string.
+	decoded, err := base64.StdEncoding.DecodeString(key)
+	if err != nil {
+		t.Fatalf("the delivered key is not base64 (%v): %q", err, key)
+	}
+	if string(decoded) != string(wrapped) {
+		t.Errorf("decoded key = %q, want the stored bytes %q", decoded, wrapped)
+	}
+
+	// A human with no wrapped key gets the miss — "" and false and no error —
+	// which is what the delivery route reports as has_vault_key false.
+	absent := mustUpsertUser(ctx, t, pg, "lever-sync-adapter-wrapped-test", "lever-sync-adapter-wrapped-absent")
+	emptyKey, emptyFound, err := adapter.WrappedVaultKeyFor(ctx, absent)
+	if err != nil {
+		t.Fatalf("WrappedVaultKeyFor for a user with no vault key returned an error: %v", err)
+	}
+	if emptyFound || emptyKey != "" {
+		t.Errorf("WrappedVaultKeyFor for a user with no vault key = (%q, %v), want \"\" and false: "+
+			"the miss is not an error and not a key", emptyKey, emptyFound)
+	}
+
+	// THE OWNERSHIP PREDICATE IS THE STORE'S SQL, and the adapter must not widen
+	// it: another user's row is simply absent from this read, the same answer
+	// as "no such record".
+	other := mustUpsertUser(ctx, t, pg, "lever-sync-adapter-wrapped-test", "lever-sync-adapter-wrapped-other")
+	otherKey, otherFound, err := adapter.WrappedVaultKeyFor(ctx, other)
+	if err != nil {
+		t.Fatalf("WrappedVaultKeyFor for a different user returned an error: %v", err)
+	}
+	if otherFound || otherKey != "" {
+		t.Errorf("WrappedVaultKeyFor for a user with no row of their own = (%q, %v), want \"\" and "+
+			"false: the read is scoped to the owner it is asked about", otherKey, otherFound)
+	}
+}
+
 // mustUpsertUser provisions a users row and returns its GENERATED id, or fails
 // the test. This package's fixtures need a real owner id and cannot reach
 // internal/store's own syncTestUser (it is unexported and in another package),

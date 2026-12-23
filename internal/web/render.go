@@ -5,9 +5,10 @@
 // response carries, and the minimal HTML bodies the fixed messages answer with.
 //
 // "EVERY PAGE" IS NOT "EVERY RESPONSE", AND THE DISTINCTION IS TOTAL SYNC'S. The
-// package's vocabulary is text/html for pages and fixed messages, plus exactly two
-// non-HTML responses that are not pages — a same-origin .js asset and a download of
-// the caller's own ciphertext. Both are named below, where they are written.
+// package's vocabulary is text/html for pages and fixed messages, plus three
+// non-HTML responses that are not pages — a same-origin .js asset, a download of
+// the caller's own ciphertext, and the wrapped-key delivery JSON. All three are
+// named below, where they are written.
 //
 // EMBEDDING IS NOT MERELY CONVENIENT, IT IS THE ONLY OPTION. The Dockerfile
 // uses gcr.io/distroless/static-debian12:nonroot and says "lever writes nothing
@@ -38,19 +39,24 @@
 // package answers with for every PAGE and every fixed message — the 404 and the
 // 503 included — and it is still the reason internal/web exists as its own
 // package beside internal/server, whose contract is one Content-Type for every
-// route. It is no longer the package's WHOLE vocabulary: total sync added exactly
-// TWO non-HTML responses, and neither is a page.
+// route. It is no longer the package's WHOLE vocabulary: total sync added three
+// non-HTML responses, and none is a page.
 //
 //   - application/javascript; charset=utf-8 — static/sync.js, the one same-origin
 //     asset, which exists because the browser decrypts the records and
 //     `script-src 'self'` forbids doing that inline.
 //   - application/jsonl; charset=utf-8 — GET /sync/export, a download of the
 //     caller's OWN CIPHERTEXT, saved to the caller's own disk.
+//   - application/json; charset=utf-8 — GET /sync/vault-key, the wrapped-key
+//     delivery to the signed-in human's own browser, including its fixed error
+//     arms.
 //
-// Both are named where they are written (javascriptContentType, jsonlContentType)
-// and both are pinned by handlers_sync_test.go. What still holds without change:
-// nothing this package writes is JSON served as an API, no response is untyped,
-// and no plaintext body is ever written — the export carries ciphertext only.
+// All three are named where they are written (javascriptContentType,
+// jsonlContentType, vaultKeyJSONContentType) and are pinned by the tests beside
+// them. What still holds without change: nothing this package writes is JSON
+// served as an API, no response is untyped, and no plaintext body is ever
+// written — the export carries ciphertext only, and the delivery carries the
+// wrapped key, which the server cannot open.
 package web
 
 import (
@@ -378,8 +384,9 @@ func securityHeaders(next http.Handler) http.Handler {
 // notFoundPage answers an unmatched path with a fixed HTML message. It is a
 // 404 in HTML, not JSON: every PAGE this package writes answers
 // text/html; charset=utf-8 — the 404 and the 503 included — and the /v1 JSON
-// contract is internal/server's. The two non-HTML responses are named in the file
-// header: the JS asset and the ciphertext download, and neither is a page.
+// contract is internal/server's. The three non-HTML responses are named in the
+// file header: the JS asset, the ciphertext download and the wrapped-key
+// delivery, and none is a page.
 func notFoundPage(w http.ResponseWriter, _ *http.Request) {
 	respondHTML(w, http.StatusNotFound, "page not found")
 }

@@ -73,6 +73,22 @@ type fakeSyncReader struct {
 	// would look alike.
 	vault *SyncManifest
 
+	// wrapped is what WrappedVaultKeyFor answers, keyed by owner: the base64
+	// wrapped key and whether a row exists. It is a SEPARATE map from vault on
+	// purpose — the manifest's derivation inputs and the delivery route's key
+	// are two reads of one row, and the fake must be able to answer them
+	// independently, the way the store's ReadVaultKey and ReadWrappedVaultKey
+	// are two statements. A nil entry means "no row", which is the miss the
+	// delivery route reports as has_vault_key false with an empty wrapped_key.
+	wrapped map[string]wrappedVaultKey
+	// wrappedReads records every user id WrappedVaultKeyFor was asked about, so
+	// a test can assert the delivery was scoped to the caller.
+	wrappedReads []string
+	// wrappedErr is the error WrappedVaultKeyFor answers, for the read-failure
+	// arm. It is a field rather than a per-owner value because the failure is a
+	// property of the store, not of one human.
+	wrappedErr error
+
 	// truncated is what the store's manifest read reported as "the table holds
 	// more than this read may return". It is a FIELD RATHER THAN a derived value
 	// because deriving it from len(records) would be the exact inference the flag
@@ -87,11 +103,19 @@ type sealedReadCall struct {
 	recordIDs []string
 }
 
+// wrappedVaultKey is one entry of fakeSyncReader's wrapped map: the base64
+// wrapped key the delivery route answers with, and whether the row exists.
+type wrappedVaultKey struct {
+	key   string
+	found bool
+}
+
 // newFakeSyncReader builds an empty fake: no owner has synced.
 func newFakeSyncReader() *fakeSyncReader {
 	return &fakeSyncReader{
 		records: map[string][]SyncRecordSummary{},
 		blobs:   map[string][]SealedRecord{},
+		wrapped: map[string]wrappedVaultKey{},
 	}
 }
 
@@ -120,6 +144,19 @@ func (f *fakeSyncReader) setVaultKey(manifest SyncManifest) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.vault = &manifest
+}
+
+// setWrappedKey seeds the wrapped key the delivery route answers for one owner:
+// the base64 text and whether the row exists. A owner with no entry answers the
+// miss — "" and false — which is the state a human who never enrolled arrives
+// in. The key is base64 TEXT, not raw bytes, because
+// web.SyncReader.WrappedVaultKeyFor's wrappedKey is a string by contract: the
+// adapter base64's the store's bytes, and the fake must answer in the seam's
+// own encoding rather than in the store's.
+func (f *fakeSyncReader) setWrappedKey(userID, key string, found bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.wrapped[userID] = wrappedVaultKey{key: key, found: found}
 }
 
 // setTruncated seeds the flag the store's manifest read returns for "the table
@@ -175,6 +212,23 @@ func (f *fakeSyncReader) SealedRecords(_ context.Context, userID string, recordI
 		}
 	}
 	return out, nil
+}
+
+// WrappedVaultKeyFor returns the owner's wrapped key and whether the row
+// exists, recording the id every call was made with so a test can assert the
+// delivery was scoped to the caller. A owner with no entry gets the miss — ""
+// and false and no error — which is the contract web.SyncReader documents and
+// the reason the route reports has_vault_key false rather than a 500. A store
+// failure is wrappedErr, and the handler answers its fixed 500 for it.
+func (f *fakeSyncReader) WrappedVaultKeyFor(_ context.Context, userID string) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.wrappedReads = append(f.wrappedReads, userID)
+	if f.wrappedErr != nil {
+		return "", false, f.wrappedErr
+	}
+	entry := f.wrapped[userID]
+	return entry.key, entry.found, nil
 }
 
 // syncRouter builds a router with a signed-in session for userID and a sync reader, logging
