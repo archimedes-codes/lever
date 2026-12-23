@@ -166,7 +166,7 @@ func TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline(t *testing.T) {
 		presenceInterval: 5 * time.Millisecond,
 		// THE SEVENTH, and for the reason the sixth is here rather than for coverage of
 		// the sweeper (that is sweeper_background_test.go's per-sweeper pin and
-		// sweeper_storage_test.go's own tests): a COUNT can only see a goroutine that was
+		// sweeper_storage_loop_test.go's own tests): a COUNT can only see a goroutine that was
 		// STARTED, so a literal that omits a collaborator starts none and this pin stays
 		// green while the next sweeper ships unjoined unless it is added HERE by hand.
 		storage:         &fakeStorageSweeper{},

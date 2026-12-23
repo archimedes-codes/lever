@@ -25,7 +25,7 @@
 // shipped once is a knob that was "parsed, validated, rendered in the startup line and
 // read by nothing" (internal/config/config.go's note on LEVER_PRESENCE_SWEEP_INTERVAL).
 // So the config field's doc says plainly that nothing scrapes it, and
-// cmd/lever/sweeper_storage_test.go's LIE pin proves a non-default period reaches the
+// cmd/lever/sweeper_storage_loop_test.go's LIE pin proves a non-default period reaches the
 // ticker.
 //
 // WHAT IT DELIBERATELY DOES NOT DO. No pgstattuple: it always full-scans and it does not
