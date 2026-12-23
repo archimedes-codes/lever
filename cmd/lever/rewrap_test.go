@@ -59,7 +59,7 @@ const (
 // The two master keys the end-to-end row walk uses (rewrap_rows_test.go, which
 // carries //go:build integration). Raw 32 characters, same spelling as above
 // and for the same reason: the base64 arm is pinned untagged and
-// database-free by pairing_test.go's TestBuildSettingsDecodesEitherSpellingOfTheKey.
+// database-free by settings_test.go's TestBuildSettingsDecodesEitherSpellingOfTheKey.
 // They live HERE rather than in that tagged file so the untagged
 // TestRewrapFixtureMasterKeysDecode guards them: a const in this untagged file
 // is visible to a tagged file of the same package when the tag is on, so
@@ -84,14 +84,14 @@ const testRewrapDoc = `{"theme":"dark","beta":true}`
 // guard behind a tag is a guard nobody runs.
 //
 // The message reports actual-vs-expected lengths, after the precedent at
-// pairing_test.go's TestBuildSettingsDecodesEitherSpellingOfTheKey: a guard that
+// settings_test.go's TestBuildSettingsDecodesEitherSpellingOfTheKey: a guard that
 // only said "does not decode" would make the next reader recount by hand, which
 // is the mistake being guarded against.
 //
 // SCOPE: these four constants and nothing else. It does not scan the source for
 // other key-shaped fixtures — that closes the whole class, registry-free, and
 // needs a narrow predicate worth its own card. Nor does it assert the base64
-// arm: that is pairing_test.go's assertion, needs no database, and duplicating
+// arm: that is settings_test.go's assertion, needs no database, and duplicating
 // it here would put the same claim in two files. Nor does it pin
 // settingsMasterKeyLen itself against internal/settings' dekLength — that
 // duplication is deliberate (settings.go records why) and nothing in the tree
