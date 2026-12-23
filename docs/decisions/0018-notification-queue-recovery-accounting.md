@@ -72,7 +72,9 @@ row changed:
 A process crash between a successful `MarkSendAttempted` and `inner.Send` conservatively consumes
 one send attempt: the authorization landed, so the database holds a send that may never have
 reached the provider. This is the unavoidable at-least-once window, and it is recorded here rather
-than papered over. The pre-delivery check is `row.SendAttempts >= q.max`: a row below the cap gets
+than papered over. An empty combined fan-out is the exception: after a successful lease refresh it
+parks `channel_off` directly, without calling `MarkSendAttempted` or incrementing `send_attempts`,
+because there is no provider send to authorize. The pre-delivery check is `row.SendAttempts >= q.max`: a row below the cap gets
 one final send, and the eighth provider failure parks with its provider cause (for example
 `http_5xx`) rather than `attempts_exhausted`. A row reclaimed at `send_attempts == max` — the
 eighth send's outcome write never landed, or a crash after the authorization — parks rather than
@@ -138,8 +140,9 @@ engineer away.
 **7. Deterministic outcomes, the combined fan-out, and global credential behavior are unchanged.**
 
 Invalid kind still parks `validate`; an address miss still parks `config`; an empty combined
-fan-out still parks `channel_off`; provider permanent/transient outcomes use `send_attempts` and
-the existing eight `QueueNext` rules without changing any permanent/transient rule. The combined
+fan-out still parks `channel_off`, after the lease refresh confirms the claim and without a send
+authorization or `send_attempts` increment; provider permanent/transient outcomes use `send_attempts`
+and the existing eight `QueueNext` rules without changing any permanent/transient rule. The combined
 deployment + per-user fan-out and its any-success semantics are unchanged: one `Fanout` over the
 deployment channels followed by the resolved user channels, any one acceptance completing the row,
 and failed channels not independently retried. **No deployment-only fallback is added**: a resolver

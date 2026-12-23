@@ -364,6 +364,15 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 		return
 	}
 
+	// An EMPTY combined fan-out is a deterministic channel_off outcome, not a
+	// provider attempt. Park it after the lease refresh has confirmed this worker
+	// still owns the claim, but BEFORE MarkSendAttempted: an empty fan-out calls no
+	// provider, so authorizing a send would incorrectly consume send_attempts.
+	if fanout, ok := inner.(*Fanout); ok && fanout.empty() {
+		q.park(ctx, row, classOf(CauseChannelDisabled))
+		return
+	}
+
 	// THE SEND AUTHORIZATION, fenced by the claim and immediately before the
 	// send. MarkSendAttempted increments send_attempts only while the row is
 	// still `sending` at this claim's attempts value; it is the provider

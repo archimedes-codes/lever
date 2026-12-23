@@ -288,6 +288,9 @@ func TestDrainOneParksWhenNoChannelsAreUsable(t *testing.T) {
 	if len(rescheduled) != 0 {
 		t.Errorf("rescheduled = %+v, want nothing: a permanent fact is not retried", rescheduled)
 	}
+	if len(store.marked) != 0 {
+		t.Errorf("MarkSendAttempted was called %d time(s), want 0: an empty fan-out has no provider send to authorize", len(store.marked))
+	}
 }
 
 // TestNewQueueWithResolverStoresTheChannelSet pins that the deployment channel

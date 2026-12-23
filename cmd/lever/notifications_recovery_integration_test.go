@@ -280,6 +280,37 @@ func TestResolverRecoveryDeliversCombinedFanOutOnce(t *testing.T) {
 	}
 }
 
+// TestEmptyCombinedFanOutParksWithoutConsumingTheProviderBudget proves the
+// empty deployment + per-user channel set is a deterministic channel_off
+// outcome, not a provider send. The real store row must remain at
+// send_attempts = 0 after the row is parked.
+func TestEmptyCombinedFanOutParksWithoutConsumingTheProviderBudget(t *testing.T) {
+	pg := openE2ENotificationPG(t)
+	ctx := t.Context()
+
+	userID := e2eTestUser(t, pg, "empty-fanout")
+	id, err := pg.EnqueueNotification(ctx, userID, "question")
+	if err != nil {
+		t.Fatalf("EnqueueNotification() returned an error: %v", err)
+	}
+
+	queue := notify.NewQueueWithResolver(newQueueStoreAdapter(pg), pg, notify.Prose{},
+		nil, &recoveryResolver{channels: nil}, e2eQuietLogger())
+	worked := drainOneWorked(ctx, t, queue)
+	if worked != 1 {
+		t.Fatalf("DrainOne worked on %d row(s), want 1", worked)
+	}
+
+	row := readE2EQueueRow(t, pg, id)
+	if row.status != "dead" || row.lastErrClass == nil || *row.lastErrClass != "channel_off" {
+		t.Errorf("after DrainOne the row is (%q, class %v), want ('dead', \"channel_off\")",
+			row.status, row.lastErrClass)
+	}
+	if row.sendAttempts != 0 {
+		t.Errorf("send_attempts = %d, want 0: an empty fan-out makes no provider send", row.sendAttempts)
+	}
+}
+
 // TestProviderCapStillParksOnRealProviderFailures is the control: actual
 // provider failures still enforce the existing cap. A recording notifier that
 // always fails with a classified 5xx drives the row through provider sends.

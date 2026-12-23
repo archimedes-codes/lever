@@ -49,6 +49,12 @@ func NewFanout(logger *slog.Logger, channels ...Notifier) *Fanout {
 	return &Fanout{channels: channels, logger: logger}
 }
 
+// empty reports whether the fan-out has no channels to call. The queue uses this
+// to park an empty combined fan-out without authorizing a provider send.
+func (f *Fanout) empty() bool {
+	return len(f.channels) == 0
+}
+
 // fanoutErr carries the cause the queue reads, and it exists because fmt.Errorf's
 // %w wraps an error but does NOT implement QueueOutcome() QueueOutcome — so an error
 // built with a bare %w would fail the assertion in outcomeFromError and degrade to
