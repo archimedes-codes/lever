@@ -187,7 +187,7 @@ func assertInfrastructureReschedule(t *testing.T, store *fakeQueueStore, id stri
 	// The backoff is full jitter over infraAttempts+1: it is inside
 	// min(QueueBackoffCap, QueueBackoffBase*2^priorInfra) and never negative.
 	ceiling := min(QueueBackoffCap, QueueBackoffBase*time.Duration(int64(1)<<uint(priorInfra)))
-	wait := got.notBefore.Sub(time.Now())
+	wait := time.Until(got.notBefore)
 	if wait < 0 || wait > ceiling {
 		t.Errorf("not_before is %v from now, want a full-jitter wait inside [0, %v] for infra attempt %d",
 			wait, ceiling, priorInfra+1)
@@ -481,7 +481,7 @@ func TestDrainOneProviderCapReadsSendAttemptsNotAttempts(t *testing.T) {
 		// copy of 2. A ceiling of 2*base would mean the pre-send count leaked
 		// into provider policy.
 		ceiling := min(QueueBackoffCap, QueueBackoffBase*4)
-		wait := rescheduled[0].notBefore.Sub(time.Now())
+		wait := time.Until(rescheduled[0].notBefore)
 		if wait < 0 || wait > ceiling {
 			t.Errorf("not_before is %v from now, want a full-jitter wait inside [0, %v] for send attempt 3", wait, ceiling)
 		}

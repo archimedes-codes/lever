@@ -92,7 +92,7 @@ func advanceNotBefore(t *testing.T, pg *store.PG, id string) {
 // worked. Every scenario in this file enqueues a single row, so a pass that
 // worked zero rows means the row was not claimable — which is either the
 // backoff being honoured (expected right after a reschedule) or a bug.
-func drainOneWorked(t *testing.T, queue *notify.Queue, ctx context.Context) int {
+func drainOneWorked(ctx context.Context, t *testing.T, queue *notify.Queue) int {
 	t.Helper()
 	worked, err := queue.DrainOne(ctx)
 	if err != nil {
@@ -161,7 +161,7 @@ func TestResolverOutageNeverParksBeyondTheOldClaimCap(t *testing.T) {
 			advanceNotBefore(t, pg, id)
 		}
 
-		worked := drainOneWorked(t, queue, ctx)
+		worked := drainOneWorked(ctx, t, queue)
 		if worked != 1 {
 			t.Fatalf("claim %d: DrainOne worked on %d row(s), want 1: the row must be claimable and nonterminal", claim, worked)
 		}
@@ -232,7 +232,7 @@ func TestResolverRecoveryDeliversCombinedFanOutOnce(t *testing.T) {
 	queue := notify.NewQueueWithResolver(newQueueStoreAdapter(pg), pg, notify.Prose{},
 		[]notify.Notifier{deployment}, resolver, e2eQuietLogger())
 
-	worked := drainOneWorked(t, queue, ctx)
+	worked := drainOneWorked(ctx, t, queue)
 	if worked != 1 {
 		t.Fatalf("the outage DrainOne worked on %d row(s), want 1", worked)
 	}
@@ -253,7 +253,7 @@ func TestResolverRecoveryDeliversCombinedFanOutOnce(t *testing.T) {
 	resolver.channels = []notify.Notifier{userChannel}
 	advanceNotBefore(t, pg, id)
 
-	worked = drainOneWorked(t, queue, ctx)
+	worked = drainOneWorked(ctx, t, queue)
 	if worked != 1 {
 		t.Fatalf("the recovery DrainOne worked on %d row(s), want 1", worked)
 	}
