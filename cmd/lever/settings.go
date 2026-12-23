@@ -55,7 +55,7 @@ import (
 // decode rule itself no longer lives here.
 //
 // WHAT STILL READS THEM: the tests, and only the tests. ONE of them fails loudly
-// on drift: TestBuildSettingsDecodesEitherSpellingOfTheKey in pairing_test.go
+// on drift: TestBuildSettingsDecodesEitherSpellingOfTheKey in settings_test.go
 // asserts its two fixtures' LENGTHS against settingsMasterKeyLen and
 // settingsMasterKeyBase64Len before it decodes either, so a fixture that drifted
 // out of the shape the rule accepts fails there instead of quietly testing

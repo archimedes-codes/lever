@@ -80,7 +80,7 @@ import (
 // so the variable is named in the config package and in .env.example/README/
 // lever.service rather than here — what this file owns is the KEY's shape: 32
 // bytes, spelled RAW so the end-to-end run exercises the raw branch of
-// buildSettings's decode. The base64 branch is pinned by pairing_test.go's
+// buildSettings's decode. The base64 branch is pinned by settings_test.go's
 // TestBuildSettingsDecodesEitherSpellingOfTheKey, which needs no database.
 const settingsTestMasterKey = "0123456789abcdef0123456789abcdef"
 
