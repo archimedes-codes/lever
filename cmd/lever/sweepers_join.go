@@ -6,10 +6,10 @@
 //
 // WHY THE SEAM FALLS HERE AND NOT SOMEWHERE ELSE. What is in this file is what happens
 // AFTER every goroutine exists: the group that owns the cancellation, Join's stop-then-
-// wait, the seven joins themselves (joinBackgroundSweepers), joinSweeper's one-channel
+// wait, the eight joins themselves (joinBackgroundSweepers), joinSweeper's one-channel
 // read, and the test-side pair that performs both in the order a test has to perform them
 // in. What stays in sweepers.go is what happens BEFORE them: the collaborator set
-// (backgroundSweepers, seventeen fields, seven of them collaborators), the function that
+// (backgroundSweepers, seventeen fields, eight of them collaborators), the function that
 // STARTS the goroutines and declares their channels (startBackgroundSweepers), the join
 // ORDER's argument, and the session sweeper's own three functions. The split is not by
 // length — both halves are mostly comment — it is that "which collaborators exist", "in
@@ -19,8 +19,8 @@
 // THE ORDER'S ARGUMENT IS IN sweepers.go AND THE LIST IT ARGUES FOR IS HERE, and the
 // division is deliberate rather than a leftover: the sequence is a fact about the
 // collaborators startBackgroundSweepers starts, so the paragraph that defends it lives with
-// them, while the seven `join(…)` lines and the announce-and-join closure that make it
-// observable live where a reader checking "are the seven joins the seven documented ones"
+// them, while the eight `join(…)` lines and the announce-and-join closure that make it
+// observable live where a reader checking "are the eight joins the eight documented ones"
 // would look. Both cite each other BY NAME, and neither cites a line number: the argument
 // in this package has been rewritten three times as measurements replaced assumptions (the
 // declaration order was wrong, the announce+join pair was only a proxy, a timing pin was
@@ -55,7 +55,7 @@ import (
 //
 // THE ZERO VALUE WAITS FOR NOTHING, which is the shape a caller that started nothing
 // keeps: nil fields are the "no goroutine was started" answer rather than a panic, and it
-// is the same nil-is-an-answer habit the seven `chan error` declarations take.
+// is the same nil-is-an-answer habit the eight `chan error` declarations take.
 type backgroundSweeperGroup struct {
 	// stop cancels every sweeper. Join performs it unless a caller has REPLACED it — which is
 	// how run() hands its own cancel function to the group rather than deferring one
@@ -119,12 +119,12 @@ func startAndJoinSweepers(ctx context.Context, sweepers backgroundSweepers,
 //
 // IT WAITS WITH NO TIMEOUT, which is the fact the join-order argument in
 // startBackgroundSweepers' comment turns on: a join is either answered or waited for
-// forever, so the seventh sweeper's probe carries a deadline of its own
+// forever, so the eighth sweeper's probe carries a deadline of its own
 // (storageStatTimeout, in sweeper_storage.go) and every OTHER sweeper in the set is safe
 // here only because its work is a bounded statement. Cited by symbol rather than by line
 // for the reason this file's header gives.
 //
-// THE SEVEN CALLS THAT REACH IT ARE joinBackgroundSweepers BELOW, and they are in this
+// THE EIGHT CALLS THAT REACH IT ARE joinBackgroundSweepers BELOW, and they are in this
 // file rather than in the function that starts the goroutines for the reason that
 // function's "WHAT NOW CLOSES THE GROUP" paragraph gives: an observer of the ORDER has to
 // be called from where the joins happen, and the observation point belongs beside the
@@ -140,17 +140,17 @@ func joinSweeper(done <-chan error, what string, logger *slog.Logger) {
 }
 
 // joinBackgroundSweepers is the join half of startBackgroundSweepers' return: it hands
-// back the closure that performs the seven joins, in the documented order, and each one is
+// back the closure that performs the eight joins, in the documented order, and each one is
 // announced into `joined` at the same moment it begins.
 //
 // IT TAKES THE CHANNELS AND THE LOGGER AS ARGUMENTS AND THAT IS THE ONE COST OF THE SEAM:
-// the seven `chan error` values are declared in the function that STARTS the goroutines, so
-// the thing that joins them has to be handed them. Seven parameters against one struct
+// the eight `chan error` values are declared in the function that STARTS the goroutines, so
+// the thing that joins them has to be handed them. Eight parameters against one struct
 // field would be a struct for its own sake, and the alternative — moving the declarations
 // out to meet this function — would put the starts and their channels in two files instead
 // of one, which is the opposite of the seam this split is for. The channels are never nil
 // here for a started sweeper: a nil one is the "never started" answer joinSweeper already
-// gives, and it is why the list below can name all seven unconditionally.
+// gives, and it is why the list below can name all eight unconditionally.
 //
 // THE ANNOUNCEMENT AND THE JOIN ARE ONE CALL AND NOT TWO STATEMENTS, which is the shape
 // TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder depends on: an earlier
@@ -165,13 +165,14 @@ func joinSweeper(done <-chan error, what string, logger *slog.Logger) {
 // FOREVER, and every production caller leaves `joined` nil, so an unguarded send would
 // hang the process rather than go unobserved.
 //
-// THE ORDER IS queue, claim, login, SYNC STORAGE, session, pairing, presence, and the
+// THE ORDER IS queue, claim, login, control command budget, SYNC STORAGE, session, pairing,
+// presence, and the
 // argument for it — whoever can still be blocked on something outside this process or on
 // a lock joins first, the registry last, the probe third because it carries a deadline —
 // is in startBackgroundSweepers' comment in sweepers.go, cited there by paragraph name
 // rather than by line for the reason this file's header gives.
 func joinBackgroundSweepers(logger *slog.Logger,
-	claimDone, loginDone, sessionDone, pairingDone, queueDone, presenceDone, storageDone chan error,
+	claimDone, loginDone, controlDone, sessionDone, pairingDone, queueDone, presenceDone, storageDone chan error,
 	joined chan<- string,
 ) func() {
 	join := func(name string, done chan error) {
@@ -184,6 +185,7 @@ func joinBackgroundSweepers(logger *slog.Logger,
 		join("notify queue", queueDone)
 		join("claim budget", claimDone)
 		join("login budget", loginDone)
+		join("control command budget", controlDone)
 		// THIRD, AND NOT LAST, which is the position sweepers.go's join-order argument
 		// argues for: this entry's statement can still be waiting on a lock when the join
 		// begins, so it joins with the entries whose work is still in flight rather than

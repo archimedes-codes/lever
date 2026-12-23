@@ -1,33 +1,68 @@
-// The remote-control collaborator set: the one place the four config keys Task 5
-// shipped become the values internal/server's control surface reads.
+// The remote-control collaborator set and its rate limiter: the one place the
+// config keys become the values internal/server's control surface reads.
 //
-// WHY THIS IS A FILE OF ITS OWN AND NOT AN APPEND TO server_deps.go. main.go had 36
-// lines of headroom against AGENTS.md's 600-line tripwire before this card, and the
-// control surface needs four consumers wired in buildApp plus the run() sweep block
-// widened to six. The plan's own instruction is "if this does not fit, extract rather
-// than append", and server_deps.go is the in-tree precedent for exactly that: it was
-// split out of main.go on the card that landed the notification queue, for the same
-// reason, along the seam of a builder named for the collaborator set it produces.
+// WHY THIS IS A FILE OF ITS OWN AND NOT AN APPEND TO server_deps.go. main.go had
+// 36 lines of headroom against AGENTS.md's 600-line tripwire before this card,
+// and the control surface needs several consumers wired in buildApp plus the run()
+// sweep block widened. The plan's own instruction is "if this does not fit,
+// extract rather than append", and server_deps.go is the in-tree precedent for
+// exactly that: it was split out of main.go on the card that landed the
+// notification queue, for the same reason, along the seam of a builder named for
+// the collaborator set it produces.
 //
-// WHAT IS HERE. buildControlDeps, and the three collaborators it cannot build
-// without naming a type from both sides: controlAuthorizerAdapter lives in
-// presence.go beside the registry it authorises against, and the two fields this
-// builder CANNOT fill are named in presence.go's closing paragraph rather than
-// quietly left nil.
+// WHAT IS HERE. buildControlDeps (the collaborator set) and
+// buildControlCommandLimiter (the control command rate limiter). The limiter is a
+// separate function because it is needed in TWO places: buildControlDeps assigns
+// it to ControlDeps.Rate, and run() hands the same value to the background
+// sweepers for eviction. Building it in one place and passing the value to both
+// is what keeps the route's bound and the sweeper's eviction on one limiter
+// rather than two.
 //
 // WHAT IS NOT HERE, and the absence is a decision rather than an omission: no
 // SQL, no handler and no goroutine. The sweeper that expires leases is
-// runPresenceSweeper in presence.go and runBackgroundSweepers in sweepers.go owns
-// it, because internal/server must never start one.
+// runPresenceSweeper in presence.go and runBackgroundSweepers in sweepers.go
+// owns it, because internal/server must never start one.
 
 package main
 
 import (
+	"log/slog"
+	"time"
+
 	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/presence"
+	"github.com/archimedes-codes/lever/internal/ratelimit"
 	"github.com/archimedes-codes/lever/internal/server"
 	"github.com/archimedes-codes/lever/internal/store"
 )
+
+// buildControlCommandLimiter builds the control command rate limiter from
+// configuration, or returns nil when the burst is zero (disabled).
+//
+// IT IS A THIRD ratelimit.New INSTANCE, NOT THE CLAIM OR LOGIN BUDGET'S, and the
+// reason is the same as login_budget.go's: each budget is keyed on a different
+// principal (client address for claim/login, controller device id for control),
+// and sharing one would let one principal's traffic spend another's tokens.
+//
+// THE PAIR IS THE WHOLE BUDGET: Burst (LEVER_CONTROL_COMMAND_BURST) is how many
+// commands one Controller may dispatch at once, and Window
+// (LEVER_CONTROL_COMMAND_WINDOW) is the refill period once that burst is spent.
+// A zero burst means the budget is disabled, matching a zero ClaimBurst or
+// LoginBurst. A zero window is refused by config.Load; a hand-built Config with
+// a zero window gets the one-minute default here rather than a disabled budget.
+func buildControlCommandLimiter(cfg *config.Config, logger *slog.Logger) ratelimit.Limiter {
+	window := cfg.ControlCommandWindow
+	if window <= 0 {
+		window = time.Minute
+	}
+	budget := config.AttemptBudget{Burst: cfg.ControlCommandBurst, Interval: window}
+	if budget.Burst == 0 {
+		logger.Info("control command budget: disabled (LEVER_CONTROL_COMMAND_BURST is zero)")
+		return nil
+	}
+	logger.Info("control command budget: enabled", "burst", budget.Burst, "interval", budget.Interval.String())
+	return ratelimit.New(budget)
+}
 
 // buildControlDeps assembles the collaborator set the /v1/control routes serve with,
 // or a ZERO set when there is no database to back it.
@@ -39,7 +74,7 @@ import (
 // deployment, because controlReady() then reports false and every route answers 503
 // rather than half-serving.
 //
-// THE THREE COLLABORATORS THAT MUST BE PRESENT ARE PRESENT TOGETHER OR NOT AT ALL:
+// THE COLLABORATORS THAT MUST BE PRESENT ARE PRESENT TOGETHER OR NOT AT ALL:
 //
 //   - Auth is controlAuthorizerAdapter over the SAME *store.PG the device lister and
 //     the ledger were built from, so "who may drive which Target" is answered from
@@ -52,8 +87,7 @@ import (
 //     over. It is the value buildApp built once, and this is the line that makes the
 //     two consumers unable to disagree about which registry is live.
 //
-// THE FOUR CONFIG KEYS AND WHERE EACH ONE LANDS, which is the acceptance criterion
-// this file exists to satisfy:
+// THE CONFIG KEYS AND WHERE EACH ONE LANDS:
 //
 //   - cfg.ControlRecheckInterval → ControlDeps.RecheckInterval, a field on the set.
 //     internal/server resolves a zero to 30 s for a hand-built Config; load()
@@ -63,27 +97,20 @@ import (
 //     a leaf, so the value has to be CARRIED IN from here, and internal/server's beat
 //     handler reads it off the set. A zero resolves to 45 s there for a hand-built
 //     Config; load() refuses a zero, so the fallback is never what an operator's
-//     environment gets. Filling this field is what made LEVER_PRESENCE_TTL a live key.
-//   - cfg.PresenceSweepInterval → the sweeper's period, and it does NOT pass through
-//     this function: it reaches runBackgroundSweepers' presenceInterval field from
-//     run(), which is where every other sweep interval is read. internal/presence used
-//     to carry a Memory.Run that derived ttl/2 instead, and that is what left the key
-//     dead; the method is gone now and runPresenceSweepLoop drives the exported Sweep
-//     at the configured interval.
-//   - cfg.ControlCommandBurst → nothing today, and the reason is recorded rather
-//     than guessed at: ControlDeps.Rate needs a PERIOD as well as a burst, and no
-//     config key supplies one. presence.go's closing paragraph names the gap and
-//     what would close it. A nil Rate means no bound is applied, which agrees with
-//     the reading a zero burst already has.
+//     environment gets.
+//   - cfg.ControlCommandBurst and cfg.ControlCommandWindow → the control command
+//     rate limiter, built by buildControlCommandLimiter and assigned to
+//     ControlDeps.Rate. The pair (Burst, Window) is the AttemptBudget: Burst is how
+//     many commands one Controller may dispatch at once, Window is the refill period
+//     once that burst is spent. A zero burst means the limiter is disabled, which
+//     agrees with the reading ControlDeps.Rate's own doc gives for a nil field.
 //
-// IT TAKES NO LOGGER, and that is a decision rather than an omission — the paragraph
-// this file used to carry about an unused parameter went with the parameter. Every
-// failure mode of this function is a nil field, a nil field is a 503 a handler reports
-// rather than a line a boot should print, and an argument with no reader is a question
-// the next reader has to go and ask. run() logs the sweeper's start, which is the only
-// part of this set an operator can see from outside.
+// IT TAKES NO LOGGER, and that is a decision rather than an omission: every failure
+// mode of this function is a nil field, a nil field is a 503 a handler reports
+// rather than a line a boot should print, and an argument with no reader is a
+// question the next reader has to go and ask.
 func buildControlDeps(st store.Store, registry *presence.Memory, streams server.ControlStreams,
-	cfg *config.Config) server.ControlDeps {
+	cfg *config.Config, commandLimiter ratelimit.Limiter) server.ControlDeps {
 	pg, ok := st.(*store.PG)
 	if !ok || registry == nil {
 		// No database means no ledger, no lease registry to authorise against and no
@@ -99,11 +126,8 @@ func buildControlDeps(st store.Store, registry *presence.Memory, streams server.
 		Presence: registry,
 		// Streams is the SAME registry main.go built with server.NewControlStreams and
 		// handed to buildWeb for the website's decision relay, which is what makes the
-		// count the shutdown line reports and the stream a recorded command rides in on
-		// one registry rather than two. It was unfillable before internal/server grew an
-		// exported face for it, and the two consequences that gap had — the stream route
-		// answering 503 while its five siblings worked, and a shutdown count that read
-		// zero for a process holding sessions — are the reason the field is filled here.
+		// count the shutdown log reports and the stream a recorded command rides in on
+		// one registry rather than two.
 		Streams: streams,
 		// The re-check interval, from configuration and not from a constant: a held
 		// stream re-reads its Target's row this often, and the number an operator set
@@ -113,13 +137,16 @@ func buildControlDeps(st store.Store, registry *presence.Memory, streams server.
 		// internal/presence takes the TTL as a Beat argument rather than reading the
 		// environment — it is a leaf, and it stays one — so the value rides in on the
 		// collaborator set and internal/server's beat handler hands it to
-		// presence.Registry.Beat. The alternative, which is what shipped before this
-		// field existed, was a 45 s package constant: a lease an operator could not
-		// change, a startup line that printed their value anyway, and a key parsed,
-		// validated and read by nothing.
+		// presence.Registry.Beat.
 		PresenceTTL: cfg.PresenceTTL,
-		// Rate is LEFT NIL AND THE ABSENCE IS NAMED rather than papered over: it needs a
-		// period as well as LEVER_CONTROL_COMMAND_BURST, and no config key supplies one.
-		// presence.go's closing paragraph is the record, including what would close it.
+		// Rate is the control command budget, built once by
+		// buildControlCommandLimiter and handed in so the SAME value the route
+		// enforces is the value the background sweepers evict. A nil limiter means
+		// no bound is applied, which agrees with the reading a zero burst already
+		// has (ratelimit.New answers "disabled" for a zero burst).
+		Rate: commandLimiter,
+		// CommandWindow is carried on the set too, so a reader of ControlDeps can
+		// see the period without re-deriving it from the limiter.
+		CommandWindow: cfg.ControlCommandWindow,
 	}
 }

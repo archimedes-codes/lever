@@ -67,7 +67,9 @@ package server
 
 import (
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/archimedes-codes/lever/internal/auth"
@@ -170,7 +172,8 @@ const (
 	controlWillRequiredMessage = `the beat must carry a "will" of "offline", "busy" or "shutdown"`
 )
 
-// controlBeatRequest is the beat's body, and it carries the will and NOTHING ELSE.
+// controlBeatRequest is the beat's body, and it carries the will and the optional
+// LAN hints — and NOTHING ELSE.
 //
 // There is no `device_id`, no `name` and no `ttl`, and each absence is a decision:
 //
@@ -188,12 +191,46 @@ const (
 //     a Target dictating its own expiry could lengthen its lease by claiming to be
 //     more alive than it is.
 //
-// DisallowUnknownFields is what makes the three a 400 rather than a hint.
+// DisallowUnknownFields is what makes these a 400 rather than a hint.
 type controlBeatRequest struct {
 	// Will is what this Target's disappearance means, and it must be one of the
 	// three controlWill* members.
 	Will string `json:"will"`
+	// LANAddrs are the Target's own host:port hints for a LAN-direct data path,
+	// OPTIONAL. Each entry must be a valid host:port whose host is an RFC1918
+	// IPv4 address, an IPv6 link-local address in fe80::/10, or an IPv6 ULA in
+	// fd00::/8. At most 8 entries, each at most 64 bytes. Public addresses,
+	// loopback-only addresses, IPv4 link-local (169.254/16) and malformed values
+	// are refused with 400. The slice is validated here, not in internal/presence,
+	// because the package is a stdlib-only leaf and this is a wire policy.
+	LANAddrs []string `json:"lan_addrs,omitempty"`
 }
+
+// controlLANAddrsMax is the most LAN hints one beat may carry.
+//
+// EIGHT, and it is a bound rather than a measurement: a Target on one subnet has
+// one or two addresses, and eight covers a multi-homed host without letting a
+// beat body carry an unbounded list. The body is already bounded at
+// maxControlBodyBytes (512), so the count bound is the one that keeps the lease
+// small.
+const controlLANAddrsMax = 8
+
+// controlLANAddrMaxBytes is the most bytes one LAN hint may carry.
+//
+// SIXTY-FOUR, which is generous for a host:port (an IPv6 address with brackets
+// and a port is at most 55 characters) and bounds the lease's memory without
+// refusing a legitimate value.
+const controlLANAddrMaxBytes = 64
+
+// controlLANAddrRequiredMessage answers a beat whose lan_addrs entry is malformed,
+// oversized, or not a private address the LAN tier can use.
+//
+// ONE message for the whole class, on controlWillRequiredMessage's stated rule:
+// the vocabulary is named in the MESSAGE so a client sending a public address
+// knows it is outside what the LAN tier accepts, rather than being told only that
+// the value was invalid.
+const controlLANAddrRequiredMessage = `each "lan_addrs" entry must be a host:port on an RFC1918 IPv4, ` +
+	`IPv6 link-local (fe80::/10) or IPv6 ULA (fd00::/8) address, at most 8 entries of at most 64 bytes`
 
 // controlBeatResponse is what the beat answers: the expiry the lease now carries.
 //
@@ -212,7 +249,7 @@ type controlBeatResponse struct {
 
 // controlTargetResponse is one live lease on the relist.
 //
-// It carries the four fields a Controller can act on and nothing that could hold a
+// It carries the fields a Controller can act on and nothing that could hold a
 // payload. There is NO command counter here and none may be added: Task 3's
 // registry holds STREAMS ONLY, and the outstanding-command bound is
 // control_commands_bound.go's own per-controller count.
@@ -227,6 +264,10 @@ type controlTargetResponse struct {
 	// Will is what the Target declared its disappearance means, as recorded
 	// verbatim from the three-member vocabulary.
 	Will string `json:"will"`
+	// LANAddrs are the Target's LAN-direct host:port hints, as declared at its
+	// last beat. Empty when the Target declared none, which is the normal case:
+	// the LAN tier is an optimisation that may silently not happen.
+	LANAddrs []string `json:"lan_addrs,omitempty"`
 }
 
 // controlTargetsResponse is the relist's body.
@@ -248,6 +289,78 @@ type controlTargetsResponse struct {
 	// Truncated reports whether there were more live leases than this response
 	// carried. False means the list is complete.
 	Truncated bool `json:"truncated"`
+}
+
+// controlLANAddrsValid validates the beat's LAN hints against the LAN tier's
+// address policy and reports whether every entry is acceptable.
+//
+// THE POLICY, from docs/research/remote-control-design.md's LAN-direct tier:
+// IPv4 RFC 1918 host candidates; IPv6 link-local fe80::/10 (routers must not
+// forward it, which is a feature here); IPv6 ULA fd00::/8 for a routed single
+// site. Do NOT build on IPv4 link-local 169.254/16 — RFC 3927 restricts it to
+// where stable addresses are unavailable. Public addresses are refused because
+// a LAN-direct path is only meaningful on a private network, and loopback-only
+// addresses are refused because a Target advertising 127.0.0.1 is advertising
+// a path that cannot reach another machine.
+//
+// Each entry must be a valid host:port (net.SplitHostPort), at most
+// controlLANAddrMaxBytes bytes, and there may be at most controlLANAddrsMax
+// entries. The host is parsed with netip.ParseAddr and checked against the three
+// allowed ranges.
+func controlLANAddrsValid(addrs []string) bool {
+	if len(addrs) > controlLANAddrsMax {
+		return false
+	}
+	for _, addr := range addrs {
+		if len(addr) == 0 || len(addr) > controlLANAddrMaxBytes {
+			return false
+		}
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return false
+		}
+		ip, err := netip.ParseAddr(host)
+		if err != nil {
+			return false
+		}
+		if !controlLANAddrAllowed(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// controlLANAddrAllowed reports whether ip is one of the three address ranges the
+// LAN-direct tier may use.
+//
+// RFC1918 IPv4 is 10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16. IPv6 link-local
+// is fe80::/10. IPv6 ULA is fd00::/8. Loopback (127.0.0.0/8, ::1), IPv4
+// link-local (169.254.0.0/16), unspecified (0.0.0.0, ::) and every public address
+// are refused.
+func controlLANAddrAllowed(ip netip.Addr) bool {
+	if ip.Is4() {
+		// RFC1918 only. netip's IsPrivate covers exactly 10/8, 172.16/12 and
+		// 192.168/16, and IsLinkLocalUnicast would also admit 169.254/16, which
+		// the design explicitly refuses.
+		return ip.IsPrivate()
+	}
+	// IPv6: link-local fe80::/10 or ULA fd00::/8.
+	if ip.Is6() {
+		return controlLANAddrInPrefix(ip, "fe80::/10") || controlLANAddrInPrefix(ip, "fd00::/8")
+	}
+	return false
+}
+
+// controlLANAddrInPrefix reports whether ip is inside prefix.
+//
+// It is a helper rather than an inline netip.Prefix.Contains because the prefixes
+// are parsed once at package load and the check is a method call either way.
+func controlLANAddrInPrefix(ip netip.Addr, prefix string) bool {
+	p, err := netip.ParsePrefix(prefix)
+	if err != nil {
+		return false
+	}
+	return p.Contains(ip)
 }
 
 // handleControlBeat answers POST /v1/control/beat: refresh this device's lease and
@@ -290,12 +403,22 @@ func (s *Server) handleControlBeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// THE LAN HINTS ARE VALIDATED HERE AND NOT IN internal/presence, on the
+	// package's leaf rule: the registry stores what it is given and copies it,
+	// and the address policy is a wire decision that belongs to the handler that
+	// receives the beat. A malformed, oversized, public or loopback-only hint is
+	// a 400 and writes no lease.
+	if !controlLANAddrsValid(req.LANAddrs) {
+		respondError(w, http.StatusBadRequest, controlLANAddrRequiredMessage)
+		return
+	}
+
 	// THE TTL IS READ OFF THE COLLABORATOR SET, and that one line is the difference
 	// between LEVER_PRESENCE_TTL being a live key and being a parsed-and-rendered
 	// decoration: s.deps.Control.PresenceTTL is cfg.PresenceTTL, and the resolver
 	// falls back to 45 s only for a hand-built set that carries a zero.
 	expiresAt, err := s.deps.Control.Presence.Beat(r.Context(), device.ID, device.UserID,
-		device.Name, req.Will, time.Now(), s.deps.Control.controlPresenceTTL())
+		device.Name, req.Will, req.LANAddrs, time.Now(), s.deps.Control.controlPresenceTTL())
 	if err != nil {
 		// presence.Registry has exactly one error a real call can return — the
 		// request context's, checked before the map is touched — so every arm here
@@ -403,6 +526,10 @@ func (s *Server) handleControlTargets(w http.ResponseWriter, r *http.Request) {
 			Name:      lease.Name,
 			ExpiresAt: lease.ExpiresAt,
 			Will:      lease.Will,
+			// THE SLICE IS COPIED BY THE REGISTRY ON THE WAY OUT (Live already
+			// defensive-copies it), so handing it to the response is safe: a
+			// caller that mutated its own copy cannot reach registry state.
+			LANAddrs: lease.LANAddrs,
 		})
 	}
 

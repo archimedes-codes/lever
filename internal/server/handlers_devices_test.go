@@ -57,8 +57,8 @@ func TestCurrentDeviceAnswersTheRow(t *testing.T) {
 	}
 }
 
-// TestCurrentDeviceCarriesExactlyFourKeys is the wire contract's other half:
-// the body carries name, created_at, last_used_at and owner_id, and NOTHING else.
+// TestCurrentDeviceCarriesExactlyFiveKeys is the wire contract's other half:
+// the body carries id, name, created_at, last_used_at and owner_id, and NOTHING else.
 //
 // revoked_at is asserted absent by name. It is not an oversight and must not be
 // re-added: a device reaching this route is authenticated, therefore not revoked,
@@ -77,7 +77,7 @@ func TestCurrentDeviceAnswersTheRow(t *testing.T) {
 // The key-set assertion follows handlers_pairing_test.go's convention of decoding
 // into map[string]json.RawMessage rather than a struct, because a struct cannot
 // notice a key it has no field for.
-func TestCurrentDeviceCarriesExactlyFourKeys(t *testing.T) {
+func TestCurrentDeviceCarriesExactlyFiveKeys(t *testing.T) {
 	_, _, d := newDevicesServer(t, testDeviceUserID)
 
 	rec := d.do(t, http.MethodGet, devicesPath)
@@ -90,10 +90,10 @@ func TestCurrentDeviceCarriesExactlyFourKeys(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &keys); err != nil {
 		t.Fatalf("body %q is not a JSON object: %v", rec.Body.String(), err)
 	}
-	if len(keys) != 4 {
-		t.Errorf("body %q carries %d keys %v, want exactly 4", rec.Body.String(), len(keys), keys)
+	if len(keys) != 5 {
+		t.Errorf("body %q carries %d keys %v, want exactly 5", rec.Body.String(), len(keys), keys)
 	}
-	for _, want := range []string{"name", "created_at", "last_used_at", "owner_id"} {
+	for _, want := range []string{"id", "name", "created_at", "last_used_at", "owner_id"} {
 		if _, ok := keys[want]; !ok {
 			t.Errorf("body %q is missing the %q key", rec.Body.String(), want)
 		}
@@ -109,9 +109,11 @@ func TestCurrentDeviceCarriesExactlyFourKeys(t *testing.T) {
 			"authenticated and therefore not revoked, so the field could only ever be null",
 			rec.Body.String())
 	}
-	if _, ok := keys["id"]; ok {
-		t.Errorf("body %q carries an id key; the device already knows its own id and the "+
-			"response type does not declare one", rec.Body.String())
+	if raw, ok := keys["id"]; ok {
+		if string(raw) == "" || string(raw) == `""` {
+			t.Errorf("id = %s, want the device's own id: the response carries the "+
+				"authenticating device's identity, not an empty string", raw)
+		}
 	}
 }
 

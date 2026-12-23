@@ -140,6 +140,13 @@ type app struct {
 	// not know the website exists: Deps.Web is an http.Handler the composition root
 	// built with the budget already mounted on the leaf. run owns its sweeper.
 	loginLimiter ratelimit.Limiter
+	// controlCommandLimiter is the THIRD attempt budget, the one mounted on the
+	// control command route. It rides on app for the same reason loginLimiter does:
+	// Deps.Control holds it only as the controlCommandRateLimiter interface, and
+	// run() has to reach the value to hand it to the background sweepers for
+	// eviction. It is the SAME value Deps.Control.Rate holds, so the route's bound
+	// and the sweeper's eviction are one limiter rather than two.
+	controlCommandLimiter ratelimit.Limiter
 	// sessions is the session service the website authenticates browsers with, and
 	// the handle run's sweeper sweeps. Nil exactly when there is no database, so
 	// the website's session routes answer 503 rather than pretending.
@@ -186,6 +193,12 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	notifier, channels := buildNotifier(cfg, logger)
 	limiter := buildLimiter(cfg, logger)
 	loginLimiter := buildLoginLimiter(cfg, logger)
+	// THE CONTROL COMMAND BUDGET, a THIRD ratelimit.New instance keyed on the
+	// controller device id rather than the client address. It is built here and
+	// handed to BOTH buildControlDeps (for ControlDeps.Rate) and the background
+	// sweepers (for eviction), so the route's bound and the sweeper's eviction are
+	// one limiter rather than two.
+	controlCommandLimiter := buildControlCommandLimiter(cfg, logger)
 	pairing, verifier := buildPairing(st, logger)
 	devices := buildDevices(st, logger)
 	settings := buildSettingsService(st, cfg)
@@ -222,7 +235,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	// THE CONTROL COLLABORATOR SET, over the same *store.PG, presence registry and
 	// stream registry the website was just handed. A struct because
 	// server.ControlDeps is one; a zero set is the no-database answer.
-	control := buildControlDeps(st, presenceRegistry, controlStreams, cfg)
+	control := buildControlDeps(st, presenceRegistry, controlStreams, cfg, controlCommandLimiter)
 
 	// The boot context is threaded into the registry builder and consumed
 	// there: buildOIDC hands it to oidc.New, which bounds the discovery fetch
@@ -254,7 +267,10 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 		store:        st,
 		notifier:     notifier,
 		loginLimiter: loginLimiter,
-		sessions:     sessions,
+		// controlCommandLimiter is the SAME value Deps.Control.Rate holds, handed to
+		// run() so the background sweepers can evict its idle buckets.
+		controlCommandLimiter: controlCommandLimiter,
+		sessions:              sessions,
 		// notifyQueue rides on app for the reason loginLimiter does: internal/server
 		// knows the QUEUE only as the Deps.NotificationQueue interface, and run() has
 		// to reach the concrete *notify.Queue to hand it to the worker. It is nil
@@ -501,6 +517,7 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		pairingInterval: cfg.PairingSweepInterval,
 		claim:           a.deps.Limiter,
 		login:           a.loginLimiter,
+		control:         a.controlCommandLimiter,
 		queue:           a.notifyQueue,
 		queueInterval:   cfg.NotifyQueueInterval,
 		// The queue's final drain is bounded by its own budget, and LEVER_SHUTDOWN_TIMEOUT

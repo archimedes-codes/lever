@@ -522,7 +522,52 @@ Named so it is not read as covered here.
 - **A revoked Target keeps a held stream open for up to 30 s.** That is the cost of Decision 2 and it
   is stated rather than buried. Anything that needs zero must make the check event-driven and inherit
   the three rejections above with it.
-- **Out of scope, named so it is not read as covered here:** the desktop companion card; the LAN tier
-  and any direct data path; presence eviction and TTLs; command-ledger retention; the mDNS stub; and
-  the notification queue's at-least-once semantics, which R4 deliberately does not extend to a
-  control channel.
+- **Out of scope, named so it is not read as covered here:** the desktop companion card; presence
+  eviction and TTLs; command-ledger retention; the mDNS stub; and the notification queue's
+  at-least-once semantics, which R4 deliberately does not extend to a control channel.
+
+## Addendum: LAN-desktop R3 — the Target declares its LAN hints, and the answer rides the wire
+
+This addendum records two narrow widenings of the control surface, both of which were explicitly
+out of scope when this ADR was first written. Neither changes R1–R4; both are additions inside the
+existing vocabulary.
+
+### The Target declares `lan_addrs` at beat time
+
+**`POST /v1/control/beat` accepts an optional `lan_addrs` array** — at most 8 entries, each at most
+64 bytes, each a valid `host:port` whose host is an RFC1918 IPv4 address, an IPv6 link-local address
+in `fe80::/10`, or an IPv6 ULA in `fd00::/8`. Public addresses, loopback-only addresses, IPv4
+link-local (`169.254/16`) and malformed values are refused with **400**. The hints are stored on the
+presence lease and returned by `GET /v1/control/targets` as `lan_addrs` on each target.
+
+**Why this is narrow and why it is safe.** The LAN-direct tier is an optimisation that may silently
+not happen (`docs/research/remote-control-design.md`): two desktops on one subnet need no STUN, no
+TURN and no lever in the data path. The hints are the Target's own declaration of where it can be
+reached on a private network; lever does not use them to route anything in v1 — they are carried so
+a future LAN-direct card has somewhere to put them. The validation is strict because a Target that
+advertises a public or loopback address is advertising a path that cannot reach another machine, and
+the never-store rule read from the wire side: the lease holds ids, a vocabulary member and at most
+eight short strings, never a payload.
+
+**What this does NOT decide.** The LAN tier itself — any direct data path, any hole punching, any
+relay reservation — is still out of scope. The hints are a declaration, not a connection. ADR 0005's
+reopening trigger is not fired by this addendum.
+
+### The human's answer rides the stream as `CommandEnvelope.Decision`
+
+**`CommandEnvelope` gains an optional `decision` field** — one of the two validated members
+`{allow, reject}`, omitted when empty. It is carried so the Target can match the human's answer to
+the Permission prompt it is waiting on. The answer is validated against the closed pair at the relay
+(`cmd/lever`'s `decisionRelayAdapter`) before the row is built, so a value outside the pair never
+reaches the wire. It is **not persisted**: the ledger keeps metadata only (the file header's
+never-store rule), so the answer lives on the wire and in internal/web's own audit line.
+
+**Why this does not widen R1.** R1 excludes policy writes — an `option_id`, a rule deletion, an
+allowlist change. A decision from the closed pair `{allow, reject}` is none of those: it is the
+answer to a prompt, not a policy. The field is validated, never free-text, and never an option id.
+A wider wire is not additive and a narrower one is; this is a narrowing of what the wire could
+already carry (the verb `decision` was always there) made explicit so the Target does not have to
+infer the answer from the verb alone.
+
+**What this does NOT decide.** Whether a remote human may approve at all — the owner's fork R3
+records stays open. This addendum records the wire shape, not the policy.

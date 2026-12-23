@@ -56,8 +56,10 @@ type controlHarness struct {
 	// streams is the REAL open-stream registry, empty unless a case opened one.
 	streams *controlStreamRegistry
 	// limiter is the injected rate seam, and it is NIL unless a case installed
-	// one: a nil field is the "no bound is applied" deployment state.
-	limiter *controlFakeLimiter
+	// one: a nil field is the "no bound is applied" deployment state. The type is
+	// the controlCommandRateLimiter interface so a case can install a real
+	// ratelimit.Memory as well as the fake.
+	limiter controlCommandRateLimiter
 	// log is the harness's log stream. The mutex inside it is what makes reading it
 	// safe while a stream a case opened may still be draining.
 	log *lockedBuffer
@@ -67,8 +69,10 @@ type controlHarness struct {
 // of arguments because a case wants one of them and not the others.
 type controlOverrides struct {
 	// limiter, when non-nil, is installed as Deps.Control.Rate. It is OPT-IN and the
-	// default is nil, which is the state a deployment with no budget is in.
-	limiter *controlFakeLimiter
+	// default is nil, which is the state a deployment with no budget is in. The type is
+	// the controlCommandRateLimiter INTERFACE, not *controlFakeLimiter, so a case can
+	// install a REAL ratelimit.Memory (the production limiter) as well as the fake.
+	limiter controlCommandRateLimiter
 	// recordErr, when set, makes every RecordCommand fail with it.
 	recordErr error
 	// markErr, when set, makes every MarkCommandDelivered fail with it.
@@ -140,7 +144,7 @@ func newControlHarnessLogged(t *testing.T, overrides controlOverrides) (*control
 	// holds for whichever of the two is read. The will is controlWillOffline, one of the
 	// three the beat handler's vocabulary accepts.
 	if _, err := h.presence.Beat(t.Context(), controlDeviceB, controlUserA, "studio-desktop",
-		controlWillOffline, time.Now(), controlTestSeedTTL); err != nil {
+		controlWillOffline, nil, time.Now(), controlTestSeedTTL); err != nil {
 		t.Fatalf("seeding the live lease: %v", err)
 	}
 
@@ -280,11 +284,12 @@ func (h *controlHarness) streamForTarget(t *testing.T, targetID string) *control
 }
 
 // drain returns every frame queued for a stream, which is how a case reads what step (5)
-// actually wrote rather than only that it wrote.
-func (h *controlHarness) drain(t *testing.T, stream *controlStream) []string {
+// actually wrote rather than only that it wrote. Each frame is a ControlFrame — the
+// event name and the data payload together.
+func (h *controlHarness) drain(t *testing.T, stream *controlStream) []ControlFrame {
 	t.Helper()
 
-	var frames []string
+	var frames []ControlFrame
 	for {
 		select {
 		case frame := <-stream.out:
@@ -314,7 +319,7 @@ func wedgeStream(t *testing.T, h *controlHarness, targetID string) {
 	}
 	for range controlStreamQueueDepth {
 		select {
-		case stream.out <- "a frame that will never be read":
+		case stream.out <- ControlFrame{Event: EventCommand, Data: "a frame that will never be read"}:
 		default:
 			// A queue that was already full is the state this fixture builds, so
 			// stopping here is correct rather than an error.

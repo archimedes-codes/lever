@@ -195,6 +195,44 @@ type ControlDeps struct {
 	// wires is a ratelimit.Limiter with no adapter, on the NotifierAddress
 	// precedent. See controlCommandRateLimiter for why Sweep is not in it.
 	Rate controlCommandRateLimiter
+	// CommandWindow is the refill period of the control command rate limiter, from
+	// LEVER_CONTROL_COMMAND_WINDOW (default one minute). It is the AttemptBudget
+	// .Interval half of the budget: Burst (LEVER_CONTROL_COMMAND_BURST) is how many
+	// commands one Controller may dispatch at once, and CommandWindow is the minimum
+	// gap between refills once that burst is spent. Zero means the default one
+	// minute, resolved here for a hand-built ControlDeps rather than in config.
+	//
+	// IT IS A FIELD AND NOT A PACKAGE CONSTANT IN THE HANDLER, on PresenceTTL's
+	// stated ground: internal/ratelimit takes the budget as a config.AttemptBudget
+	// and cmd/lever's buildControlDeps composes it from cfg.ControlCommandBurst and
+	// cfg.ControlCommandWindow. A hand-built set that carries a zero gets the
+	// default, which is what keeps a test that wires a real limiter honest.
+	CommandWindow time.Duration
+}
+
+// defaultControlCommandWindow is the refill period of the control command rate
+// limiter when ControlDeps.CommandWindow is zero.
+//
+// ONE MINUTE IS THE DEFAULT, and it is the pair to ControlCommandBurst's default
+// of ten: ten commands at once, then one per minute once the burst is spent. It
+// is a rate bound on a Controller that is dispatching commands, not an abuse
+// control on an unauthenticated client — the claim budget's 2m and the login
+// budget's 1m are the neighboring shapes. The value lives here rather than in
+// internal/config's defaults literal only because a hand-built ControlDeps can
+// carry a zero; config.Load always supplies a positive value.
+const defaultControlCommandWindow = time.Minute
+
+// controlCommandWindow returns the refill period this struct asks for, with the
+// zero case resolved.
+//
+// THE METHOD IS ON THE STRUCT AND FOR THE REASON controlRecheckInterval's gives:
+// a zero CommandWindow is one fact ("nobody configured one") and every reader
+// should get the same answer without re-deriving the fallback.
+func (c ControlDeps) controlCommandWindow() time.Duration {
+	if c.CommandWindow <= 0 {
+		return defaultControlCommandWindow
+	}
+	return c.CommandWindow
 }
 
 // controlRecheckInterval returns the interval this struct asks for, with the zero

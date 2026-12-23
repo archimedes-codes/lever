@@ -389,12 +389,12 @@ func TestControlTargetsReturnsOnlyLiveLeasesOwnedByTheCaller(t *testing.T) {
 	// controlUserA's second Target, beat with a TTL that has already elapsed by the
 	// time the route reads the registry.
 	if _, err := h.presence.Beat(t.Context(), controlDeviceLiveOwned, controlUserA, "stale-tablet",
-		controlWillBusy, time.Now().Add(-controlTestStaleTTL), controlTestStaleTTL); err != nil {
+		controlWillBusy, nil, time.Now().Add(-controlTestStaleTTL), controlTestStaleTTL); err != nil {
 		t.Fatalf("seeding the expired lease: %v", err)
 	}
 	// controlUserB's Target, live and owned by someone else.
 	if _, err := h.presence.Beat(t.Context(), controlDeviceC, controlUserB, "other-house",
-		controlWillShutdown, time.Now(), time.Hour); err != nil {
+		controlWillShutdown, nil, time.Now(), time.Hour); err != nil {
 		t.Fatalf("seeding the other user's lease: %v", err)
 	}
 
@@ -594,3 +594,137 @@ func TestControlRecentCommandsReturnsMetadataAndOnlyTheCallersOwn(t *testing.T) 
 // satisfy the interfaces the router's middleware asks of them. It is a var rather than a
 // test because a missing method is a compile error and a test would be slower to find it.
 var _ auth.TokenVerifier = (*controlVerifier)(nil)
+
+// TestControlBeatAcceptsValidPrivateLANHints is the happy path for the LAN hints:
+// a beat carrying RFC1918 IPv4, IPv6 link-local and IPv6 ULA host:port entries is
+// accepted, the lease stores them, and the relist returns them.
+func TestControlBeatAcceptsValidPrivateLANHints(t *testing.T) {
+	h := newControlHarness(t)
+
+	body := `{"will":"offline","lan_addrs":["192.168.1.10:8080","10.0.0.5:9090","[fe80::1]:8080","[fd00::1]:8080"]}`
+	rec := h.beat(t, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("a beat with valid private LAN hints = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	// The lease, read back out of the REAL registry, carries the hints.
+	lease, live, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, time.Now())
+	if err != nil {
+		t.Fatalf("LiveFor returned an error: %v", err)
+	}
+	if !live {
+		t.Fatal("the beat wrote no live lease")
+	}
+	if len(lease.LANAddrs) != 4 {
+		t.Errorf("the lease carries %d LAN hint(s), want 4: %v", len(lease.LANAddrs), lease.LANAddrs)
+	}
+	for _, want := range []string{"192.168.1.10:8080", "10.0.0.5:9090", "[fe80::1]:8080", "[fd00::1]:8080"} {
+		found := false
+		for _, got := range lease.LANAddrs {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("the lease does not carry %q: %v", want, lease.LANAddrs)
+		}
+	}
+
+	// The relist returns the hints too.
+	rec = h.targets(t, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("the relist = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "lan_addrs") {
+		t.Errorf("the relist body does not carry lan_addrs: %q", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "192.168.1.10:8080") {
+		t.Errorf("the relist body does not carry the hint 192.168.1.10:8080: %q", rec.Body.String())
+	}
+}
+
+// TestControlBeatRejectsInvalidLANHints is the refusal table: public addresses,
+// loopback-only, IPv4 link-local, malformed host:port, oversized entries and too
+// many entries are all refused with 400, and no lease is written.
+func TestControlBeatRejectsInvalidLANHints(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"public IPv4", `{"will":"offline","lan_addrs":["8.8.8.8:53"]}`},
+		{"loopback IPv4", `{"will":"offline","lan_addrs":["127.0.0.1:8080"]}`},
+		{"IPv4 link-local", `{"will":"offline","lan_addrs":["169.254.1.1:8080"]}`},
+		{"loopback IPv6", `{"will":"offline","lan_addrs":["[::1]:8080"]}`},
+		{"public IPv6", `{"will":"offline","lan_addrs":["[2001:db8::1]:8080"]}`},
+		{"malformed host:port", `{"will":"offline","lan_addrs":["not-an-address"]}`},
+		{"missing port", `{"will":"offline","lan_addrs":["192.168.1.1"]}`},
+		{"empty entry", `{"will":"offline","lan_addrs":[""]}`},
+		{"oversized entry", `{"will":"offline","lan_addrs":["` + strings.Repeat("a", 100) + `:80"]}`},
+		{"too many entries", `{"will":"offline","lan_addrs":["192.168.1.1:80","192.168.1.2:80","192.168.1.3:80","192.168.1.4:80","192.168.1.5:80","192.168.1.6:80","192.168.1.7:80","192.168.1.8:80","192.168.1.9:80"]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newControlHarness(t)
+			rec := h.beat(t, tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("a beat with %s = %d, want 400 (body %q)", tc.name, rec.Code, rec.Body.String())
+			}
+			// No lease is written.
+			_, live, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, time.Now())
+			if err != nil {
+				t.Fatalf("LiveFor returned an error: %v", err)
+			}
+			// The harness seeds a lease for controlDeviceB, not for the beat's device
+			// (controlDeviceA), so a refused beat must leave controlDeviceA with no
+			// lease at all.
+			if live {
+				t.Errorf("a refused beat (%s) still wrote a lease for the sending device", tc.name)
+			}
+		})
+	}
+}
+
+// TestControlBeatWithoutLANHintsIsAccepted is the other half of the optional field:
+// a beat with no lan_addrs key is accepted and the lease carries no hints. The key
+// is omitted from the relist response in that case (omitempty).
+func TestControlBeatWithoutLANHintsIsAccepted(t *testing.T) {
+	h := newControlHarness(t)
+
+	rec := h.beat(t, controlBeatBody(controlWillOffline))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("a beat with no lan_addrs = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	lease, live, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, time.Now())
+	if err != nil {
+		t.Fatalf("LiveFor returned an error: %v", err)
+	}
+	if !live {
+		t.Fatal("the beat wrote no live lease")
+	}
+	if len(lease.LANAddrs) != 0 {
+		t.Errorf("the lease carries %d LAN hint(s), want 0: %v", len(lease.LANAddrs), lease.LANAddrs)
+	}
+
+	// The relist omits the key when there are no hints.
+	rec = h.targets(t, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("the relist = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+		t.Fatalf("the relist body is not JSON: %v", err)
+	}
+	targets, ok := decoded["targets"].([]any)
+	if !ok || len(targets) == 0 {
+		t.Fatalf("the relist has no targets: %q", rec.Body.String())
+	}
+	first, ok := targets[0].(map[string]any)
+	if !ok {
+		t.Fatalf("the first target is not a JSON object: %q", rec.Body.String())
+	}
+	if _, present := first["lan_addrs"]; present {
+		t.Errorf("the relist carries lan_addrs for a lease with no hints: the key must be omitted, not null or empty: %q", rec.Body.String())
+	}
+}

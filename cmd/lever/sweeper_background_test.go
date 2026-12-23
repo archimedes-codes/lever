@@ -15,10 +15,10 @@ import (
 
 // --- the background sweepers -------------------------------------------------
 //
-// The SEVEN goroutines runBackgroundSweepers starts and JOINS: the session sweeper, the
-// pairing-code sweeper, the two budgets' limiters, the notification queue's worker, the
-// presence registry and the storage tripwire. All seven live in cmd/lever and all seven are
-// joined by ONE function, so the join order is one place rather than seven: internal/server
+// The EIGHT goroutines runBackgroundSweepers starts and JOINS: the session sweeper, the
+// pairing-code sweeper, the three budgets' limiters, the notification queue's worker, the
+// presence registry and the storage tripwire. All eight live in cmd/lever and all eight are
+// joined by ONE function, so the join order is one place rather than eight: internal/server
 // must never start any of them, because it holds nil-able references and "whoever opened it
 // owns it" is the rule that put the limiter's sweeper here in the first place.
 //
@@ -28,14 +28,14 @@ import (
 // claim true. (The citation here used to name notify_worker_test.go, which does not
 // exist; the pointer went stale in the commit that split the queue's tests out of an
 // 853-line file. Same correction as the one inside TestRunBackgroundSweepersJoinsEvery-
-// Goroutine's doc, and it is a comment fix with no assertion behind it.) The SEVENTH's
+// Goroutine's doc, and it is a comment fix with no assertion behind it.) The EIGHTH's
 // tests are in sweeper_storage_loop_test.go and sweeper_storage_test.go, by the same rule.
 //
 // THE COUNTS IN COMMENTS HAVE BEEN WRONG BEFORE, so the ones above are checked against the
 // tree rather than against the sentence they replace. It takes TWO greps and not one, for
 // the reason sweeper_claim.go's header records at length: the join count alone cannot
 // confirm the equivalence it is printed beside it, because the struct carries SEVENTEEN
-// fields and only seven of them are collaborators.
+// fields and only eight of them are collaborators.
 //
 // THE FIRST GREP BELOW WAS BROKEN AND IS FIXED HERE, which is the argument for publishing a
 // grep rather than a count: `grep -c '^	joinSweeper(' cmd/lever/sweepers.go` prints 0 on
@@ -45,22 +45,22 @@ import (
 // tree changed rather than the sentence rotting.
 //
 // AND THE INDENT MOVED WITH THE FILE, which is the same lesson a third time and the reason
-// the command is a PCRE rather than a literal run of tabs: the seven joins were at THREE
+// the command is a PCRE rather than a literal run of tabs: the eight joins were at THREE
 // tabs as statements inside a nested func literal in sweepers.go, and they are at TWO now,
 // inside the closure joinBackgroundSweepers in cmd/lever/sweepers_join.go returns. A
 // literal-tab grep would have gone on printing 0 after the move, which is exactly the
 // failure the paragraph above is about. The struct did not move — the collaborator fields
 // are still sweepers.go's, and that is why the two greps name different files.
 //
-//	grep -cP '^\t\tjoin\("' cmd/lever/sweepers_join.go                   # 7  join lines
-//	grep -cE '^	(sessions|pairing|claim|login|queue|presence|storage) [a-zA-Z*]' \
-//	    cmd/lever/sweepers.go                                        # 7  collaborator fields
+//	grep -cP '^\t\tjoin\("' cmd/lever/sweepers_join.go                   # 8  join lines
+//	grep -cE '^\t(sessions|pairing|claim|login|control|queue|presence|storage) [a-zA-Z*]' \
+//	    cmd/lever/sweepers.go                                        # 8  collaborator fields
 //
-// Both print 7, and the seven names on the join lines — notify queue, claim budget, login
-// budget, sync storage sweeper, session sweeper, pairing sweeper, presence sweeper — are
-// the seven the second grep counts, one join per collaborator. `storage` is the name this
-// card added to the alternation, and leaving it out would have printed 6 against a
-// seven-field struct while looking like it was working.
+// Both print 8, and the eight names on the join lines — notify queue, claim budget, login
+// budget, control command budget, sync storage sweeper, session sweeper, pairing sweeper,
+// presence sweeper — are the eight the second grep counts, one join per collaborator. `storage`
+// and `control` are the names later cards added to the alternation, and leaving either out
+// would have printed 7 against an eight-field struct while looking like it was working.
 //
 // fakePairingSweeper is the same double for the pairing sweep: the same single
 // guarded counter, and the same reasoning about why the JOIN is observed through
@@ -122,7 +122,7 @@ func waitForSweep(t *testing.T, served func() bool) bool {
 	return false
 }
 
-// TestRunBackgroundSweepersJoinsEveryGoroutineIsTheOneThatrunCalls: SEVEN
+// TestRunBackgroundSweepersJoinsEveryGoroutineIsTheOneThatrunCalls: EIGHT
 // sweepers in, one function out, and EVERY goroutine ENTERED before it returns.
 //
 // THE CLAIM THIS TEST USED TO MAKE WAS STRONGER THAN THE CODE, AND THIS IS THE CARD
@@ -136,7 +136,7 @@ func waitForSweep(t *testing.T, served func() bool) bool {
 // goroutine-count form is TestRunBackgroundSweepersReturnsEveryGoroutineToBaseline in
 // notify_worker_lifecycle_test.go, which snapshots runtime.NumGoroutine() before and after
 // with a bounded retry and is the only version that survives a further sweeper. What remains
-// here is the stronger-per-sweeper half: that each of the seven is ENTERED and JOINED, which
+// here is the stronger-per-sweeper half: that each of the eight is ENTERED and JOINED, which
 // no count can say about an individual one.
 //
 // THE CITATION IN THIS PARAGRAPH USED TO NAME notify_worker_test.go, A FILE THAT DOES NOT
@@ -147,7 +147,7 @@ func waitForSweep(t *testing.T, served func() bool) bool {
 //
 // THE SIXTH IS THE PRESENCE REGISTRY, AND ITS JOIN IS ASSERTED SOMEWHERE ELSE NOW:
 // TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder below, which observes the
-// six joins through the `joined` seam and asserts their sequence. The paragraph that used
+// eight joins through the `joined` seam and asserts their sequence. The paragraph that used
 // to sit here named TestRunBackgroundSweepersJoinsThePresenceSweeperAfterOfferingIt as the
 // replacement and claimed it was mutation-checked; BOTH CLAIMS WERE WRONG. The pin it
 // named could not fail — its observable closed a nanosecond after the event it followed,
@@ -158,16 +158,16 @@ func waitForSweep(t *testing.T, served func() bool) bool {
 // the scheduler within the pin's bounded retry.
 //
 // THE HONEST SCOPE OF THIS TEST, which is the finding that made it say so: what is
-// asserted below is satisfied whenever the seven collaborator fields are FILLED. A
+// asserted below is satisfied whenever the eight collaborator fields are FILLED. A
 // field left OUT of the literal starts no goroutine, declares no `chan error` and
 // joins nothing, so every assertion in this function stays green while the sweeper
 // is simply ABSENT from the test. The order pin that follows covers the route this one
 // cannot reach: an OFFERED collaborator whose joinSweeper line is deleted reddens
-// there and not here, because the seam sees seven joins or it sees six.
+// there and not here, because the seam sees eight joins or it sees seven.
 //
 // THE ABSENT-COLLABORATOR ROUTE IS NOT COVERED BY EITHER PIN, and that is a hole in
 // the pins rather than in the production code — run() is the only caller and it
-// fills all seven fields. Nothing in the tree can re-open it by deleting a line, but a
+// fills all eight fields. Nothing in the tree can re-open it by deleting a line, but a
 // collaborator dropped from a literal by an EDIT would sail through both, and the
 // only defence against that is the literal above being read against the struct it
 // fills rather than against the sentence beside it.
@@ -204,7 +204,7 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	// observation that distinguishes a sweeper that ran from one that never did.
 	presences := presence.New()
 	const leaseTTL = 20 * time.Millisecond
-	if _, err := presences.Beat(ctx, "device-1", "user-1", "laptop", "", time.Now(), leaseTTL); err != nil {
+	if _, err := presences.Beat(ctx, "device-1", "user-1", "laptop", "", nil, time.Now(), leaseTTL); err != nil {
 		t.Fatalf("seed the presence registry: %v", err)
 	}
 
@@ -442,17 +442,17 @@ func waitUntilClosed(t *testing.T, ch <-chan struct{}, bound time.Duration) bool
 // the same reason: Memory.Run blocks on ctx.Done() before its final sweep, and a double
 // that returns at once does not.
 func TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder(t *testing.T) {
-	// THE SEQUENCE IS THE CLAIM, AND THE SEVENTH SITS THIRD. That position is argued for in
+	// THE SEQUENCE IS THE CLAIM, AND THE EIGHTH SITS THIRD. That position is argued for in
 	// sweepers.go's join-list paragraph: this entry's statement can still be waiting on a
 	// lock when the join begins, so it joins with the entries whose work is still in flight
 	// and away from the registry that is a map read, and it is safe there only
 	// because sweepStorageStat bounds its own query at storageStatTimeout. Moving it after
 	// the presence join reddens this test with a sequence mismatch, which is the property
 	// that keeps that sentence true.
-	want := []string{"notify queue", "claim budget", "login budget", "sync storage sweeper",
-		"session sweeper", "pairing sweeper", "presence sweeper"}
+	want := []string{"notify queue", "claim budget", "login budget", "control command budget",
+		"sync storage sweeper", "session sweeper", "pairing sweeper", "presence sweeper"}
 
-	// Unbuffered, deliberately: a buffered channel would let all seven names be recorded
+	// Unbuffered, deliberately: a buffered channel would let all eight names be recorded
 	// before the first join returned, and the property under test is the sequence of
 	// joins, not the set of names.
 	//
@@ -480,6 +480,7 @@ func TestRunBackgroundSweepersJoinsEverySweeperInTheDocumentedOrder(t *testing.T
 	startAndJoinSweepers(ctx, backgroundSweepers{
 		claim:                ratelimit.New(config.AttemptBudget{Burst: 1, Interval: time.Hour}),
 		login:                ratelimit.New(config.AttemptBudget{Burst: 1, Interval: time.Hour}),
+		control:              ratelimit.New(config.AttemptBudget{Burst: 1, Interval: time.Hour}),
 		sessions:             &fakeSessionSweeper{},
 		sessionInterval:      time.Hour,
 		pairing:              &fakePairingSweeper{entered: make(chan struct{})},

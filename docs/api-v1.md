@@ -1185,7 +1185,7 @@ addition, because a Controller that does not know a name has to guess whether it
 | `event:` | Payload | Written when |
 | --- | --- | --- |
 | *(a comment, `: control stream open`)* | — | Once, at open. An SSE COMMENT and not an event, so the opening line does not add a sixth name to the vocabulary. |
-| `command` | `CommandEnvelope` — `{"id","verb","target_id","controller_id"}` | A recorded command reached this Target's stream (section 17's step (5)). |
+| `command` | `CommandEnvelope` — `{"id","verb","target_id","controller_id"}` plus an optional `"decision"` | A recorded command reached this Target's stream (section 17's step (5)). The optional `decision` field carries the human's validated `{allow, reject}` answer when the command is an answer to a Permission prompt; it is omitted when empty, so a plain command carries exactly the four fields it always did. |
 | `revoked` | `RevokedBody` — `{"message":"the control session was closed: the target was revoked or could not be re-checked"}` | Exactly once, immediately BEFORE the stream closes. **The order is the rule**: R2 makes a connection that ends before the Client answer a deny, and a Controller that cannot tell "revoked" from "the network blinked" has to guess. The body names WHICH check did not pass in NEITHER case, because revoked and uncheckable are one answer and naming the cause would tell a Controller when lever's database was down. |
 | `lease` | — | **Declared in the vocabulary and NOT written by any code in this tree today.** The presence notice carries no body — `GET /v1/control/targets` is the relist primitive and is where leases are read — but no handler writes the frame. A Controller must not wait for it. |
 | `event` | — | Declared, likewise unwritten: the generic lever-side state change. Its body would be a fixed id rather than a payload, for the never-store rule's reason. |
@@ -1196,12 +1196,16 @@ rather than leaving a reader to discover it from a `grep`: `handlers_control_str
 `writeSSE` call sites are the whole of it, and `TestControlEventNamesAreTheClosedSet` pins the five
 NAMES while saying nothing about which ones are written.
 
-**The frames carry ids and vocabulary members, and nothing else.** `CommandEnvelope`'s four fields
-are a key, a verb and two ids; `DecisionEnvelope`'s two are ids. **There is no prompt text, no tool argument,
+**The frames carry ids and vocabulary members, and nothing else.** `CommandEnvelope`'s fields
+are a key, a verb, two ids and — when the command is an answer — one validated decision from the
+closed pair `{allow, reject}`; `DecisionEnvelope`'s two are ids. **There is no prompt text, no tool argument,
 no tool result and no raw error text on this stream, and that is not a truncation**: ADR 0012's
 never-store rule forbids the ledger from holding them, and a stream that carried one would be the one
 channel in the tree that could refute lever's "the server holds ciphertext" posture. A human reads
-the prompt where the session is running; lever carries the fact that one is waiting.
+the prompt where the session is running; lever carries the fact that one is waiting. The decision
+answer itself rides the stream as `CommandEnvelope.Decision` — validated against the closed pair at
+the relay before the row is built, never persisted to the ledger (metadata-only audit), and never a
+free-text or an option id.
 
 **Two bounds end the stream, and NEITHER IS A LISTENER CLOSING.**
 
@@ -1263,10 +1267,11 @@ a **400**, so the writer rule is held by the body's shape rather than by a branc
 delete. A beat that could name another device would make the writer anyone, which is the
 `tailscale#3297` failure `internal/presence`'s header exists to refuse.
 
-**Request.** `Authorization: Bearer <token>` and a JSON object with exactly one key:
+**Request.** `Authorization: Bearer <token>` and a JSON object with one required key and one
+optional key:
 
 ```json
-{"will":"offline"}
+{"will":"offline","lan_addrs":["192.168.1.10:8080","[fe80::1]:8080"]}
 ```
 
 - `will` is one of THREE fixed words — `offline` ("this Target is merely away"), `busy` ("it is here
@@ -1274,6 +1279,13 @@ delete. A beat that could name another device would make the writer anyone, whic
   point**: a free-text will pushes the interpretation onto whoever reads the lease, which is exactly
   the guessing the will exists to avoid. `busy` is the one a Controller most needs before it offers a
   prompt, because "here and occupied" is a different fact from "not here".
+- `lan_addrs` is **OPTIONAL** — at most 8 entries, each at most 64 bytes, each a valid `host:port`
+  whose host is an RFC1918 IPv4 address, an IPv6 link-local address in `fe80::/10`, or an IPv6 ULA in
+  `fd00::/8`. Public addresses, loopback-only addresses, IPv4 link-local (`169.254/16`) and malformed
+  values are refused with **400**. The hints are the Target's own declaration for a LAN-direct data
+  path (ADR 0012's LAN-desktop addendum); the LAN tier is an optimisation that may silently not
+  happen, so a lease without hints reads exactly like one whose Target declared none. The hints are
+  returned by `GET /v1/control/targets` as `lan_addrs` on each target.
 - The body is bounded at **`maxControlBodyBytes` = 512**, one bound for every control route rather
   than one per route, and 512 is `maxNotificationBodyBytes`' number: the largest body on this surface
   is a command's at roughly 150 bytes with generous indentation. **It is deliberately small enough
@@ -1382,7 +1394,7 @@ scripts.
 **Response — three keys**, and **an envelope rather than a bare array**:
 
 ```json
-{"targets":[{"id":"…","name":"my other laptop","expires_at":"2026-12-14T09:31:00Z","will":"busy"}],
+{"targets":[{"id":"…","name":"my other laptop","expires_at":"2026-12-14T09:31:00Z","will":"busy","lan_addrs":["192.168.1.10:8080"]}],
  "limit":100,"truncated":false}
 ```
 

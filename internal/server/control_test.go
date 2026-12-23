@@ -131,17 +131,21 @@ func TestControlStreamRegistrySendCommandReachesTheStreamsChannel(t *testing.T) 
 	}
 
 	select {
-	case data := <-stream.out:
-		if strings.Contains(data, "event:") || strings.Contains(data, "data:") {
-			t.Errorf("the queue carries %q, which already looks like an SSE frame: the "+
-				"channel holds the CommandEnvelope's DATA and writeSSE is the only place "+
+	case frame := <-stream.out:
+		if frame.Event != EventCommand {
+			t.Errorf("the queued frame's event is %q, want %q: the queue carries a typed "+
+				"ControlFrame, and the event name travels with the data", frame.Event, EventCommand)
+		}
+		if strings.Contains(frame.Data, "event:") || strings.Contains(frame.Data, "data:") {
+			t.Errorf("the frame's data carries %q, which already looks like an SSE frame: the "+
+				"channel holds the ControlFrame's DATA and writeSSE is the only place "+
 				"that spells `event:` and `data:`, so a pre-framed value here is framed "+
-				"twice on the wire", data)
+				"twice on the wire", frame.Data)
 		}
 		for _, want := range []string{`"id":"cmd-send"`, `"verb":"prompt"`,
 			`"target_id":"device-b"`, `"controller_id":"device-a"`} {
-			if !strings.Contains(data, want) {
-				t.Errorf("the payload %q does not carry %s", data, want)
+			if !strings.Contains(frame.Data, want) {
+				t.Errorf("the frame's data %q does not carry %s", frame.Data, want)
 			}
 		}
 	default:
@@ -188,7 +192,7 @@ func TestControlStreamRegistrySendCommandAnswersThreeStates(t *testing.T) {
 	stream, _ := registry.Open("device-b")
 	for range controlStreamQueueDepth {
 		select {
-		case stream.out <- "unread":
+		case stream.out <- ControlFrame{Event: EventCommand, Data: "unread"}:
 		default:
 		}
 	}
@@ -227,7 +231,7 @@ func TestControlStreamRegistrySendCommandAnswersThreeStates(t *testing.T) {
 	filled, _ := registry.Open("device-d")
 	for range controlStreamQueueDepth {
 		select {
-		case filled.out <- "unread":
+		case filled.out <- ControlFrame{Event: EventCommand, Data: "unread"}:
 		default:
 		}
 	}
@@ -254,11 +258,12 @@ func TestControlStreamRegistrySendCommandAnswersThreeStates(t *testing.T) {
 }
 
 // take returns every frame queued on a stream, which is how a case reads WHICH stream a
-// delivery landed on rather than only that a delivery happened.
-func (r *controlStreamRegistry) take(t *testing.T, stream *controlStream) []string {
+// delivery landed on rather than only that a delivery happened. Each frame is a
+// ControlFrame — the event name and the data payload together.
+func (r *controlStreamRegistry) take(t *testing.T, stream *controlStream) []ControlFrame {
 	t.Helper()
 
-	var frames []string
+	var frames []ControlFrame
 	for {
 		select {
 		case frame := <-stream.out:
@@ -448,5 +453,113 @@ func TestControlStreamRoutePatternSurvivesTheHandlerIsTheOnechiRecycles(t *testi
 		t.Errorf("the log carries no route pattern, want %q: chi recycles its routing "+
 			"context into a pool when ServeHTTP returns, so the pattern has to be read at "+
 			"open time or not at all\n%s", controlStreamPath, f.String())
+	}
+}
+
+// TestControlSendFrameRefusesA SixthEvent is the closed-set pin for SendFrame: a frame
+// whose event name is outside the five ADR 0012 records is refused before the queue is
+// touched, because a Client that does not know a name has to guess whether it is an
+// instruction.
+func TestControlSendFrameRefusesASixthEvent(t *testing.T) {
+	registry := &controlStreamRegistry{}
+	stream, _ := registry.Open("device-b")
+
+	delivered, err := registry.SendFrame(t.Context(), "device-b", ControlFrame{
+		Event: "audit",
+		Data:  `{"id":"x"}`,
+	})
+	if err == nil {
+		t.Error("SendFrame accepted a sixth event name, want a refusal: the event vocabulary " +
+			"is closed at five and a sixth name is a protocol change, not an addition")
+	}
+	if delivered {
+		t.Error("SendFrame reported a delivery for a refused frame")
+	}
+
+	// The queue is untouched.
+	select {
+	case <-stream.out:
+		t.Error("the refused frame reached the stream's queue")
+	default:
+	}
+}
+
+// TestControlSendFrameAcceptsEachOfTheFiveEvents is the positive half: every one of the
+// five event names is accepted and reaches the queue with its data intact.
+func TestControlSendFrameAcceptsEachOfTheFiveEvents(t *testing.T) {
+	registry := &controlStreamRegistry{}
+	stream, _ := registry.Open("device-b")
+
+	for _, event := range []string{EventLease, EventCommand, EventEvent, EventDecisionRequest, EventRevoked} {
+		delivered, err := registry.SendFrame(t.Context(), "device-b", ControlFrame{
+			Event: event,
+			Data:  `{"test":"` + event + `"}`,
+		})
+		if err != nil {
+			t.Errorf("SendFrame with event %q returned an error: %v", event, err)
+			continue
+		}
+		if !delivered {
+			t.Errorf("SendFrame with event %q reported no delivery", event)
+		}
+	}
+
+	// All five frames are in the queue, in order.
+	var got []ControlFrame
+	for {
+		select {
+		case frame := <-stream.out:
+			got = append(got, frame)
+		default:
+			goto done
+		}
+	}
+done:
+	if len(got) != 5 {
+		t.Fatalf("the queue holds %d frame(s), want 5", len(got))
+	}
+	for i, event := range []string{EventLease, EventCommand, EventEvent, EventDecisionRequest, EventRevoked} {
+		if got[i].Event != event {
+			t.Errorf("frame %d has event %q, want %q", i, got[i].Event, event)
+		}
+	}
+}
+
+// TestControlCommandEnvelopeCarriesDecision is the wire fix: a CommandEnvelope built for
+// an answer carries the validated decision, and one built for a plain command omits it.
+func TestControlCommandEnvelopeCarriesDecision(t *testing.T) {
+	// An answer carries the decision.
+	frame, err := controlCommandFrame(store.CommandRow{
+		CommandID:    "cmd-answer",
+		UserID:       "user-a",
+		TargetID:     "device-b",
+		ControllerID: "human-1",
+		Verb:         CommandVerbDecision,
+		Decision:     string(DecisionAllow),
+	})
+	if err != nil {
+		t.Fatalf("controlCommandFrame returned an error: %v", err)
+	}
+	if frame.Event != EventCommand {
+		t.Errorf("the frame's event is %q, want %q", frame.Event, EventCommand)
+	}
+	if !strings.Contains(frame.Data, `"decision":"allow"`) {
+		t.Errorf("the frame's data does not carry the decision: %q", frame.Data)
+	}
+
+	// A plain command omits it.
+	frame, err = controlCommandFrame(store.CommandRow{
+		CommandID:    "cmd-plain",
+		UserID:       "user-a",
+		TargetID:     "device-b",
+		ControllerID: "device-a",
+		Verb:         CommandVerbPrompt,
+	})
+	if err != nil {
+		t.Fatalf("controlCommandFrame returned an error: %v", err)
+	}
+	if strings.Contains(frame.Data, "decision") {
+		t.Errorf("a plain command's envelope carries a decision field: %q — it must be omitted "+
+			"when empty, so a non-answer command carries exactly the fields it always did", frame.Data)
 	}
 }

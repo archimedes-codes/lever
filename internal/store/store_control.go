@@ -162,6 +162,13 @@ type CommandRow struct {
 	// controlCommandResponsesFor — and a code is never free text, per the file
 	// header's never-store rule.
 	ResultCode *string
+	// Decision is the human's validated answer to a Permission prompt, one of
+	// server.DecisionAllow or server.DecisionReject, carried so the relay can put
+	// it on the wire as CommandEnvelope.Decision. It is NOT persisted: the ledger
+	// keeps metadata only (the file header's never-store rule), so this field is a
+	// relay-side value on a row built in memory, never a column. It is empty for
+	// every command that is not an answer, and the wire omits it in that case.
+	Decision string
 }
 
 // recordCommandSQL inserts the key and returns the row if THIS call wrote it.

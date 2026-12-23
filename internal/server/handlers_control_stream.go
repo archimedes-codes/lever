@@ -286,8 +286,8 @@ func (s *Server) handleControlStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case frame, ok := <-stream.out:
-			// A COMMAND ARRIVED. This is the read end of the channel
-			// control.go's SendCommand writes to, and the reason it is a select
+			// A FRAME ARRIVED. This is the read end of the channel
+			// control.go's SendCommand and SendFrame write to, and the reason it is a select
 			// arm rather than a second goroutine is that the writer must not hold
 			// a mutex over the write: the handler drains here, so a send is one
 			// non-blocking channel write and never an HTTP write.
@@ -300,14 +300,15 @@ func (s *Server) handleControlStream(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			// THE EVENT NAME IS PASSED HERE AND NOT CARRIED IN THE QUEUE, and that
-			// is what keeps the frame from being written twice. The queue holds the
-			// CommandEnvelope's DATA (controlCommandData), and writeSSE is the ONE
-			// place that spells `event:` and `data:`. It used to be the other way
-			// round — the queue held a whole frame and writeSSE wrapped that frame
-			// in another one — and the client read `event: command` INSIDE the data
-			// line, before the JSON, which is not a decodable CommandEnvelope.
-			if !s.writeSSE(w, r, EventCommand, frame) {
+			// THE FRAME IS TYPED AND THE EVENT NAME TRAVELS WITH IT, and that is
+			// what keeps the frame from being written twice. The queue holds a
+			// ControlFrame{Event, Data} (controlCommandFrame for a command,
+			// SendFrame for anything else), and writeSSE is the ONE place that
+			// spells `event:` and `data:`. It used to be the other way round — the
+			// queue held a whole frame and writeSSE wrapped that frame in another
+			// one — and the client read `event: command` INSIDE the data line, before
+			// the JSON, which is not a decodable CommandEnvelope.
+			if !s.writeSSE(w, r, frame.Event, frame.Data) {
 				// The connection is gone. R2 makes this a deny and there is
 				// nothing to queue for: the frame is dropped and the loop ends,
 				// which is the same answer the ctx.Done() arm gives.

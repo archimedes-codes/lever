@@ -75,7 +75,7 @@ func TestPresenceRegistryAdapterMapsEveryField(t *testing.T) {
 	// could name in the source, and the expiry it protected was never the part at risk.
 	beatAt := time.Now().Truncate(time.Millisecond)
 
-	expiresAt, err := registry.Beat(context.Background(), deviceID, userID, name, will, beatAt, ttl)
+	expiresAt, err := registry.Beat(context.Background(), deviceID, userID, name, will, nil, beatAt, ttl)
 	if err != nil {
 		t.Fatalf("Beat: %v", err)
 	}
@@ -357,7 +357,7 @@ func TestRunBackgroundSweepersPresenceJoinTerminates(t *testing.T) {
 func TestRunPresenceSweepLoopWithAZeroIntervalDoesNotPanicAndStillSweeps(t *testing.T) {
 	registry := presence.New()
 	if _, err := registry.Beat(t.Context(), "device-1", "user-1", "laptop", "",
-		time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
+		nil, time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
 		t.Fatalf("Beat: %v", err)
 	}
 
@@ -404,7 +404,7 @@ func TestRunPresenceSweepLoopWithAZeroIntervalDoesNotPanicAndStillSweeps(t *test
 // produced a sweep".
 func TestRunPresenceSweepLoopSweepsAtTheConfiguredInterval(t *testing.T) {
 	registry := presence.New()
-	if _, err := registry.Beat(t.Context(), "device-1", "user-1", "laptop", "", time.Now(), time.Nanosecond); err != nil {
+	if _, err := registry.Beat(t.Context(), "device-1", "user-1", "laptop", "", nil, time.Now(), time.Nanosecond); err != nil {
 		t.Fatalf("Beat: %v", err)
 	}
 
@@ -448,7 +448,7 @@ func TestSweepPresenceLeasesLogsTheCountAndNothingElse(t *testing.T) {
 
 	registry := presence.New()
 	if _, err := registry.Beat(t.Context(), "device-secret", "user-secret", "tablet", "offline",
-		time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
+		nil, time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
 		t.Fatalf("Beat: %v", err)
 	}
 	busyLogger, buf := capturingLogger()
@@ -489,7 +489,7 @@ func TestBuildControlDepsIsZeroWithoutADatabase(t *testing.T) {
 		PresenceTTL:            2 * time.Minute,
 	}
 
-	zero := buildControlDeps(store.NewDisabled(), presence.New(), server.NewControlStreams(), cfg)
+	zero := buildControlDeps(store.NewDisabled(), presence.New(), server.NewControlStreams(), cfg, nil)
 	if zero.Auth != nil || zero.Store != nil || zero.Presence != nil {
 		t.Errorf("buildControlDeps filled collaborators over a disabled store: %+v — a partially "+
 			"wired control surface is the state server.ControlDeps' own doc refuses to represent", zero)
@@ -502,7 +502,7 @@ func TestBuildControlDepsIsZeroWithoutADatabase(t *testing.T) {
 	pg := &store.PG{}
 	registry := presence.New()
 	streams := server.NewControlStreams()
-	wired := buildControlDeps(pg, registry, streams, cfg)
+	wired := buildControlDeps(pg, registry, streams, cfg, nil)
 	if wired.Auth == nil || wired.Store == nil || wired.Presence == nil {
 		t.Errorf("buildControlDeps left a collaborator nil over a *store.PG: %+v", wired)
 	}
@@ -540,14 +540,14 @@ func TestBuildControlDepsIsZeroWithoutADatabase(t *testing.T) {
 			"constant, which is the dead key this wiring exists to close",
 			wired.PresenceTTL, cfg.PresenceTTL)
 	}
-	// A nil Rate is the STATED answer and not an oversight: ControlDeps.Rate needs a
-	// period as well as LEVER_CONTROL_COMMAND_BURST and no config key supplies one, so
-	// the field is left nil — which server's own doc says means no bound is applied, and
-	// which agrees with the reading a zero burst already has.
+	// A nil Rate is the STATED answer for a nil limiter: ControlDeps.Rate's own doc
+	// says a nil field means no bound is applied, which agrees with the reading a
+	// zero burst already has. The production wiring passes a real limiter built by
+	// buildControlCommandLimiter; this test passes nil explicitly to pin the
+	// hand-built-set case.
 	if wired.Rate != nil {
-		t.Error("ControlDeps.Rate is filled: the control command budget needs a period no config " +
-			"key supplies, and a half-configured bound is worse than none (see presence.go's " +
-			"closing paragraph)")
+		t.Error("ControlDeps.Rate is filled over a nil limiter: the field must carry whatever " +
+			"buildControlCommandLimiter returned, and nil means no bound is applied")
 	}
 }
 

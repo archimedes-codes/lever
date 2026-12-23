@@ -52,7 +52,7 @@ import (
 
 // Lease is one Device's claim to be reachable.
 //
-// It carries five fields and deliberately does NOT carry an online flag or a
+// It carries six fields and deliberately does NOT carry an online flag or a
 // "last seen" timestamp: a lease is a claim about the future, and both of the other
 // two would be a claim about the past that this package's whole subject forbids.
 type Lease struct {
@@ -85,6 +85,18 @@ type Lease struct {
 	// of carrying it is that lever never has to infer what a sudden absence meant:
 	// the device said so in advance, while it was still reachable.
 	Will string
+	// LANAddrs are the Target's own host:port hints for a LAN-direct data path,
+	// declared at beat time. They are OPTIONAL and may be empty: the LAN tier is
+	// an optimisation that may silently not happen (docs/research/remote-control-design.md),
+	// and a lease without hints reads exactly like one whose Target did not declare
+	// any. The slice is DEFENSIVELY COPIED on the way in and on the way out, so a
+	// caller cannot reach registry state through a lease it was handed.
+	//
+	// The values are validated at the beat handler, not here: internal/presence is
+	// a stdlib-only leaf and the validation rule (RFC1918 IPv4, IPv6 link-local
+	// fe80::/10, IPv6 ULA fd00::/8) is a wire policy that belongs to the handler
+	// that receives the beat. The registry stores what it is given and copies it.
+	LANAddrs []string
 }
 
 // Registry is the presence seam. Run is deliberately NOT on it -- the same
@@ -105,7 +117,11 @@ type Registry interface {
 	// internal/config. A zero or negative ttl is not an error and is not clamped --
 	// it records a lease that is already expired, which reads as "not reachable"
 	// and is the honest answer for a beat that carries no time. See Memory.Beat.
-	Beat(ctx context.Context, deviceID, userID, name, will string, now time.Time, ttl time.Duration) (time.Time, error)
+	//
+	// lanAddrs are the Target's LAN-direct host:port hints, copied into the lease.
+	// They may be empty. The caller validates them; the registry copies the slice
+	// so a caller cannot reach registry state through it.
+	Beat(ctx context.Context, deviceID, userID, name, will string, lanAddrs []string, now time.Time, ttl time.Duration) (time.Time, error)
 	// Release drops a lease immediately, for a graceful goodbye.
 	//
 	// This is the ONLY path in the package that removes a lease on someone's
