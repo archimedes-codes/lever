@@ -146,7 +146,6 @@ func TestVaultKeyRoundTrips(t *testing.T) {
 	// deliberately selects no key-shaped column, so the key itself is checked at
 	// the table. The salt is checked there too, because a column the read does not
 	// project is a column nothing else in this file would notice being wrong.
-	var wrapped []byte
 	var storedSalt []byte
 	if err := pg.Pool().QueryRow(ctx,
 		`SELECT wrapped_key, kdf_salt FROM sync_vault_keys WHERE user_id = $1`, user).
