@@ -134,10 +134,15 @@ func TestDrainOneMixedFailureRetriesThenParksAtTheCap(t *testing.T) {
 
 	// Ninth claim at the durable cap: attempts_exhausted, and NO additional
 	// address resolution, send authorization, or channel send.
+	address.mu.Lock()
 	addressCallsBefore := address.calls
+	address.mu.Unlock()
 	if _, err := q.DrainOne(context.Background()); err != nil {
 		t.Fatalf("ninth claim: DrainOne failed: %v", err)
 	}
+	address.mu.Lock()
+	addressCallsAfter := address.calls
+	address.mu.Unlock()
 	store.mu.Lock()
 	parked = append([]parkedRow(nil), store.parked...)
 	marked := append([]markedRow(nil), store.marked...)
@@ -157,9 +162,9 @@ func TestDrainOneMixedFailureRetriesThenParksAtTheCap(t *testing.T) {
 	if sendAttempts != 8 {
 		t.Errorf("ninth claim: durable sendAttempts = %d, want 8: the cap claim must not consume budget", sendAttempts)
 	}
-	if address.calls != addressCallsBefore {
+	if addressCallsAfter != addressCallsBefore {
 		t.Errorf("ninth claim: NotifyAddress calls grew from %d to %d, want no change: the cap check runs before address resolution",
-			addressCallsBefore, address.calls)
+			addressCallsBefore, addressCallsAfter)
 	}
 	if permanent.callCount() != 8 || transient.callCount() != 8 {
 		t.Errorf("channel sends = (%d, %d), want (8, 8): exactly eight provider sends, no ninth",
