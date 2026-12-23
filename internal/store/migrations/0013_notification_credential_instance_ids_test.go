@@ -16,8 +16,10 @@ import (
 // discovery, content, and live-database tests for this migration.
 const notificationCredentialInstanceIDsMigration = "0013_notification_credential_instance_ids.sql"
 
-// TestNotificationCredentialInstanceIDsMigrationIsDiscovered pins both the
-// filename and its position in the embedded migration list.
+// TestNotificationCredentialInstanceIDsMigrationIsDiscovered pins the filename
+// and its position in the embedded migration list. 0013 is no longer the
+// newest migration — 0014 took that slot — so this test asserts the negative
+// historical fact: 0013 is present and is NOT last.
 func TestNotificationCredentialInstanceIDsMigrationIsDiscovered(t *testing.T) {
 	names, err := Names()
 	if err != nil {
@@ -33,10 +35,13 @@ func TestNotificationCredentialInstanceIDsMigrationIsDiscovered(t *testing.T) {
 	if !found {
 		t.Fatalf("Names() = %v, want it to include %s", names, notificationCredentialInstanceIDsMigration)
 	}
-	if names[len(names)-1] != notificationCredentialInstanceIDsMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0013_notification_credential_instance_ids.sql "+
-			"is the newest migration — the full list is %v",
-			names[len(names)-1], notificationCredentialInstanceIDsMigration, names)
+	// 0013 was the newest migration until 0014 landed; the negative assertion
+	// preserves that history while the positive newest-file pin lives in
+	// 0014_notification_queue_recovery_attempts_test.go.
+	if names[len(names)-1] == notificationCredentialInstanceIDsMigration {
+		t.Errorf("Names() ends with %q, want a later migration last: 0013_notification_credential_instance_ids.sql "+
+			"was the newest migration until 0014 took the slot — the full list is %v",
+			names[len(names)-1], names)
 	}
 }
 

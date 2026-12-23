@@ -83,7 +83,9 @@ type Queue struct {
 	sleep QueueSleep
 	// batch is how many rows one claim takes; zero means QueueBatchLimit.
 	batch int
-	// max is the attempt budget; zero means QueueMaxAttempts.
+	// max is the PROVIDER-SEND budget; zero means QueueMaxAttempts. It caps
+	// send_attempts, never the claim counter attempts — a row claimed many
+	// times with send_attempts still zero has spent no provider budget.
 	max int
 }
 
@@ -213,15 +215,29 @@ func (q *Queue) DrainOne(ctx context.Context) (int, error) {
 		}
 		worked++
 		// THE CAP CHECK IS HERE, IMMEDIATELY AFTER THE CLAIM, and before address
-		// resolution or any send. A row claimed at attempts > max has spent its
-		// whole budget — a pending row at the cap, an expired sending row at the
-		// cap, or a reclamation that pushed it past — and it parks with class
-		// "attempts_exhausted" without resolving an address or touching a channel.
-		// A row at exactly max is NOT parked here: it gets exactly one final send,
-		// and its outcome decides — QueueNext's rule 8 parks a failure, a success
-		// completes. The claim SQL does NOT exclude capped rows; this single check
-		// covers all three ways a row arrives over the cap.
-		if row.Attempts > q.max {
+		// resolution or any send. It reads the durable PROVIDER budget —
+		// send_attempts — never the claim counter. A row whose provider budget is
+		// already spent parks with class "attempts_exhausted" without resolving an
+		// address or touching a channel. A row claimed many times with
+		// send_attempts still zero has spent no provider budget at all and is
+		// delivered: repeated claims are the fence's business, not the budget's.
+		// THE BOUNDARY IS `>=`, NOT THE ORIGINAL `attempts > max`: the old counter
+		// counted CLAIMS, so a row at attempts == max had often been sent fewer
+		// times than that and deserved one final send. send_attempts counts
+		// authorized provider sends, so a row claimed at send_attempts == max has
+		// spent its whole budget — QueueMaxAttempts sends, first send included —
+		// and parks here without another send. The final send is the max-th one,
+		// claimed at send_attempts == max-1 (below the cap): its outcome decides,
+		// because deliver passes the post-send count to QueueNext, whose rule 8
+		// parks a failure at that count with the provider's cause and lets a
+		// success complete. A row reclaimed at send_attempts == max — the eighth
+		// send's outcome write never landed, or a crash after the authorization —
+		// is parked rather than sent a ninth time: the budget is spent, and when
+		// the eighth send was accepted but its completion write failed, another
+		// send would duplicate a notification the user already received. The
+		// claim SQL does NOT exclude capped rows; this single check covers every
+		// way a row arrives with a spent budget.
+		if row.SendAttempts >= q.max {
 			q.park(ctx, row, "attempts_exhausted")
 			continue
 		}
@@ -272,12 +288,16 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 
 	address, found, err := q.address.NotifyAddress(ctx, row.UserID)
 	if err != nil {
-		// A store error is not a row error: the lease expires and the next pass
-		// re-claims the row. The line carries the error's TYPE and none of its
-		// text, plus fixed row metadata — a driver's wording can name a database
-		// user, and the row id, kind and owner are the diagnosable part.
+		// A confirmed pre-send infrastructure failure: the address lookup could
+		// not answer. The original error keeps its existing ERROR-level line —
+		// the error's TYPE and fixed row metadata, never its text — and the row
+		// is rescheduled through infrastructure recovery rather than left for
+		// unbounded lease recovery. There is no infrastructure cap and no
+		// infrastructure terminal state: repeated resolver/store outages never
+		// park a row and never consume the provider budget.
 		q.logger.Error("notify: queue could not resolve a recipient",
 			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", err))
+		q.recoverInfrastructure(ctx, row)
 		return
 	}
 	if !found {
@@ -300,8 +320,14 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 	if q.resolver != nil {
 		userChannels, resolveErr := q.resolver.ChannelsForUser(ctx, row.UserID)
 		if resolveErr != nil {
+			// A per-user resolver error is a confirmed pre-send infrastructure
+			// failure: credential reads and decryption could not answer. The
+			// original line keeps its type-only form, and the row goes through
+			// infrastructure recovery. No deployment-only fallback is added —
+			// the combined fan-out does not run when the resolver fails.
 			q.logger.Error("notify: queue could not resolve per-user channels",
 				"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", resolveErr))
+			q.recoverInfrastructure(ctx, row)
 			return
 		}
 		// One Fanout over the deployment channels followed by the user's
@@ -318,13 +344,15 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 	// resolution above, because the resolver does credential reads and decryption
 	// that can outlast the lease. false means the claim was lost — the row was
 	// reclaimed at a higher attempt count or is no longer `sending` — and the row
-	// is skipped without sending. An error is logged by type and leaves the row
-	// for lease recovery; neither answer parks the row. No resolver work runs
-	// between this refresh and the send below.
+	// is skipped without sending and WITHOUT any infrastructure accounting: a
+	// lost claim is a fact about the row, not a store failure. An error is a
+	// confirmed pre-send infrastructure failure and goes through infrastructure
+	// recovery. No resolver work runs between this refresh and the send below.
 	fresh, refreshErr := q.store.RefreshNotificationLease(ctx, row.ID, row.Attempts, QueueLease)
 	if refreshErr != nil {
 		q.logger.Error("notify: queue could not refresh a row's lease",
 			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", refreshErr))
+		q.recoverInfrastructure(ctx, row)
 		return
 	}
 	if !fresh {
@@ -335,6 +363,44 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts)
 		return
 	}
+
+	// An EMPTY combined fan-out is a deterministic channel_off outcome, not a
+	// provider attempt. Park it after the lease refresh has confirmed this worker
+	// still owns the claim, but BEFORE MarkSendAttempted: an empty fan-out calls no
+	// provider, so authorizing a send would incorrectly consume send_attempts.
+	if fanout, ok := inner.(*Fanout); ok && fanout.empty() {
+		q.park(ctx, row, classOf(CauseChannelDisabled))
+		return
+	}
+
+	// THE SEND AUTHORIZATION, fenced by the claim and immediately before the
+	// send. MarkSendAttempted increments send_attempts only while the row is
+	// still `sending` at this claim's attempts value; it is the provider
+	// budget's one and only writer. (false, nil) means the claim was lost between
+	// the refresh and the authorization — the row is skipped without sending and
+	// without infrastructure accounting, exactly like a lost refresh. An error is
+	// a confirmed pre-send infrastructure failure and goes through the same
+	// recovery helper. Only after (true, nil) is the local row.SendAttempts copy
+	// incremented: deliver receives its row by value, and provider policy must
+	// see the same post-send count the database now holds. A process crash
+	// between a successful mark and the send conservatively consumes one send
+	// attempt — the unavoidable at-least-once window.
+	authorized, markErr := q.store.MarkSendAttempted(ctx, row.ID, row.Attempts)
+	if markErr != nil {
+		q.logger.Error("notify: queue could not authorize a send",
+			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", markErr))
+		q.recoverInfrastructure(ctx, row)
+		return
+	}
+	if !authorized {
+		// The claim was lost between the refresh and the authorization. Skipping
+		// is the at-least-once answer, and no infrastructure failure is recorded:
+		// the reclaiming worker owns the row and its budget.
+		q.logger.Debug("notify: queue skipped a row whose send authorization was lost",
+			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts)
+		return
+	}
+	row.SendAttempts++
 
 	subject, body := q.prose.Prose(kind)
 	err = inner.Send(ctx, Message{To: address, Subject: subject, Body: body, Kind: kind})
@@ -350,7 +416,12 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 	// ErrChannelDisabled set CauseChannelDisabled on the way out, and an error that
 	// carries no cause at all is CauseTransport, which retries.
 	outcome := outcomeFromError(err)
-	decision, notBefore, class := QueueNext(row.Attempts, q.max, outcome)
+	// QueueNext's attempt argument is the durable PROVIDER count: the local
+	// row.SendAttempts copy was incremented by the successful send authorization
+	// above, so it is the same post-send count the database holds. Rule 8 parks
+	// when that count reaches max — the eighth provider failure parks with its
+	// provider cause, and a ninth claim never reaches Send.
+	decision, notBefore, class := QueueNext(row.SendAttempts, q.max, outcome)
 	if decision == QueuePark {
 		q.park(ctx, row, class)
 		return
@@ -369,13 +440,57 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 	}
 }
 
+// recoverInfrastructure routes a CONFIRMED PRE-SEND INFRASTRUCTURE FAILURE
+// through the nonterminal recovery path. It is called for exactly four errors:
+// the address lookup, the per-user resolver, the lease refresh, and the send
+// authorization. Each is a store or credential read that could not answer
+// before any provider send happened, and none of them may park a row or consume
+// the provider budget. The caller has already logged the original error's
+// existing ERROR-level line (type-only, fixed row metadata); this helper adds
+// a second type-only line only when the reschedule write itself fails.
+//
+// THE FIVE RULES, each load-bearing:
+//
+//  1. nextInfra is row.InfraAttempts + 1 — the durable infrastructure count
+//     this failure adds to. There is no cap: a row does not park because
+//     infrastructure retries accumulated.
+//  2. notBefore is a full-jitter backoff over nextInfra, reusing the existing
+//     QueueBackoffBase and QueueBackoffCap — no new knob. The backoff is carried
+//     by not_before on the row; the worker does NOT sleep inside deliver
+//     (Spec Decision 4), it continues with other rows.
+//  3. RescheduleInfrastructure is fenced by the claim's attempts, so a stale
+//     worker's late write is a no-op rather than a clobber of the reclaiming
+//     worker's row. The fixed class is "infrastructure" — the single operator
+//     vocabulary for pending infrastructure retries.
+//  4. If the reschedule write fails, a SECOND type-only ERROR line is emitted,
+//     mirroring the provider-reschedule failure. The original line is never
+//     replaced, and neither line ever carries raw error text.
+//  5. This helper never calls park, never increments send_attempts, never
+//     returns a terminal outcome, and never pauses.
+func (q *Queue) recoverInfrastructure(ctx context.Context, row QueueRow) {
+	nextInfra := row.InfraAttempts + 1
+	notBefore := time.Now().Add(maxDuration(fullJitter(QueueBackoffBase, nextInfra), 0))
+	if err := q.store.RescheduleInfrastructure(ctx, row.ID, row.Attempts, notBefore, nextInfra, "infrastructure"); err != nil {
+		// The write failed: the row is left for lease recovery, exactly like a
+		// failed provider reschedule. The line carries the error's TYPE and fixed
+		// row metadata — never its text — and the original failure's line above
+		// it is not replaced or suppressed.
+		q.logger.Error("notify: queue could not reschedule infrastructure",
+			"kind", row.Kind, "user_id", row.UserID, "attempts", row.Attempts,
+			"infra_attempts", nextInfra, "error", fmt.Sprintf("%T", err))
+	}
+}
+
 // park dead-letters one row and logs the ONE line that describes it.
 //
-// THE LINE CARRIES THE KIND, THE USER ID, THE ATTEMPT COUNT AND THE CLASS, AND NO
-// ADDRESS AND NO ERROR TEXT. Both omissions are the same decision seen from two sides:
-// a retained dead row is durable PII in a tree that already flags recipient addresses in
-// logs as a problem, and url.Error.Error() embeds the full request URL — which for
-// Discord and Slack IS the token.
+// THE LINE CARRIES THE KIND, THE USER ID, THE THREE COUNTERS (attempts,
+// send_attempts, infra_attempts) AND THE CLASS, AND NO ADDRESS AND NO ERROR
+// TEXT. Both omissions are the same decision seen from two sides: a retained
+// dead row is durable PII in a tree that already flags recipient addresses in
+// logs as a problem, and url.Error.Error() embeds the full request URL — which
+// for Discord and Slack IS the token. The counters are the operator's
+// vocabulary per ADR 0018 decision 5: attempts is the claim fence, send_attempts
+// is the provider budget, infra_attempts is the pre-send infrastructure count.
 func (q *Queue) park(ctx context.Context, row QueueRow, class string) {
 	if err := q.store.ParkNotification(ctx, row.ID, row.Attempts, class); err != nil {
 		q.logger.Error("notify: queue could not park a row",
@@ -383,7 +498,8 @@ func (q *Queue) park(ctx context.Context, row QueueRow, class string) {
 		return
 	}
 	q.logger.Error("notify: queue parked a row",
-		"kind", row.Kind, "user_id", row.UserID, "attempts", row.Attempts, "class", class)
+		"kind", row.Kind, "user_id", row.UserID, "attempts", row.Attempts,
+		"send_attempts", row.SendAttempts, "infra_attempts", row.InfraAttempts, "class", class)
 }
 
 // pause is the queue's wait, and it is a method rather than a free function so a

@@ -19,10 +19,11 @@
 // the loop that actually runs (TestRunNotifyQueueTreatsAMissingTableAsDisabled, over
 // runBackgroundSweepers).
 //
-// THE SIX STATEMENTS DrainOne REACHES THROUGH ARE NOT HERE EITHER. Two of them — the
-// claim and the reschedule — live in internal/store/store_notify_queue.go and four in
-// store_notify_queue_rows.go, split along that seam when the first file crossed
-// AGENTS.md's 600-line tripwire.
+// THE STATEMENTS DrainOne REACHES THROUGH ARE NOT HERE EITHER. The claim, the
+// reschedule, the lease refresh, the send authorization and the infrastructure
+// reschedule live in internal/store/store_notify_queue.go; the complete, the park
+// and the purge live in store_notify_queue_rows.go, split along that seam when the
+// first file crossed AGENTS.md's 600-line tripwire.
 //
 // NO notifyQueue INTERFACE IS RE-DECLARED HERE EITHER. An earlier draft of this card
 // did, and it duplicated notify.QueueStore — two interfaces for one seam. The seam is
@@ -76,7 +77,7 @@ import (
 //
 // WHAT THE NIL MEANS, and why it is not defensive noise: the conversion IS the
 // no-database case. store.Open returns a *store.Disabled exactly when
-// LEVER_DATABASE_URL is unset, and a Disabled has no queue at all — the six methods
+// LEVER_DATABASE_URL is unset, and a Disabled has no queue at all — the methods
 // are on *PG and not on the Store interface. Assigning that nil *store.PG straight
 // into an interface field would make the field NON-nil while holding a nil pointer,
 // and runBackgroundSweepers would start a goroutine to drain a store that has no

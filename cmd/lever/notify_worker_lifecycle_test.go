@@ -341,6 +341,12 @@ func (b *blockingStore) ParkNotification(context.Context, string, int, string) e
 func (b *blockingStore) RefreshNotificationLease(context.Context, string, int, time.Duration) (bool, error) {
 	return true, nil
 }
+func (b *blockingStore) MarkSendAttempted(context.Context, string, int) (bool, error) {
+	return true, nil
+}
+func (b *blockingStore) RescheduleInfrastructure(context.Context, string, int, time.Time, int, string) error {
+	return nil
+}
 func (b *blockingStore) PurgeNotifications(context.Context, time.Time) (int, error) {
 	return 0, nil
 }
@@ -460,6 +466,14 @@ func (s *reschedulingStore) ParkNotification(_ context.Context, id string, _ int
 
 func (s *reschedulingStore) RefreshNotificationLease(context.Context, string, int, time.Duration) (bool, error) {
 	return true, nil
+}
+
+func (s *reschedulingStore) MarkSendAttempted(context.Context, string, int) (bool, error) {
+	return true, nil
+}
+
+func (s *reschedulingStore) RescheduleInfrastructure(context.Context, string, int, time.Time, int, string) error {
+	return nil
 }
 
 func (s *reschedulingStore) PurgeNotifications(context.Context, time.Time) (int, error) {

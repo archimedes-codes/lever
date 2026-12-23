@@ -93,13 +93,15 @@ func TestDrainOneRefreshesAfterChannelResolution(t *testing.T) {
 	}
 }
 
-// TestDrainOneLeavesARowForRecoveryWhenTheRefreshFails pins the refresh-error
-// rule: when RefreshNotificationLease returns an error, the row is left for
-// lease recovery — logged by type, neither sent nor parked.
-func TestDrainOneLeavesARowForRecoveryWhenTheRefreshFails(t *testing.T) {
+// TestDrainOneRoutesARefreshErrorToInfrastructureRecovery pins the refresh-error
+// rule: when RefreshNotificationLease returns an error, the row is routed through
+// RescheduleInfrastructure with the fixed class "infrastructure" — logged by
+// type, rescheduled with a full-jitter backoff over infra_attempts+1, and never
+// parked or sent.
+func TestDrainOneRoutesARefreshErrorToInfrastructureRecovery(t *testing.T) {
 	var buf bytes.Buffer
 	store := &fakeQueueStore{
-		rows:       []any{queueRow("row-1", "user-1", "question", 1)},
+		rows:       []any{infrastructureRow("row-1", "user-1", "question", 3, 0, 2)},
 		refreshErr: errors.New("pq: connection reset"),
 	}
 	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
@@ -111,12 +113,16 @@ func TestDrainOneLeavesARowForRecoveryWhenTheRefreshFails(t *testing.T) {
 		t.Fatalf("a failing refresh should not fail the pass: %v", err)
 	}
 	if inner.count() != 0 {
-		t.Errorf("inner.Send was reached %d times, want 0: a refresh error leaves the row for lease recovery", inner.count())
+		t.Errorf("inner.Send was reached %d time(s), want 0: a refresh error produces no provider call", inner.count())
 	}
 	completed, parked, _ := store.snapshot()
 	if len(completed) != 0 || len(parked) != 0 {
 		t.Errorf("completed=%v parked=%+v, want neither: the refresh error is not a reason to park or complete",
 			completed, parked)
+	}
+	assertInfrastructureReschedule(t, store, "row-1", 3, 2)
+	if len(store.marked) != 0 {
+		t.Errorf("MarkSendAttempted was called %d time(s), want 0: the refresh failed before send authorization", len(store.marked))
 	}
 	logged := buf.String()
 	if !strings.Contains(logged, "could not refresh a row's lease") {

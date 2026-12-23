@@ -158,13 +158,13 @@ func TestControlCommandsMigrationIsDiscovered(t *testing.T) {
 			names, controlCommandsMigration, migrationName)
 	}
 
-	if len(names) != 13 {
-		t.Errorf("Names() has %d migrations (%v), want 13 — the schema is 0001..0013, and a "+
+	if len(names) != 14 {
+		t.Errorf("Names() has %d migrations (%v), want 14 — the schema is 0001..0014, and a "+
 			"file that is not in that run means a card landed out of order", len(names), names)
 	}
-	if names[len(names)-1] != notificationCredentialInstanceIDsMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0013_notification_credential_instance_ids.sql is the newest; the newest migration applies last",
-			names[len(names)-1], notificationCredentialInstanceIDsMigration)
+	if names[len(names)-1] != notificationQueueRecoveryAttemptsMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0014_notification_queue_recovery_attempts.sql is the newest; the newest migration applies last",
+			names[len(names)-1], notificationQueueRecoveryAttemptsMigration)
 	}
 }
 

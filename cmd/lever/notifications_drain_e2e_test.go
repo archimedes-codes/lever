@@ -19,9 +19,11 @@ package main
 //   - TestDrainOneDeliversARealClaimedRowEndToEnd: a row enqueued through
 //     *store.PG is claimed by the adapter, converted to a notify.QueueRow,
 //     delivered through a recording notifier, and completed in the database.
-//   - TestDrainOneParksARowClaimedOverTheAttemptCap: a row reclaimed past
-//     QueueMaxAttempts parks with class "attempts_exhausted" and is never
-//     sent — the cap check runs before address resolution or any send.
+//   - TestDrainOneParksARowClaimedOverTheAttemptCap: a row whose PROVIDER
+//     budget (send_attempts) is already spent parks with class
+//     "attempts_exhausted" and is never sent — the cap check reads the
+//     provider budget, never the claim counter. A row claimed past
+//     QueueMaxAttempts with send_attempts still zero is delivered.
 //   - TestDrainOneSkipsARowWhoseClaimWasLost: when the lease refresh reports
 //     the claim was lost, the row is skipped without sending.
 
@@ -149,12 +151,18 @@ func e2eTestUser(t *testing.T, p *store.PG, prefix string) string {
 }
 
 // e2eQueueRow is one row read back out of notification_queue by a test.
+// It reads all three counters — attempts (the claim fence), send_attempts
+// (the provider budget) and infra_attempts (the infrastructure backoff
+// count) — plus not_before, so a test can prove the backoff was honoured.
 type e2eQueueRow struct {
-	status       string
-	attempts     int
-	lockedUntil  *time.Time
-	finalizedAt  *time.Time
-	lastErrClass *string
+	status        string
+	attempts      int
+	sendAttempts  int
+	infraAttempts int
+	notBefore     time.Time
+	lockedUntil   *time.Time
+	finalizedAt   *time.Time
+	lastErrClass  *string
 }
 
 // readE2EQueueRow reads one row's state directly, so a test asserts what a
@@ -164,9 +172,10 @@ func readE2EQueueRow(t *testing.T, p *store.PG, id string) e2eQueueRow {
 
 	var row e2eQueueRow
 	err := p.Pool().QueryRow(t.Context(),
-		`SELECT status, attempts, locked_until, finalized_at, last_error_class
+		`SELECT status, attempts, send_attempts, infra_attempts, not_before, locked_until, finalized_at, last_error_class
 		   FROM notification_queue WHERE id = $1`, id).
-		Scan(&row.status, &row.attempts, &row.lockedUntil, &row.finalizedAt, &row.lastErrClass)
+		Scan(&row.status, &row.attempts, &row.sendAttempts, &row.infraAttempts, &row.notBefore,
+			&row.lockedUntil, &row.finalizedAt, &row.lastErrClass)
 	if err != nil {
 		t.Fatalf("reading notification_queue row %s: %v", id, err)
 	}
@@ -237,10 +246,14 @@ func TestDrainOneDeliversARealClaimedRowEndToEnd(t *testing.T) {
 	}
 }
 
-// TestDrainOneParksARowClaimedOverTheAttemptCap pins the cap rule: a row claimed
-// at attempts > QueueMaxAttempts parks with class "attempts_exhausted" and is
-// never sent — the check runs immediately after the claim, before address
-// resolution or any send.
+// TestDrainOneParksARowClaimedOverTheAttemptCap pins the cap rule: a row whose
+// PROVIDER budget (send_attempts) is already spent parks with class
+// "attempts_exhausted" and is never sent — the check runs immediately after
+// the claim, before address resolution or any send. The claim counter
+// (attempts) is irrelevant to this decision: a row claimed many times with
+// send_attempts still zero has spent no provider budget at all and is
+// delivered. This test pushes send_attempts to QueueMaxAttempts by direct SQL
+// — the store gains no method to pre-set a row for a test's benefit.
 func TestDrainOneParksARowClaimedOverTheAttemptCap(t *testing.T) {
 	pg := openE2ENotificationPG(t)
 	ctx := t.Context()
@@ -251,14 +264,14 @@ func TestDrainOneParksARowClaimedOverTheAttemptCap(t *testing.T) {
 		t.Fatalf("EnqueueNotification() returned an error: %v", err)
 	}
 
-	// Push the row past the cap by direct SQL: the claim increments `attempts`
-	// on every claim, so reclaiming it QueueMaxAttempts times leaves it at the
-	// cap, and one more claim pushes it over. The store gains no method to
-	// backdate or pre-set a row for a test's benefit.
+	// Push the row's PROVIDER budget to the cap by direct SQL. The claim
+	// increments `attempts` on every claim, but the cap check reads
+	// send_attempts — a row at attempts == QueueMaxAttempts with
+	// send_attempts == 0 has spent no provider budget and is delivered.
 	if _, err := pg.Pool().Exec(ctx,
-		`UPDATE notification_queue SET attempts = $2, status = 'sending', locked_until = now() - interval '1 minute' WHERE id = $1`,
+		`UPDATE notification_queue SET send_attempts = $2, status = 'sending', locked_until = now() - interval '1 minute' WHERE id = $1`,
 		id, notify.QueueMaxAttempts); err != nil {
-		t.Fatalf("pushing the row to the cap: %v", err)
+		t.Fatalf("pushing the row's provider budget to the cap: %v", err)
 	}
 
 	inner := &e2eRecordingNotifier{}
@@ -281,6 +294,9 @@ func TestDrainOneParksARowClaimedOverTheAttemptCap(t *testing.T) {
 	}
 	if row.lastErrClass == nil || *row.lastErrClass != "attempts_exhausted" {
 		t.Errorf("after DrainOne last_error_class = %v, want \"attempts_exhausted\"", row.lastErrClass)
+	}
+	if row.sendAttempts != notify.QueueMaxAttempts {
+		t.Errorf("after DrainOne send_attempts = %d, want %d: the cap parks without another send", row.sendAttempts, notify.QueueMaxAttempts)
 	}
 }
 

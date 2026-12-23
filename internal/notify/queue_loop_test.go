@@ -237,10 +237,15 @@ func TestDrainOneRetriesAnUnclassifiedFailure(t *testing.T) {
 	}
 }
 
-// TestDrainOneParksAtTheAttemptBudget is rule 8 end to end: a row on its last
-// attempt parks even when its cause is retryable.
-func TestDrainOneParksAtTheAttemptBudget(t *testing.T) {
-	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", QueueMaxAttempts)}}
+// TestDrainOneParksAtTheProviderBudget is the cap check end to end: a row
+// claimed with its durable provider budget already spent parks with class
+// "attempts_exhausted" without sending. The claim counter is irrelevant here —
+// the row is parked because send_attempts reached max, not because attempts
+// did. The eighth provider failure itself parks with its provider cause (see
+// TestDrainOneAllowsExactlyOneSendBelowTheProviderCap in
+// queue_loop_delivery_test.go).
+func TestDrainOneParksAtTheProviderBudget(t *testing.T) {
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", QueueMaxAttempts, QueueMaxAttempts)}}
 	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
 	inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP5xx}}}
 	q := newTestQueue(store, address, inner)
@@ -252,11 +257,15 @@ func TestDrainOneParksAtTheAttemptBudget(t *testing.T) {
 	if len(parked) != 1 {
 		t.Fatalf("parked = %+v, want one row", parked)
 	}
-	if parked[0].class != "http_5xx" {
-		t.Errorf("class = %q, want %q", parked[0].class, "http_5xx")
+	if parked[0].class != "attempts_exhausted" {
+		t.Errorf("class = %q, want %q: a row claimed with a spent provider budget parks as attempts_exhausted",
+			parked[0].class, "attempts_exhausted")
 	}
 	if len(rescheduled) != 0 {
 		t.Errorf("rescheduled = %+v, want nothing — the budget is spent", rescheduled)
+	}
+	if inner.count() != 0 {
+		t.Errorf("inner.Send was reached %d time(s), want 0: a spent budget parks without another send", inner.count())
 	}
 }
 
@@ -337,14 +346,15 @@ func TestDrainOneMissingTableReturnsTheSentinel(t *testing.T) {
 }
 
 // TestDrainOneLogsNoAddressAndNoErrorText is Spec Decision 8 asserted at the loop:
-// the one ERROR line a park writes carries the kind, the user id, the attempt count
-// and the class, and NEITHER the recipient's address NOR the error's text. Both
-// omissions are the same decision seen from two sides — a retained dead row is
-// durable PII, and url.Error.Error() embeds the full request URL, which for Discord
-// and Slack IS the token.
+// the one ERROR line a park writes carries the kind, the user id, the three
+// counters (attempts, send_attempts, infra_attempts) and the class, and NEITHER
+// the recipient's address NOR the error's text. Both omissions are the same
+// decision seen from two sides — a retained dead row is durable PII, and
+// url.Error.Error() embeds the full request URL, which for Discord and Slack IS
+// the token. The counters are ADR 0018 decision 5's operator vocabulary.
 func TestDrainOneLogsNoAddressAndNoErrorText(t *testing.T) {
 	var buf bytes.Buffer
-	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1, 1, 0)}}
 	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
 	leaky := fmt.Errorf("Post https://discord.com/api/webhooks/%s/%s: 403", secretFixture, userKeyFixture)
 	inner := &recordingNotifier{err: &causeCarrierError{
@@ -369,9 +379,12 @@ func TestDrainOneLogsNoAddressAndNoErrorText(t *testing.T) {
 		}
 	}
 	// The attempt count is in the line, because "parked on attempt 1" and "parked on
-	// attempt 8" are different facts for an operator.
-	if !strings.Contains(logged, "attempts") {
-		t.Errorf("the log line lacks the attempt count:\n%s", logged)
+	// attempt 8" are different facts for an operator. The two durable counters are
+	// in the line too, per ADR 0018 decision 5.
+	for _, required := range []string{"attempts", `"send_attempts"`, `"infra_attempts"`} {
+		if !strings.Contains(logged, required) {
+			t.Errorf("the log line lacks the %q counter:\n%s", required, logged)
+		}
 	}
 }
 

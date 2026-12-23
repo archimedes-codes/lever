@@ -223,6 +223,12 @@ func (m *missingTableStore) ParkNotification(context.Context, string, int, strin
 func (m *missingTableStore) RefreshNotificationLease(context.Context, string, int, time.Duration) (bool, error) {
 	return true, nil
 }
+func (m *missingTableStore) MarkSendAttempted(context.Context, string, int) (bool, error) {
+	return true, nil
+}
+func (m *missingTableStore) RescheduleInfrastructure(context.Context, string, int, time.Time, int, string) error {
+	return nil
+}
 func (m *missingTableStore) PurgeNotifications(context.Context, time.Time) (int, error) {
 	return 0, nil
 }

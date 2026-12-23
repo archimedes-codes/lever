@@ -113,25 +113,22 @@ func TestUsersEmailMigrationIsDiscovered(t *testing.T) {
 	// move with every card that adds a migration.
 	//
 	// BOTH NUMBERS AND BOTH OF THIS BLOCK'S TWO EXPECTATIONS MOVE TOGETHER, and this
-	// block has moved three times for the same reason: 0008 used to be the newest
-	// file, then 0009_notification_queue.sql was, then 0010_control_commands.sql
-	// was. `names[len(names)-1] != usersEmailMigration` was the assertion that
-	// caught a migration landing out of order while 0008 held that position. The
-	// assertion is still real and it STILL has to move — its own error string says a
+	// block has moved many times for the same reason: each new migration takes the
+	// newest-file slot. The assertion is still real and it STILL has to move — its own error string says a
 	// newest-file assertion that has not moved is a card that landed out of
 	// order — so it now points at the file that owns "last" today, whose constant is
-	// declared in 0013_notification_credential_instance_ids_test.go and REUSED here rather than
-	// spelled a second time in this package. 0013 is that file today;
-	// 0012_notification_credentials.sql owned it until this card landed, and the pin moves
-	// again for exactly the reason it moved from 0009 to 0010 to 0011 to 0012 to 0013.
-	if len(names) != 13 {
-		t.Errorf("Names() has %d migrations (%v), want 13 — the schema is 0001..0013", len(names), names)
+	// declared in 0014_notification_queue_recovery_attempts_test.go and REUSED here rather than
+	// spelled a second time in this package. 0014 is that file today;
+	// 0013_notification_credential_instance_ids.sql owned it until this card landed, and the pin moves
+	// again for exactly the reason it moved from 0009 to 0010 to 0011 to 0012 to 0013 to 0014.
+	if len(names) != 14 {
+		t.Errorf("Names() has %d migrations (%v), want 14 — the schema is 0001..0014", len(names), names)
 	}
-	if names[len(names)-1] != notificationCredentialInstanceIDsMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0013_notification_credential_instance_ids.sql is the newest "+
+	if names[len(names)-1] != notificationQueueRecoveryAttemptsMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0014_notification_queue_recovery_attempts.sql is the newest "+
 			"migration until a card adds one, and a newest-file assertion that has not moved "+
 			"is a card that landed out of order — the full list is %v",
-			names[len(names)-1], notificationCredentialInstanceIDsMigration, names)
+			names[len(names)-1], notificationQueueRecoveryAttemptsMigration, names)
 	}
 }
 

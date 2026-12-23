@@ -179,14 +179,14 @@ func TestNotificationQueueMigrationIsDiscovered(t *testing.T) {
 			names, notificationQueueMigration, migrationName)
 	}
 
-	if len(names) != 13 {
-		t.Errorf("Names() has %d migrations (%v), want 13 — the schema is 0001..0013, and a "+
+	if len(names) != 14 {
+		t.Errorf("Names() has %d migrations (%v), want 14 — the schema is 0001..0014, and a "+
 			"file that is not in that run means a card landed out of order", len(names), names)
 	}
-	if names[len(names)-1] != notificationCredentialInstanceIDsMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0013_notification_credential_instance_ids.sql is the newest "+
+	if names[len(names)-1] != notificationQueueRecoveryAttemptsMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0014_notification_queue_recovery_attempts.sql is the newest "+
 			"migration until a card adds one, and the newest migration applies last",
-			names[len(names)-1], notificationCredentialInstanceIDsMigration)
+			names[len(names)-1], notificationQueueRecoveryAttemptsMigration)
 	}
 }
 
@@ -276,12 +276,11 @@ func TestNotificationQueueSQLIsNotTheClaim(t *testing.T) {
 		t.Errorf("%s contains a bound parameter: applyOne sends the file over the simple "+
 			"query protocol, which cannot carry arguments", notificationQueueMigration)
 	}
-	// And no trigger, function or rule: the state machine is six statements in Go and
-	// it stays six, so a reader of this file knows where the transitions are.
+	// And no trigger, function or rule: the state machine lives in Go methods and
+	// it stays there, so a reader of this file knows where the transitions are.
 	for _, unwanted := range []string{"CREATE TRIGGER", "CREATE FUNCTION", "CREATE RULE", "CREATE VIEW"} {
 		if strings.Contains(statements, unwanted) {
-			t.Errorf("%s's DDL contains %q: the queue's state machine is six methods in "+
-				"store_notify_queue.go, and moving a transition into the schema would put it "+
+			t.Errorf("%s's DDL contains %q: the queue's state machine lives in the store package's methods, and moving a transition into the schema would put it "+
 				"outside every test that pins it", notificationQueueMigration, unwanted)
 		}
 	}

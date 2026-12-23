@@ -17,8 +17,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// The notification queue against a real PostgreSQL: the five claims only a database can
-// make. Its twin, store_notify_queue_test.go, covers the same six methods with no
+// The notification queue against a real PostgreSQL: the claims only a database can
+// make. Its twin, store_notify_queue_test.go, covers the same methods with no
 // database and pins the SQL's SHAPE; what is left for here is what a shape cannot say.
 //
 // Both files carry the `integration` build tag AND skip without LEVER_DATABASE_URL, so
@@ -174,12 +174,14 @@ func notificationTestUser(t *testing.T, p *PG, prefix string) string {
 // helper rather than a store type: the store has no reason to expose a raw SELECT, and
 // the fields below are the three a claim's contract turns on.
 type queueRow struct {
-	status       string
-	notBefore    time.Time
-	attempts     int
-	lockedUntil  *time.Time
-	finalizedAt  *time.Time
-	lastErrClass *string
+	status        string
+	notBefore     time.Time
+	attempts      int
+	sendAttempts  int
+	infraAttempts int
+	lockedUntil   *time.Time
+	finalizedAt   *time.Time
+	lastErrClass  *string
 }
 
 // readQueueRow reads one row's state directly, which is how a test asserts what a method
@@ -190,9 +192,9 @@ func readQueueRow(t *testing.T, p *PG, id string) queueRow {
 
 	var row queueRow
 	err := p.Pool().QueryRow(t.Context(),
-		`SELECT status, not_before, attempts, locked_until, finalized_at, last_error_class
+		`SELECT status, not_before, attempts, send_attempts, infra_attempts, locked_until, finalized_at, last_error_class
 		   FROM notification_queue WHERE id = $1`, id).
-		Scan(&row.status, &row.notBefore, &row.attempts, &row.lockedUntil, &row.finalizedAt,
+		Scan(&row.status, &row.notBefore, &row.attempts, &row.sendAttempts, &row.infraAttempts, &row.lockedUntil, &row.finalizedAt,
 			&row.lastErrClass)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -233,6 +235,10 @@ func TestNotificationQueueIsCreatedAndDefaultsAreApplied(t *testing.T) {
 	}
 	if row.attempts != 0 {
 		t.Errorf("a freshly enqueued row has attempts = %d, want 0", row.attempts)
+	}
+	if row.sendAttempts != 0 || row.infraAttempts != 0 {
+		t.Errorf("a freshly enqueued row has send_attempts = %d and infra_attempts = %d, want both 0",
+			row.sendAttempts, row.infraAttempts)
 	}
 	if row.lockedUntil != nil {
 		t.Errorf("a freshly enqueued row is leased (locked_until = %v), want NULL", row.lockedUntil)

@@ -37,8 +37,10 @@ import (
 func TestQueueNextEightRules(t *testing.T) {
 	tests := []struct {
 		name string
-		// attempt is the row's own attempt number, POST-increment: the first
-		// claim reports 1, not 0.
+		// attempt is the durable provider-send count the queue passes in: the
+		// post-send send_attempts, not the claim counter. The first provider
+		// failure reports 1, not 0 — the successful send authorization
+		// incremented the local copy before the send.
 		attempt int
 		max     int
 		out     QueueOutcome

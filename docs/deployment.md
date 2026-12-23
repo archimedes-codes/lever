@@ -313,24 +313,28 @@ there does not satisfy §3's rule, because the rule reads the URL only (limit 1)
 
 ---
 
-## Notification credential instance-id cutover
+## Notification credential instance-id and queue-recovery cutover
 
 ADR 0017 gives every `notification_credentials` row a random incarnation id alongside its CAS
 `version`. The store now requires the pair `(instance_id, version)` for an update or delete, so a
 deployment cannot be cut over by starting the new binary over the old schema or by leaving old
-writers running beside it. Use the following order.
+writers running beside it. ADR 0018 also changes queue accounting: old workers use `attempts` as
+the provider cap, while new workers use `send_attempts`. The following order covers both cutovers.
 
 1. **Announce the maintenance window.** Stop every old writer process, including any operator
    `lever rewrap` run. Confirm that no old serving, queue, re-wrap, or other writer process remains.
 2. **Install or deploy the new binary without starting it.** Do not start a serving, queue, website,
    or writer process yet.
 3. **Apply the schema while nothing is writing.** Run `./bin/lever -migrate up`, or `make migrate-up`
-   when that target's `DATABASE_URL` is the intended database. Confirm that
-   `0013_notification_credential_instance_ids.sql` is recorded in `schema_migrations` and that the
-   migration completed successfully. Migration 0013 adds and backfills the
+   when that target's `DATABASE_URL` is the intended database. Confirm that both
+   `0013_notification_credential_instance_ids.sql` and
+   `0014_notification_queue_recovery_attempts.sql` are recorded in `schema_migrations` and that the
+   migrations completed successfully. Migration 0013 adds and backfills the
    `notification_credentials.instance_id` column, adds its unique constraint, and makes the column
    `NOT NULL`; it does not rewrite the sealed credential, `enabled`, `version`, or timestamps of
-   existing rows.
+   existing rows. Migration 0014 adds `notification_queue.send_attempts` and
+   `infra_attempts` as `integer NOT NULL DEFAULT 0`; every existing queue row receives those
+   defaulted counters, including terminal rows, without changing terminal status or `finalized_at`.
 4. **Only now start the new binary.** Smoke-test the website and run a dry-run re-wrap. Reload the
    old website forms so they carry the current `(instance_id, version)` snapshot, and restart the old
    re-wrap from a fresh list with empty cursors. A pre-cutover form or re-wrap list has stale
@@ -338,14 +342,20 @@ writers running beside it. Use the following order.
 5. **Resume service only with the new binary and migrated schema active.** Do not return to old
    writers.
 
-**Do not start the new server before migration 0013.** Its SQL references the `instance_id` column,
-so starting first fails closed with an undefined-column error and no row mutation. Separately, old
-writers must be stopped before applying 0013: once the column exists, their version-only CAS remains
-unsafe because it cannot distinguish deleted and recreated incarnations. There is **no safe rolling
-or zero-downtime sequence with old writers**, and there is no version-only fallback: version alone
-cannot distinguish a deleted-and-recreated incarnation from the row an old form last read. The
-cutover order above is an operator procedure, not something the repository enforces automatically.
-Old and new processes must not overlap during the window.
+**Do not start the new server before migrations 0013 and 0014.** Migration 0013's SQL references the
+`instance_id` column, so starting first fails closed with an undefined-column error and no row
+mutation. Separately, old writers must be stopped before applying 0013: once the column exists,
+their version-only CAS remains unsafe because it cannot distinguish deleted and recreated
+incarnations. There is **no safe rolling or zero-downtime sequence with old writers**, and there is
+no version-only fallback: version alone cannot distinguish a deleted-and-recreated incarnation from
+the row an old form last read. The cutover order above is an operator procedure, not something the
+repository enforces automatically. Old and new processes must not overlap during the window.
+
+**Old and new queue workers must not overlap during the 0014 cutover either.** Old workers use
+`attempts` as the provider cap, while new workers use `send_attempts`; running both generations
+against the migrated queue gives them different accounting for the same rows. There is no safe
+rolling or zero-downtime sequence for this queue accounting change. Stop all old serving, queue,
+and writer processes before applying the migrations, and start only the new binary afterward.
 
 Two recovery limits matter:
 

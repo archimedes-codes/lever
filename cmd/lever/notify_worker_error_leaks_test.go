@@ -64,6 +64,12 @@ func (failingClaimStoreInner) ParkNotification(context.Context, string, int, str
 func (failingClaimStoreInner) RefreshNotificationLease(context.Context, string, int, time.Duration) (bool, error) {
 	return true, nil
 }
+func (failingClaimStoreInner) MarkSendAttempted(context.Context, string, int) (bool, error) {
+	return true, nil
+}
+func (failingClaimStoreInner) RescheduleInfrastructure(context.Context, string, int, time.Time, int, string) error {
+	return nil
+}
 func (failingClaimStoreInner) PurgeNotifications(context.Context, time.Time) (int, error) {
 	return 0, nil
 }

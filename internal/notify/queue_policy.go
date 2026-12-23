@@ -21,9 +21,11 @@ import (
 // buys state, a sweeper and a test surface to bound a load that cannot occur. The
 // per-row cap is the same thing SQS's maxReceiveCount is.
 const (
-	// QueueMaxAttempts is the total attempt budget per row, first attempt
+	// QueueMaxAttempts is the total provider-send budget per row, first send
 	// included. It matches the notification_queue.max_attempts column default,
-	// and the column is the one the SQL reads.
+	// and the column is the one the SQL reads. It is compared against the
+	// durable send_attempts counter, never against the claim counter: attempts
+	// increments on every claim and is the stale-worker fence alone.
 	QueueMaxAttempts = 8
 	// QueueBackoffBase is the base of the FULL-JITTER ramp, not of a linear one.
 	// It is 30 s rather than retry.go's 500 ms because the waits it has to cover
@@ -106,17 +108,24 @@ const (
 // that interface's own doc for why it cannot return a typed slice without
 // importing internal/store), so DrainOne converts each element with a single type
 // assertion to THIS type and treats a failure as a store error rather than a row
-// error. store.NotificationRow's four fields are identical to these four, in this
+// error. store.NotificationRow's six fields are identical to these six, in this
 // order, and that is checked once at the wiring site rather than by the compiler.
+// The two durable counters sit between the claim fence and the row's identity
+// fields' successors: Attempts is the claim/stale-worker fence, SendAttempts is
+// the provider budget, and InfraAttempts is the pre-send infrastructure count —
+// three counters with three separate jobs, none of which may stand in for another.
 type QueueRow struct {
 	ID     string
 	UserID string
 	Kind   string
 	// Attempts is POST-increment: the claim's RETURNING reads the updated row, so
-	// the first claim reports 1, not 0. Every attempt-number rule in QueueNext
-	// (queue_policy.go) assumes this, which is why rules 1-3's "park on attempt 1"
-	// need no special case.
+	// the first claim reports 1, not 0. It remains the stale-worker fence and is
+	// not the provider retry budget.
 	Attempts int
+	// SendAttempts is the durable provider-send count used by provider policy.
+	SendAttempts int
+	// InfraAttempts is the durable pre-send infrastructure retry count.
+	InfraAttempts int
 }
 
 // QueueOutcome is one attempt's failure, ALREADY CLASSIFIED. QueueNext does not
@@ -185,6 +194,13 @@ const (
 // QueueNext decides the fate of one failed attempt. Pure: it sleeps nothing,
 // touches nothing but its arguments, and its answer is a function of (attempt,
 // outcome) alone.
+//
+// THE ATTEMPT ARGUMENT IS THE DURABLE PROVIDER-SEND COUNT, not the claim
+// counter. deliver passes the row's post-send send_attempts — the value the
+// successful MarkSendAttempted authorization just wrote to the database — so
+// rule 8's budget check and every backoff ramp read the provider budget, and
+// the monotonically increasing attempts column remains exclusively the
+// stale-worker fence.
 //
 // IT IS A TOTAL FUNCTION OVER Cause AND THE ORDERING IS THE DESIGN. The earlier
 // draft ordered seven rules over two booleans, and the ordering was the bug: two

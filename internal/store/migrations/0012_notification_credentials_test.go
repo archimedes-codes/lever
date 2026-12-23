@@ -46,15 +46,15 @@ func TestNotificationCredentialsMigrationIsDiscovered(t *testing.T) {
 			names, notificationCredentialsMigration, migrationName)
 	}
 
-	// THE NEWEST-FILE PIN. 0013 is the newest migration today, and this
+	// THE NEWEST-FILE PIN. 0014 is the newest migration today, and this
 	// assertion is the one that catches a card that lands out of order. The
 	// COUNT is pinned in the five sibling files rather than here, so this test
 	// moves with the schema without having to know how many files exist.
-	if names[len(names)-1] != notificationCredentialInstanceIDsMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0013_notification_credential_instance_ids.sql is the "+
+	if names[len(names)-1] != notificationQueueRecoveryAttemptsMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0014_notification_queue_recovery_attempts.sql is the "+
 			"newest migration until a card adds one, and a newest-file assertion that has not "+
 			"moved is a card that landed out of order — the full list is %v",
-			names[len(names)-1], notificationCredentialInstanceIDsMigration, names)
+			names[len(names)-1], notificationQueueRecoveryAttemptsMigration, names)
 	}
 }
 

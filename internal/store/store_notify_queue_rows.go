@@ -1,5 +1,5 @@
 // Package store — the notification queue's persistence: one row per
-// notification lever owes a human, six methods, and the one statement that
+// notification lever owes a human, the methods that own it, and the one statement that
 // hands a row to a worker.
 //
 // A NEW FILE AND NOT AN APPEND TO store_users.go, and the reason is that file's
@@ -12,7 +12,7 @@
 // EVERY METHOD IS ON *PG AND NOT ON THE FOUR-METHOD store.Store interface, for
 // the rule every method since 0002 follows and store_users.go's header states:
 // Disabled gains no stub, so "the server boots with no Postgres" holds by
-// construction rather than by six ErrDisabled returns someone could forget to
+// construction rather than by the ErrDisabled returns someone could forget to
 // write. Every method still guards `p.pool == nil` and returns an ErrDisabled
 // wrap, exactly as NotifyAddress does, because internal/server reaches these
 // through server.NotificationQueue rather than through Store and a poolless
@@ -22,7 +22,7 @@
 // preference here. A row is `user_id` and `kind`; the address is resolved at
 // DELIVERY through NotifyAddress, so a dump of this table yields no address and a
 // human who changed address between enqueue and send is notified at the new one.
-// NotificationRow therefore has four fields and none of them is a recipient.
+// NotificationRow therefore has the columns migration 0014 added and none of them is a recipient.
 //
 // THE SEAM ACROSS internal/notify IS `any`, DELIBERATELY, and the whole argument is
 // on NotificationRow. It is the one thing in this file a reader is most likely to
@@ -37,16 +37,16 @@
 // WHAT IS NOT HERE: no worker, no sweeper, no LEVER_ variable and no retry policy.
 // The background goroutine that calls ClaimNotifications is cmd/lever's (a FIFTH
 // sweeper, joined by runBackgroundSweepers, per cmd/lever/sweepers.go's rule that
-// internal/server must never start one), and this file's half is the six statements
+// internal/server must never start one), and this file's half is the statements
 // it reaches through. 0009's section 8 is the map.
 //
-// THE SIX STATEMENTS ARE SPREAD OVER TWO FILES, and the split is AGENTS.md's 600-line
+// THE STATEMENTS ARE SPREAD OVER TWO FILES, and the split is AGENTS.md's 600-line
 // tripwire rather than a preference: this file crossed it in the same commit that gave
 // the claim its expired-lease arm and the reschedule its `status = 'pending'`. The seam
 // is the subject — store_notify_queue.go holds the CLAIM and the REQUEUE (the two
 // statements that move a row) plus the attempt cap the schema defaults to, and THIS
-// file holds the row's shape, the ENQUEUE and the three statements that take a row OUT
-// of the queue (complete, park, purge). Both are package-private, so the six methods'
+// file holds the row's shape, the ENQUEUE and the statements that take a row OUT
+// of the queue (complete, park, purge). Both are package-private, so the methods'
 // signatures and their caller's view of them are unchanged.
 package store
 
@@ -91,11 +91,15 @@ type NotificationRow struct {
 	// Kind is notify.Kind's vocabulary as a plain string, for the reason on the
 	// type: it is the wire type across the seam, not the domain type.
 	Kind string
-	// Attempts is the count AFTER this claim incremented it, which is what tells a
-	// worker whether the next failure is the last one. A row a previous worker
-	// abandoned is claimed at 2 and not at 1, because the increment is
-	// unconditional and a reclaimed row gets no free attempt.
+	// Attempts is the monotonically increasing claim/fence counter, read after
+	// this claim incremented it. It is not the provider retry budget.
 	Attempts int
+	// SendAttempts is the durable provider-send budget, incremented only by a
+	// fenced send authorization immediately before a provider send.
+	SendAttempts int
+	// InfraAttempts is the durable pre-send infrastructure backoff counter.
+	// Infrastructure retries have no cap and no terminal state.
+	InfraAttempts int
 }
 
 // enqueueNotificationSQL inserts one row and returns its id.
@@ -158,13 +162,13 @@ const completeNotificationSQL = `UPDATE notification_queue
      AND attempts = $2`
 
 // parkNotificationSQL marks one row dead, and it is the terminal state a row that
-// has run out of attempts — or that failed on a first attempt for a reason no retry
-// can fix — lands in.
+// has exhausted its provider-send budget — or that failed on a first attempt for a
+// reason no retry can fix — lands in.
 //
-// FOUR CAUSES REACH IT AND ONLY ONE OF THEM IS "BUDGET EXHAUSTED": the attempt cap,
-// a permanent provider verdict, a configuration fault (retry.go already refuses to
+// FOUR CAUSES REACH IT AND ONLY ONE OF THEM IS "BUDGET EXHAUSTED": the provider-send
+// cap, a permanent provider verdict, a configuration fault (retry.go already refuses to
 // retry ErrNotConfigured, because re-attempting it "just delays the same answer"),
-// and a malformed message. The last three should park on ATTEMPT 1 rather than 3 —
+// and a malformed message. Those last three park without another provider send —
 // a Slack webhook that says "revoked" will never succeed — and that classification
 // is the WORKER's decision, not this statement's. This statement is told which one it
 // is and records it.
@@ -299,10 +303,10 @@ func (p *PG) CompleteNotification(ctx context.Context, id string, attempts int) 
 
 // ParkNotification marks one row dead and records why, as an error CLASS.
 //
-// Four causes reach this method and only one of them is "the attempt budget ran out":
-// a permanent provider verdict, a configuration fault, and a malformed message are the
-// other three, and each of the last three should park on ATTEMPT 1 rather than on the
-// cap — retry.go already refuses to retry ErrNotConfigured because re-attempting it
+// Four causes reach this method and only one of them is "the provider-send budget ran
+// out": a permanent provider verdict, a configuration fault, and a malformed message are
+// the other three, and each of the last three parks without another provider send
+// rather than at the cap — retry.go already refuses to retry ErrNotConfigured because
 // "just delays the same answer", and a Slack webhook that says "revoked" will never
 // succeed. WHICH CAUSE IT IS IS THE WORKER'S DECISION; this method is told and records
 // it.
