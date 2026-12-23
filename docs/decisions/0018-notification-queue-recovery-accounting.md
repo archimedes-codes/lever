@@ -152,6 +152,19 @@ sends on a later full retry. Global decrypt/key behavior remains governed by ADR
 and is unchanged, and broken per-row credential skipping (undecryptable, malformed, incomplete, or
 invalid a channel skips only itself) remains unchanged.
 
+**Amendment — mixed fan-out retry classification (supersedes the all-failed cause-selection rule
+within this decision only).** `QueueNext`'s public signature, its eight rules, and provider-send
+accounting are unchanged. What changes is the CAUSE the combined fan-out's all-failed arm carries
+when the enabled channels disagree: if every enabled channel fails and at least one failed
+retryably under `causeDecision` (the shared classification `QueueNext` also uses), the aggregate
+carries the most severe **retryable** cause and preserves the maximum `RetryAfter` within that
+severity — a transient 503 beside a permanent 401 now reschedules with class `http_5xx` instead of
+parking with `http_4xx`. Only when every failure is permanent does the previous most-severe
+permanent aggregation apply, so an all-401 fan-out still parks on attempt 1. Existing counters,
+fencing, infrastructure recovery, any-success completion, the absence of independent per-channel
+retries, the no-deployment-only-fallback rule, and the global credential behavior are all
+preserved. Design rationale: `docs/research/mixed-fanout-failure-retry-design.md`.
+
 **8. This ADR records the contract change; ADR 0009 and ADR 0016 remain accepted history.**
 
 ADR 0009 and ADR 0016 are not edited. This record owns the counter/fence separation, the fenced
