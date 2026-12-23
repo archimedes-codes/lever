@@ -318,7 +318,7 @@ func buildLiveAppOverWithConfig(t *testing.T, pg *store.PG, cfg *config.Config) 
 //
 // Every seam in that chain is crossed by no single existing test: the store's
 // own order-proof seeds a user with a raw INSERT and never runs the service or
-// the adapters, the service's tests run over a FAKE store, and web_test.go's
+// the adapters, the service's tests run over a FAKE store, and web_adapters_test.go's
 // minter test asserts the adapter against a fake too. A users.id from
 // UpsertUser becoming a pairing_codes.user_id and then a devices.user_id is
 // crossed only here. That matters concretely: MintPairingCode(ctx, userID,
@@ -361,7 +361,7 @@ func TestUserIDRoundTripsThroughEverySeamToTheDeviceRow(t *testing.T) {
 	}
 
 	// The mint runs through the REAL minterAdapter over the REAL service over
-	// the REAL store — the seam web_test.go's TestMinterAdapterForwardsTheOwner
+	// the REAL store — the seam web_adapters_test.go's TestMinterAdapterForwardsTheOwner
 	// AndTheDeviceName pins against a fake, crossed here for real.
 	minter := minterAdapter{pairing: pairing}
 	code, err := minter.MintForUser(ctx, user.ID, deviceName)

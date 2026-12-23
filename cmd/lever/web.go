@@ -155,7 +155,7 @@ type provisionerAdapter struct {
 // that invented a conversion here would be a second place to get nil-versus-empty
 // wrong, and the failure is invisible: every acceptance criterion still passes on
 // a permanently-NULL users.email column. TestProvisionerAdapterForwardsTheEmailVerbatim
-// in web_test.go is what makes dropping the value a test failure.
+// in web_adapters_test.go is what makes dropping the value a test failure.
 //
 // None of the four is logged here — a subject is identity, and AGENTS.md's rule is
 // about credentials, but the callback's own audit vocabulary is the place that

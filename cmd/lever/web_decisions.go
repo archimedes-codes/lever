@@ -136,7 +136,7 @@ func (a decisionRelayAdapter) RelayDecision(ctx context.Context, targetID, reque
 
 // Compile-time pin: the adapter really is the seam internal/web declares. A rename or a
 // signature change on either side fails HERE, at the composition root, rather than
-// silently at a seam — and TestDecisionRelayAdapterIsNotStructural in web_test.go is the
+// silently at a seam — and TestDecisionRelayAdapterIsNotStructural in web_decisions_test.go is the
 // assertion that this one is not satisfied by accident the way deviceListAdapter's is.
 var _ web.DecisionRelayer = decisionRelayAdapter{}
 
