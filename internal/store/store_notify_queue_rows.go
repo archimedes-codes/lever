@@ -162,13 +162,13 @@ const completeNotificationSQL = `UPDATE notification_queue
      AND attempts = $2`
 
 // parkNotificationSQL marks one row dead, and it is the terminal state a row that
-// has run out of attempts — or that failed on a first attempt for a reason no retry
-// can fix — lands in.
+// has exhausted its provider-send budget — or that failed on a first attempt for a
+// reason no retry can fix — lands in.
 //
-// FOUR CAUSES REACH IT AND ONLY ONE OF THEM IS "BUDGET EXHAUSTED": the attempt cap,
-// a permanent provider verdict, a configuration fault (retry.go already refuses to
+// FOUR CAUSES REACH IT AND ONLY ONE OF THEM IS "BUDGET EXHAUSTED": the provider-send
+// cap, a permanent provider verdict, a configuration fault (retry.go already refuses to
 // retry ErrNotConfigured, because re-attempting it "just delays the same answer"),
-// and a malformed message. The last three should park on ATTEMPT 1 rather than 3 —
+// and a malformed message. Those last three park without another provider send —
 // a Slack webhook that says "revoked" will never succeed — and that classification
 // is the WORKER's decision, not this statement's. This statement is told which one it
 // is and records it.
@@ -303,10 +303,10 @@ func (p *PG) CompleteNotification(ctx context.Context, id string, attempts int) 
 
 // ParkNotification marks one row dead and records why, as an error CLASS.
 //
-// Four causes reach this method and only one of them is "the attempt budget ran out":
-// a permanent provider verdict, a configuration fault, and a malformed message are the
-// other three, and each of the last three should park on ATTEMPT 1 rather than on the
-// cap — retry.go already refuses to retry ErrNotConfigured because re-attempting it
+// Four causes reach this method and only one of them is "the provider-send budget ran
+// out": a permanent provider verdict, a configuration fault, and a malformed message are
+// the other three, and each of the last three parks without another provider send
+// rather than at the cap — retry.go already refuses to retry ErrNotConfigured because
 // "just delays the same answer", and a Slack webhook that says "revoked" will never
 // succeed. WHICH CAUSE IT IS IS THE WORKER'S DECISION; this method is told and records
 // it.

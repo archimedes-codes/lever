@@ -33,8 +33,8 @@ package main
 //   - TestProviderCapStillParksOnRealProviderFailures: a control proving
 //     actual provider failures still enforce the existing cap. The eighth
 //     provider failure parks with its provider cause (http_5xx), not
-//     "attempts_exhausted"; send_attempts == QueueMaxAttempts; a ninth
-//     claim must not reach Send.
+//     "attempts_exhausted"; send_attempts == QueueMaxAttempts; a subsequent
+//     claim of the manually re-opened row must not reach Send.
 //
 // IT NEEDS A REAL DATABASE and skips without LEVER_DATABASE_URL, in exactly
 // the shape notifications_drain_e2e_test.go uses: a private schema per run,
@@ -284,9 +284,9 @@ func TestResolverRecoveryDeliversCombinedFanOutOnce(t *testing.T) {
 // provider failures still enforce the existing cap. A recording notifier that
 // always fails with a classified 5xx drives the row through provider sends.
 // The eighth provider failure parks with its provider cause (http_5xx), not
-// "attempts_exhausted"; send_attempts == QueueMaxAttempts; and a ninth claim
-// must not reach Send — the row parks in DrainOne's cap check before the
-// send authorization.
+// "attempts_exhausted"; send_attempts == QueueMaxAttempts; and a subsequent
+// claim of the manually re-opened row must not reach Send — the row parks in
+// DrainOne's cap check before the send authorization.
 //
 // The provider retry path sleeps inside deliver for the full-jitter backoff
 // (up to QueueBackoffCap), and the queue's sleep seam is unexported — an
@@ -373,11 +373,13 @@ func TestProviderCapStillParksOnRealProviderFailures(t *testing.T) {
 		t.Errorf("the notifier was sent %d message(s), want %d: one per authorized provider send", sends, notify.QueueMaxAttempts)
 	}
 
-	// The ninth claim must not reach Send: the row is already dead, so the
+	// A subsequent claim must not reach Send: the row is already dead, so the
 	// claim returns nothing. To prove the cap check itself (rather than the
 	// terminal status) blocks a send, re-open the row as sending at the cap
-	// by direct SQL and claim once more. The cap check parks immediately —
-	// no sleep is involved on this path, so the context is never cut short.
+	// by direct SQL and claim once more. This is a simulated subsequent claim of
+	// the manually re-opened, already-dead row, not the original ninth claim.
+	// The cap check parks immediately — no sleep is involved on this path, so the
+	// context is never cut short.
 	if _, err := pg.Pool().Exec(t.Context(),
 		`UPDATE notification_queue SET status = 'sending', finalized_at = NULL, locked_until = now() - interval '1 minute' WHERE id = $1`, id); err != nil {
 		t.Fatalf("re-opening the capped row for the ninth-claim probe: %v", err)

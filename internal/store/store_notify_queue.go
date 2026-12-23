@@ -33,8 +33,8 @@ import (
 // holds the row and the statements a reader meets first. This file's doc is about
 // THIS file's statements and the number the schema's cap defaults to.
 
-// QueueMaxAttempts is how many times a queued notification is attempted before it is
-// parked.
+// QueueMaxAttempts is the total provider-send budget per row, first send included.
+// It caps `send_attempts`, not the claim counter `attempts`.
 //
 // IT IS UNEXPORTED AND NOT EXPORTED, and the reason is a caller that does not exist:
 // this constant's doc used to say "the one caller that needs it is in cmd/lever", and
@@ -46,10 +46,11 @@ import (
 // THE MIGRATION'S DEFAULT IS THE SINGLE SPELLING. 0009_notification_queue.sql carries
 // `max_attempts integer NOT NULL DEFAULT 8`, nothing in the Go tree writes that column
 // (enqueueNotificationSQL deliberately names no defaulted column), and no statement
-// ever COMPARES against it — the cap is a decision the worker makes in Go, on the
-// attempt count the claim returns, so the number that governs behaviour is
-// notify.QueueMaxAttempts and this one exists only to say what the column defaults to
-// for a row nobody has claimed yet. TestQueueMaxAttemptsMatchesTheMigrationDefault in
+// ever COMPARES against it — the cap is a decision the worker makes in Go, comparing
+// it with the durable `send_attempts` provider-send count, never the attempt count
+// the claim returns, so the number that governs behaviour is notify.QueueMaxAttempts
+// and this one exists only to say what the column defaults to for a row nobody has
+// claimed yet. TestQueueMaxAttemptsMatchesTheMigrationDefault in
 // store_notify_queue_test.go reads both and pins the two together.
 //
 // IT IS EIGHT AND NOT THREE, and the difference is the card's whole subject.
@@ -58,7 +59,7 @@ import (
 // no handler to budget against, and the three channels it exists for each document a
 // wait LONGER than that budget: Slack's own example is `Retry-After: 30`, Discord's
 // documented example is 65 s, and Pushover's floor after a 5xx is 5 s. The
-// per-row attempt cap IS the retry budget here, the same thing SQS's
+// per-row provider-send cap IS the retry budget here, the same thing SQS's
 // maxReceiveCount is — an extra token bucket would bound a load that cannot occur at
 // single-digit notifications per hour.
 //
@@ -90,11 +91,13 @@ const queueMaxAttempts = 8
 // index: 0009's section 5's standing rule is "add one when a query needs it", and the
 // query that needs it is here.
 //
-// A RECLAIMED ROW DOES NOT GET A FREE ATTEMPT. The UPDATE below increments `attempts`
-// unconditionally, so a row whose first worker died is claimed at 2 and not at 1, and
-// rule 8 of QueueNext parks it on its last attempt however many workers spent it. That
-// is the property the at-least-once flip already pays for: "the attempt that a crash
-// wastes is the attempt at-least-once pays for".
+// A RECLAIMED ROW DOES NOT RESET ITS CLAIM FENCE. The UPDATE below increments
+// `attempts` unconditionally, so a row whose first worker died is claimed at 2 and
+// not at 1. That count is the stale-worker fence, not the provider budget: QueueNext
+// rule 8 parks a failed send when the post-send `send_attempts` count reaches the
+// provider cap, however many claims the row has consumed. The at-least-once flip
+// still accepts the duplicate-send window; the claim fence prevents a stale worker
+// from overwriting the newer claim.
 //
 // THE SHAPE IS A CTE AND NOT A SCALAR SUBQUERY, and the reason is 0009's section 7: a
 // subquery carrying `FOR UPDATE` may be RE-EXECUTED PER OUTER ROW, so the outer
