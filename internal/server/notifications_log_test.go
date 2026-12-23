@@ -8,7 +8,7 @@
 // the three failure statuses, and notifications_fake_test.go owns the doubles. This
 // file owns one question asked of both routes at once. It is the shape internal/server
 // already uses for the same subject twice (settings_log_test.go on the settings
-// routes, sync_log_test.go on the five sync ones), and the reason there are three
+// routes, sync_log_test.go on the six sync ones), and the reason there are three
 // copies rather than one shared fixture is that each package's secret is a different
 // secret.
 //

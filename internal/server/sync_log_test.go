@@ -1,11 +1,11 @@
-// The log-hygiene sweep for the five /v1/sync routes: what a sync failure writes,
+// The log-hygiene sweep for the six /v1/sync routes: what a sync failure writes,
 // and — the whole subject — what it must never write.
 //
 // WHY IT IS A FILE OF ITS OWN AND NOT A SECTION. Its subject is LEAKAGE, which is a
 // different argument from either of the two files it sits beside:
 // handlers_sync_test.go owns the record routes' status taxonomy and wire contract,
 // handlers_sync_vault_test.go owns the vault route's derivation inputs and 400
-// taxonomy. This file owns one question asked of all five routes at once, and the
+// taxonomy. This file owns one question asked of all six routes at once, and the
 // answer it gives is about the boundary between a store error and the journal.
 // It is also the shape internal/server already uses for the same subject on the
 // settings routes (settings_log_test.go) and the shape internal/settings uses
@@ -101,7 +101,7 @@ const (
 )
 
 // syncLeakSecrets is the set of values that must NEVER appear in a log line on any
-// arm of any of the five routes.
+// arm of any of the six routes.
 //
 // The wrapped key and the payload each appear in BOTH their raw and their base64
 // spelling, because the two encodings are two different leaks: the raw one means a
@@ -206,10 +206,15 @@ type syncLeakArm struct {
 	// fixture's payload. It is true on the pull's 200 arm alone, and it is the arm
 	// where a leak is hardest to see because the value is supposed to be there.
 	bodyCarriesPayload bool
+	// bodyCarriesWrap reports whether the RESPONSE is expected to carry the
+	// fixture's wrapped key. It is true on the vault-key GET's 200 arm alone:
+	// that route delivers the wrap, so the value is supposed to be in the body
+	// and in no journal line — the same negative control as the pull's.
+	bodyCarriesWrap bool
 }
 
 // TestNoSyncPayloadOrWrappedKeyReachesTheLogsAtAnyLevel drives every arm of the
-// five /v1/sync routes over a LevelDebug slog buffer and asserts no payload byte
+// six /v1/sync routes over a LevelDebug slog buffer and asserts no payload byte
 // and no wrapped key appears at any level, on any arm.
 //
 // THE ARMS ARE THE TABLE, and the table is deliberately every arm a route answers
@@ -254,12 +259,18 @@ func TestNoSyncPayloadOrWrappedKeyReachesTheLogsAtAnyLevel(t *testing.T) {
 				}
 			}
 
-			// NEGATIVE CONTROL ONE: on the arm whose product IS the payload, the
-			// payload must have reached the response. If it did not, the value never
-			// got there to leak and the sweep above proved nothing.
+			// NEGATIVE CONTROL ONE: on the arm whose product IS the payload or the
+			// wrap, the value must have reached the response. If it did not, the value
+			// never got there to leak and the sweep above proved nothing.
 			if arm.bodyCarriesPayload &&
 				!strings.Contains(body, base64.StdEncoding.EncodeToString([]byte(syncLeakRecordPayload))) {
 				t.Errorf("the %d pull body does not carry the payload the route exists to "+
+					"deliver, so the log sweep above had nothing to leak: %q",
+					arm.want, body)
+			}
+			if arm.bodyCarriesWrap &&
+				!strings.Contains(body, base64.StdEncoding.EncodeToString([]byte(syncLeakWrappedKey))) {
+				t.Errorf("the %d vault-key body does not carry the wrap the route exists to "+
 					"deliver, so the log sweep above had nothing to leak: %q",
 					arm.want, body)
 			}
@@ -281,7 +292,7 @@ func TestNoSyncPayloadOrWrappedKeyReachesTheLogsAtAnyLevel(t *testing.T) {
 	}
 }
 
-// syncLeakArms is the sweep's table: one row per arm of the five routes.
+// syncLeakArms is the sweep's table: one row per arm of the six routes.
 //
 // THE ORDER IS THE ROUTE ORDER AND THEN THE STATUS ORDER, so a failure list reads
 // as a map of the surface rather than as a pile of names.
@@ -457,6 +468,48 @@ func syncLeakArms() []syncLeakArm {
 			token: syncTestTokenA, want: http.StatusBadRequest,
 			wantLogged: `"msg":"request"`,
 		},
+
+		// --- GET /v1/sync/vault/key ------------------------------------------
+		{
+			// THE ARM WHERE THE WRAPPED KEY IS THE PRODUCT. This route delivers
+			// the wrap to the device, so the guarantee is not "the key is
+			// nowhere" but "the key is in the response and in no journal line".
+			name:   "vault key get 200 carries the wrap in the body and nowhere in the log",
+			method: http.MethodGet, path: syncVaultKeyPath, token: syncTestTokenA,
+			want: http.StatusOK, wantLogged: `"msg":"request"`,
+			override: func(f *syncFakeStore) {
+				f.vaultKeyBundle = func(string) (store.VaultKeyBundle, bool, error) {
+					return store.VaultKeyBundle{
+						KDFParams:  `{"iterations":600000}`,
+						KDFVersion: 1,
+						KDFSalt:    []byte(syncLeakSalt),
+						WrappedKey: []byte(syncLeakWrappedKey),
+					}, true, nil
+				}
+			},
+			bodyCarriesWrap: true, // the response must carry the fixture wrap
+		},
+		{
+			name:   "vault key get 500 with the secrets in the error text",
+			method: http.MethodGet, path: syncVaultKeyPath, token: syncTestTokenA,
+			want: http.StatusInternalServerError,
+			override: func(f *syncFakeStore) {
+				f.vaultKeyBundle = func(string) (store.VaultKeyBundle, bool, error) {
+					return store.VaultKeyBundle{}, false, failing("vault key bundle read failed")
+				}
+			},
+			wantLogged: syncServiceFailedMsg,
+		},
+		{
+			name: "vault key get 401 no credential", method: http.MethodGet, path: syncVaultKeyPath,
+			token: "", want: http.StatusUnauthorized,
+			wantLogged: `"msg":"request"`,
+		},
+		{
+			name: "vault key get 403 unowned device", method: http.MethodGet, path: syncVaultKeyPath,
+			token: syncTestTokenUnowned, want: http.StatusForbidden,
+			wantLogged: `"msg":"request"`,
+		},
 	}
 }
 
@@ -498,7 +551,7 @@ func assertSyncErrorRecordNamesAType(t *testing.T, logged string) {
 // TestErrLogSyncFailedReducesAThreeSecretErrorToItsTypeIsTheMechanismPinUnderneath
 // the sweep is the same boundary from the other side.
 //
-// It is not a duplicate. The sweep drives fifteen arms and asserts an absence, so a
+// It is not a duplicate. The sweep drives nineteen arms and asserts an absence, so a
 // failure there reports WHERE a secret escaped without naming the function that let
 // it; this asserts the reduction directly, on an error whose text carries all three
 // secret-shaped values at once, so a future edit to errLogSyncFailed fails HERE with

@@ -23,7 +23,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -66,12 +65,12 @@ func TestResolverResolvesEachProtectedRoute(t *testing.T) {
 		// row while the nested form still passed chi's own Find.
 		{http.MethodGet, "/v1/settings", auth.ScopeSet{auth.ScopeDevice}},
 		{http.MethodPut, "/v1/settings", auth.ScopeSet{auth.ScopeDevice}},
-		// THE FIVE SYNC LEAVES, and these are the first rows in this table that
-		// assert a scope VALUE other than auth.ScopeDevice. The five are one
-		// verb-set over three PATTERNS — POST and GET /v1/sync/records share a
-		// key, GET and PUT /v1/sync/vault do, /v1/sync/manifest has one verb — so
-		// five method+path rows land on three keys, which is what the widened
-		// entries below name.
+		// THE SIX SYNC LEAVES, and these are the first rows in this table that
+		// assert a scope VALUE other than auth.ScopeDevice. The six are one
+		// verb-set over four PATTERNS — POST and GET /v1/sync/records share a
+		// key, GET and PUT /v1/sync/vault do, and /v1/sync/manifest and
+		// /v1/sync/vault/key each have one verb — so six method+path rows land on
+		// four keys, which is what the widened entries below name.
 		//
 		// ⚠️ THE EXPECTED SET IS WRITTEN IN THE ORDER routeScopes HOLDS IT. The
 		// assertion compares got.String() against rt.want.String() and
@@ -84,6 +83,7 @@ func TestResolverResolvesEachProtectedRoute(t *testing.T) {
 		{http.MethodGet, "/v1/sync/manifest", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
 		{http.MethodGet, "/v1/sync/vault", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
 		{http.MethodPut, "/v1/sync/vault", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
+		{http.MethodGet, "/v1/sync/vault/key", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
 	} {
 		t.Run(rt.method+" "+rt.path, func(t *testing.T) {
 			got, ok := resolveOn(t, srv, rt.method, rt.path)
@@ -222,47 +222,19 @@ func TestRequestLoggerRouteIsNotDoubled(t *testing.T) {
 	}
 }
 
-// deviceTokenProbe stands in for auth.RequireDeviceToken when this file needs to
-// prove WHICH routes sit behind it, without depending on auth's internals or on a
-// token being valid.
-//
-// It is captured by nothing, so the runtime gives it a single addressable value
-// and every reference to it is the same func — which is what makes it usable as
-// a marker. Its real job is to let the identification be SELF-CHECKED before it
-// is trusted: deviceTokenProtectedRoutes mounts it in the same r.Use position
-// routes.go uses, on a scratch router with a control group beside it, and fails
-// outright if the comparison cannot tell them apart. A middleware mounted through
-// r.With(...) instead would be wrapped in a *chi.ChainHandler and this comparison
-// would not see it, which is the one way the enumeration can go quiet.
-func deviceTokenProbe(_ http.Handler) http.Handler { return http.NotFoundHandler() }
-
-// middlewareCode is the identity of a middleware, as a comparable value.
-//
-// Go will not let two func values be compared with ==, and erasing one into an
-// interface panics at runtime with "comparing uncomparable type" — a named func
-// type does not lift that either, because the compiler special-cases func.
-// reflect.Value.Pointer() is the sanctioned way to get a func's code address, and
-// for a middleware that captures nothing it is that single address, so every
-// reference to it compares equal.
-//
-// The nil case returns 0 rather than panicking, so a chain entry that is nil
-// cannot be mistaken for a match: no real middleware has code address 0.
-func middlewareCode(m func(http.Handler) http.Handler) uintptr {
-	if m == nil {
-		return 0
-	}
-	return reflect.ValueOf(m).Pointer()
-}
-
 // deviceTokenProtectedRoutes walks the REAL router and reports every
 // "METHOD /pattern" registered behind the device-token middleware.
 //
-// The middleware compared against is the one routes.go actually mounts, built by
-// calling srv.requireDeviceToken() here. That matters: auth.RequireDeviceToken's
-// inner closure captures its verifier and resolver, so each call returns a
-// DISTINCT func, and comparing against a second call to auth's constructor would
-// compare two different closures that happen to behave the same. Building it
-// through the same method the route table uses is what makes the comparison exact.
+// Function code pointers cannot identify these closures reliably: the compiler
+// may inline the same constructor at different call sites, so two values built
+// by the same auth.RequireDeviceToken call can have different code addresses.
+// Instead, this helper asks the router a behavioral question. For every route
+// chi.Walk reports, it sends a request with no credential through the SAME
+// router and records the route only when the response is the device-token
+// middleware's fixed 401 {"error":"missing bearer token"}. Public routes and
+// the website's human-session routes do not produce that response. This keeps
+// the enumeration tied to actual request behavior rather than compiler
+// details, and it works for group middleware and chi.ChainHandler entries alike.
 //
 // chi.Walk takes chi.Routes and Server.Router() hands back an http.Handler, so
 // the concrete *chi.Mux has to be recovered. Server.router is unexported and
@@ -278,39 +250,23 @@ func deviceTokenProtectedRoutes(t *testing.T, srv *Server) map[string]bool {
 			"not an http.Handler wrapper", srv.router)
 	}
 
-	// The self-check, run BEFORE the real router is walked. A scratch router
-	// shaped exactly like a protected group in routes.go: the probe in the
-	// group's r.Use position, and a second group beside it mounted with a
-	// different middleware as the control.
-	scratch := chi.NewRouter()
-	scratch.Group(func(r chi.Router) {
-		r.Use(deviceTokenProbe)
-		r.Route("/v1/protected", func(r chi.Router) {
-			r.Get("/yes", scratchHandler)
-		})
-	})
-	scratch.Group(func(r chi.Router) {
-		r.Use(func(next http.Handler) http.Handler { return next })
-		r.Route("/v1/open", func(r chi.Router) {
-			r.Get("/no", scratchHandler)
-		})
-	})
-	scratchProtected, _, err := walkProtected(scratch, deviceTokenProbe)
-	if err != nil {
-		t.Fatalf("chi.Walk over the scratch router returned an error: %v", err)
-	}
-	if !scratchProtected[http.MethodGet+" /v1/protected/yes"] {
-		t.Fatalf("chi.Walk did not report a route mounted with r.Use on a group: %v. The "+
-			"identification this file uses compares middleware by value, so if chi ever "+
-			"stops carrying a group's r.Use value through to Walk, the enumeration below "+
-			"would find nothing protected and pass vacuously", scratchProtected)
-	}
-	if scratchProtected[http.MethodGet+" /v1/open/no"] {
-		t.Fatalf("the identification matched a route that mounted a DIFFERENT middleware: "+
-			"%v. It is not comparing middleware identity", scratchProtected)
-	}
+	protected := map[string]bool{}
+	total := 0
+	err := chi.Walk(routes, func(method, pattern string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		total++
 
-	protected, total, err := walkProtected(routes, srv.requireDeviceToken())
+		// A walked pattern can contain a path parameter or a mount wildcard.
+		// Substitute a concrete value so the request exercises the same route
+		// through the real router rather than merely comparing pattern strings.
+		path := probePath(pattern)
+		req := httptest.NewRequest(method, path, nil)
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
+		if rec.Code == http.StatusUnauthorized && rec.Body.String() == `{"error":"missing bearer token"}` {
+			protected[method+" "+pattern] = true
+		}
+		return nil
+	})
 	if err != nil {
 		t.Fatalf("chi.Walk over the router returned an error: %v", err)
 	}
@@ -321,31 +277,35 @@ func deviceTokenProtectedRoutes(t *testing.T, srv *Server) map[string]bool {
 	return protected
 }
 
-// walkProtected walks r and returns the set of "METHOD /pattern" keys whose
-// middleware chain carries the given middleware, plus the total number of
-// method+pattern pairs the walk reported.
-//
-// The walk's error is returned rather than ignored: a Walk that failed halfway
-// would report a partial protected set, and a partial set is exactly what a
-// vacuous pass looks like.
-func walkProtected(r chi.Routes, want func(http.Handler) http.Handler) (map[string]bool, int, error) {
-	protected := map[string]bool{}
-	total := 0
-	wantCode := middlewareCode(want)
-
-	err := chi.Walk(r, func(method, pattern string, _ http.Handler, mws ...func(http.Handler) http.Handler) error {
-		total++
-		for _, mw := range mws {
-			if middlewareCode(mw) == wantCode {
-				protected[method+" "+pattern] = true
-				break
-			}
+// probePath turns a chi pattern into a concrete request path for the behavioral
+// probe. Path parameters and mount wildcards are replaced with an ordinary
+// segment; the route's middleware and authentication behavior are unchanged.
+func probePath(pattern string) string {
+	path := pattern
+	for {
+		start := strings.Index(path, "{")
+		if start < 0 {
+			break
 		}
-		return nil
-	})
-	return protected, total, err
+		end := strings.Index(path[start:], "}")
+		if end < 0 {
+			break
+		}
+		end += start
+		path = path[:start] + "probe" + path[end+1:]
+	}
+	return strings.ReplaceAll(path, "*", "probe")
 }
 
+// TestEveryProtectedRouteHasADeclaredScope drives the router's observable
+// authentication contract instead of comparing Go function code addresses.
+// For each route chi.Walk reports, the probe sends a no-credential request
+// through the same router. The production device-token middleware answers 401
+// "missing bearer token"; public routes and website human-session routes do not
+// produce that response. This observes the behaviour routes.go mounts, works
+// for closures and chi.ChainHandler entries alike, and leaves website
+// human-session routes unclaimed.
+//
 // TestEveryProtectedRouteHasADeclaredScope is the fail-closed rule made
 // executable, and it enumerates the ROUTER rather than a list of routes: every
 // method+pattern chi actually registered behind the device-token middleware must
@@ -366,30 +326,21 @@ func walkProtected(r chi.Routes, want func(http.Handler) http.Handler) (map[stri
 //     the table with — chi's Routes.Find returns the same key Walk builds — so
 //     "the router has this route" and "the table has this key" are compared in
 //     one vocabulary rather than two.
-//  2. "Behind the device-token middleware" is decided by comparing each chain
-//     entry's CODE pointer against the one routes.go's requireDeviceToken()
-//     builds. That is the only thing Walk can report about middleware, and it is
-//     enough here because routes.go mounts the middleware with r.Use(...) on the
-//     group, which is the position whose identity Walk carries through.
+//  2. "Behind the device-token middleware" is decided by sending a no-credential
+//     request through the same router for each walked route. The production
+//     middleware answers 401 "missing bearer token"; public and website routes
+//     do not produce that response. This observes the mounted route's behavior
+//     rather than comparing function code addresses, which are compiler details
+//     rather than middleware identity.
 //  3. Each pair step 2 proved protected is looked up in routeScopes.
 //
-// WHAT IT CANNOT PROVE, said plainly rather than waved at. Step 2 is only sound
-// while requireDeviceToken is mounted with r.Use on a group. A future leaf
-// mounted with r.With(auth.RequireDeviceToken(...), ...) would carry a
-// *chi.ChainHandler whose middleware Walk flattens by value, and the code-pointer
-// comparison would miss it: the route would be walked, not recognised as
-// protected, and would go unclaimed. deviceTokenProtectedRoutes turns that
-// failure mode from silent into loud — it runs the same comparison against a
-// scratch router built in the r.Use shape first, and fails the test outright if
-// the comparison cannot see the probe there. A reader who changes how routes.go
-// mounts the middleware should expect that guard to be what starts asking
-// questions.
-//
-// The website is why this is not scoped to a path prefix instead. internal/web
+// The probe covers both group-level r.Use middleware and middleware carried by
+// a chi.ChainHandler, because requests through the real router exercise either
+// form. The website is why this is not scoped to a path prefix instead. internal/web
 // IS mounted on the same router in a composition that has one, and its routes DO
 // surface in the same Walk — measured, not assumed. A "/v1/"-prefix rule would
 // have to be justified by "no website route lives under /v1", which is a
-// property of another package's route table; the middleware-identity rule needs
+// property of another package's route table; the middleware-contract rule needs
 // no such promise, and it also leaves /healthz, /v1/version and
 // /v1/pairing/claim — all unauthenticated, all correctly absent from the table —
 // out of the assertion for the right reason instead of by a prefix accident.
@@ -404,9 +355,8 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 	sort.Strings(keys)
 
 	if len(keys) == 0 {
-		t.Fatal("chi.Walk found no route behind the device-token middleware, so this " +
-			"test would pass without asserting anything: routes.go mounts " +
-			"requireDeviceToken on FIVE groups and this router should show their leaves")
+		t.Fatal("the middleware-contract probe found no route behind device-token authentication, so this " +
+			"test would pass without asserting anything: routes.go mounts requireDeviceToken on SIX groups and this router should show their leaves")
 	}
 
 	for _, key := range keys {
@@ -429,7 +379,7 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 		}
 	}
 
-	// The EIGHTEEN routes the five protected groups register today, asserted to
+	// The NINETEEN routes the six protected groups register today, asserted to
 	// have been FOUND. This is not a second hand-maintained list to keep in step
 	// with routes.go: each name is checked against what the walk actually reported,
 	// so it cannot drift into being one. If chi's shape changes, or the leaves move,
@@ -441,13 +391,13 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 	// with the pattern the nested form produces, which is the failure mode this
 	// list exists to name.
 	//
-	// THE FIVE /v1/sync ROWS WERE ADDED WITH routeSync, and this list is the
+	// THE SIX /v1/sync ROWS WERE ADDED WITH routeSync, and this list is the
 	// enumeration's anti-drift mechanism: the claim above ("the five routes the
 	// three protected groups register today") became false the moment the sync
 	// group landed, and the test would still have PASSED without this edit —
-	// nothing else would catch the stale claim. Five handlers, ten method rows,
-	// because POST and GET /v1/sync/records and GET and PUT /v1/sync/vault are
-	// separate leaves on three patterns.
+	// nothing else would catch the stale claim. Six handlers, six method rows on
+	// four patterns, because POST and GET /v1/sync/records and GET and PUT
+	// /v1/sync/vault are separate leaves on shared patterns.
 	//
 	// THE SEVEN /v1/control ROWS WERE ADDED WITH routeControl, and they carry the
 	// same warning one feature later: eleven rows became eighteen, and the
@@ -468,6 +418,7 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 		http.MethodGet + " /v1/sync/manifest",
 		http.MethodGet + " /v1/sync/vault",
 		http.MethodPut + " /v1/sync/vault",
+		http.MethodGet + " /v1/sync/vault/key",
 		http.MethodGet + " /v1/control/stream",
 		http.MethodPost + " /v1/control/beat",
 		http.MethodPost + " /v1/control/release",
@@ -532,9 +483,10 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 				"routeScopes", key)
 		}
 	}
-	// THE EIGHTEEN, which is the eleven this test used to demand plus the seven
-	// /v1/control rows routeControl added. The number is a hardcode on purpose and
-	// the plan names it as one of the pins that must move in the same commit: a
+	// THE NINETEEN, which is the eleven this test used to demand plus the seven
+	// /v1/control rows routeControl added and the new sync key-delivery leaf. The
+	// number is a hardcode on purpose and the plan names it as one of the pins
+	// that must move in the same commit: a
 	// website route that became readable as protected would show up HERE as a
 	// count change, which is a louder failure than the prefix loop above produces
 	// when a route is added to the /v1 side rather than to the website's.
@@ -542,9 +494,9 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 	// It is a count of METHOD+PATTERN pairs, not of patterns: GET and DELETE
 	// /v1/devices/current are two, GET and PUT /v1/settings are two, and every
 	// control leaf is one verb on one pattern.
-	if len(protected) != 18 {
+	if len(protected) != 19 {
 		t.Errorf("the mounted website changed the device-token protected set to %v, want "+
-			"the same eighteen /v1 leaves the unmounted router reports: a website route "+
+			"the same nineteen /v1 leaves the unmounted router reports: a website route "+
 			"has become readable as protected", protected)
 	}
 }
@@ -568,6 +520,7 @@ func TestUndeclaredRouteScopeTableHasNoWebEntries(t *testing.T) {
 		switch pattern {
 		case "/v1/devices/current", "/v1/notifications", "/v1/notifications/test",
 			"/v1/settings", "/v1/sync/records", "/v1/sync/manifest", "/v1/sync/vault",
+			"/v1/sync/vault/key",
 			"/v1/control/stream", "/v1/control/beat", "/v1/control/release",
 			"/v1/control/targets", "/v1/control/commands", "/v1/control/commands/recent",
 			"/v1/control/decisions":
@@ -624,7 +577,7 @@ func resolveOn(t *testing.T, srv *Server, method, path string) (auth.ScopeSet, b
 		// rather than as a missing fixture.
 		r.Get("/v1/settings", scratchHandler)
 		r.Put("/v1/settings", scratchHandler)
-		// THE FIVE SYNC LEAVES, FLAT AND METHOD-BY-METHOD, matching routes.go's
+		// THE SIX SYNC LEAVES, FLAT AND METHOD-BY-METHOD, matching routes.go's
 		// routeSync registration exactly. A table row alone is not sufficient:
 		// the scratch router has to REGISTER the path or chi's Find answers no
 		// route and the 404/405 guard below fires.
@@ -639,12 +592,13 @@ func resolveOn(t *testing.T, srv *Server, method, path string) (auth.ScopeSet, b
 		// requirement" — not a 404, which is what the guard at the bottom of
 		// this function catches. chi.Walk's flat rule is
 		// TestEveryProtectedRouteHasADeclaredScope's business, via
-		// deviceTokenProtectedRoutes. Register all five flat, for BOTH reasons.
+		// deviceTokenProtectedRoutes. Register all six flat, for BOTH reasons.
 		r.Post("/v1/sync/records", scratchHandler)
 		r.Get("/v1/sync/records", scratchHandler)
 		r.Get("/v1/sync/manifest", scratchHandler)
 		r.Get("/v1/sync/vault", scratchHandler)
 		r.Put("/v1/sync/vault", scratchHandler)
+		r.Get("/v1/sync/vault/key", scratchHandler)
 	})
 
 	req := httptest.NewRequest(method, path, nil)

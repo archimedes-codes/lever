@@ -29,7 +29,6 @@ package main
 //     key in none of them;
 //  5. the routes answer 401 without a credential and are MOUNTED at all — the
 //     composition half, which no unit test in internal/server can see.
-//
 // THE FIXTURES ARE settings_e2e_test.go's, re-declared under sync-prefixed
 // names rather than shared: that file owns its own cast and helpers, and a
 // shared helper would couple the two features' e2e files to one another's
@@ -475,7 +474,7 @@ func TestSyncVaultRoundTripNeverReturnsTheWrappedKey(t *testing.T) {
 }
 
 // TestSyncRoutesAreMountedAndAnswer401WithoutACredential is the composition
-// half: all five leaves are REGISTERED in the composition root, so an
+// half: all six leaves are REGISTERED in the composition root, so an
 // unauthenticated request is gated by the middleware (401) rather than answered
 // 404 — and a 404 would say the feature does not exist, which is a different
 // fact from "the route is there and the credential is not".
@@ -488,6 +487,7 @@ func TestSyncRoutesAreMountedAndAnswer401WithoutACredential(t *testing.T) {
 		{http.MethodGet, "/v1/sync/manifest"},
 		{http.MethodGet, "/v1/sync/vault"},
 		{http.MethodPut, "/v1/sync/vault"},
+		{http.MethodGet, "/v1/sync/vault/key"},
 	} {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
