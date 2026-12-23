@@ -22,7 +22,7 @@ This is aggregate retryability, not independent per-channel delivery. A retry ru
 - **Provider-send budget:** the durable `send_attempts` count, not the claim/fence `attempts` count.
 - **Aggregate retryability:** the queue's decision for one whole-fan-out failure; it is not a durable per-channel delivery state.
 
-The current behavior is visible in `internal/notify/fanout.go:119`: `causeSeverity` ranks permanent causes above transient causes, and `fanoutAllFailedErr.QueueOutcome` returns that single selected cause at `internal/notify/fanout.go:280`. The queue's provider budget is checked using `send_attempts` at `internal/notify/queue_loop.go:240`, and `QueueNext` applies the provider-cap rule at `internal/notify/queue_policy.go:242`.
+The current behavior is visible in `internal/notify/fanout.go`: `causeSeverity` ranks permanent causes above transient causes, and `fanoutAllFailedErr.QueueOutcome` returns that single selected cause. The queue's provider budget is checked using `send_attempts` in `(*Queue).DrainOne` at `internal/notify/queue_loop.go`, and `QueueNext` applies the provider-cap rule at `internal/notify/queue_policy.go`.
 
 ## Aggregation rules
 
@@ -54,7 +54,7 @@ The queue worker continues to:
 
 A mixed outcome therefore consumes one provider-send unit per failed fan-out, just like any other provider failure. The eighth failed provider send parks the row. A row reclaimed with an already-spent provider budget parks as `attempts_exhausted` without another send.
 
-The selected transient cause remains the parked row's class when the provider budget is exhausted, consistent with ADR 0018 decision 2. Dead-letter retention remains 14 days (`QueueDeadLetterRetention` at `internal/notify/queue_policy.go:91`). No new terminal class, replay mechanism, schema, or per-channel retry state is introduced.
+The selected transient cause remains the parked row's class when the provider budget is exhausted, consistent with ADR 0018 decision 2. Dead-letter retention remains 14 days (`QueueDeadLetterRetention` at `internal/notify/queue_policy.go`). No new terminal class, replay mechanism, schema, or per-channel retry state is introduced.
 
 ## Interface and file boundaries
 
@@ -70,7 +70,7 @@ No store migration, queue-store interface change, HTTP handler change, or synchr
 
 ## Documentation amendment
 
-Amend ADR 0018 decision 7 (`docs/decisions/0018-notification-queue-recovery-accounting.md`, lines 140–148) so it no longer states that provider permanent/transient outcomes are completely unchanged. Record the new mixed-fan-out rule while preserving its counter, fencing, infrastructure-recovery, any-success, and no-independent-channel-retry decisions.
+Amend ADR 0018 decision 7 (`docs/decisions/0018-notification-queue-recovery-accounting.md`, the "Amendment — mixed fan-out retry classification" paragraph) so it no longer states that provider permanent/transient outcomes are completely unchanged. Record the new mixed-fan-out rule while preserving its counter, fencing, infrastructure-recovery, any-success, and no-independent-channel-retry decisions.
 
 Update directly affected comments in `internal/notify/fanout.go` and `internal/notify/queue_policy.go`. A separate ADR is not required because this is a scoped amendment to an existing accepted queue contract, not a new architectural decision.
 

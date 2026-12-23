@@ -158,7 +158,7 @@ invalid a channel skips only itself) remains unchanged.
 all-failed cause-selection rule).** `QueueNext`'s public signature, its eight rules, and provider-send
 accounting are unchanged. When every enabled channel fails and at least one failed retryably under
 `causeDecision` (the shared classification `QueueNext` also uses), the aggregate carries the most severe
-**retryable** cause and preserves the maximum `RetryAfter` within that severity — a transient 503 beside a
+**retryable** cause and preserves the maximum `RetryAfter` within the selected cause's severity group — a transient 503 beside a
 permanent 401 now reschedules with class `http_5xx` instead of parking with `http_4xx`. Only when every
 failure is permanent does the previous most-severe permanent aggregation apply, so an all-401 fan-out
 still parks on attempt 1. Existing counters, fencing, infrastructure recovery, any-success completion,
