@@ -257,7 +257,7 @@ resolved at *delivery* rather than at *submission*.
   (`0018-notification-queue-recovery-accounting.md`, decision 7) changes the all-failed selection
   rule so that when at least one channel failed retryably, the aggregate carries the most severe
   *retryable* cause instead — a transient 503 beside a permanent 401 now reschedules rather than
-  parking. The sentence above describes ADR 0009's original, all-permanent-only selection and is
+  parking. The sentence above describes ADR 0009's original most-severe-overall selection (correct only when every failure is permanent) and is
   kept as accepted history; the mixed rule above is the current contract.
   The rule (b) states is therefore the rule for BOTH error arms, and the
   record above is corrected here rather than rewritten because the ADR is what the card decided.
