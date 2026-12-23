@@ -221,19 +221,19 @@ func TestPurgeNotificationsSQLPinsBothHalvesOfThePredicate(t *testing.T) {
 	}
 }
 
-// TestOnlyTheClaimAndTheEnqueueReturnRows pins the absence of RETURNING on the four
+// TestOnlyTheClaimAndTheEnqueueReturnRows pins the absence of RETURNING on the
 // statements that do not need it.
 //
 // claimSQL's doc states why the pairing claim omits it — "pgx's Exec throws result rows
-// away" — and the same rule applies to the four statements here that report a ROW COUNT
+// away" — and the same rule applies to the statements here that report a ROW COUNT
 // and nothing else, where a RETURNING would invite a caller to branch on a returned
 // value that its contract says to ignore.
 //
-// THE LOOP RANGES OVER SIX STATEMENTS AND THE MESSAGE SAYS FOUR, which is the mismatch
-// this comment records rather than hides: six statements minus the two that legitimately
-// return rows (the enqueue, which returns the id its caller needs, and the claim, which
-// returns the rows) leaves the FOUR the assertion is about. Naming the count in the
-// message rather than in the test's name keeps the name true of what it loops over.
+// THE LOOP RANGES OVER EVERY QUEUE STATEMENT AND THE MESSAGE NAMES ONLY THE ONES
+// THAT LEGITIMATELY RETURN ROWS: the enqueue, which returns the id its caller needs,
+// and the claim, which returns the rows. Every other statement in the map must not
+// carry RETURNING. Naming the count in the message rather than in the test's name
+// keeps the name true of what it loops over.
 func TestOnlyTheClaimAndTheEnqueueReturnRows(t *testing.T) {
 	for name, sql := range map[string]string{
 		"enqueueNotificationSQL":      enqueueNotificationSQL,
@@ -248,7 +248,7 @@ func TestOnlyTheClaimAndTheEnqueueReturnRows(t *testing.T) {
 	} {
 		wantReturning := name == "enqueueNotificationSQL" || name == "claimNotificationsSQL"
 		if strings.Contains(sql, "RETURNING") != wantReturning {
-			t.Errorf("%s contains RETURNING = %v, want %v: the four row-count statements report "+
+			t.Errorf("%s contains RETURNING = %v, want %v: the row-count statements report "+
 				"a row count and nothing else:\n%s", name, !wantReturning, wantReturning, sql)
 		}
 	}
@@ -529,11 +529,11 @@ func TestRecoveryCounterStatementsAreFencedToTheCurrentClaim(t *testing.T) {
 //
 // 0009's section 2 is the argument: a `to` column would void the at-rest property for
 // ONE column, because a dump of this table would then yield every human's address. The
-// row's six fields are pinned by NAME so the assertion is about the set and not about
-// the count — a seventh field that is not an address fails on the name list rather than on
+// row's fields are pinned by NAME so the assertion is about the set and not about
+// the count — a field that is not an address fails on the name list rather than on
 // a length, and the failure message says which field appeared.
 //
-// cmd/lever's row-seam test pins the same six names PLUS their order and types against
+// cmd/lever's row-seam test pins the same names PLUS their order and types against
 // notify.QueueRow; this one pins that none of them is a recipient.
 func TestNotificationRowCarriesNoAddress(t *testing.T) {
 	rowType := reflect.TypeOf(NotificationRow{})

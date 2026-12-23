@@ -345,44 +345,6 @@ func TestDrainOneMissingTableReturnsTheSentinel(t *testing.T) {
 	}
 }
 
-// TestDrainOneParkedRowLogCarriesBothDurableCounters pins ADR 0018 decision 5:
-// the "notify: queue parked a row" ERROR line carries the counters
-// (attempts, send_attempts, infra_attempts) alongside the fixed row metadata.
-// A row parked after its provider budget was spent — or after infrastructure
-// recoveries — must show both counters so an operator can tell a spent provider
-// budget from a row that only accumulated infrastructure retries.
-func TestDrainOneParkedRowLogCarriesBothDurableCounters(t *testing.T) {
-	var buf bytes.Buffer
-	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 5, 3, 2)}}
-	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
-	inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP4xx}}}
-
-	q := NewQueue(store, address, fakeQueueProse{}, inner, newTestLogger(&buf))
-	q.sleep = noSleep
-	if _, err := q.DrainOne(context.Background()); err != nil {
-		t.Fatalf("DrainOne failed: %v", err)
-	}
-
-	logged := buf.String()
-	if !strings.Contains(logged, "notify: queue parked a row") {
-		t.Fatalf("the parked-row line is missing:\n%s", logged)
-	}
-	for _, required := range []string{"send_attempts", "infra_attempts"} {
-		if !strings.Contains(logged, required) {
-			t.Errorf("the parked-row line lacks the %q counter:\n%s", required, logged)
-		}
-	}
-	// The counter VALUES are in the line too: the line must distinguish a row
-	// parked at send_attempts=3 from one parked at send_attempts=8. The send
-	// authorization increments send_attempts from 3 to 4 before the send fails,
-	// so the line correctly shows the post-send count of 4.
-	for _, required := range []string{`"send_attempts":4`, `"infra_attempts":2`} {
-		if !strings.Contains(logged, required) {
-			t.Errorf("the parked-row line lacks %q:\n%s", required, logged)
-		}
-	}
-}
-
 // TestDrainOneLogsNoAddressAndNoErrorText is Spec Decision 8 asserted at the loop:
 // the one ERROR line a park writes carries the kind, the user id, the three
 // counters (attempts, send_attempts, infra_attempts) and the class, and NEITHER

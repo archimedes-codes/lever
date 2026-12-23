@@ -22,7 +22,7 @@ import (
 //	store_notify_queue_rows.go   the ROW's shape, the ENQUEUE, and the three statements
 //                              that take a row OUT of the queue (complete, park, purge)
 //
-// Both are package-private, so nothing about the six methods' signatures or their
+// Both are package-private, so nothing about the methods' signatures or their
 // caller's view of them changes, and each file reads in one pass.
 //
 // THE PACKAGE DOC IS ON store_notify_queue_rows.go AND THAT IS NOT AN ODDITY: Go
@@ -176,8 +176,8 @@ RETURNING q.id, q.user_id, q.kind, q.attempts, q.send_attempts, q.infra_attempts
 // CLAIM increments the counter (claimNotificationsSQL's `attempts = q.attempts + 1`)
 // and it is the only statement that does; a second increment per attempt would
 // double-count and park a notification at half its budget. The counter is a property
-// of CLAIMS and not of outcomes, so this statement writes only the columns the
-// reschedule needs and never the claim fence.
+// of CLAIMS and not of outcomes, so this statement writes no attempt count at all —
+// the claim fence below re-adds it as a WHERE predicate.
 //
 // `not_before` IS $2 AND IT IS THE CALLER'S. This is the one place in the tree where
 // a Go clock legitimately enters a timestamp column, and the difference from

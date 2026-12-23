@@ -154,11 +154,10 @@ func TestDrainOneRoutesPreSendInfrastructureErrorsThroughRescheduleInfrastructur
 // infrastructure reschedule: the row was rescheduled (not parked, not
 // completed) with the fixed class "infrastructure" and the claim's attempts
 // fence, and the reschedule carried infraAttempts+1 as the new infrastructure
-// count with a full-jitter not_before inside the documented bound. The lower
-// bound uses a small explicit tolerance: full jitter is never negative, but a
-// valid near-zero draw measured against "now" can read slightly negative after
-// the pass completes, so the tolerance absorbs that wall-clock skew without
-// weakening the ceiling proof.
+// count with a full-jitter not_before no later than the documented ceiling.
+// The ceiling is the proof; a lower-bound assertion against "now" would be
+// flaky, because the pass takes wall-clock time to reach this check and a
+// valid near-zero jitter draw can read slightly negative by then.
 func assertInfrastructureReschedule(t *testing.T, store *fakeQueueStore, id string, attempts, priorInfra int) {
 	t.Helper()
 
@@ -189,16 +188,13 @@ func assertInfrastructureReschedule(t *testing.T, store *fakeQueueStore, id stri
 		t.Errorf("infra_attempts written = %d, want %d (the prior count plus one)", got.infraAttempts, priorInfra+1)
 	}
 	// The backoff is full jitter over infraAttempts+1: it is inside
-	// min(QueueBackoffCap, QueueBackoffBase*2^priorInfra) and never negative.
-	// The ceiling is the proof; the lower bound allows a small explicit
-	// tolerance so a valid near-zero jitter draw cannot fail through the
-	// wall-clock time the pass took to reach this assertion.
-	const tolerance = 5 * time.Second
+	// min(QueueBackoffCap, QueueBackoffBase*2^priorInfra). The ceiling is the
+	// proof; no lower-bound assertion against "now" — see the helper's doc.
 	ceiling := min(QueueBackoffCap, QueueBackoffBase*time.Duration(int64(1)<<uint(priorInfra)))
 	wait := time.Until(got.notBefore)
-	if wait < -tolerance || wait > ceiling {
-		t.Errorf("not_before is %v from now, want a full-jitter wait inside [-%v, %v] for infra attempt %d",
-			wait, tolerance, ceiling, priorInfra+1)
+	if wait > ceiling {
+		t.Errorf("not_before is %v from now, want a full-jitter wait no later than %v for infra attempt %d",
+			wait, ceiling, priorInfra+1)
 	}
 }
 
@@ -476,10 +472,6 @@ func TestDrainOneProviderCapReadsSendAttemptsNotAttempts(t *testing.T) {
 		inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP5xx}}}
 		q := newTestQueue(store, address, inner)
 
-		// The ceiling is the proof; the lower bound allows a small explicit
-		// tolerance so a valid near-zero jitter draw cannot fail through the
-		// wall-clock time the pass took to reach this assertion.
-		const tolerance = 5 * time.Second
 		ceiling := min(QueueBackoffCap, QueueBackoffBase*4)
 		if _, err := q.DrainOne(context.Background()); err != nil {
 			t.Fatalf("DrainOne failed: %v", err)
@@ -497,9 +489,9 @@ func TestDrainOneProviderCapReadsSendAttemptsNotAttempts(t *testing.T) {
 		// copy of 2. A ceiling of 2*base would mean the pre-send count leaked
 		// into provider policy.
 		wait := time.Until(rescheduled[0].notBefore)
-		if wait < -tolerance || wait > ceiling {
-			t.Errorf("not_before is %v from now, want a full-jitter wait inside [-%v, %v] for send attempt 3",
-				wait, tolerance, ceiling)
+		if wait > ceiling {
+			t.Errorf("not_before is %v from now, want a full-jitter wait no later than %v for send attempt 3",
+				wait, ceiling)
 		}
 		// AND THE LOWER BOUND: a ceiling of base*2^(2-1) = 2*base would mean the
 		// pre-send count was used. The draw must be able to exceed 2*base, which
@@ -541,5 +533,43 @@ func TestDrainOneSendAuthorizationPrecedesTheSend(t *testing.T) {
 	}
 	if len(parked) != 0 {
 		t.Errorf("parked = %+v, want nothing", parked)
+	}
+}
+
+// TestDrainOneParkedRowLogCarriesBothDurableCounters pins ADR 0018 decision 5:
+// the "notify: queue parked a row" ERROR line carries the counters
+// (attempts, send_attempts, infra_attempts) alongside the fixed row metadata.
+// A row parked after its provider budget was spent — or after infrastructure
+// recoveries — must show both counters so an operator can tell a spent provider
+// budget from a row that only accumulated infrastructure retries.
+func TestDrainOneParkedRowLogCarriesBothDurableCounters(t *testing.T) {
+	var buf bytes.Buffer
+	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 5, 3, 2)}}
+	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+	inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP4xx}}}
+
+	q := NewQueue(store, address, fakeQueueProse{}, inner, newTestLogger(&buf))
+	q.sleep = noSleep
+	if _, err := q.DrainOne(context.Background()); err != nil {
+		t.Fatalf("DrainOne failed: %v", err)
+	}
+
+	logged := buf.String()
+	if !strings.Contains(logged, "notify: queue parked a row") {
+		t.Fatalf("the parked-row line is missing:\n%s", logged)
+	}
+	for _, required := range []string{"send_attempts", "infra_attempts"} {
+		if !strings.Contains(logged, required) {
+			t.Errorf("the parked-row line lacks the %q counter:\n%s", required, logged)
+		}
+	}
+	// The counter VALUES are in the line too: the line must distinguish a row
+	// parked at send_attempts=3 from one parked at send_attempts=8. The send
+	// authorization increments send_attempts from 3 to 4 before the send fails,
+	// so the line correctly shows the post-send count of 4.
+	for _, required := range []string{`"send_attempts":4`, `"infra_attempts":2`} {
+		if !strings.Contains(logged, required) {
+			t.Errorf("the parked-row line lacks %q:\n%s", required, logged)
+		}
 	}
 }

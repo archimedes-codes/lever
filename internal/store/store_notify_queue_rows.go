@@ -1,5 +1,5 @@
 // Package store — the notification queue's persistence: one row per
-// notification lever owes a human, six methods, and the one statement that
+// notification lever owes a human, the methods that own it, and the one statement that
 // hands a row to a worker.
 //
 // A NEW FILE AND NOT AN APPEND TO store_users.go, and the reason is that file's
@@ -12,7 +12,7 @@
 // EVERY METHOD IS ON *PG AND NOT ON THE FOUR-METHOD store.Store interface, for
 // the rule every method since 0002 follows and store_users.go's header states:
 // Disabled gains no stub, so "the server boots with no Postgres" holds by
-// construction rather than by six ErrDisabled returns someone could forget to
+// construction rather than by the ErrDisabled returns someone could forget to
 // write. Every method still guards `p.pool == nil` and returns an ErrDisabled
 // wrap, exactly as NotifyAddress does, because internal/server reaches these
 // through server.NotificationQueue rather than through Store and a poolless
@@ -22,7 +22,7 @@
 // preference here. A row is `user_id` and `kind`; the address is resolved at
 // DELIVERY through NotifyAddress, so a dump of this table yields no address and a
 // human who changed address between enqueue and send is notified at the new one.
-// NotificationRow therefore has six fields and none of them is a recipient.
+// NotificationRow therefore has the columns migration 0014 added and none of them is a recipient.
 //
 // THE SEAM ACROSS internal/notify IS `any`, DELIBERATELY, and the whole argument is
 // on NotificationRow. It is the one thing in this file a reader is most likely to
