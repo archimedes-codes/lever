@@ -117,6 +117,16 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # Node 22 is pinned for the browser crypto tests: internal/web/sync_crypto_test.js
+      # executes the pure asset internal/web/static/sync.js in node:vm against fixed
+      # WebCrypto vectors, using only node:test, node:vm and the global WebCrypto —
+      # no npm install, no package.json, no lockfile. It is placed immediately after
+      # setup-go so the job's toolchain is complete before any test step runs, and
+      # the `test-js` step below proves the version rather than assuming it.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       # This card's subject is a gate that has never been observed to run. A step
       # that proves the gofmt gate CAN FAIL is the cheapest evidence it is wired
       # to anything — the same --self-test-before-the-live-check pairing
@@ -189,6 +199,18 @@ jobs:
         env:
           LEVER_DATABASE_URL: ""
         run: go test -race ./...
+
+      # The browser crypto gate, the JavaScript half of `make ci`'s test gates. It
+      # runs the pure asset internal/web/static/sync.js UNCHANGED in node:vm against
+      # fixed non-secret WebCrypto vectors — the vault unwrap, the 32-byte plaintext
+      # requirement, the non-extractable decrypt-only import and the record open —
+      # and prints each test individually. The version probe is the evidence the
+      # toolchain is what the vectors were generated on; the test run is the gate.
+      - name: node --version and the browser crypto tests
+        run: |
+          set -euo pipefail
+          node --version
+          node --test internal/web/sync_crypto_test.js
 
       # Integration: the migration runner and the pgx store against real
       # PostgreSQL. Behind a build tag, so it needs its own invocation.

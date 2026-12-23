@@ -1,16 +1,17 @@
-// The seam between static/sync.js and templates/sync.html: which element each
+// The seam between the browser assets and templates/sync.html: which element each
 // looks up, and whether the tag it lands on actually CARRIES the property the JS
 // reads.
 //
 // WHY THIS FILE EXISTS, AND WHAT SHIPPED BROKEN. The browser decrypts: the page
-// renders the derivation inputs, sync.js reads them, derives the vault key and
-// opens the sealed blobs. Two files, no compiler between them, and nothing in the
-// tree runs the JavaScript — no package.json, no *.test.js, no JS toolchain. So
-// one line of that contract was wrong for the whole life of the feature: sync.js
-// read `saltNode.value` off `<div id="sync-kdf-salt" hidden>`, a <div> has no
-// `.value`, atob(undefined) threw, the throw landed in the surrounding try, and
-// every browser in the world was told "This page's key parameters are unreadable;
-// reload the page." No password could have unlocked anything.
+// renders the derivation inputs, the browser code reads them, unwraps the vault
+// key and opens the sealed blobs. Two assets and a template, no compiler between
+// them — until internal/web/sync_crypto_test.js executed the pure crypto half in
+// node:vm, the tree had no JavaScript runner at all. So one line of that contract
+// was wrong for the whole life of the feature: the code read `saltNode.value` off
+// `<div id="sync-kdf-salt" hidden>`, a <div> has no `.value`, atob(undefined)
+// threw, the throw landed in the surrounding try, and every browser in the world
+// was told "This page's key parameters are unreadable; reload the page." No
+// password could have unlocked anything.
 //
 // WHAT THE TWO EXISTING TESTS MISSED, which is the reason a third one is needed
 // rather than a stricter version of either. TestSyncJSNeverHardcodesTheIterationCount
@@ -20,7 +21,16 @@
 // correct. Each half is pinned, both are green, and NEITHER SIDE EVER EXECUTS THE
 // OTHER. This file is the seam at the level the tree can reach: it parses the ids
 // out of both files and checks the tag/accessor pairing, so `.value` on a <div>
-// fails a test. No JS toolchain and no node dependency are added to do it.
+// fails a test. The pure crypto half is now executed by the Node test; THIS file
+// still covers the DOM half, which needs a browser and no JS toolchain is added
+// to do it.
+//
+// THE SPLIT IS THE SEAM'S SHAPE. sync.js is the pure crypto asset — no DOM, no
+// fetch, no bootstrap — and sync-dom.js is the DOM, fetch and state half. The
+// pairing below runs against the SERVED sync-dom.js, because that is the file that
+// looks elements up; both assets are fetched so the test proves they are served as
+// a pair and that the pure one carries no DOM lookups at all. No JS toolchain and
+// no node dependency are added to do it.
 //
 // WHAT IT CATCHES AND WHAT IT DOES NOT is written into the test that does the
 // work, because a check that quietly overclaims is worse than no check.
@@ -81,27 +91,43 @@ func domTextCarryingTags() map[string]bool {
 	return map[string]bool{"div": true, "p": true, "span": true, "td": true, "pre": true, "code": true}
 }
 
-// syncJSServedByTheRouter returns the JavaScript a BROWSER would be served,
-// through the real route rather than by reading the embedded file: the pairing
-// asserted here is between the file that is served and the page that loads it, and
-// a test reading staticFS directly could pass while /static/sync.js answered
-// something else.
-func syncJSServedByTheRouter(t *testing.T) string {
+// syncAssetsServedByTheRouter returns BOTH JavaScript assets a BROWSER would be
+// served, through the real routes rather than by reading the embedded files: the
+// pairing asserted here is between the files that are served and the page that
+// loads them, and a test reading staticFS directly could pass while a route
+// answered something else. It returns the pure asset and the DOM asset separately,
+// because the pure one must carry no DOM lookups at all and the DOM one is the half
+// the pairing runs against.
+func syncAssetsServedByTheRouter(t *testing.T) (pureJS, domJS string) {
 	t.Helper()
 	reader := newFakeSyncReader()
 	router, cookie, _ := syncRouter(t, reader, "user-1")
-	req := httptest.NewRequest(http.MethodGet, staticPath, nil)
-	req.AddCookie(cookie)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET %s = %d, want 200: there is no asset to pair", staticPath, rec.Code)
+	fetch := func(path string) string {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200: there is no asset to pair", path, rec.Code)
+		}
+		return rec.Body.String()
 	}
-	js := rec.Body.String()
-	if !strings.Contains(js, "crypto.subtle") {
-		t.Fatalf("the asset at %s is not the browser's decrypt half:\n%.200s", staticPath, js)
+	pureJS = fetch(staticPath)
+	domJS = fetch(staticDOMPath)
+	if !strings.Contains(pureJS, "crypto.subtle") {
+		t.Fatalf("the pure asset at %s is not the browser's crypto half:\n%.200s", staticPath, pureJS)
 	}
-	return js
+	if !strings.Contains(domJS, "/sync/vault-key") {
+		t.Fatalf("the DOM asset at %s is not the browser's unlock half:\n%.200s", staticDOMPath, domJS)
+	}
+	// THE PURE ASSET MUST STAY PURE: no el() lookup, no document reference, no
+	// fetch. A DOM lookup landing in sync.js would mean the split regressed and the
+	// Node test's document-free context would no longer be a proof.
+	if strings.Contains(pureJS, "el(\"") || strings.Contains(pureJS, "document.") ||
+		strings.Contains(pureJS, "fetch(") {
+		t.Errorf("the pure asset at %s carries DOM or fetch code; the split regressed:\n%.200s", staticPath, pureJS)
+	}
+	return pureJS, domJS
 }
 
 // syncPageServedByTheRouter returns the HTML the browser surface renders: records,
@@ -125,14 +151,20 @@ func syncPageServedByTheRouter(t *testing.T) string {
 		t.Fatalf("GET %s = %d, want 200: there is no page to pair", syncPath, rec.Code)
 	}
 	body := rec.Body.String()
-	// THE NEEDLE IS THE PATH RATHER THAN THE RENDERED URL, and the reason is that
-	// BaseURL is a FIXTURE VALUE, not the request's host: the page renders
+	// THE NEEDLES ARE THE PATHS RATHER THAN THE RENDERED URLS, and the reason is
+	// that BaseURL is a FIXTURE VALUE, not the request's host: the page renders
 	// `http://example.com/static/sync.js` under the test router. Asserting the
-	// rendered src against staticPath would be asserting the fixture's base URL,
-	// which is a different fact owned by another test.
-	if !strings.Contains(body, staticPath+`" defer`) {
-		t.Fatalf("the page does not load the asset at %s, so there is no seam to pair:\n%s",
-			staticPath, body)
+	// rendered src against the full tag would be asserting the fixture's base URL,
+	// which is a different fact owned by another test. BOTH assets must be loaded,
+	// in order, each with defer.
+	pureAt := strings.Index(body, staticPath+`" defer`)
+	domAt := strings.Index(body, staticDOMPath+`" defer`)
+	if pureAt < 0 || domAt < 0 {
+		t.Fatalf("the page does not load both assets (%s and %s) with defer, so there is no seam to pair:\n%s",
+			staticPath, staticDOMPath, body)
+	}
+	if pureAt > domAt {
+		t.Fatalf("the page loads %s after %s: sync-dom.js calls the pure helpers and must load second", staticPath, staticDOMPath)
 	}
 	return body
 }
@@ -190,7 +222,7 @@ func domPropertiesReadOnID(js, id string) []string {
 }
 
 // TestTheDOMPropertiesSyncJSReadsAreTheOnesTheTagCarries is the seam's
-// enforcement: every element static/sync.js looks up with el() exists in the page
+// enforcement: every element the DOM asset looks up with el() exists in the page
 // that loads it, and the tag it lands on CARRIES the property the JS reads off it.
 // `.value` on a <div> fails here — which is the defect this file exists for — and
 // so does an id rendered on one side only.
@@ -210,13 +242,14 @@ func domPropertiesReadOnID(js, id string) []string {
 //     `tbody tr[data-record-id]` and `data-user-id` for the AAD's user component.
 //
 // WHAT IT WOULD NOT CATCH, which is the honest boundary of a regex over two files
-// with no JavaScript runner in the tree:
+// with no JavaScript runner in the tree for the DOM half:
 //
-//   - it never RUNS the JavaScript, so a wrong COMPUTATION that happens to read the
-//     right properties passes: the AAD layout, the nonce/tag split, the tag length
-//     and the shape of kdf_params are all out of reach here. Those are two-sided
-//     specifications in static/sync.js's header, and closing them needs a real
-//     runner or a Go-side golden vector against internal/sync;
+//   - it never RUNS the DOM JavaScript, so a wrong COMPUTATION that happens to read
+//     the right properties passes: the AAD layout, the nonce/tag split, the tag
+//     length and the shape of kdf_params are all out of reach here. The pure crypto
+//     half's computation IS executed — by internal/web/sync_crypto_test.js in
+//     node:vm against fixed vectors — and this file's header says so rather than
+//     letting a reader think nothing runs the JavaScript;
 //   - property reads it cannot attribute to a named `el()` binding are REPORTED and
 //     not checked — an attribute selector, a computed name, or a value reaching a
 //     helper through a parameter would land there. The test says it did not look;
@@ -241,14 +274,14 @@ func domPropertiesReadOnID(js, id string) []string {
 // back to `saltNode.value`, this test fails and names the line. That is the check
 // on the check.
 func TestTheDOMPropertiesSyncJSReadsAreTheOnesTheTagCarries(t *testing.T) {
-	js := syncJSServedByTheRouter(t)
+	_, js := syncAssetsServedByTheRouter(t)
 	page := syncPageServedByTheRouter(t)
 	withValue := domValueCarryingTags()
 	withText := domTextCarryingTags()
 	lookedUp, _ := domLookupsInJS(js)
 
 	if len(lookedUp) < 6 {
-		t.Fatalf("parsed %d el() lookups out of the served asset, want at least the six "+
+		t.Fatalf("parsed %d el() lookups out of the served DOM asset, want at least the six "+
 			"the browser surface needs (%v): the pattern has stopped matching, so every "+
 			"assertion below would pass on an empty set", len(lookedUp), lookedUp)
 	}
@@ -256,7 +289,7 @@ func TestTheDOMPropertiesSyncJSReadsAreTheOnesTheTagCarries(t *testing.T) {
 	for _, id := range sortedKeysOf(lookedUp) {
 		tag := domTagForID(page, id)
 		if tag == "" {
-			t.Errorf(`static/sync.js looks up el(%q), which the page does not render: el() `+
+			t.Errorf(`the DOM asset looks up el(%q), which the page does not render: el() `+
 				`returns null, the guard returns early and the control is inert with no `+
 				`error anywhere. Either the template renamed it or the JS did`, id)
 			continue
@@ -265,7 +298,7 @@ func TestTheDOMPropertiesSyncJSReadsAreTheOnesTheTagCarries(t *testing.T) {
 			switch property {
 			case "value":
 				if !withValue[tag] {
-					t.Errorf(`static/sync.js reads .value off el(%q), which the page renders `+
+					t.Errorf(`the DOM asset reads .value off el(%q), which the page renders `+
 						`as <%s>: only <input>, <select> and <textarea> carry a value, so `+
 						`this is undefined — and undefined handed to atob THROWS, which is `+
 						`how the unlock control became inert in every browser. Read it with `+
@@ -273,16 +306,16 @@ func TestTheDOMPropertiesSyncJSReadsAreTheOnesTheTagCarries(t *testing.T) {
 				}
 			case "textContent":
 				if !withText[tag] {
-					t.Errorf(`static/sync.js reads .textContent off el(%q), which the page `+
+					t.Errorf(`the DOM asset reads .textContent off el(%q), which the page `+
 						`renders as <%s>: a tag this file has not accounted for, so either `+
 						`the template's element changed or the read does`, id, tag)
 				}
 			case "innerHTML":
-				t.Errorf(`static/sync.js touches .innerHTML on el(%q): a record id is user `+
+				t.Errorf(`the DOM asset touches .innerHTML on el(%q): a record id is user `+
 					`data, and a node that parses HTML is an injection in a file whose whole `+
 					`job is to touch user data. setStatus says why it is textContent`, id)
 			case "innerText":
-				t.Errorf(`static/sync.js touches .innerText on el(%q): it is not `+
+				t.Errorf(`the DOM asset touches .innerText on el(%q): it is not `+
 					`textContent, it forces a reflow, and it is not what the rest of this `+
 					`file reads`, id)
 			}
@@ -295,16 +328,17 @@ func TestTheDOMPropertiesSyncJSReadsAreTheOnesTheTagCarries(t *testing.T) {
 	// the data-* twin of the same claim, and the reason a row is matched by
 	// identity rather than by a selector built out of a record id.
 	if strings.Contains(js, "data-record-id") && !strings.Contains(page, "data-record-id=") {
-		t.Errorf("static/sync.js selects `tbody tr[data-record-id]` but the page renders no " +
+		t.Errorf("the DOM asset selects `tbody tr[data-record-id]` but the page renders no " +
 			"data-record-id, so no row matches and openRecords says \"There is nothing to " +
 			"open\" over a table full of records")
 	}
 	// The password field's data-user-id, which the AAD is built from: state.userID
 	// comes off passwordNode.dataset.userID, so a missing attribute silently
-	// produces an empty AAD component and one "wrong password" for every record.
+	// produces an empty AAD component and one "wrong password or unopenable vault"
+	// for every record.
 	if strings.Contains(js, "dataset.userID") && !strings.Contains(page, "data-user-id=") {
-		t.Errorf("static/sync.js reads dataset.userID but the page renders no data-user-id, " +
-			"so the AAD is built without the user id and every record reads as a wrong " +
+		t.Errorf("the DOM asset reads dataset.userID but the page renders no data-user-id, " +
+			"so the AAD is built without the user id and every unwrap reads as a wrong " +
 			"password")
 	}
 
@@ -324,8 +358,8 @@ func TestTheDOMPropertiesSyncJSReadsAreTheOnesTheTagCarries(t *testing.T) {
 
 // TestEveryIDThePageRendersIsLookedUpByTheAsset is the other direction of the same
 // seam, and it fails on a DEAD NODE rather than a broken one: an id the page renders
-// that static/sync.js never looks up means either a leftover element or a rename
-// followed through one file and not the other. Both are worth a red test, because
+// that the DOM asset never looks up means either a leftover element or a rename
+// followed through one of the two files. Both are worth a red test, because
 // the failure mode they lead to is the same inert surface this file exists to
 // prevent, arriving one edit later.
 //
@@ -339,7 +373,7 @@ func TestTheDOMPropertiesSyncJSReadsAreTheOnesTheTagCarries(t *testing.T) {
 // THE ALLOWED SET IS WRITTEN DOWN ON PURPOSE. "No extra id may appear" would make
 // this test the mirror image of the pairing test and add no coverage; a LITERAL set
 // makes a new node a decision that shows up in a diff. Add `id="sync-restore"` to
-// the template and this test fails until the set below and static/sync.js agree —
+// the template and this test fails until the set below and the DOM asset agree —
 // which is the moment the seam is worth checking — while a node the template stops
 // rendering fails it for the opposite reason.
 func TestEveryIDThePageRendersIsLookedUpByTheAsset(t *testing.T) {
@@ -351,7 +385,7 @@ func TestEveryIDThePageRendersIsLookedUpByTheAsset(t *testing.T) {
 		"sync-unlock":   true, "sync-lock": true, "sync-open": true, "sync-status": true,
 	}
 
-	js := syncJSServedByTheRouter(t)
+	_, js := syncAssetsServedByTheRouter(t)
 	lookedUp, _ := domLookupsInJS(js)
 
 	var unread, gone []string
@@ -373,7 +407,7 @@ func TestEveryIDThePageRendersIsLookedUpByTheAsset(t *testing.T) {
 		}
 	}
 	if len(unread) != 0 {
-		t.Errorf("the page renders %v, which static/sync.js never looks up with el(): a "+
+		t.Errorf("the page renders %v, which the DOM asset never looks up with el(): a "+
 			"dead node, or a rename followed through one of the two files", unread)
 	}
 	// And the other direction: an allowed id no template renders means the set is
@@ -445,47 +479,60 @@ func domNodeBindings(js string) map[string]string {
 	return byVar
 }
 
-// domExpectedUnattributedReads is the set of `.property` accesses in static/sync.js
-// that the pairing test does NOT attribute to a named el() binding, and therefore
-// does not check.
+// domExpectedUnattributedReads is the set of `.property` accesses in the served
+// sync-dom.js that the pairing test does NOT attribute to a named el() binding,
+// and therefore does not check.
 //
 // IT IS A LIST ON PURPOSE, and it is the honest boundary of a regex over two files
-// with no JavaScript runner in the tree. Three groups:
+// with no JavaScript runner in the tree for the DOM half. Four groups:
 //
 //   - DOM properties on nodes the pairing does not name: `dataset` and `recordId`
 //     (a row from `querySelectorAll("tbody tr[data-record-id]")`, whose attribute is
 //     asserted on the template side instead), `hidden` (the lock button, whose
 //     rendered state TestThePageCarriesTheKDFInputs… asserts), `value` (the password
 //     field's read and its clear — it IS an <input>, and the loop above checks it as
-//     one), `ok`, `status` and `text` (the fetch Response);
-//   - WebCrypto and DataView: `subtle`, `importKey`, `deriveBits`, `decrypt`,
-//     `buffer`, `setUint32`;
+//     one);
+//   - the fetch Response and the delivery JSON: `ok`, `status`, `text`, `json`
+//     (the delivery body is parsed with response.json(), so the two wire field
+//     names `has_vault_key` and `wrapped_key` appear here too — they are JSON
+//     properties of the parsed object, not DOM reads, and the route's own tests
+//     pin their shape);
+//   - the error translation: `message` and `indexOf` (unlock tells the
+//     WebCrypto-unavailable cause apart from an authentication failure by
+//     searching the thrown error's message for "crypto.subtle is unavailable");
 //   - plain JavaScript and the export's own field names: `key`, `length`, `map`,
-//     `join`, `push`, `split`, `trim`, `parse`, `isInteger`, `encode`, `decode`,
-//     `charCodeAt`, `subarray`, `set`, `iterations`, `payload`, `record_id`,
-//     `openedBytes`, `userID`, `salt`, `addEventListener`, `getElementById`,
-//     `querySelectorAll`, `readyState`, `textContent`.
+//     `join`, `push`, `split`, `trim`, `parse`, `isInteger`, `encode`,
+//     `getElementById`, `querySelectorAll`, `readyState`, `textContent`,
+//     `addEventListener`, `record_id`, `payload`, `openedBytes`, `userID`, `salt`,
+//     `iterations`, `subtle` (inside the unavailable-cause string literal).
 //
 // A NAME ADDED HERE WITHOUT A REASON IS A DOM READ NOBODY CLEARED, which is the
 // drift this list exists to make visible.
 //
-// WHAT A NEW HIDDEN DERIVATION-INPUT NODE DOES NOT ADD TO THIS LIST, so that
-// absence is not read as an oversight: sync-kdf-version is read through a NAMED
-// binding — `var versionNode = el("sync-kdf-version")` — so its single `.textContent`
-// is ATTRIBUTED, and it lands in the pairing loop above rather than here. That loop
-// is where it is cleared, against domTextCarryingTags: the node is a <div> in
-// sync.html and carries text. The third node therefore widened no unattributed name,
-// and the assertion that still had to grow is the allowed-id set in
-// TestEveryIDThePageRendersIsLookedUpByTheAsset — which is the direction that fails
-// on a node the asset has not been taught to read yet.
+// WHAT MOVED OUT OF THIS LIST WHEN THE ASSETS SPLIT, so its absence is not read as
+// an oversight: the pure sync.js owned `subarray`, `buffer`, `charCodeAt`, `set`,
+// `setUint32`, `importKey`, `deriveBits`, `decrypt`, `decode` and `encode`'s
+// TextEncoder half. Those accesses now live in the pure asset, which this file does
+// not pair against the DOM — the Node test executes that half instead, and
+// syncAssetsServedByTheRouter asserts the pure asset carries no el() lookup, no
+// document reference and no fetch at all.
+//
+// WHAT A HIDDEN DERIVATION-INPUT NODE DOES NOT ADD TO THIS LIST: sync-kdf-version
+// is read through a NAMED binding — `var versionNode = el("sync-kdf-version")` — so
+// its single `.textContent` is ATTRIBUTED, and it lands in the pairing loop above
+// rather than here. That loop is where it is cleared, against domTextCarryingTags:
+// the node is a <div> in sync.html and carries text. The assertion that still had
+// to grow is the allowed-id set in TestEveryIDThePageRendersIsLookedUpByTheAsset —
+// which is the direction that fails on a node the asset has not been taught to read
+// yet.
 func domExpectedUnattributedReads() []string {
 	return []string{
-		".addEventListener", ".buffer", ".charCodeAt", ".dataset", ".decode", ".decrypt",
-		".deriveBits", ".encode", ".getElementById", ".hidden", ".importKey", ".isInteger",
-		".iterations", ".join", ".key", ".length", ".map", ".ok", ".openedBytes", ".parse",
-		".payload", ".push", ".querySelectorAll", ".readyState", ".recordId", ".record_id",
-		".salt", ".set", ".setUint32", ".split", ".status", ".subarray", ".subtle", ".text",
-		".textContent", ".trim", ".userID", ".value",
+		".addEventListener", ".dataset", ".encode", ".getElementById", ".has_vault_key",
+		".hidden", ".indexOf", ".isInteger", ".iterations", ".join", ".json", ".key",
+		".length", ".map", ".message", ".ok", ".openedBytes", ".parse", ".payload",
+		".push", ".querySelectorAll", ".readyState", ".recordId", ".record_id", ".salt",
+		".split", ".status", ".subtle", ".text", ".textContent", ".trim", ".userID",
+		".value", ".wrapped_key",
 	}
 }
 

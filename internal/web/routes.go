@@ -79,15 +79,25 @@ const (
 	// pattern, and a string operation between two registrations would turn a
 	// typo into a startup failure rather than a diff line.
 	syncVaultKeyPath = "/sync/vault-key"
-	// staticPath is the one same-origin JavaScript asset, served from the embedded
-	// tree by writeStaticJS.
+	// staticPath is the first of the two same-origin JavaScript assets, served from
+	// the embedded tree by writeStaticJS.
 	//
 	// IT IS AN EXACT PATH AND NEVER A PATTERN. `script-src 'self'` forbids an
-	// inline script, so the browser surface has to load an external file, and it
+	// inline script, so the browser surface has to load external files, and it
 	// has to be same-origin or the policy blocks it. writeStaticJS compares the
-	// request's path against this constant and answers 404 for anything else, so
-	// there is no directory to traverse and no path parameter to resolve.
+	// request's path against the allowlist of the two known assets and answers 404
+	// for anything else, so there is no directory to traverse and no path
+	// parameter to resolve.
 	staticPath = "/static/sync.js"
+	// staticDOMPath is the second same-origin JavaScript asset: the DOM, fetch and
+	// state half of the browser surface, split out of staticPath when the pure
+	// crypto half crossed the file-size breakpoint. It is loaded AFTER staticPath
+	// by sync.html, both with `defer`, so the pure helpers this file calls are
+	// already defined when its bootstrap runs. Declared beside staticPath for the
+	// same reason: chi panics at boot on a duplicate pattern, and a string
+	// operation between two registrations would turn a typo into a startup
+	// failure rather than a diff line.
+	staticDOMPath = "/static/sync-dom.js"
 	// controlDecisionPath is the ONE route in lever that accepts a remote answer to
 	// a permission prompt: POST /control/decisions, behind RequireHumanSession and
 	// the CSRF protection, in handlers_control_decisions.go.
@@ -206,8 +216,8 @@ type WebsiteConfig struct {
 	// and their wrapped recovery key, for the total-sync browser surface: GET
 	// /sync's metadata table, GET /sync/export's ciphertext download and GET
 	// /sync/vault-key's wrapped-key delivery. Nil means all three answer 503,
-	// and the asset route still serves the .js — the script is embedded and
-	// needs no collaborator, and a page that answers 503 must still be able to
+	// and the asset routes still serve the .js files — the scripts are embedded
+	// and need no collaborator, and a page that answers 503 must still be able to
 	// say so in its own status line rather than in a browser console.
 	//
 	// IT IS NIL IN EXACTLY ONE CONFIGURATION, which is narrower than Settings is:
@@ -434,24 +444,25 @@ func NewRouter(cfg WebsiteConfig) http.Handler {
 	r.With(session).Get(notificationPreferencesPath, preferencesHandler(cfg))
 	r.With(session, csrf).Post(notificationPreferencesPath, preferencesWriteHandler(cfg))
 	// The total-sync browser surface: the metadata table, the ciphertext download,
-	// the wrapped-key delivery, and the one same-origin asset the page loads.
+	// the wrapped-key delivery, and the two same-origin assets the page loads.
 	//
-	// THE EXPORT AND THE DELIVERY ARE GETS WITH NO CSRF MOUNT AND THAT IS CORRECT
-	// rather than an omission. Neither changes anything server-side — the export
-	// reads rows the caller owns and writes them to the caller's own disk, and
-	// the delivery reads the caller's own wrapped key — so there is no state to
-	// forge a request against, and the rule this file states ("any new
-	// state-changing route must carry csrf") does not reach either. The asset is
-	// a GET for the same reason twice over.
+	// THE EXPORT, THE DELIVERY AND THE ASSETS ARE GETS WITH NO CSRF MOUNT AND THAT
+	// IS CORRECT rather than an omission. None changes anything server-side — the
+	// export reads rows the caller owns and writes them to the caller's own disk,
+	// the delivery reads the caller's own wrapped key, and the assets are public
+	// JavaScript — so there is no state to forge a request against, and the rule
+	// this file states ("any new state-changing route must carry csrf") does not
+	// reach any of them.
 	//
-	// ALL FOUR SIT BEHIND session: the table is the human's own metadata, the
+	// ALL SIX SIT BEHIND session: the table is the human's own metadata, the
 	// download is the human's own ciphertext, the delivery is the human's own
-	// wrapped key, and the script only ever does anything on a page that renders
+	// wrapped key, and the scripts only ever do anything on a page that renders
 	// behind the session.
 	r.With(session).Get(syncPath, syncHandler(cfg))
 	r.With(session).Get(syncExportPath, syncExportHandler(cfg))
 	r.With(session).Get(syncVaultKeyPath, syncVaultKeyHandler(cfg))
 	r.With(session).Get(staticPath, syncStaticHandler())
+	r.With(session).Get(staticDOMPath, syncStaticHandler())
 
 	// The remote-control human surface: the ONE route where a remote answer to a
 	// gate is accepted. Session THEN CSRF, in that order, matching the three
