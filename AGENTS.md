@@ -123,6 +123,9 @@ find . -name '*.go' -not -path './.git/*' | xargs wc -l | sort -n | tail -20
 - `make ci` is the gate: `fmt-check` → `vet` → `lint` → `test-race`. Run it before
   declaring anything done, and prove tests actually ran — `go test ./...` exits 0 while
   printing `?   pkg  [no test files]`, so run it verbosely and count `--- PASS`.
+- This repository has CodeRabbit installed on GitHub; its GitHub reviews and comments come
+  from the `coderabbitai` account. Reviews are manual / on demand (see the `check-pr`
+  workflow) — pushes do not trigger them automatically.
 - Go 1.27, module `github.com/archimedes-codes/lever`. Router is chi v5, database is
   Postgres via `pgx/v5`, logging is `log/slog`, config is `LEVER_`-prefixed env vars only.
   These are settled decisions — revisit them on the board, not in a PR.
