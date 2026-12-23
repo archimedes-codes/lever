@@ -121,10 +121,11 @@ row's class can never tell a caller which humans have unverified addresses.
 **6. Existing rows start both counters at zero, and this can grant a fresh provider budget and
 duplicate a prior ambiguous send.**
 
-Migration 0014 adds `send_attempts` and `infra_attempts` as `integer NOT NULL DEFAULT 0`. Existing
-nonterminal rows therefore receive zero rather than treating historical claims as proven sends —
-claims do not prove sends, because a credential resolver or store error returns before any
-provider call. Existing terminal rows are not rewritten.
+Migration 0014 adds `send_attempts` and `infra_attempts` as `integer NOT NULL DEFAULT 0`. Every
+existing row, including terminal rows, receives both new defaulted counters at zero rather than
+treating historical claims as proven sends — claims do not prove sends, because a credential
+resolver or store error returns before any provider call. Terminal rows' `status` and
+`finalized_at` are not changed.
 
 The consequence is stated plainly: zero-initializing can grant a row a fresh provider budget it
 never had under the old single-counter semantics, and it can duplicate a prior ambiguous send —
@@ -179,5 +180,10 @@ provider sends, not claims.
 - **Stale counter writes cannot clobber a reclaiming worker.** Both `MarkSendAttempted` and
   `RescheduleInfrastructure` are fenced by `status='sending' AND attempts=$n`, so a late write from
   an old claim is a no-op after reclamation.
-- **No deployment cutover instructions are added.** The migration is forward-only and additive;
-  no rolling-upgrade constraint was discovered, and none is assumed here.
+- **The 0014 cutover requires a stopped-writer window, not a rolling upgrade.** Old and new queue
+  workers must not overlap: old workers use `attempts` as the provider cap, while new workers use
+  `send_attempts`, so concurrent old and new workers apply different accounting to the same rows.
+  There is no safe rolling or zero-downtime sequence for this queue accounting change. Stop all old
+  serving, queue, and writer processes before applying the migrations, confirm both 0013 and 0014
+  are recorded in `schema_migrations`, and start only the new binary afterward. The operator
+  procedure is recorded in `docs/deployment.md`.

@@ -15,11 +15,10 @@
 --                     Incremented by RescheduleInfrastructure. There is NO
 --                     infrastructure cap and NO infrastructure terminal state.
 --
--- EXISTING ROWS START AT ZERO. Both columns are integer NOT NULL DEFAULT 0, so
--- existing nonterminal rows receive zero rather than treating historical claims
--- as proven sends. This can grant a fresh provider budget and can duplicate a
--- prior ambiguous send; that is consistent with the existing at-least-once
--- contract. Existing terminal rows are not rewritten.
+-- EXISTING ROWS START AT ZERO. Both columns are integer NOT NULL DEFAULT 0, so every existing row,
+-- including terminal rows, receives both new defaulted counters. Terminal rows' status and
+-- finalized_at are not changed. This can grant a fresh provider budget and can duplicate a prior
+-- ambiguous send; that is consistent with the existing at-least-once contract.
 --
 -- There is NO down migration. migrations.Down returns DownUnsupported
 -- (runner.go), so both columns are permanent. Removing them would be a
