@@ -252,7 +252,14 @@ resolved at *delivery* rather than at *submission*.
   carries a cause: the MOST SEVERE per-channel cause seen, on a `fanoutAllFailedErr` struct, with
   the counts as the text and NO channel error's text attached (decision 8 still holds — the cause is
   a field, not a `%w`). `causeSeverity` orders the causes by permanence so that a 401 beside a 503
-  aggregates to the 401. The rule (b) states is therefore the rule for BOTH error arms, and the
+  aggregates to the 401.
+  **SUPERSEDED for mixed permanent/retryable fan-outs:** ADR 0018's amendment
+  (`0018-notification-queue-recovery-accounting.md`, decision 7) changes the all-failed selection
+  rule so that when at least one channel failed retryably, the aggregate carries the most severe
+  *retryable* cause instead — a transient 503 beside a permanent 401 now reschedules rather than
+  parking. The sentence above describes ADR 0009's original most-severe-overall selection (correct only when every failure is permanent) and is
+  kept as accepted history; the mixed rule above is the current contract.
+  The rule (b) states is therefore the rule for BOTH error arms, and the
   record above is corrected here rather than rewritten because the ADR is what the card decided.
 
 - **ONE NEW `LEVER_` VARIABLE, AND IT IS A TICK RATHER THAN A POLICY.** `LEVER_NOTIFY_QUEUE_INTERVAL`

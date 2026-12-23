@@ -135,12 +135,25 @@ func (f *Fanout) Send(ctx context.Context, msg Message) error {
 	enabled := 0
 	delivered := 0
 	// worst is the most severe per-channel cause seen so far, and it is CauseUnknown
-	// (the least severe) until a channel fails. It is what the all-failed arm carries,
+	// (the least severe) until a channel fails. It is the PERMANENT-ONLY fallback:
+	// when every enabled channel failed permanently, the all-failed arm carries it,
 	// for the reason that arm's comment gives. worstWait is the maximum RetryAfter
-	// among the failed channels IN THE SELECTED CAUSE'S SEVERITY GROUP: a 429's 65 s
-	// wait must survive the fan-out, or the queue would retry inside the rate limit.
+	// among the failed channels IN THE SELECTED CAUSE'S SEVERITY GROUP.
+	//
+	// The retryable accumulators are SEPARATE from worst/worstWait because the
+	// approved mixed rule is not "most severe wins": when every enabled channel
+	// fails and AT LEAST ONE failed retryably under QueueNext (causeDecision), the
+	// aggregate carries the most severe RETRYABLE cause and the maximum RetryAfter
+	// within that severity — a transient 503 beside a permanent 401 must RETRY, not
+	// park. transient/transientWait/hasTransient track exactly that group;
+	// hasTransient is set unconditionally on the first retryable failure, including
+	// an unrecognised severity-zero cause, because an unclassifiable failure is what
+	// QueueNext rule 7 retries.
 	worst := CauseUnknown
 	var worstWait time.Duration
+	transient := CauseUnknown
+	var transientWait time.Duration
+	hasTransient := false
 	for _, channel := range f.channels {
 		err := channel.Send(ctx, msg)
 		if err == nil {
@@ -179,6 +192,28 @@ func (f *Fanout) Send(ctx context.Context, msg Message) error {
 			// the queue must honour. The selected cause itself does not change.
 			worstWait = failed.RetryAfter
 		}
+		// THE RETRYABLE GROUP, tracked separately from worst/worstWait. The first
+		// retryable failure is assigned UNCONDITIONALLY — even an unrecognised
+		// severity-zero cause, which causeSeverity would never let win — because
+		// causeDecision is the shared retryability classification and it says this
+		// failure retries. Subsequent retryable failures use causeSeverity's ordering
+		// within the group, and the maximum RetryAfter within the selected severity;
+		// the first cause keeps an equal-severity tie.
+		if causeDecision(failed.Cause) == QueueRetry {
+			if !hasTransient {
+				transient = failed.Cause
+				transientWait = failed.RetryAfter
+				hasTransient = true
+			} else {
+				retryableSeverity := causeSeverity(transient)
+				if failedSeverity > retryableSeverity {
+					transient = failed.Cause
+					transientWait = failed.RetryAfter
+				} else if failedSeverity == retryableSeverity && failed.RetryAfter > transientWait {
+					transientWait = failed.RetryAfter
+				}
+			}
+		}
 		f.logger.Error("notify: fanout: a channel failed",
 			"error", fmt.Errorf("notify: %T", err), "cause", classOf(failed.Cause))
 	}
@@ -200,8 +235,15 @@ func (f *Fanout) Send(ctx context.Context, msg Message) error {
 
 	// SOME ENABLED, ALL FAILED.
 	//
-	// THE ARM CARRIES A CAUSE, AND THE ONE IT CARRIES IS THE MOST SEVERE PER-CHANNEL
-	// CAUSE SEEN. This used to return a bare fmt.Errorf with no cause carrier, so
+	// THE ARM CARRIES A CAUSE, AND THE ONE IT CARRIES DEPENDS ON WHETHER ANY
+	// ENABLED CHANNEL FAILED RETRYABLY. When at least one did, the aggregate
+	// carries the most severe RETRYABLE cause (transient/transientWait) and the
+	// maximum RetryAfter within that severity: a transient 503 beside a permanent
+	// 401 must RETRY, because the transient channel's failure is a fact a
+	// re-attempt can change, and parking the row would discard it. Only when
+	// EVERY failure is permanent does the existing most-severe aggregation
+	// (worst/worstWait) apply, so an all-401 fan-out still parks on attempt 1.
+	// This used to return a bare fmt.Errorf with no cause carrier, so
 	// outcomeFromError's errors.As found no outcomeCarrier and fell through to
 	// CauseTransport — and QueueNext rule 7 RETRIES an unclassifiable error. The
 	// consequence was a permanent failure burning the whole retry budget: a row whose
@@ -219,21 +261,33 @@ func (f *Fanout) Send(ctx context.Context, msg Message) error {
 	// but a fan-out cannot rely on that for a channel it does not know, and the rule
 	// is that an aggregate error carries no channel error's text at all.
 	//
-	// THE MOST SEVERE IS THE RIGHT ONE TO CARRY, and "severe" is causeSeverity's
-	// ordering: a permanent verdict outranks a transient one, because a row parked for
-	// a 401 is a row an operator can act on and a row parked for a 503 is a row that
-	// should have been retried. When the channels disagree, the aggregate reports the
-	// answer that must not be ignored — and the per-channel causes were logged one per
-	// channel above, so "which channel and why" is still greppable without putting a
-	// credential in an aggregate.
+	// THE RETRYABLE CAUSE IS THE RIGHT ONE TO CARRY WHEN ONE EXISTS, and "severe"
+	// within that group is causeSeverity's ordering: a 429 outranks a 5xx, which
+	// outranks an unclassifiable transport failure, and the first cause keeps an
+	// equal-severity tie. A permanent verdict never outranks a retryable one in
+	// this arm — that was the old bug, a permanent 401 parking a row whose sibling
+	// channel had a transient failure the queue should have retried. The per-channel
+	// causes were logged one per channel above, so "which channel and why" is still
+	// greppable without putting a credential in an aggregate.
+	//
+	// WHOLE-FAN-OUT RETRIES MAY RETRY A PERMANENTLY FAILING CHANNEL. The aggregate
+	// is one outcome for the row, not a per-channel retry decision: when the queue
+	// reschedules, every enabled channel is called again, including one that failed
+	// permanently last time. That is the accepted tradeoff of a combined fan-out
+	// with no durable per-channel state — there is no per-channel retry bookkeeping
+	// to consult, and adding any would be a schema change this arm does not make.
 	//
 	// NO //nolint IS NEEDED OR WARRANTED: errorlint flags %v/%s applied to an
 	// error-typed value, and this format applies %d to two ints and a string built
 	// from a Cause, so there is nothing for it to flag.
+	cause, retryAfter := worst, worstWait
+	if hasTransient {
+		cause, retryAfter = transient, transientWait
+	}
 	return &fanoutAllFailedErr{
 		enabled:    enabled,
-		cause:      worst,
-		retryAfter: worstWait,
+		cause:      cause,
+		retryAfter: retryAfter,
 	}
 }
 
@@ -254,7 +308,10 @@ func (f *Fanout) Send(ctx context.Context, msg Message) error {
 type fanoutAllFailedErr struct {
 	// enabled is how many channels were attempted, which is the number in the text.
 	enabled int
-	// cause is the most severe per-channel cause seen, by causeSeverity's ordering.
+	// cause is the cause the queue dispatches on. When at least one enabled channel
+	// failed retryably under causeDecision, it is the most severe RETRYABLE cause
+	// seen (a transient failure beside a permanent one must retry); only an
+	// all-permanent fan-out carries the most severe permanent cause.
 	cause Cause
 	// retryAfter is the MAXIMUM RetryAfter among the failed channels IN THIS
 	// CAUSE'S SEVERITY GROUP. A fan-out used to drop every channel's wait, so a
@@ -272,11 +329,12 @@ func (e *fanoutAllFailedErr) Error() string {
 }
 
 // QueueOutcome implements outcomeCarrier, which is the whole reason this type is not a
-// fmt.Errorf. The Cause is the one the queue dispatches on: a permanent verdict parks
-// on attempt 1 under QueueNext rule 6, and a transient one retries under rule 5. The
-// RetryAfter is the maximum wait among the failed channels in this cause's
-// severity group, preserved so the queue's floor honours the vendor's own wait
-// rather than the jitter alone.
+// fmt.Errorf. The Cause is the one the queue dispatches on: when every enabled channel
+// failed permanently it is a permanent verdict and parks on attempt 1 under QueueNext
+// rule 6; when at least one failed retryably it is the most severe retryable cause and
+// retries under rules 4, 5 or 7. The RetryAfter is the maximum wait among the failed
+// channels in this cause's severity group, preserved so the queue's floor honours the
+// vendor's own wait rather than the jitter alone.
 func (e *fanoutAllFailedErr) QueueOutcome() QueueOutcome {
 	return QueueOutcome{Cause: e.cause, RetryAfter: e.retryAfter}
 }
@@ -307,14 +365,20 @@ func (e *validateOutcomeErr) Error() string { return e.err.Error() }
 func (e *validateOutcomeErr) Unwrap() error { return e.err }
 
 // causeSeverity orders the causes by how permanent they are, LARGEST FIRST, and it is
-// the ordering the fan-out's all-failed arm aggregates on: when the channels disagree,
-// the aggregate reports the answer that must not be ignored.
+// the ordering the fan-out's all-failed arm aggregates on WITHIN ONE RETRYABILITY
+// GROUP: the permanent-only fallback group (worst/worstWait) and the retryable group
+// (transient/transientWait) each pick their most severe cause by this ordering. It is
+// NOT the mixed selection rule itself — the mixed rule first asks causeDecision
+// whether a failure retries at all, and only then orders within the retryable group,
+// so a permanent verdict never outranks a retryable one across the two groups.
 //
 // THE ORDERING IS THE ONE QueueNext ALREADY USES, read as a number rather than
 // restated: rules 1-3 and 6 park (permanent), rules 4, 5 and 7 retry (transient), and
 // the catch-all is the least informative of the transient set because it is the one
 // that says nothing was learned. A cause this build does not know is severity 0, so
-// an unrecognised one never outranks a recognised one.
+// an unrecognised one never outranks a recognised one — but causeDecision still
+// assigns it to the retryable group unconditionally, because an unrecognised failure
+// retries under rule 7.
 //
 // IT IS A SEVERITY RATHER THAN A BOOLEAN because the fan-out has to pick ONE answer
 // out of several, and "is it permanent" would make a 429 and a 503 indistinguishable

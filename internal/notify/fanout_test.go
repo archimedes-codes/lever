@@ -249,6 +249,11 @@ func TestFanoutPartialFailureCarriesNoChannelErrorText(t *testing.T) {
 // arm directly above carries CauseChannelDisabled through fanoutErr for exactly this
 // reason, and this file's own fixture for that arm is what makes the contrast
 // checkable: one permanent fact parked, the other one retried.
+//
+// THE MIXED CASE IS THE APPROVED CONTRACT: when every enabled channel fails and at
+// least one failed retryably, the aggregate carries the most severe RETRYABLE cause,
+// so a 401 beside a 503 retries with CauseHTTP5xx rather than parking with
+// CauseHTTP4xx. The all-permanent case keeps the most-severe permanent aggregation.
 func TestFanoutAllFailedCarriesTheMostSevereCause(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -268,15 +273,15 @@ func TestFanoutAllFailedCarriesTheMostSevereCause(t *testing.T) {
 			wantClass: "http_4xx",
 		},
 		{
-			name: "a 401 beside a 503 aggregates to the 401, because a permanent verdict outranks a transient one",
+			name: "a 401 beside a 503 aggregates to the 503, because a retryable failure beside a permanent one retries",
 			channels: []Notifier{
 				&stubNotifier{err: &channelError{channel: "discord",
 					out: QueueOutcome{Cause: CauseHTTP4xx}, text: "notify: discord: http 401 (http_4xx)"}},
 				&stubNotifier{err: &channelError{channel: "slack",
 					out: QueueOutcome{Cause: CauseHTTP5xx}, text: "notify: slack: http 503 (http_5xx)"}},
 			},
-			wantCause: CauseHTTP4xx,
-			wantClass: "http_4xx",
+			wantCause: CauseHTTP5xx,
+			wantClass: "http_5xx",
 		},
 		{
 			name: "a 503 beside an unclassifiable failure aggregates to the 503, not to the catch-all",
@@ -397,7 +402,9 @@ func TestFanoutAllFailedCarriesNoChannelErrorText(t *testing.T) {
 // aggregate: when every enabled channel failed, the aggregate must carry the
 // MAXIMUM RetryAfter among the failed channels IN THE SELECTED CAUSE'S SEVERITY
 // GROUP, so a 429's 65 s wait is not dropped on the way out of the fan-out. The
-// cause selection stays "most severe"; the wait is the maximum within that
+// cause selection is the mixed rule — the most severe RETRYABLE cause when any
+// enabled channel failed retryably, the most severe permanent cause only when
+// every failure is permanent — and the wait is the maximum within that
 // severity group.
 func TestFanoutAllFailedPreservesTheMaximumRetryAfter(t *testing.T) {
 	tests := []struct {
@@ -448,7 +455,7 @@ func TestFanoutAllFailedPreservesTheMaximumRetryAfter(t *testing.T) {
 			wantAtLeast: 120 * time.Second,
 		},
 		{
-			name: "a permanent cause wins and its wait is preserved even beside a transient one",
+			name: "a retryable 429 with 65s beside a permanent 401 selects the 429 and keeps its wait",
 			channels: []Notifier{
 				&stubNotifier{err: &channelError{channel: "discord",
 					out:  QueueOutcome{Cause: CauseHTTP429, RetryAfter: 65 * time.Second},
@@ -457,10 +464,11 @@ func TestFanoutAllFailedPreservesTheMaximumRetryAfter(t *testing.T) {
 					out:  QueueOutcome{Cause: CauseHTTP4xx},
 					text: "notify: slack: http 401 (http_4xx)"}},
 			},
-			// The 401 is more severe, so the aggregate carries CauseHTTP4xx;
-			// the 429's wait belongs to a DIFFERENT cause and is not carried.
-			wantCause:   CauseHTTP4xx,
-			wantAtLeast: 0,
+			// The 429 is retryable and the 401 is permanent, so the aggregate
+			// carries the retryable cause and the 429's wait is the floor the
+			// queue must honour — the old permanent-wins rule dropped both.
+			wantCause:   CauseHTTP429,
+			wantAtLeast: 65 * time.Second,
 		},
 	}
 	for _, tc := range tests {
