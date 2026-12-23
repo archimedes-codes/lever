@@ -8,7 +8,7 @@
 // store_sync_test.go with no database and
 // store_sync_integration_test.go behind `integration`. THE VAULT KEY IS A
 // SIBLING FILE, NOT A THIRD SUBJECT HERE: store_sync_vault.go owns
-// sync_vault_keys and the two statements over it, because "the wrapped recovery
+// sync_vault_keys and the three statements over it, because "the wrapped recovery
 // key and the three columns a client needs to derive from it" is one subject
 // read in one pass and the record table is another. The split is AGENTS.md's
 // own rule — a file at 683 lines with the vault key's methods and constants
@@ -21,17 +21,18 @@
 //
 // THE OWNERSHIP PREDICATE IS IN EVERY STATEMENT, on the rule
 // revokeOwnedDeviceSQL states: it lives in the SQL rather than in a Go check the
-// next caller can forget. THE EIGHT ARE EIGHT AND THE CATALOG PROBE IS A
+// next caller can forget. THE NINE ARE NINE AND THE CATALOG PROBE IS A
 // SEPARATE SUBJECT, counted apart on purpose rather than folded into a bigger
-// integer beside a smaller one: EIGHT statements over sync_records,
+// integer beside a smaller one: NINE statements over sync_records,
 // sync_record_versions and sync_vault_keys — six over the records and the
 // sequence (allocateSyncVersionsSQL, upsertSyncRecordSQL, pullSyncRecordsSQL,
 // syncRecordsRemainSQL, selectSyncRecordsForIDsSQL, selectSyncManifestSQL) and
-// two over the vault key (selectVaultKeySQL, upsertVaultKeySQL) — PLUS ONE
+// three over the vault key (selectVaultKeySQL, selectWrappedVaultKeySQL,
+// upsertVaultKeySQL) — PLUS ONE
 // catalog probe, selectSyncStorageStatSQL in store_sync_storage.go, that is
-// deliberately not one of the eight and carries NO tenant predicate because the
+// deliberately not one of the nine and carries NO tenant predicate because the
 // question it answers is "how big is the table" rather than "how much of it is
-// this user's". A statement among the EIGHT without the predicate would read
+// this user's". A statement among the NINE without the predicate would read
 // or write another tenant's corpus. THREE OF THE SIX ARE UPSERTS AND CARRY NO
 // `WHERE` CLAUSE AT ALL, which is not an omission: in an upsert the owner is the
 // WRITE KEY and the conflict target, bound as $1 in the column list and named in

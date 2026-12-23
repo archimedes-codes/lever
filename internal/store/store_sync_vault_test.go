@@ -50,13 +50,21 @@ func TestVaultKeyMethodsRejectADisconnectedStore(t *testing.T) {
 		t.Errorf("ReadVaultKey() returned data alongside the error: row=%+v found=%v", row, found)
 	}
 
+	wrappedKey, found, err := p.ReadWrappedVaultKey(ctx, "user-1")
+	if !errors.Is(err, ErrDisabled) {
+		t.Errorf("ReadWrappedVaultKey() err = %v, want ErrDisabled", err)
+	}
+	if found || wrappedKey != nil {
+		t.Errorf("ReadWrappedVaultKey() returned data alongside the error: wrappedKey=%x found=%v", wrappedKey, found)
+	}
+
 	err = p.WriteVaultKey(ctx, "user-1", `{"iterations":600000}`, 1, []byte("salt"), []byte("key"))
 	if !errors.Is(err, ErrDisabled) {
 		t.Errorf("WriteVaultKey() err = %v, want ErrDisabled", err)
 	}
 }
 
-// TestVaultKeyMethodShapesArePinned asserts the two method signatures against
+// TestVaultKeyMethodShapesArePinned asserts the three method signatures against
 // ordinary function literals, on TestSyncMethodShapesArePinned's pattern: a
 // method value's type does NOT carry the receiver, so each literal is a plain
 // function of (ctx, …), and a change to either side reads as a diff.
@@ -78,6 +86,10 @@ func TestVaultKeyMethodShapesArePinned(t *testing.T) {
 	if vaultWrite != wantWriteVaultKeyShape {
 		t.Errorf("WriteVaultKey has type %v, want %v", vaultWrite, wantWriteVaultKeyShape)
 	}
+	wrappedRead := reflect.TypeOf(p.ReadWrappedVaultKey)
+	if wrappedRead != wantReadWrappedVaultKeyShape {
+		t.Errorf("ReadWrappedVaultKey has type %v, want %v", wrappedRead, wantReadWrappedVaultKeyShape)
+	}
 }
 
 // The expected method types, spelled as ordinary function literals.
@@ -89,6 +101,14 @@ var (
 	wantReadVaultKeyShape = reflect.TypeOf(
 		func(context.Context, string) (VaultKeyRow, bool, error) {
 			return VaultKeyRow{}, false, nil
+		})
+
+	// The wrapped-key read returns the key bytes, the miss as a bool, and an
+	// error. The bool is a value rather than a sentinel or a nil check, matching
+	// ReadVaultKey's miss contract.
+	wantReadWrappedVaultKeyShape = reflect.TypeOf(
+		func(context.Context, string) ([]byte, bool, error) {
+			return nil, false, nil
 		})
 
 	// The write takes params, the version, the SALT and then the wrapped key, in
@@ -130,6 +150,36 @@ func TestVaultKeyReadSelectsTheDerivationInputsAndNotTheWrappedKey(t *testing.T)
 	if strings.Contains(strings.ToLower(projection), "wrapped_key") {
 		t.Errorf("selectVaultKeySQL's projection carries the wrapped key, which "+
 			"`GET /v1/sync/vault` must never answer with (0007 section 8):\n%s", sql)
+	}
+}
+
+// TestWrappedVaultKeyReadSelectsOnlyTheWrappedKey pins the new key-leaving
+// statement's projection. Browser unlock asks for wrapped_key by name; the
+// metadata read remains the path that never selects it.
+func TestWrappedVaultKeyReadSelectsOnlyTheWrappedKey(t *testing.T) {
+	sql := selectWrappedVaultKeySQL
+
+	upper := strings.ToUpper(sql)
+	selectAt := strings.Index(upper, "SELECT")
+	fromAt := strings.Index(upper, "FROM")
+	if selectAt < 0 || fromAt < 0 || fromAt < selectAt {
+		t.Fatalf("selectWrappedVaultKeySQL has no SELECT…FROM shape:\n%s", sql)
+	}
+	projection := strings.ToLower(sql[selectAt+len("SELECT") : fromAt])
+	if !strings.Contains(projection, "wrapped_key") {
+		t.Errorf("selectWrappedVaultKeySQL does not select wrapped_key:\n%s", sql)
+	}
+	for _, unwanted := range []string{"kdf_params", "kdf_version", "kdf_salt", "user_id", "created_at"} {
+		if strings.Contains(projection, unwanted) {
+			t.Errorf("selectWrappedVaultKeySQL selects %s along with the key; it should select only wrapped_key:\n%s",
+				unwanted, sql)
+		}
+	}
+	if !strings.Contains(sql, "FROM sync_vault_keys") {
+		t.Errorf("selectWrappedVaultKeySQL does not read sync_vault_keys:\n%s", sql)
+	}
+	if !strings.Contains(sql, "WHERE user_id = $1") {
+		t.Errorf("selectWrappedVaultKeySQL lacks the owner predicate WHERE user_id = $1:\n%s", sql)
 	}
 }
 
@@ -184,13 +234,14 @@ func TestVaultKeyWriteReplacesEveryColumn(t *testing.T) {
 	}
 }
 
-// TestVaultKeyStatementsOwnTheirUser is the ownership-predicate pin for the two
+// TestVaultKeyStatementsOwnTheirUser is the ownership-predicate pin for the
 // vault statements: user_id is the primary key, so `WHERE user_id = $1` (or the
 // conflict target) is the whole tenant boundary, on revokeOwnedDeviceSQL's rule.
 func TestVaultKeyStatementsOwnTheirUser(t *testing.T) {
 	for name, sql := range map[string]string{
-		"selectVaultKeySQL": selectVaultKeySQL,
-		"upsertVaultKeySQL": upsertVaultKeySQL,
+		"selectVaultKeySQL":        selectVaultKeySQL,
+		"selectWrappedVaultKeySQL": selectWrappedVaultKeySQL,
+		"upsertVaultKeySQL":        upsertVaultKeySQL,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if !strings.Contains(sql, "user_id = $1") && !strings.Contains(sql, "ON CONFLICT (user_id)") {
@@ -215,6 +266,8 @@ func TestVaultKeySaltIsNeverNamedInAnError(t *testing.T) {
 	for _, want := range []string{
 		`fmt.Errorf("store: read vault key: %w", ErrDisabled)`,
 		`fmt.Errorf("store: read vault key: %w", err)`,
+		`fmt.Errorf("store: read wrapped vault key: %w", ErrDisabled)`,
+		`fmt.Errorf("store: read wrapped vault key: %w", err)`,
 		`fmt.Errorf("store: write vault key: %w", err)`,
 	} {
 		if !strings.Contains(src, want) {

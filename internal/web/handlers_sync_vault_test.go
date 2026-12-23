@@ -16,10 +16,11 @@
 //
 //   - TestTheStaticAssetIsServedAndNothingElseIs — /static/sync.js answers with the
 //     JS content type and everything else under /static/ is a 404, an encoded
-//     traversal included;
-//   - TestSyncPageCarriesNoInlineScript — the page loads the asset from a fixed
-//     same-origin path and carries no inline script or handler, both of which
-//     `script-src 'self'` forbids;
+//     traversal included — for BOTH assets, /static/sync.js and
+//     /static/sync-dom.js;
+//   - TestSyncPageCarriesNoInlineScript — the page loads both assets from fixed
+//     same-origin paths, in order, and carries no inline script or handler, both
+//     of which `script-src 'self'` forbids;
 //   - TestThePageCarriesTheKDFInputsAndTheUnlockControlWhenAKeyExists — the
 //     template already named `sync-kdf-params` and `sync-kdf-salt` and so did
 //     sync.js, but nothing pinned that a SyncManifest's values SURVIVE the render
@@ -34,8 +35,9 @@
 //     count is re-measured and a drift is indistinguishable from a wrong password.
 //
 // The fake and the harness (fakeSyncReader, syncRouter, syncTime, staticPath,
-// syncPath) stay in the twin: they are the injection surface both files drive
-// through, and duplicating them would be two authorities over one fixture.
+// staticDOMPath, syncPath) stay in the twin: they are the injection surface both
+// files drive through, and duplicating them would be two authorities over one
+// fixture.
 package web
 
 import (
@@ -46,10 +48,11 @@ import (
 	"testing"
 )
 
-// TestTheStaticAssetIsServedAndNothingElseIs: /static/sync.js answers with the JS content type
-// and a short cache lifetime, and everything else under /static/ is a 404 — including an encoded
-// traversal, which never becomes a path to resolve because the route matches the constant
-// exactly.
+// TestTheStaticAssetIsServedAndNothingElseIs: /static/sync.js and
+// /static/sync-dom.js each answer with the JS content type and a short cache
+// lifetime, and everything else under /static/ is a 404 — including an encoded
+// traversal, which never becomes a path to resolve because the allowlist in
+// writeStaticJS is matched by exact path, not resolved against a directory.
 //
 // THE ROUTE SITS BEHIND THE SESSION MIDDLEWARE, like the two routes beside it, so the traversal
 // cases present a cookie: the 404 is writeStaticJS's comparison failing, not the middleware's
@@ -57,22 +60,34 @@ import (
 func TestTheStaticAssetIsServedAndNothingElseIs(t *testing.T) {
 	reader := newFakeSyncReader()
 	router, cookie, _ := syncRouter(t, reader, "user-1")
-	req := httptest.NewRequest(http.MethodGet, staticPath, nil)
-	req.AddCookie(cookie)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET %s = %d, want 200 (body %q)", staticPath, rec.Code, rec.Body.String())
-	}
-	if got := rec.Header().Get("Content-Type"); got != javascriptContentType {
-		t.Errorf("Content-Type = %q, want %q", got, javascriptContentType)
-	}
-	if got := rec.Header().Get("Cache-Control"); got != "public, max-age=300" {
-		t.Errorf("Cache-Control = %q, want public, max-age=300", got)
-	}
-	body := rec.Body.String()
-	if !strings.Contains(body, "crypto.subtle") {
-		t.Errorf("the asset does not look like the browser's decrypt half:\n%.200s", body)
+	for _, tc := range []struct {
+		path      string
+		needle    string
+		notNeedle string
+	}{
+		{staticPath, "crypto.subtle", "sync-vault-key"},
+		{staticDOMPath, "/sync/vault-key", ""},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200 (body %q)", tc.path, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Content-Type"); got != javascriptContentType {
+			t.Errorf("GET %s Content-Type = %q, want %q", tc.path, got, javascriptContentType)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "public, max-age=300" {
+			t.Errorf("GET %s Cache-Control = %q, want public, max-age=300", tc.path, got)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, tc.needle) {
+			t.Errorf("the asset at %s does not look like the browser's %s half:\n%.200s", tc.path, tc.needle, body)
+		}
+		if tc.notNeedle != "" && strings.Contains(body, tc.notNeedle) {
+			t.Errorf("the asset at %s carries DOM/fetch code that belongs to the other asset:\n%.200s", tc.path, body)
+		}
 	}
 
 	for _, path := range []string{
@@ -95,9 +110,9 @@ func TestTheStaticAssetIsServedAndNothingElseIs(t *testing.T) {
 	}
 }
 
-// TestSyncPageCarriesNoInlineScript: the page loads the asset from a fixed same-origin path and
-// carries no inline script and no inline event handler, both of which `script-src 'self'`
-// forbids. The exact CSP string is also pinned in render_test.go's
+// TestSyncPageCarriesNoInlineScript: the page loads both assets from fixed same-origin paths,
+// in order, and carries no inline script and no inline event handler, both of which
+// `script-src 'self'` forbids. The exact CSP string is also pinned in render_test.go's
 // TestSecurityHeadersArePresentAndXSSProtectionIsAbsent.
 func TestSyncPageCarriesNoInlineScript(t *testing.T) {
 	reader := newFakeSyncReader()
@@ -117,7 +132,7 @@ func TestSyncPageCarriesNoInlineScript(t *testing.T) {
 	const wantCSP = "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 	if got := rec.Header().Get("Content-Security-Policy"); got != wantCSP {
 		t.Errorf("Content-Security-Policy = %q\nwant %q: the policy did not change when the "+
-			"asset landed, because 'self' already allows an external script", got, wantCSP)
+			"assets landed, because 'self' already allows an external script", got, wantCSP)
 	}
 	for _, tag := range strings.Split(body, "<script")[1:] {
 		if end := strings.Index(tag, ">"); end >= 0 {
@@ -133,18 +148,36 @@ func TestSyncPageCarriesNoInlineScript(t *testing.T) {
 			t.Errorf("the page carries an inline event handler (%q), which `script-src 'self'` forbids", handler)
 		}
 	}
-	// The one script tag is the external asset, at the fixed path.
-	if !strings.Contains(body, `<script src="`+staticPath+`"`) && !strings.Contains(body, `/static/sync.js"`) {
-		t.Errorf("the page does not load the asset from %s:\n%s", staticPath, body)
+	// BOTH script tags are the external assets, at the fixed paths, in load order:
+	// sync.js (the pure crypto half) BEFORE sync-dom.js (the DOM half that calls
+	// it). The rendered src carries the BaseURL prefix (the request's host under
+	// the test router), so the needles are the path plus the defer attribute —
+	// asserting the full tag would assert the fixture's base URL, which is a
+	// different fact owned by another test.
+	pureNeedle := staticPath + `" defer>`
+	domNeedle := staticDOMPath + `" defer>`
+	pureAt := strings.Index(body, pureNeedle)
+	domAt := strings.Index(body, domNeedle)
+	if pureAt < 0 {
+		t.Errorf("the page does not load the pure asset from %s with defer:\n%s", staticPath, body)
+	}
+	if domAt < 0 {
+		t.Errorf("the page does not load the DOM asset from %s with defer:\n%s", staticDOMPath, body)
+	}
+	if pureAt >= 0 && domAt >= 0 && pureAt > domAt {
+		t.Errorf("the page loads %s AFTER %s: sync-dom.js calls the pure helpers and must load second", staticPath, staticDOMPath)
+	}
+	if got := strings.Count(body, "<script"); got != 2 {
+		t.Errorf("the page carries %d <script> tags, want exactly the two external assets", got)
 	}
 }
 
 // TestThePageCarriesTheKDFInputsAndTheUnlockControlWhenAKeyExists is the seam's
 // behavioural half: the derivation inputs the browser needs REACH THE PAGE, in the
-// two nodes static/sync.js reads, and the unlock control appears with them.
+// nodes sync-dom.js reads, and the unlock control appears with them.
 //
 // WHY THIS IS A TEST AND NOT A LOOK AT THE TEMPLATE. The template already named
-// `sync-kdf-params` and `sync-kdf-salt`, and so did sync.js — but nothing pinned
+// `sync-kdf-params` and `sync-kdf-salt`, and so did the browser code — but nothing pinned
 // that a SyncManifest's KDFParams and KDFSalt survive the render into those two
 // nodes, and a template that renamed one of them would leave the JS reading an
 // empty node and reporting "This row carries no PBKDF2 iteration count". That is
@@ -175,7 +208,7 @@ func TestThePageCarriesTheKDFInputsAndTheUnlockControlWhenAKeyExists(t *testing.
 	body := rec.Body.String()
 
 	for _, want := range []struct{ what, needle string }{
-		{"the params node sync.js reads", `id="sync-kdf-params" hidden>`},
+		{"the params node sync-dom.js reads", `id="sync-kdf-params" hidden>`},
 		// The params are HTML-ESCAPED BY THE TEMPLATE, and the escaping is the
 		// reason this needle is not the raw JSON: text/template's htmlEscaper turns
 		// `"` into `&#34;`, which the browser decodes back before the JSON parser
@@ -185,14 +218,14 @@ func TestThePageCarriesTheKDFInputsAndTheUnlockControlWhenAKeyExists(t *testing.
 		// and the decoded form is asserted separately, below.
 		{"the escaped iteration count inside it", `>{&#34;iterations&#34;:600000}<`},
 		// THE VERSION NODE, AND IT IS THE THIRD DERIVATION INPUT RATHER THAN A
-		// DECORATION: sync.js reads it before it decodes anything else, because
+		// DECORATION: sync-dom.js reads it before it decodes anything else, because
 		// docs/api-v1.md section 9 has a client read `kdf_version` BEFORE
 		// `kdf_params` to know whether it can derive from this row at all. A page
 		// that stopped rendering it would leave the JS reading an empty node, which
 		// Number() reads as 0 and the unlock path would refuse as a KDF version it
 		// cannot derive from — an inert control with the true cause misreported.
-		{"the version node sync.js reads first", `id="sync-kdf-version" hidden>1<`},
-		{"the salt node sync.js reads", `id="sync-kdf-salt" hidden>` + base64.StdEncoding.EncodeToString(salt)},
+		{"the version node sync-dom.js reads first", `id="sync-kdf-version" hidden>1<`},
+		{"the salt node sync-dom.js reads", `id="sync-kdf-salt" hidden>` + base64.StdEncoding.EncodeToString(salt)},
 		{"the unlock control", `id="sync-unlock"`},
 		{"the lock control, hidden until a key exists", `id="sync-lock" hidden`},
 		{"the password field, typed as a password", `type="password" id="sync-password"`},
@@ -206,6 +239,28 @@ func TestThePageCarriesTheKDFInputsAndTheUnlockControlWhenAKeyExists(t *testing.
 	// the password is used only in this tab.
 	if strings.Contains(body, `type="text" id="sync-password"`) {
 		t.Errorf("the encryption password field is a text input:\n%s", body)
+	}
+
+	// THE INITIAL HTML CARRIES NO WRAPPED KEY. The wrap is delivered by a separate
+	// fetch of /sync/vault-key after the human presses Unlock, so a wrapped_key
+	// value rendered into the page would put ciphertext in the HTML response —
+	// cacheable, loggable and available without any interaction. The KDF nodes
+	// carry only derivation INPUTS (version, params, salt); the wrapped key itself
+	// must never appear in the initial render, in any encoding.
+	if strings.Contains(body, "wrapped_key") {
+		t.Errorf("the initial page HTML carries a wrapped_key value; the wrap is fetched "+
+			"from /sync/vault-key on unlock, not rendered into the page:\n%s", body)
+	}
+
+	// THE OWNER SOURCE IS THE PASSWORD FIELD'S data-user-id, rendered from the
+	// authenticated session's human. There is no second owner field anywhere: the
+	// delivery route takes no user parameter, and the AAD the unwrap authenticates
+	// is bound to this same identity. The fixture session belongs to user-1, so the
+	// attribute must read user-1 — a page that rendered a different id would build
+	// the AAD without the owner the route delivered the key for.
+	if !strings.Contains(body, `data-user-id="user-1"`) {
+		t.Errorf("the password field does not carry data-user-id of the authenticated "+
+			"session owner (user-1):\n%s", body)
 	}
 }
 
@@ -254,62 +309,75 @@ func TestThePageHidesTheUnlockControlWithoutAVaultKey(t *testing.T) {
 	}
 }
 
-// TestSyncJSNeverHardcodesTheIterationCount pins the file's own rule from the
-// outside, because it is the one property of static/sync.js that a later edit could
-// break silently and that no runtime check would catch: a round count written into
-// the JS would keep the page working right up to the day the server's count moved,
-// and then every unlock would fail as "wrong password".
+// TestSyncJSNeverHardcodesTheIterationCount pins the assets' own rule from the
+// outside, because it is the one property of the browser code that a later edit
+// could break silently and that no runtime check would catch: a round count
+// written into the JS would keep the page working right up to the day the
+// server's count moved, and then every unlock would fail as "wrong password".
 //
-// WHAT IS ASSERTED IS THE ABSENCE OF A ROUND-COUNT LITERAL and the presence of the
-// read that replaces it. The assertion is deliberately about a NUMBER rather than
-// about a variable name: a renamed constant is a refactor, a hardcoded 600000 is
-// the defect.
+// WHAT IS ASSERTED IS THE ABSENCE OF A ROUND-COUNT LITERAL and the presence of
+// the reads that replace it. The split matters here: the ITERATION COUNT is read
+// in sync-dom.js, which owns the page, while the pure sync.js owns the WebCrypto
+// calls and the visible WebCrypto-unavailable failure. The /sync/vault-key fetch
+// and the KDF version check also live in sync-dom.js. The assertion is deliberately
+// about a NUMBER rather than about a variable name: a renamed constant is a
+// refactor, a hardcoded 600000 is the defect.
 func TestSyncJSNeverHardcodesTheIterationCount(t *testing.T) {
 	reader := newFakeSyncReader()
 	router, cookie, _ := syncRouter(t, reader, "user-1")
-	req := httptest.NewRequest(http.MethodGet, staticPath, nil)
-	req.AddCookie(cookie)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET %s = %d, want 200 (body %q)", staticPath, rec.Code, rec.Body.String())
-	}
-	js := rec.Body.String()
 
-	// No PBKDF2 round count anywhere in the file. 600000 is internal/sync's
+	fetchAsset := func(path string) string {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200 (body %q)", path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	pureJS := fetchAsset(staticPath)
+	domJS := fetchAsset(staticDOMPath)
+	both := pureJS + "\n" + domJS
+
+	// No PBKDF2 round count anywhere in either asset. 600000 is internal/sync's
 	// PBKDF2Iterations today; 1000000 and 250000 are the other figures a
 	// half-remembered recommendation would land on.
 	for _, literal := range []string{"600000", "600_000", "1000000", "250000", "100000"} {
-		if strings.Contains(js, literal) {
-			t.Errorf("static/sync.js carries the round count %q as a literal: the count comes "+
+		if strings.Contains(both, literal) {
+			t.Errorf("the browser assets carry the round count %q as a literal: the count comes "+
 				"from the server's kdf_params on every unlock, and a copy here drifts the day the "+
 				"count is re-measured", literal)
 		}
 	}
 	// And the read that replaces it: the count is taken out of the page's params
-	// node, which is only meaningful if the page renders one.
-	if !strings.Contains(js, "params.iterations") {
-		t.Error("static/sync.js does not read the iteration count out of the rendered kdf_params")
+	// node, which is only meaningful if the page renders one. That read lives in
+	// sync-dom.js, the half that owns the page.
+	if !strings.Contains(domJS, "params.iterations") {
+		t.Error("sync-dom.js does not read the iteration count out of the rendered kdf_params")
 	}
-	if !strings.Contains(js, `el("sync-kdf-salt")`) {
-		t.Error("static/sync.js does not read the salt out of the rendered page: PBKDF2 cannot " +
+	if !strings.Contains(domJS, `el("sync-kdf-salt")`) {
+		t.Error("sync-dom.js does not read the salt out of the rendered page: PBKDF2 cannot " +
 			"derive a vault key without the same salt the wrap used")
+	}
+	// The wrapped-key fetch and the KDF GENERATION check live in the DOM half too:
+	// the pure asset never fetches and never reads the page.
+	if !strings.Contains(domJS, `"/sync/vault-key"`) {
+		t.Error("sync-dom.js does not fetch the wrapped-key delivery route /sync/vault-key")
+	}
+	if !strings.Contains(domJS, `el("sync-kdf-version")`) {
+		t.Error("sync-dom.js does not read the KDF version out of the rendered page, so it " +
+			"cannot tell a generation it cannot derive from a wrong password")
 	}
 	// The visible failure when WebCrypto is unavailable, which is what plaintext
 	// HTTP looks like (ADR 0007 Decision 10). A silent no-op here would read as a
-	// wrong password forever.
-	if !strings.Contains(js, "crypto.subtle is unavailable") {
-		t.Error("static/sync.js does not fail visibly when crypto.subtle is unavailable")
+	// wrong password forever. The pure asset THROWS with that cause and the DOM
+	// half TRANSLATES it into the HTTPS sentence, so the visible text is asserted
+	// in sync-dom.js and the throw in sync.js.
+	if !strings.Contains(domJS, "crypto.subtle is unavailable") {
+		t.Error("sync-dom.js does not fail visibly when crypto.subtle is unavailable")
 	}
-	// The KDF GENERATION is checked in the same file, and the two literals above are
-	// why the check is not a round count: this file refuses a generation it cannot
-	// derive before it pays for a derivation, which is the only way a v2 row can be
-	// reported as what it is rather than as a wrong password. The assertion is on the
-	// node the refusal reads rather than on the sentence, because the node is the
-	// seam: a template that stopped rendering it would turn every unlock into that
-	// refusal, which no round count could explain.
-	if !strings.Contains(js, `el("sync-kdf-version")`) {
-		t.Error("static/sync.js does not read the KDF version out of the rendered page, so it " +
-			"cannot tell a generation it cannot derive from a wrong password")
+	if !strings.Contains(pureJS, "crypto.subtle is unavailable") {
+		t.Error("sync.js does not throw the crypto.subtle-unavailable cause the DOM half translates")
 	}
 }

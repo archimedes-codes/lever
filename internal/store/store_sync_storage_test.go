@@ -162,14 +162,14 @@ func TestSyncStorageStatementSplitsTheThreeSizes(t *testing.T) {
 // the loop, whether the KEY equalled "selectSyncStorageStatSQL" — a string that
 // cannot be in a literal written out with those six keys, so the branch was
 // unreachable and the loop was decoration. The rule it was reaching for is real
-// and it is store_sync.go's header, which counts "THE EIGHT … PLUS ONE catalog
+// and it is store_sync.go's header, which counts "THE NINE … PLUS ONE catalog
 // probe", so what is pinned here is that count: the sync statements are exactly
-// these eight and this ninth, and a NINTH tenant-scoped statement or a SECOND
-// probe reddens it. The eight are enumerated in full rather than derived from the
+// these nine and this tenth, and a TENTH tenant-scoped statement or a SECOND
+// probe reddens it. The nine are enumerated in full rather than derived from the
 // two tests that own them, because a set built by copying those tests' maps would
 // be red one way and green the other depending on whether the copy happened to
 // include the probe — and the sentence this exists to keep has to fail if the
-// eight become nine.
+// nine become ten.
 //
 // HOW THE SET IS ENUMERATED, since it cannot be a map literal: the sync stores are
 // FOUR FILES and the statements are unexported constants, so there is no runtime
@@ -185,8 +185,8 @@ func TestSyncStorageStatementSplitsTheThreeSizes(t *testing.T) {
 // Together the two leave no edit that can make this statement look scoped
 // without reddening something.
 func TestSyncStorageStatIsTheStatementWithoutTheTenantPredicate(t *testing.T) {
-	// THE EIGHT, spelled as store_sync.go's header spells them: six over the records
-	// and the sequence, two over the vault key.
+	// THE NINE, spelled as store_sync.go's header spells them: six over the records
+	// and the sequence, three over the vault key.
 	wantSyncStatements := map[string]bool{
 		"allocateSyncVersionsSQL":    true, // store_sync.go
 		"selectSyncManifestSQL":      true, // store_sync_manifest.go
@@ -195,11 +195,12 @@ func TestSyncStorageStatIsTheStatementWithoutTheTenantPredicate(t *testing.T) {
 		"syncRecordsRemainSQL":       true,
 		"selectSyncRecordsForIDsSQL": true,
 		"selectVaultKeySQL":          true, // store_sync_vault.go
+		"selectWrappedVaultKeySQL":   true,
 		"upsertVaultKeySQL":          true,
 	}
 
-	// AND THE NINTH, which is this file's subject and is counted apart rather than
-	// folded into the eight.
+	// AND THE TENTH, which is this file's subject and is counted apart rather than
+	// folded into the nine.
 	const probe = "selectSyncStorageStatSQL"
 
 	found := map[string]bool{}
@@ -214,20 +215,20 @@ func TestSyncStorageStatIsTheStatementWithoutTheTenantPredicate(t *testing.T) {
 		}
 	}
 
-	// A statement the eight do not name is a NINTH tenant-scoped statement, and the
+	// A statement the nine do not name is a TENTH tenant-scoped statement, and the
 	// probe is the one exception the header allows. Both halves of that sentence are
 	// the rule, so both are asserted.
 	for name := range found {
 		if !wantSyncStatements[name] && name != probe {
-			t.Errorf("%s is a sync statement that is neither one of the eight nor the "+
-				"catalog probe: store_sync.go's header counts \"the eight plus one\", and a "+
-				"ninth member of either set has to be counted in that sentence rather "+
+			t.Errorf("%s is a sync statement that is neither one of the nine nor the "+
+				"catalog probe: store_sync.go's header counts \"the nine plus one\", and a "+
+				"tenth member of either set has to be counted in that sentence rather "+
 				"than discovered by a reader auditing the tenant boundary", name)
 		}
 	}
 	for name := range wantSyncStatements {
 		if !found[name] {
-			t.Errorf("%s is one of the eight in store_sync.go's header but no longer exists "+
+			t.Errorf("%s is one of the nine in store_sync.go's header but no longer exists "+
 				"as a constant in the four sync files: the header's count is now wrong, and "+
 				"so is TestSyncStatementsOwnTheirUser's map, which is where its ownership "+
 				"predicate is pinned", name)
@@ -235,7 +236,7 @@ func TestSyncStorageStatIsTheStatementWithoutTheTenantPredicate(t *testing.T) {
 	}
 	if !found[probe] {
 		t.Errorf("%s is gone from store_sync_records_sql.go: the catalog probe is the "+
-			"ninth statement this test exists to keep apart from the eight, and its "+
+			"tenth statement this test exists to keep apart from the nine, and its "+
 			"absence is a different fact from its presence in the wrong set", probe)
 	}
 

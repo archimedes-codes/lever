@@ -159,6 +159,109 @@ func TestBuildWebMountsThePreferencesSeam(t *testing.T) {
 	}
 }
 
+// TestBuildWebMountsTheSyncSeam is the pin whose absence would let a real defect
+// through in the same shape as the control-ownership and preferences ones: the
+// sync seam was declared, adapted, compile-time pinned and tested — and if it
+// were never MOUNTED in buildWeb's WebsiteConfig literal, every test would pass
+// because each built its own WebsiteConfig and filled the field by hand. The
+// composition root's literal is the one place that would have caught it, and
+// nothing observed it before this pin.
+//
+// It pins buildWeb's OUTPUT rather than its source, which is the preferences and
+// control-ownership precedent: over a *store.PG the poolless adapter answers a
+// store error, so a request for the wrapped-key delivery must NOT answer 503
+// from a nil seam. A nil seam answers 503 from the handler's first line, before
+// anything is read, so the two cases cannot be confused — a mounted seam answers
+// a store error as a 500 (the pool-less store answers ErrDisabled), a nil one
+// answers 503 with the fixed unavailable message. The route must also not be a
+// 404 or 405, which is what proves the mount rather than a neighbouring route.
+func TestBuildWebMountsTheSyncSeam(t *testing.T) {
+	cfg := &config.Config{BaseURL: "http://127.0.0.1:0", Env: config.EnvDev}
+	sessions := web.NewSessionService(&pinSessionStore{}, web.SessionConfig{
+		TTL: time.Hour, BaseURL: cfg.BaseURL, Env: cfg.Env,
+	})
+	minted, err := sessions.SignIn(t.Context(), "user-pin")
+	if err != nil {
+		t.Fatalf("SignIn() = %v, want a session id", err)
+	}
+
+	handler, err := buildWeb(&store.PG{}, sessions, nil, nil, nil, nil,
+		server.NewControlStreams(), nil, cfg, quietLogger())
+	if err != nil {
+		t.Fatalf("buildWeb() = %v, want no error over a *store.PG", err)
+	}
+	if handler == nil {
+		t.Fatal("buildWeb() over a *store.PG = nil, want the website")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/sync/vault-key", nil)
+	req.AddCookie(&http.Cookie{Name: "lever_session", Value: minted})
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code == http.StatusServiceUnavailable {
+		t.Errorf("GET /sync/vault-key = 503 (body %q): buildWeb's WebsiteConfig literal must "+
+			"carry a non-nil Sync seam. A nil seam answers 503 from the handler's first line for "+
+			"EVERY caller rather than only the no-database ones. Over a *store.PG the seam is "+
+			"built and the pool-less store answers a wrapped store error as a 500, which is the "+
+			"mounted-and-working answer.", rec.Body.String())
+	}
+	if rec.Code == http.StatusNotFound || rec.Code == http.StatusMethodNotAllowed {
+		t.Errorf("GET /sync/vault-key = %d (body %q), want the route mounted: buildWeb must "+
+			"register the delivery route through web.NewRouter", rec.Code, rec.Body.String())
+	}
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("GET /sync/vault-key over a pool-less *store.PG = %d (body %q), want 500: the "+
+			"mounted seam reaches the store, which answers ErrDisabled and the handler answers "+
+			"its fixed 500 — not a 503 from a missing collaborator", rec.Code, rec.Body.String())
+	}
+}
+
+// TestBuildWebMountsTheSyncSeamOnTheOtherSyncRoutes pins the same property on
+// the two routes that already used the seam: the metadata table and the
+// ciphertext export must not answer 503 merely because a collaborator was
+// omitted from the literal. A nil seam would answer 503 from each handler's
+// first line for EVERY caller; a mounted one reaches the pool-less store and
+// answers a store error as a 500.
+func TestBuildWebMountsTheSyncSeamOnTheOtherSyncRoutes(t *testing.T) {
+	cfg := &config.Config{BaseURL: "http://127.0.0.1:0", Env: config.EnvDev}
+	sessions := web.NewSessionService(&pinSessionStore{}, web.SessionConfig{
+		TTL: time.Hour, BaseURL: cfg.BaseURL, Env: cfg.Env,
+	})
+	minted, err := sessions.SignIn(t.Context(), "user-pin")
+	if err != nil {
+		t.Fatalf("SignIn() = %v, want a session id", err)
+	}
+
+	handler, err := buildWeb(&store.PG{}, sessions, nil, nil, nil, nil,
+		server.NewControlStreams(), nil, cfg, quietLogger())
+	if err != nil {
+		t.Fatalf("buildWeb() = %v, want no error over a *store.PG", err)
+	}
+	if handler == nil {
+		t.Fatal("buildWeb() over a *store.PG = nil, want the website")
+	}
+
+	for _, path := range []string{"/sync", "/sync/export"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(&http.Cookie{Name: "lever_session", Value: minted})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code == http.StatusServiceUnavailable {
+			t.Errorf("GET %s = 503 (body %q): buildWeb's WebsiteConfig literal must carry a "+
+				"non-nil Sync seam for this route too. A nil seam answers 503 from the handler's "+
+				"first line for EVERY caller; over a *store.PG the seam is built and the pool-less "+
+				"store answers a wrapped store error as a 500.", path, rec.Body.String())
+		}
+		if rec.Code == http.StatusNotFound || rec.Code == http.StatusMethodNotAllowed {
+			t.Errorf("GET %s = %d (body %q), want the route mounted through web.NewRouter",
+				path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
 // TestBuildWebLeavesThePreferencesSeamNilWithoutAKey pins the other half of the mount:
 // a deployment with no LEVER_SETTINGS_MASTER_KEY cannot seal a credential, so the seam
 // is a real nil and the page answers 503 — not a typed-nil interface that would panic

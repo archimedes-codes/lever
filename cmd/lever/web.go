@@ -574,6 +574,14 @@ func buildWeb(
 		// Devices and Protection splits that run in two and the literal stops
 		// reading as one list.
 		Settings: settingsViewFor(pg, settings, cfg),
+		// Sync is nil EXACTLY WHEN there is no database, because syncViewFor's
+		// only nil cause is a nil *store.PG and buildWeb has already asserted the
+		// store down to *store.PG above. The same adapter serves the metadata
+		// table, the ciphertext export and the wrapped-key delivery route, so the
+		// website and the API cannot disagree about whether there is a sync
+		// collaborator. It sits after Settings because gofmt aligns a run of keys
+		// per comment group: a comment between them splits that run in two.
+		Sync: syncViewFor(pg),
 		// Preferences is nil EXACTLY WHEN the deployment has no way to manage a
 		// per-user notification credential — no database, no settings service, or
 		// no notification cipher — because it is built from the SAME values the

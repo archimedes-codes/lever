@@ -26,7 +26,7 @@
 // `user_id = $1` in the pull and the EXISTS, and — for the upsert, which has no
 // WHERE clause at all — user_id as the write key in the column list and the
 // first column of the conflict target. store_sync.go's header carries the count
-// (eight statements across the two sync stores, three of them upserts) and why
+// (nine statements across the two sync stores, three of them upserts) and why
 // the upserts need no WHERE.
 //
 // THE FOURTH STATEMENT IN THIS FILE IS NOT A FOURTH MEMBER OF THAT SET, and the
