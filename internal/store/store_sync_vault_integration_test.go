@@ -76,6 +76,15 @@ func TestVaultKeyRoundTrips(t *testing.T) {
 		t.Errorf("ReadWrappedVaultKey before any write = (%x, %v), want nil and false: "+
 			"a miss is the state a first write arrives in", wrapped, found)
 	}
+	bundle, found, err := pg.ReadVaultKeyBundle(ctx, user)
+	if err != nil {
+		t.Fatalf("ReadVaultKeyBundle before any write returned an error: %v", err)
+	}
+	if found || bundle.KDFParams != "" || bundle.KDFVersion != 0 ||
+		bundle.KDFSalt != nil || bundle.WrappedKey != nil {
+		t.Errorf("ReadVaultKeyBundle before any write = (%+v, %v), want a zero bundle and "+
+			"false: a miss is the state a first write arrives in", bundle, found)
+	}
 
 	// THE FIRST WRITE IS THE UPSERT'S CREATE ARM. sync_vault_keys has a PRIMARY KEY
 	// on user_id and no seed row, so a bare INSERT would collide on the second write
@@ -98,6 +107,29 @@ func TestVaultKeyRoundTrips(t *testing.T) {
 	if !found || !bytes.Equal(wrapped, []byte("wrapped-key-material")) {
 		t.Errorf("ReadWrappedVaultKey after the first write = (%q, %v), want the first key's bytes whole and true",
 			string(wrapped), found)
+	}
+
+	// THE BUNDLE AFTER THE FIRST WRITE: the wrapped key and all three derivation
+	// inputs from ONE row version, exactly as the first write stored them.
+	bundle, found, err = pg.ReadVaultKeyBundle(ctx, user)
+	if err != nil {
+		t.Fatalf("ReadVaultKeyBundle after the first write returned an error: %v", err)
+	}
+	if !found {
+		t.Fatalf("ReadVaultKeyBundle after the first write = found false, want a row")
+	}
+	if bundle.KDFParams != params1 {
+		t.Errorf("bundle kdf_params = %q, want %q verbatim", bundle.KDFParams, params1)
+	}
+	if bundle.KDFVersion != 1 {
+		t.Errorf("bundle kdf_version = %d, want 1", bundle.KDFVersion)
+	}
+	if !bytes.Equal(bundle.KDFSalt, salt1) {
+		t.Errorf("bundle kdf_salt = %x, want %x whole", bundle.KDFSalt, salt1)
+	}
+	if !bytes.Equal(bundle.WrappedKey, []byte("wrapped-key-material")) {
+		t.Errorf("bundle wrapped_key = %q, want the first key's bytes whole",
+			string(bundle.WrappedKey))
 	}
 	if row.KDFParams != params1 {
 		t.Errorf("kdf_params = %q, want %q verbatim", row.KDFParams, params1)
@@ -129,6 +161,31 @@ func TestVaultKeyRoundTrips(t *testing.T) {
 	if !found || !bytes.Equal(wrapped, []byte("wrapped-key-material-2")) {
 		t.Errorf("ReadWrappedVaultKey after the replacement = (%q, %v), want the second key's bytes whole and true",
 			string(wrapped), found)
+	}
+
+	// THE BUNDLE AFTER THE REPLACEMENT: all four values from the SECOND row, not
+	// a mixture of the first row's inputs with the second row's key. A read that
+	// combined two queries could observe exactly that mixture during a replacement.
+	bundle, found, err = pg.ReadVaultKeyBundle(ctx, user)
+	if err != nil {
+		t.Fatalf("ReadVaultKeyBundle after the replacement returned an error: %v", err)
+	}
+	if !found {
+		t.Fatalf("ReadVaultKeyBundle after the replacement = found false, want a row")
+	}
+	if bundle.KDFParams != params2 {
+		t.Errorf("bundle kdf_params after the replacement = %q, want %q", bundle.KDFParams, params2)
+	}
+	if bundle.KDFVersion != 2 {
+		t.Errorf("bundle kdf_version after the replacement = %d, want 2", bundle.KDFVersion)
+	}
+	if !bytes.Equal(bundle.KDFSalt, salt2) {
+		t.Errorf("bundle kdf_salt after the replacement = %x, want %x: a mixture of the "+
+			"first and second rows would fail here", bundle.KDFSalt, salt2)
+	}
+	if !bytes.Equal(bundle.WrappedKey, []byte("wrapped-key-material-2")) {
+		t.Errorf("bundle wrapped_key after the replacement = %q, want the second key's "+
+			"bytes whole", string(bundle.WrappedKey))
 	}
 	if row.KDFParams != params2 {
 		t.Errorf("kdf_params after the replacement = %q, want %q", row.KDFParams, params2)
@@ -203,6 +260,15 @@ func TestVaultKeyRowIsScopedToItsOwner(t *testing.T) {
 		t.Errorf("ReadWrappedVaultKey(owner) = (%q, %v), want the owner's own key bytes and true",
 			string(wrappedA), found)
 	}
+	bundleA, found, err := pg.ReadVaultKeyBundle(ctx, owner)
+	if err != nil {
+		t.Fatalf("ReadVaultKeyBundle(owner) returned an error: %v", err)
+	}
+	if !found || !bytes.Equal(bundleA.KDFSalt, saltA) ||
+		!bytes.Equal(bundleA.WrappedKey, []byte("key-a")) {
+		t.Errorf("ReadVaultKeyBundle(owner) = (%+v, %v), want the owner's own salt %x and key bytes",
+			bundleA, found, saltA)
+	}
 	rowB, found, err := pg.ReadVaultKey(ctx, other)
 	if err != nil {
 		t.Fatalf("ReadVaultKey(other) returned an error: %v", err)
@@ -217,6 +283,16 @@ func TestVaultKeyRowIsScopedToItsOwner(t *testing.T) {
 	if !found || !bytes.Equal(wrappedB, []byte("key-b")) {
 		t.Errorf("ReadWrappedVaultKey(other) = (%q, %v), want the other user's own key bytes and true",
 			string(wrappedB), found)
+	}
+	bundleB, found, err := pg.ReadVaultKeyBundle(ctx, other)
+	if err != nil {
+		t.Fatalf("ReadVaultKeyBundle(other) returned an error: %v", err)
+	}
+	if !found || !bytes.Equal(bundleB.KDFSalt, saltB) ||
+		!bytes.Equal(bundleB.WrappedKey, []byte("key-b")) {
+		t.Errorf("ReadVaultKeyBundle(other) = (%+v, %v), want the other user's own salt %x "+
+			"and key bytes — the owner's bundle must never be answerable for this user",
+			bundleB, found, saltB)
 	}
 
 	// A user who never wrote one is a MISS even though two other users have rows.
@@ -237,5 +313,14 @@ func TestVaultKeyRowIsScopedToItsOwner(t *testing.T) {
 	if found || wrappedAbsent != nil {
 		t.Errorf("ReadWrappedVaultKey(absent) = (%q, %v), want nil and false: another "+
 			"user's wrapped key must never be answerable for this one", string(wrappedAbsent), found)
+	}
+	bundleAbsent, found, err := pg.ReadVaultKeyBundle(ctx, absent)
+	if err != nil {
+		t.Fatalf("ReadVaultKeyBundle(absent) returned an error: %v", err)
+	}
+	if found || bundleAbsent.KDFSalt != nil || bundleAbsent.WrappedKey != nil ||
+		bundleAbsent.KDFParams != "" || bundleAbsent.KDFVersion != 0 {
+		t.Errorf("ReadVaultKeyBundle(absent) = (%+v, %v), want a zero bundle and false: "+
+			"another user's bundle must never be answerable for this one", bundleAbsent, found)
 	}
 }

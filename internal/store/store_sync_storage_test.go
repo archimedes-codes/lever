@@ -154,7 +154,7 @@ func TestSyncStorageStatementSplitsTheThreeSizes(t *testing.T) {
 // store_sync_test.go: TestSyncStatementsOwnTheirUser enumerates the six
 // statements an ownership predicate is a rule FOR, and this is the statement
 // that is deliberately not in that set. Pinning it here keeps the two halves of
-// one rule in one file, so a reader adding a seventh tenant-scoped statement and
+// one rule in one file, so a reader adding an eleventh tenant-scoped statement and
 // a reader adding a second catalog probe meet the same sentence.
 //
 // WHAT IT PINS IS A COUNT AND AN ENUMERATION, and the first version of this test
@@ -162,14 +162,14 @@ func TestSyncStorageStatementSplitsTheThreeSizes(t *testing.T) {
 // the loop, whether the KEY equalled "selectSyncStorageStatSQL" — a string that
 // cannot be in a literal written out with those six keys, so the branch was
 // unreachable and the loop was decoration. The rule it was reaching for is real
-// and it is store_sync.go's header, which counts "THE NINE … PLUS ONE catalog
+// and it is store_sync.go's header, which counts "THE TEN … PLUS ONE catalog
 // probe", so what is pinned here is that count: the sync statements are exactly
-// these nine and this tenth, and a TENTH tenant-scoped statement or a SECOND
-// probe reddens it. The nine are enumerated in full rather than derived from the
+// these ten and this eleventh, and an ELEVENTH tenant-scoped statement or a SECOND
+// probe reddens it. The ten are enumerated in full rather than derived from the
 // two tests that own them, because a set built by copying those tests' maps would
 // be red one way and green the other depending on whether the copy happened to
 // include the probe — and the sentence this exists to keep has to fail if the
-// nine become ten.
+// ten become eleven.
 //
 // HOW THE SET IS ENUMERATED, since it cannot be a map literal: the sync stores are
 // FOUR FILES and the statements are unexported constants, so there is no runtime
@@ -185,8 +185,8 @@ func TestSyncStorageStatementSplitsTheThreeSizes(t *testing.T) {
 // Together the two leave no edit that can make this statement look scoped
 // without reddening something.
 func TestSyncStorageStatIsTheStatementWithoutTheTenantPredicate(t *testing.T) {
-	// THE NINE, spelled as store_sync.go's header spells them: six over the records
-	// and the sequence, three over the vault key.
+	// THE TEN, spelled as store_sync.go's header spells them: six over the records
+	// and the sequence, four over the vault key.
 	wantSyncStatements := map[string]bool{
 		"allocateSyncVersionsSQL":    true, // store_sync.go
 		"selectSyncManifestSQL":      true, // store_sync_manifest.go
@@ -197,10 +197,11 @@ func TestSyncStorageStatIsTheStatementWithoutTheTenantPredicate(t *testing.T) {
 		"selectVaultKeySQL":          true, // store_sync_vault.go
 		"selectWrappedVaultKeySQL":   true,
 		"upsertVaultKeySQL":          true,
+		"selectVaultKeyBundleSQL":    true,
 	}
 
-	// AND THE TENTH, which is this file's subject and is counted apart rather than
-	// folded into the nine.
+	// AND THE ELEVENTH, which is this file's subject and is counted apart rather than
+	// folded into the ten.
 	const probe = "selectSyncStorageStatSQL"
 
 	found := map[string]bool{}
@@ -215,20 +216,20 @@ func TestSyncStorageStatIsTheStatementWithoutTheTenantPredicate(t *testing.T) {
 		}
 	}
 
-	// A statement the nine do not name is a TENTH tenant-scoped statement, and the
+	// A statement the ten do not name is an ELEVENTH tenant-scoped statement, and the
 	// probe is the one exception the header allows. Both halves of that sentence are
 	// the rule, so both are asserted.
 	for name := range found {
 		if !wantSyncStatements[name] && name != probe {
-			t.Errorf("%s is a sync statement that is neither one of the nine nor the "+
-				"catalog probe: store_sync.go's header counts \"the nine plus one\", and a "+
-				"tenth member of either set has to be counted in that sentence rather "+
+			t.Errorf("%s is a sync statement that is neither one of the ten nor the "+
+				"catalog probe: store_sync.go's header counts \"the ten plus one\", and a "+
+				"eleventh member of either set has to be counted in that sentence rather "+
 				"than discovered by a reader auditing the tenant boundary", name)
 		}
 	}
 	for name := range wantSyncStatements {
 		if !found[name] {
-			t.Errorf("%s is one of the nine in store_sync.go's header but no longer exists "+
+			t.Errorf("%s is one of the ten in store_sync.go's header but no longer exists "+
 				"as a constant in the four sync files: the header's count is now wrong, and "+
 				"so is TestSyncStatementsOwnTheirUser's map, which is where its ownership "+
 				"predicate is pinned", name)
@@ -236,7 +237,7 @@ func TestSyncStorageStatIsTheStatementWithoutTheTenantPredicate(t *testing.T) {
 	}
 	if !found[probe] {
 		t.Errorf("%s is gone from store_sync_records_sql.go: the catalog probe is the "+
-			"tenth statement this test exists to keep apart from the nine, and its "+
+			"eleventh statement this test exists to keep apart from the ten, and its "+
 			"absence is a different fact from its presence in the wrong set", probe)
 	}
 

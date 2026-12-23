@@ -58,13 +58,22 @@ func TestVaultKeyMethodsRejectADisconnectedStore(t *testing.T) {
 		t.Errorf("ReadWrappedVaultKey() returned data alongside the error: wrappedKey=%x found=%v", wrappedKey, found)
 	}
 
+	bundle, found, err := p.ReadVaultKeyBundle(ctx, "user-1")
+	if !errors.Is(err, ErrDisabled) {
+		t.Errorf("ReadVaultKeyBundle() err = %v, want ErrDisabled", err)
+	}
+	if found || bundle.KDFParams != "" || bundle.KDFVersion != 0 ||
+		bundle.KDFSalt != nil || bundle.WrappedKey != nil {
+		t.Errorf("ReadVaultKeyBundle() returned data alongside the error: bundle=%+v found=%v", bundle, found)
+	}
+
 	err = p.WriteVaultKey(ctx, "user-1", `{"iterations":600000}`, 1, []byte("salt"), []byte("key"))
 	if !errors.Is(err, ErrDisabled) {
 		t.Errorf("WriteVaultKey() err = %v, want ErrDisabled", err)
 	}
 }
 
-// TestVaultKeyMethodShapesArePinned asserts the three method signatures against
+// TestVaultKeyMethodShapesArePinned asserts the four method signatures against
 // ordinary function literals, on TestSyncMethodShapesArePinned's pattern: a
 // method value's type does NOT carry the receiver, so each literal is a plain
 // function of (ctx, …), and a change to either side reads as a diff.
@@ -90,6 +99,10 @@ func TestVaultKeyMethodShapesArePinned(t *testing.T) {
 	if wrappedRead != wantReadWrappedVaultKeyShape {
 		t.Errorf("ReadWrappedVaultKey has type %v, want %v", wrappedRead, wantReadWrappedVaultKeyShape)
 	}
+	bundleRead := reflect.TypeOf(p.ReadVaultKeyBundle)
+	if bundleRead != wantReadVaultKeyBundleShape {
+		t.Errorf("ReadVaultKeyBundle has type %v, want %v", bundleRead, wantReadVaultKeyBundleShape)
+	}
 }
 
 // The expected method types, spelled as ordinary function literals.
@@ -109,6 +122,14 @@ var (
 	wantReadWrappedVaultKeyShape = reflect.TypeOf(
 		func(context.Context, string) ([]byte, bool, error) {
 			return nil, false, nil
+		})
+
+	// The bundle read returns the wrapped key AND all three derivation inputs
+	// from one row version, the miss as a bool, and an error. The bool is a value
+	// rather than a sentinel or a nil check, matching ReadVaultKey's miss contract.
+	wantReadVaultKeyBundleShape = reflect.TypeOf(
+		func(context.Context, string) (VaultKeyBundle, bool, error) {
+			return VaultKeyBundle{}, false, nil
 		})
 
 	// The write takes params, the version, the SALT and then the wrapped key, in
@@ -183,6 +204,57 @@ func TestWrappedVaultKeyReadSelectsOnlyTheWrappedKey(t *testing.T) {
 	}
 }
 
+// TestVaultKeyBundleReadSelectsTheWholeRow pins the bundle statement's
+// projection: the wrapped key AND all three derivation inputs, in the scan
+// order ReadVaultKeyBundle uses, with the ownership predicate on the primary
+// key. The bundle is the explicit key-leaving path for a native device, so the
+// statement must select everything the device needs in ONE query — a read that
+// split the key from the inputs across two queries could observe different row
+// versions during a replacement.
+func TestVaultKeyBundleReadSelectsTheWholeRow(t *testing.T) {
+	sql := selectVaultKeyBundleSQL
+
+	upper := strings.ToUpper(sql)
+	selectAt := strings.Index(upper, "SELECT")
+	fromAt := strings.Index(upper, "FROM")
+	if selectAt < 0 || fromAt < 0 || fromAt < selectAt {
+		t.Fatalf("selectVaultKeyBundleSQL has no SELECT…FROM shape:\n%s", sql)
+	}
+	projection := strings.ToLower(sql[selectAt+len("SELECT") : fromAt])
+	for _, want := range []string{"kdf_params", "kdf_version", "kdf_salt", "wrapped_key"} {
+		if !strings.Contains(projection, want) {
+			t.Errorf("selectVaultKeyBundleSQL does not project %s; a native device cannot "+
+				"derive and open the wrapped key without it:\n%s", want, sql)
+		}
+	}
+	for _, unwanted := range []string{"user_id", "created_at"} {
+		if strings.Contains(projection, unwanted) {
+			t.Errorf("selectVaultKeyBundleSQL selects %s along with the row's values; the "+
+				"bundle carries only the four values the device needs:\n%s", unwanted, sql)
+		}
+	}
+	if !strings.Contains(sql, "FROM sync_vault_keys") {
+		t.Errorf("selectVaultKeyBundleSQL does not read sync_vault_keys:\n%s", sql)
+	}
+	if !strings.Contains(sql, "WHERE user_id = $1") {
+		t.Errorf("selectVaultKeyBundleSQL lacks the owner predicate WHERE user_id = $1:\n%s", sql)
+	}
+	// The projection order is the scan order: params, version, salt, then the key.
+	order := []string{"kdf_params", "kdf_version", "kdf_salt", "wrapped_key"}
+	previous := -1
+	for _, column := range order {
+		at := strings.Index(projection, column)
+		if at < 0 {
+			t.Fatalf("selectVaultKeyBundleSQL's projection omits %s:\n%s", column, sql)
+		}
+		if at <= previous {
+			t.Errorf("selectVaultKeyBundleSQL projects %s out of order; ReadVaultKeyBundle "+
+				"scans params, version, salt, wrapped_key:\n%s", column, sql)
+		}
+		previous = at
+	}
+}
+
 // TestVaultKeyWriteReplacesEveryColumn pins the upsert's DO UPDATE arm, and the
 // reason is a failure no error message would surface: a replacement that updated
 // the wrapped key but not the salt would leave a row whose params and salt
@@ -241,6 +313,7 @@ func TestVaultKeyStatementsOwnTheirUser(t *testing.T) {
 	for name, sql := range map[string]string{
 		"selectVaultKeySQL":        selectVaultKeySQL,
 		"selectWrappedVaultKeySQL": selectWrappedVaultKeySQL,
+		"selectVaultKeyBundleSQL":  selectVaultKeyBundleSQL,
 		"upsertVaultKeySQL":        upsertVaultKeySQL,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -268,6 +341,8 @@ func TestVaultKeySaltIsNeverNamedInAnError(t *testing.T) {
 		`fmt.Errorf("store: read vault key: %w", err)`,
 		`fmt.Errorf("store: read wrapped vault key: %w", ErrDisabled)`,
 		`fmt.Errorf("store: read wrapped vault key: %w", err)`,
+		`fmt.Errorf("store: read vault key bundle: %w", ErrDisabled)`,
+		`fmt.Errorf("store: read vault key bundle: %w", err)`,
 		`fmt.Errorf("store: write vault key: %w", err)`,
 	} {
 		if !strings.Contains(src, want) {
