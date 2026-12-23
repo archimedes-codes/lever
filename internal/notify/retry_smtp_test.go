@@ -71,6 +71,46 @@ func TestRetryDoesNotReAttemptAPermanentRefusal(t *testing.T) {
 	}
 }
 
+// TestRetryPostDataStaysTerminalAndCarriesNoRetryAfterFloor pins the queued
+// post-DATA behaviour that Task 2 must NOT change: a failure at or after DATA
+// is terminal for the synchronous decorator (zero duplicates), and it must not
+// acquire a RetryAfter floor from the queue policy work. The queued path's
+// at-least-once policy lives in queue_policy.go and is untouched here.
+func TestRetryPostDataStaysTerminalAndCarriesNoRetryAfterFloor(t *testing.T) {
+	f := startFakeSMTP(t)
+	f.failWith("DATA", 552)
+	n := NewRetry(newEmailOver(t, f, "", ""), 3, 0)
+	n.sleepForTests = func(context.Context, time.Duration) error { return nil }
+
+	err := n.Send(t.Context(), testMessage())
+	if err == nil {
+		t.Fatal("Retry.Send() against a post-DATA refusal returned nil, want the failure reported")
+	}
+	if !errors.Is(err, errDataAccepted) {
+		t.Errorf("Retry.Send() = %v, want the post-DATA marker to survive the wrap", err)
+	}
+	// The post-DATA failure is terminal: retryable() must say false, and the
+	// outcome the queue would read must not carry a retry floor that could
+	// resurrect a duplicate.
+	if retryable(err) {
+		t.Errorf("retryable(%v) = true, want false: a post-DATA failure is terminal", err)
+	}
+	outcome := outcomeFromError(err)
+	if outcome.RetryAfter != 0 {
+		t.Errorf("RetryAfter = %v, want 0: a post-DATA terminal failure carries no retry floor", outcome.RetryAfter)
+	}
+
+	datas := 0
+	for _, cmd := range f.transcript() {
+		if strings.ToUpper(cmd) == "DATA" {
+			datas++
+		}
+	}
+	if datas != 1 {
+		t.Errorf("relay saw %d DATA commands, want exactly 1: a post-DATA failure is terminal", datas)
+	}
+}
+
 // TestRetryNeverReAttemptsAfterDataIsAccepted is the terminal rule, proven
 // against the real transport rather than a stand-in: a 550 to the DATA command
 // means the relay took the body and then refused it, and a re-attempt could

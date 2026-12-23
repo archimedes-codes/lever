@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -25,6 +26,8 @@ import (
 // "ok" and PARSES NOTHING. A json.Decoder on it returns "invalid character 'o'",
 // which looks exactly like a transport error and would be classified retryable by
 // retry.go's io.ErrUnexpectedEOF-adjacent arms — trap 1 in httpclassify.go's doc.
+// The REQUEST, though, is JSON: Slack's documented incoming-webhook contract is
+// application/json with a {"text": ...} object, and slackPayload is that shape.
 //
 // NO RATE CONSTANT IS ENCODED. Slack publishes one message per second per channel
 // and answers a burst with 429 plus a Retry-After header whose documented example
@@ -50,6 +53,16 @@ type Slack struct {
 // slackOKBody is Slack's entire success response. It is compared, never parsed.
 const slackOKBody = slackOK
 
+// slackPayload is the body lever posts to Slack's incoming webhook. Slack's
+// documented contract is application/json with a {"text": ...} object; a bare
+// text/plain body is a documentation mismatch that a loopback fixture cannot
+// catch and only the content type and JSON shape can. The struct has exactly one
+// field because a webhook message object is large and lever has one thing to say.
+type slackPayload struct {
+	// Text is the rendered message, markup-escaped by renderSlackContent.
+	Text string `json:"text"`
+}
+
 // NewSlack returns a Slack notifier for the given incoming-webhook URL.
 //
 // An empty URL produces a notifier whose Send answers ErrChannelDisabled rather
@@ -74,10 +87,17 @@ func NewSlack(webhookURL string) *Slack {
 // The response is classified by classifyTransport and then compared to "ok" — in
 // that order, because a 429's body is JSON and a 200's is not.
 //
-// Slack's incoming webhooks accept a plain-text body rather than JSON, so lever
-// posts the rendered content and nothing else: there is no channel field to set, no
-// thread to reply in and no icon to choose. That is the whole of what this channel
-// offers, and it is why the subject and the body are joined rather than composed.
+// THE REQUEST IS application/json WITH A {"text": ...} OBJECT, which is Slack's
+// documented incoming-webhook contract. An earlier version posted a bare
+// text/plain body; that was a documentation mismatch rather than proof of a live
+// failure, and the JSON shape is what the vendor documents.
+//
+// THE VERDICT IS STRICT AND LIVES HERE, NOT IN THE SHARED CLASSIFIER: success is
+// HTTP 200 with the TRIMMED body "ok" and nothing else. A 204, a 201, or a 200
+// whose body is not "ok" is not a delivery. The shared verdict200 keeps its
+// 204-is-success behaviour because Discord's legitimate wait=false answer is a
+// 204 with no body; Slack enforces its own 200 + "ok" rule in this method before
+// delegating to the shared classification for the non-2xx statuses.
 func (s *Slack) Send(ctx context.Context, msg Message) error {
 	if err := msg.Validate(); err != nil {
 		return err
@@ -101,22 +121,33 @@ func (s *Slack) Send(ctx context.Context, msg Message) error {
 		}
 	}
 
-	resp, body, err := httpPostWith(ctx, "slack", slackHost, destination, "text/plain; charset=utf-8",
-		strings.NewReader(renderSlackContent(msg)), s.httpClient())
+	payload, err := json.Marshal(slackPayload{Text: renderSlackContent(msg)})
+	if err != nil {
+		return &channelError{
+			channel: "slack",
+			out:     QueueOutcome{Cause: CauseValidate},
+			text:    "notify: slack: the message could not be encoded",
+		}
+	}
+
+	resp, body, err := httpPostWith(ctx, "slack", slackHost, destination, "application/json",
+		strings.NewReader(string(payload)), s.httpClient())
 	if err != nil {
 		return err
 	}
 	// The response body is closed on EVERY path out of this function; see
 	// discord.go's note on the same defer.
 	defer func() { _ = resp.Body.Close() }()
-	// Trap 1, in its true order: Slack's success body is the two bytes "ok" and is
-	// NOT JSON, so the comparison runs BEFORE any body-decoding verdict and a real
-	// "ok" is a success no matter what a decoder would have made of it. The
-	// classifier's 2xx arm is asked only once the body is NOT "ok": at that point
-	// the body is either a non-2xx (the classifier owns the verdict) or a 2xx whose
-	// body is neither "ok" nor readable JSON, and the catch-all retries rather than
-	// reporting a delivery that may not have happened.
-	if strings.TrimSpace(string(body)) == slackOKBody && resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+	// THE STRICT VERDICT, BEFORE any shared classification: only HTTP 200 with
+	// the trimmed body "ok" is a delivery. A 204 has no body and is not success
+	// here (Discord owns that semantics); a 201/202 with "ok" is not the
+	// documented answer either. Trap 1 still holds: the comparison runs BEFORE
+	// any body-decoding verdict, because Slack's success body is not JSON. Every
+	// other status/body pair falls through to the shared classifier, which owns
+	// the non-2xx statuses and the 2xx bodies that are neither "ok" nor a
+	// delivery — the catch-all retries rather than reporting a delivery that may
+	// not have happened.
+	if resp.StatusCode == http.StatusOK && strings.TrimSpace(string(body)) == slackOKBody {
 		return nil
 	}
 	if _, err := classifyTransport("slack", resp, nil, body, resp.Header, CauseTransport); err != nil {

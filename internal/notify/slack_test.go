@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -34,7 +35,11 @@ func slackMessage() Message {
 }
 
 // TestSlackHappyPathIsOK proves the success case: a 200 whose body is the two
-// bytes "ok", compared and not parsed.
+// bytes "ok", compared and not parsed. It also pins the REQUEST SHAPE: Slack's
+// incoming webhooks take application/json with a {"text": ...} object, not a
+// bare text/plain body. The two are easy to confuse — a plain-text post "works"
+// against a loopback fixture that accepts anything, and only this assertion
+// catches the documentation mismatch.
 func TestSlackHappyPathIsOK(t *testing.T) {
 	fake := newFakeChannel(t, fakeChannelResponse{status: http.StatusOK, body: slackOK})
 	channel := NewSlack("https://hooks.slack.com/services/T00000000/B00000000/" + secretFixture)
@@ -50,11 +55,65 @@ func TestSlackHappyPathIsOK(t *testing.T) {
 	if call.method != http.MethodPost {
 		t.Errorf("method = %s, want POST", call.method)
 	}
-	if !strings.HasPrefix(call.contentType, "text/plain") {
-		t.Errorf("Content-Type = %q, want a text/plain form", call.contentType)
+	if call.contentType != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json — Slack's documented contract", call.contentType)
 	}
-	if !strings.Contains(call.body, "Session finished") || !strings.Contains(call.body, "The build completed.") {
-		t.Errorf("the posted body carries neither the subject nor the body: %q", call.body)
+	var payload slackPayload
+	if err := json.Unmarshal([]byte(call.body), &payload); err != nil {
+		t.Fatalf("the posted body is not the JSON lever claims: %v", err)
+	}
+	if !strings.Contains(payload.Text, "Session finished") || !strings.Contains(payload.Text, "The build completed.") {
+		t.Errorf("the posted text carries neither the subject nor the body: %q", payload.Text)
+	}
+	// The escaping survives the JSON round trip: Slack renders the text as
+	// markup, so "&", "<" and ">" are entities in the posted text.
+	escaped := renderSlackContent(Message{To: "C1", Subject: "a & b", Body: "<x>", Kind: KindQuestion})
+	if !strings.Contains(escaped, "&amp;") || !strings.Contains(escaped, "&lt;x&gt;") {
+		t.Errorf("renderSlackContent lost the markup escaping: %q", escaped)
+	}
+}
+
+// TestSlackOnlyA200WithOKIsSuccess pins the strict verdict: Slack's success is
+// HTTP 200 with the trimmed body "ok" and NOTHING ELSE. A 204, a 201, or a 200
+// whose body is not "ok" must not mark delivery. The shared verdict200 keeps its
+// 204-is-success behaviour for Discord's legitimate wait=false answer, so this
+// strictness lives in Slack's own Send rather than in the shared classifier.
+func TestSlackOnlyA200WithOKIsSuccess(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"a 204 has no body and is not success", http.StatusNoContent, ""},
+		{"a 201 with ok is not success", http.StatusCreated, slackOK},
+		{"a 202 with ok is not success", http.StatusAccepted, slackOK},
+		{"a 200 with an empty body is not success", http.StatusOK, ""},
+		{"a 200 with a JSON ok:false is not success", http.StatusOK, `{"ok":false}`},
+		{"a 200 with a non-ok body is not success", http.StatusOK, "not ok"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeChannel(t, fakeChannelResponse{status: tc.status, body: tc.body})
+			channel := NewSlack("https://hooks.slack.com/services/T0/B0/" + secretFixture)
+			fake.serveSlack(t, channel)
+
+			err := channel.Send(context.Background(), slackMessage())
+			if err == nil {
+				t.Fatalf("Send over a %d with body %q was treated as a success", tc.status, tc.body)
+			}
+			assertNoSecrets(t, []error{err})
+		})
+	}
+
+	// The positive control: a 200 whose TRIMMED body is exactly "ok" succeeds —
+	// padding around the two bytes is whitespace, not a different verdict.
+	for _, body := range []string{slackOK, " ok ", "ok\n", "\nok\n"} {
+		fake := newFakeChannel(t, fakeChannelResponse{status: http.StatusOK, body: body})
+		channel := NewSlack("https://hooks.slack.com/services/T0/B0/" + secretFixture)
+		fake.serveSlack(t, channel)
+		if err := channel.Send(context.Background(), slackMessage()); err != nil {
+			t.Errorf("Send over a 200 with body %q failed: %v", body, err)
+		}
 	}
 }
 

@@ -63,9 +63,18 @@ type rewrapOptions struct {
 	limit      int
 	cursor     string
 	dryRun     bool
-	loadedCfg  *config.Config // non-nil once resolveKeys called config.Load()
-	stdout     io.Writer
-	stderr     io.Writer
+	// notificationCursor is the composite "user_id/channel" resume point for
+	// the notification-credentials walk, and notificationCredentials requests
+	// that walk explicitly. The two are independent of the settings -cursor:
+	// the settings walk keeps its own resume point verbatim, and the
+	// notification walk runs when EITHER flag is present (a cursor without
+	// the flag would otherwise be silently ignored, which is the worse
+	// operator mistake).
+	notificationCursor      string
+	notificationCredentials bool
+	loadedCfg               *config.Config // non-nil once resolveKeys called config.Load()
+	stdout                  io.Writer
+	stderr                  io.Writer
 }
 
 // parseRewrapFlags parses the subcommand's flags into rewrapOptions, with the
@@ -97,6 +106,12 @@ func parseRewrapFlags(args []string) (*rewrapOptions, error) {
 		"resume point: the last user_id fully processed")
 	dryRun := fs.Bool("dry-run", false,
 		"open and report, write nothing")
+	notificationCredentials := fs.Bool("notification-credentials", false,
+		"also re-wrap the per-user notification credentials (notification_credentials), "+
+			"sealed under the same master key in the notification cipher domain")
+	notificationCursor := fs.String("notification-cursor", "",
+		"resume point for the notification-credentials walk: the last row fully processed, "+
+			"as user_id/channel (the empty value starts the walk)")
 
 	if err := fs.Parse(args); err != nil {
 		// The error is flag's own and carries no flag VALUE (a parse error
@@ -116,15 +131,62 @@ func parseRewrapFlags(args []string) (*rewrapOptions, error) {
 	oldRaw, oldPresent := lookupRewrapKey(*oldKeyFlag, envRewrapOldKey)
 	newRaw, newPresent := lookupRewrapKey(*newKeyFlag, envRewrapNewKey)
 
+	// A malformed composite cursor is refused HERE, at parse time: before any
+	// key resolution and before any store open, which is the cheapest possible
+	// failure and the one that cannot echo a secret. The refusal names the
+	// flag and never the value — a resume point is operator input, and echoing
+	// it into an error is how a secret could ride into a log line.
+	notificationWalkRequested := *notificationCredentials || *notificationCursor != ""
+	if _, _, err := parseNotificationCursor(*notificationCursor); err != nil {
+		return nil, err
+	}
+
 	return &rewrapOptions{
-		oldRaw:     oldRaw,
-		oldPresent: oldPresent,
-		newRaw:     newRaw,
-		newPresent: newPresent,
-		limit:      *limit,
-		cursor:     *cursor,
-		dryRun:     *dryRun,
+		oldRaw:                  oldRaw,
+		oldPresent:              oldPresent,
+		newRaw:                  newRaw,
+		newPresent:              newPresent,
+		limit:                   *limit,
+		cursor:                  *cursor,
+		dryRun:                  *dryRun,
+		notificationCursor:      *notificationCursor,
+		notificationCredentials: notificationWalkRequested,
 	}, nil
+}
+
+// parseNotificationCursor splits the composite "user_id/channel" resume point
+// into its two halves. The empty value is the start of the walk and is not an
+// error. Every other shape — no separator, an empty half, a second slash — is
+// refused with a message that names the FLAG and never echoes the value.
+//
+// The channel half is NOT validated against notifycred.Channel here: the
+// cursor is a resume point, and the store's keyset comparison is lexicographic
+// over whatever the operator typed. Rejecting a channel the cipher does not
+// know would be a second rule that could drift from the store's CHECK, and
+// the walk itself counts an unopenable row as failed anyway. The SHAPE is the
+// only thing parse time owns.
+func parseNotificationCursor(value string) (userID, channel string, err error) {
+	if value == "" {
+		return "", "", nil
+	}
+	if strings.Count(value, "/") != 1 {
+		return "", "", fmt.Errorf("-notification-cursor must be a composite user_id/channel value with exactly one slash; the value is not echoed")
+	}
+	userID, channel, _ = strings.Cut(value, "/")
+	if userID == "" || channel == "" {
+		return "", "", fmt.Errorf("-notification-cursor must name both a user_id and a channel around the slash; the value is not echoed")
+	}
+	return userID, channel, nil
+}
+
+// formatNotificationCursor renders a parsed composite cursor for summaries and
+// diagnostics. The empty cursor is the start of the walk, so it must remain an
+// empty field rather than acquiring a slash that names neither half.
+func formatNotificationCursor(userID, channel string) string {
+	if userID == "" && channel == "" {
+		return ""
+	}
+	return userID + "/" + channel
 }
 
 // lookupRewrapKey resolves one key value: the flag when it is non-empty,

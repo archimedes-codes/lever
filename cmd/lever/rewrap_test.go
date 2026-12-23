@@ -456,7 +456,7 @@ func TestRewrapCountsAConflictAndADatabaseFailure(t *testing.T) {
 			wantCnt: func(c *rewrapCounters) bool {
 				return c.conflicted == 1 && c.moved == 0 && c.failed == 0
 			},
-			wantWhy: "a CAS loss is a row that moved under us — already current under the active key — and must be counted conflicted, not failed",
+			wantWhy: "a CAS loss is a row that moved under us — an unresolved conflict that must be counted conflicted, not failed, and never claimed to be current under the active key",
 		},
 		{
 			name: "hard error",
@@ -526,8 +526,8 @@ func TestRewrapNeverPrintsAKeyOrAPlaintext(t *testing.T) {
 	}
 	stdout, stderr := opts.stdout, opts.stderr
 
-	err := rewrapWalk(ctx, reader, writer, opts, quietLogger())
-	if err == nil {
+	result := rewrapWalk(ctx, reader, writer, opts, quietLogger())
+	if err := rewrapWalkError(result); err == nil {
 		t.Fatalf("the garbage row must fail the walk, got no error — the leak test needs a failure path")
 	}
 

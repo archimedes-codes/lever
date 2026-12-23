@@ -1,0 +1,38 @@
+{{define "title"}}notification preferences{{end}}
+{{define "content"}}
+<h1>notification preferences</h1>
+{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+{{if .Preferences}}
+{{range .Preferences}}
+<div class="preference">
+<h2>{{.Channel}}</h2>
+{{if .Configured}}
+<p>Configured{{if .Enabled}}, enabled{{else}}, disabled{{end}}{{if .Usable}}, usable{{else}}, not usable{{end}} at version {{.Version}}, updated {{.UpdatedAt.Format "2006-01-02 15:04"}}.</p>
+{{else}}
+<p>Not configured.</p>
+{{end}}
+<form method="post" action="/settings/notifications">
+<input type="hidden" name="channel" value="{{.Channel}}">
+<input type="hidden" name="version" value="{{.Version}}">
+<input type="hidden" name="instance_id" value="{{.InstanceID}}">
+{{if eq .Channel "pushover"}}
+<label for="pushover-token">Pushover token</label>
+<input id="pushover-token" type="password" name="token" value="" autocomplete="off">
+<label for="pushover-user-key">Pushover user key</label>
+<input id="pushover-user-key" type="password" name="user" value="" autocomplete="off">
+{{else}}
+<label for="{{.Channel}}-webhook-url">Webhook URL</label>
+<input id="{{.Channel}}-webhook-url" type="password" name="url" value="" autocomplete="off">
+{{end}}
+<button type="submit" name="action" value="save">Save</button>
+{{if .Configured}}
+<button type="submit" name="action" value="disable">Disable</button>
+<button type="submit" name="action" value="clear">Clear</button>
+{{end}}
+</form>
+</div>
+{{end}}
+{{else}}
+<p>Notification preferences are unavailable.</p>
+{{end}}
+{{end}}

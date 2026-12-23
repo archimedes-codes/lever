@@ -192,52 +192,36 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	sync := buildSyncService(st)
 	notifyAddress := buildNotifierAddress(st)
 	sessions := buildSessions(st, cfg, logger)
-	// THE QUEUE, over the SAME *store.PG the three collaborators above were built
-	// from and over the SAME channel set buildNotifier just selected. It is nil for
-	// ONE cause — no database — and the line is here rather than inside run() so the
-	// two Deps fields below are filled from one value and cannot disagree about
-	// whether there is a queue.
-	notifyQueue := buildNotifyQueue(notifyQueueFor(st), logger, channels)
-	// THE ENQUEUER IS THE *store.PG AND THE WORKER IS THE *notify.Queue, AND THEY ARE
-	// TWO DIFFERENT OBJECTS OVER THE SAME STORE. Deps.NotificationQueue is ONE METHOD
-	// (EnqueueNotification, declared in handlers_notifications.go) and the worker needs
-	// the five-argument notify.NewQueue, so passing the queue in both fields would not
-	// compile — the failure above is the proof. Deps' doc already says "store.PG
-	// satisfies this structurally, so cmd/lever needs no adapter", and that is the line
-	// being honoured here.
+	// THE QUEUE, over the SAME *store.PG the collaborators above were built from,
+	// the SAME channel set buildNotifier selected, PLUS the per-user resolver
+	// built from the same store and master key. Nil for ONE cause — no database —
+	// so the two Deps fields below cannot disagree about whether there is a queue.
+	notifyQueue := buildNotifyQueue(notifyQueueFor(st), logger, channels,
+		newNotifyCredentialResolver(notifyQueueFor(st), buildNotifyCredentialService(cfg), logger))
+	// THE ENQUEUER IS THE *store.PG AND THE WORKER IS THE *notify.Queue, TWO
+	// DIFFERENT OBJECTS OVER THE SAME STORE. Deps.NotificationQueue is ONE METHOD
+	// (EnqueueNotification); the worker needs the concrete *notify.Queue. Deps'
+	// doc says "store.PG satisfies this structurally, so cmd/lever needs no adapter".
 	var notifyEnqueue server.NotificationQueue
 	if pg := notifyQueueFor(st); pg != nil {
 		notifyEnqueue = pg
 	}
 
-	// THE ONE PRESENCE REGISTRY, AND IT IS BUILT HERE AND HANDED TWICE — the pattern
-	// settings and notifyQueue already set, and the reason is the same in both cases:
-	// two consumers of one collaborator must not be able to disagree about which one
-	// is live. server.Deps.Control.Presence gets it through buildControlDeps below and
-	// the website's Presence seam gets it through buildWeb's argument, so a Target that
-	// beat cannot be online on the API and offline on the page.
-	//
-	// IT IS BUILT UNCONDITIONALLY AND NOT TIED TO THE DATABASE. The registry is a map
-	// and holds no pool slot, so there is no cause that makes it impossible to build —
-	// but it is only WIRED where there is a database, because a registry with no ledger
-	// and no authorizer behind it is a control surface internal/server refuses to serve
-	// anyway. buildControlDeps' own nil branch is where that decision lives, and the
-	// sweeper's nil branch is where run() reports it.
+	// THE ONE PRESENCE REGISTRY, built HERE and handed to both consumers so a
+	// Target cannot be online on the API and offline on the page. Built
+	// unconditionally (it is a map, no pool slot) but only WIRED where there is
+	// a database; buildControlDeps' nil branch is where that decision lives.
 	presenceRegistry := presence.New()
 
-	// THE OPEN-STREAM REGISTRY, and it is built HERE and handed to both consumers for
-	// the reason the presence registry above is: one value per process, so the count the
-	// shutdown line reports and the stream a recorded command rides in on are the same
-	// registry. server.NewControlStreams is the sole constructor and ControlDeps.Streams
-	// is typed by the interface it returns, which is what makes the field fillable from
-	// this package at all — before it existed the set could not be wired and the stream
-	// route answered 503 while the shutdown count read zero.
+	// THE OPEN-STREAM REGISTRY, built HERE and handed to both consumers for the
+	// reason the presence registry above is: one value per process, so the shutdown
+	// count and the stream a recorded command rides in on are the same registry.
+	// server.NewControlStreams is the sole constructor.
 	controlStreams := server.NewControlStreams()
 
-	// THE CONTROL COLLABORATOR SET, over the same *store.PG, the same presence registry
-	// and the same stream registry the website was just handed. It is a struct rather
-	// than four fields because server.ControlDeps is one, and a zero set is the
-	// no-database answer.
+	// THE CONTROL COLLABORATOR SET, over the same *store.PG, presence registry and
+	// stream registry the website was just handed. A struct because
+	// server.ControlDeps is one; a zero set is the no-database answer.
 	control := buildControlDeps(st, presenceRegistry, controlStreams, cfg)
 
 	// The boot context is threaded into the registry builder and consumed
@@ -313,6 +297,12 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 // grown is a split in the same commit. No line of it was reworded, and its callers
 // (buildApp, web_test.go, login_budget_test.go) are unchanged.
 
+// buildNotifier MOVED TO app_notify.go, on the card that added per-user channel
+// resolution: main.go was already over AGENTS.md's 600-line tripwire, and the rule
+// is that the split happens in the commit that grows it. The function body is
+// preserved verbatim; only its location changed. Its callers (buildApp and
+// main_test.go) are unchanged.
+
 // buildPairing returns the two collaborators the composition root hands to the
 // server, or nil for both when there is no database to back either.
 //
@@ -382,55 +372,7 @@ func buildDevices(st store.Store, logger *slog.Logger) *auth.DeviceService {
 	return auth.NewDeviceService(pg, logger)
 }
 
-// buildNotifier picks the notification channel from configuration and returns it
-// WITH the channel set the queue fans out over. With no channel configured at all,
-// that is the log notifier — visible rather than silently dropped — which is what lets
-// lever run end to end before any channel is configured.
-//
-// THE SECOND RETURN VALUE IS THIS CARD'S ADDITION AND IT IS THE SAME SET THE FAN-OUT
-// IS BUILT OVER: buildNotifyChannels logs which channels are on, and the queue's
-// delivery path is a notify.Fanout across exactly those. It is NOT a second
-// configuration pass — ChannelConfig.Channels is the one place the credential check
-// lives — and it is returned rather than stashed so buildApp can hand it to
-// buildNotifyQueue in the same pass.
-//
-// THE EMAIL BRANCH IS WRAPPED IN notify.Retry, because a relay that blinks should not
-// turn into a failed notification: retry.go classifies what is worth re-attempting (a
-// 4xx, a dial failure, a dropped connection, a timeout) and what is not (a 5xx,
-// ErrNotConfigured, a malformed message, and anything at or after DATA, where a
-// duplicate is worse than a miss). The LOG branch is deliberately NOT wrapped: the log
-// notifier cannot fail transiently, it has no transport to retry against, and
-// TestAppBootsWithNoDatabaseAndNoSMTP asserts a send through the default notifier
-// succeeds and is not ErrNotConfigured.
-//
-// THE ONE THING THIS FUNCTION DOES NOT DECIDE ANY MORE IS WHETHER THE SEND IS
-// SYNCHRONOUS. The route answers 202 whenever Deps.NotificationQueue is wired, and the
-// notifier returned here is what a nil queue falls back to — which is why the type
-// assertions in main_test.go changed shape rather than disappearing.
-func buildNotifier(cfg *config.Config, logger *slog.Logger) (notify.Notifier, []notify.Notifier) {
-	channels := buildNotifyChannels(cfg, logger)
-
-	// THE FAN-OUT IS THE NOTIFIER, INCLUDING WITH ONE CHANNEL, and the shape is fixed
-	// rather than special-cased on the count: a deployment that adds a second credential
-	// changes configuration and not code, and the "with no channel configured" case is a
-	// fan-out over an empty set rather than a different type.
-	//
-	// THE EMAIL CHANNEL INSIDE IT IS STILL notify.Retry over notify.Email — ChannelConfig
-	// applies the decorator — so the retry property this function used to install
-	// directly is now installed by the channel set, and the unwrap
-	// TestBuildAppUsesEmailWhenSMTPIsConfigured asserts survives one layer down.
-	//
-	// THE LOG BRANCH IS STILL DELIBERATELY NOT WRAPPED, and it is the EMPTY-set branch:
-	// the log notifier cannot fail transiently, it has no transport to retry against, and
-	// TestAppBootsWithNoDatabaseAndNoSMTP asserts a send through the default notifier
-	// succeeds and is not ErrNotConfigured. notify.Fanout is the wrapper, not Retry.
-	fanout := notify.NewFanout(logger, channels...)
-	if len(channels) == 0 {
-		logger.Warn("notifications: no channel is configured, notifications will be logged instead of sent")
-		return notify.NewLog(logger), channels
-	}
-	return fanout, channels
-}
+// buildNotifier MOVED TO app_notify.go — see the note above buildLimiter.
 
 // openStore connects the database, or returns the disabled store when
 // LEVER_DATABASE_URL is unset. The rule lives in store.Open; this wrapper exists

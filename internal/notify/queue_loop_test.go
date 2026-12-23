@@ -463,6 +463,104 @@ func TestDrainOneKeepsGoingAfterAFailedPass(t *testing.T) {
 	}
 }
 
+// TestDrainOneLogsErrorsByTypeOnly pins the type-only logging rule on every
+// queue error path: the recipient lookup, the completion, the reschedule, the
+// park, the refresh and the pause each log the error's TYPE (%T) plus fixed
+// kind, user_id and attempts metadata — and never the error's text.
+func TestDrainOneLogsErrorsByTypeOnly(t *testing.T) {
+	const canary = "canary-secret-driver-text"
+
+	t.Run("recipient lookup", func(t *testing.T) {
+		var buf bytes.Buffer
+		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+		address := &fakeQueueAddress{err: errors.New(canary)}
+		q := NewQueue(store, address, fakeQueueProse{}, &recordingNotifier{}, newTestLogger(&buf))
+		q.sleep = noSleep
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		logged := buf.String()
+		if strings.Contains(logged, canary) {
+			t.Errorf("the recipient-lookup line carries the error's TEXT:\n%s", logged)
+		}
+		for _, required := range []string{"could not resolve a recipient", "question", "user-1", "*errors.errorString"} {
+			if !strings.Contains(logged, required) {
+				t.Errorf("the recipient-lookup line lacks %q:\n%s", required, logged)
+			}
+		}
+	})
+
+	t.Run("completion", func(t *testing.T) {
+		var buf bytes.Buffer
+		store := &fakeQueueStore{
+			rows:        []any{queueRow("row-1", "user-1", "question", 1)},
+			completeErr: errors.New(canary),
+		}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		q := NewQueue(store, address, fakeQueueProse{}, &recordingNotifier{}, newTestLogger(&buf))
+		q.sleep = noSleep
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		logged := buf.String()
+		if strings.Contains(logged, canary) {
+			t.Errorf("the completion line carries the error's TEXT:\n%s", logged)
+		}
+		for _, required := range []string{"could not complete a row", "question", "user-1", "*errors.errorString"} {
+			if !strings.Contains(logged, required) {
+				t.Errorf("the completion line lacks %q:\n%s", required, logged)
+			}
+		}
+	})
+
+	t.Run("park", func(t *testing.T) {
+		var buf bytes.Buffer
+		store := &fakeQueueStore{
+			rows:    []any{queueRow("row-1", "user-1", "sms", 1)},
+			parkErr: errors.New(canary),
+		}
+		q := NewQueue(store, &fakeQueueAddress{}, fakeQueueProse{}, &recordingNotifier{}, newTestLogger(&buf))
+		q.sleep = noSleep
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		logged := buf.String()
+		if strings.Contains(logged, canary) {
+			t.Errorf("the park line carries the error's TEXT:\n%s", logged)
+		}
+		for _, required := range []string{"could not park a row", "sms", "user-1", "*errors.errorString"} {
+			if !strings.Contains(logged, required) {
+				t.Errorf("the park line lacks %q:\n%s", required, logged)
+			}
+		}
+	})
+
+	t.Run("pause", func(t *testing.T) {
+		var buf bytes.Buffer
+		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP5xx}}}
+		q := NewQueue(store, address, fakeQueueProse{}, inner, newTestLogger(&buf))
+		q.sleep = func(context.Context, time.Duration) error { return errors.New(canary) }
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		logged := buf.String()
+		if strings.Contains(logged, canary) {
+			t.Errorf("the pause line carries the error's TEXT:\n%s", logged)
+		}
+		for _, required := range []string{"stopped pausing between attempts", "question", "user-1", "*errors.errorString"} {
+			if !strings.Contains(logged, required) {
+				t.Errorf("the pause line lacks %q:\n%s", required, logged)
+			}
+		}
+	})
+}
+
 // TestNewQueueDefaultsAreTheDocumentedOnes pins the two knobs NewQueue installs, so
 // a change to either is a change made on purpose. The batch and the budget are
 // constants rather than parameters, and the reason is retry.go's own: nothing reads

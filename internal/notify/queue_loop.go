@@ -67,6 +67,16 @@ type Queue struct {
 	prose   QueueProse
 	inner   Notifier
 	logger  *slog.Logger
+	// channels are the DEPLOYMENT channels the queue fans out over, in the
+	// fixed order ChannelConfig.Channels returned them. They are stored rather
+	// than only wrapped in inner's Fanout so deliver can append the per-user
+	// channels the resolver returns for the row's owner.
+	channels []Notifier
+	// resolver is the optional per-user channel resolver. nil means the
+	// deployment has no per-user channel wiring (no database, no master key,
+	// or a hand-built queue in a test); deliver then sends over the deployment
+	// channels alone.
+	resolver QueueChannelResolver
 	// sleep is the pause the queue takes before a retry, and it is a field so a
 	// test can make the waits free and assert on how many happened instead of
 	// waiting for them — retry.go's sleep/sleepForTests pair is the precedent.
@@ -85,23 +95,57 @@ type Queue struct {
 // a programming error and fails on the first pass rather than at construction, because
 // this package does not panic.
 //
+// NewQueue builds a queue with NO per-user resolver: delivery goes over the
+// notifier inner alone. cmd/lever's buildNotifyQueue uses NewQueueWithResolver
+// instead, which also carries the deployment channel set and the resolver.
+//
 // The four knobs are NOT parameters. retry.go's stated ground applies exactly — nothing
 // reads them as a decision input, so a LEVER_ variable would cost a dozen edits to buy
 // a knob no operator turns — and the batch and the budget are the two constants beside
 // this type's doc.
 func NewQueue(store QueueStore, address QueueAddress, prose QueueProse, inner Notifier, logger *slog.Logger) *Queue {
+	return newQueue(store, address, prose, nil, nil, logger, inner)
+}
+
+// NewQueueWithResolver returns a queue that resolves per-user channels at
+// delivery time, on top of the deployment channels.
+//
+// channels is the DEPLOYMENT channel set — the same slice buildNotifyChannels
+// returns and buildNotifier's fan-out was built over. deliver appends the
+// resolver's per-user channels AFTER these, so the fan-out order is
+// deployment-first, per-user-second, and any one acceptance still completes
+// the row (fanout.go's rule 3).
+//
+// resolver may be a real nil: a queue built with a nil resolver delivers over
+// the deployment channels alone, which is the no-database and the keyless
+// deployment's answer. A typed-nil resolver is a programming error the
+// composition root avoids by passing a real nil.
+//
+// The body is shared with NewQueue through newQueue; the two constructors
+// differ only in which fields they fill.
+func NewQueueWithResolver(store QueueStore, address QueueAddress, prose QueueProse, channels []Notifier, resolver QueueChannelResolver, logger *slog.Logger) *Queue {
+	inner := NewFanout(logger, channels...)
+	return newQueue(store, address, prose, channels, resolver, logger, inner)
+}
+
+// newQueue is the ONE constructor both NewQueue and NewQueueWithResolver call.
+// It defaults the logger, the sleep, the batch and the budget, and stores
+// whatever channel set and resolver the caller passed.
+func newQueue(store QueueStore, address QueueAddress, prose QueueProse, channels []Notifier, resolver QueueChannelResolver, logger *slog.Logger, inner Notifier) *Queue {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Queue{
-		store:   store,
-		address: address,
-		prose:   prose,
-		inner:   inner,
-		logger:  logger,
-		sleep:   sleepCtx,
-		batch:   QueueBatchLimit,
-		max:     QueueMaxAttempts,
+		store:    store,
+		address:  address,
+		prose:    prose,
+		inner:    inner,
+		channels: channels,
+		resolver: resolver,
+		logger:   logger,
+		sleep:    sleepCtx,
+		batch:    QueueBatchLimit,
+		max:      QueueMaxAttempts,
 	}
 }
 
@@ -168,6 +212,19 @@ func (q *Queue) DrainOne(ctx context.Context) (int, error) {
 			return worked, fmt.Errorf("notify: queue: a claimed row is not a QueueRow (got %T)", element)
 		}
 		worked++
+		// THE CAP CHECK IS HERE, IMMEDIATELY AFTER THE CLAIM, and before address
+		// resolution or any send. A row claimed at attempts > max has spent its
+		// whole budget — a pending row at the cap, an expired sending row at the
+		// cap, or a reclamation that pushed it past — and it parks with class
+		// "attempts_exhausted" without resolving an address or touching a channel.
+		// A row at exactly max is NOT parked here: it gets exactly one final send,
+		// and its outcome decides — QueueNext's rule 8 parks a failure, a success
+		// completes. The claim SQL does NOT exclude capped rows; this single check
+		// covers all three ways a row arrives over the cap.
+		if row.Attempts > q.max {
+			q.park(ctx, row, "attempts_exhausted")
+			continue
+		}
 		q.deliver(ctx, row)
 	}
 
@@ -187,6 +244,21 @@ func (q *Queue) DrainOne(ctx context.Context) (int, error) {
 // reschedule or the park is logged rather than returned: the row's lease expires and
 // the next pass re-claims it, so ending the batch would abandon the rows behind it
 // for a fact that belongs to one row.
+//
+// BEFORE THE SEND, deliver refreshes the row's lease through
+// RefreshNotificationLease — AFTER address and per-user channel resolution, and
+// immediately before prose construction and the send. The claim leases a whole
+// BATCH for one QueueLease, but the rows are worked SEQUENTIALLY and a retry pause
+// can outlast the lease — so a row late in the batch could be reclaimed by another
+// worker while this one is still working it. Worse, the per-user channel resolver
+// does credential reads and decryption, which can itself outlast the lease: a
+// refresh that ran BEFORE the resolver would have seen a fresh claim, and this
+// worker would then send into a row another worker reclaimed in the meantime. The
+// refresh therefore runs LAST, with no resolver work between it and the send:
+// false means the claim was lost and the row is skipped WITHOUT sending, and an
+// error means the store could not answer, which is logged by type and leaves the
+// row for lease recovery. No transaction is held across the network send — the
+// refresh is its own committed statement, exactly like the claim.
 func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 	kind := Kind(row.Kind)
 	if !kind.Valid() {
@@ -201,9 +273,11 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 	address, found, err := q.address.NotifyAddress(ctx, row.UserID)
 	if err != nil {
 		// A store error is not a row error: the lease expires and the next pass
-		// re-claims the row.
+		// re-claims the row. The line carries the error's TYPE and none of its
+		// text, plus fixed row metadata — a driver's wording can name a database
+		// user, and the row id, kind and owner are the diagnosable part.
 		q.logger.Error("notify: queue could not resolve a recipient",
-			"kind", string(kind), "user_id", row.UserID, "error", err)
+			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", err))
 		return
 	}
 	if !found {
@@ -215,12 +289,59 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 		return
 	}
 
+	// THE CHANNEL RESOLUTION, before the lease refresh and before the send.
+	// The deployment channels come first, the user's own channels after — the
+	// fixed order fan-out.go's rule 1 promises. A resolver error is a STORE
+	// failure, not a row failure: it is logged by type and the row is left for
+	// lease recovery, exactly like a refresh error. Broken credentials never
+	// reach the queue — the adapter skips them and returns only the channels
+	// it could build.
+	inner := q.inner
+	if q.resolver != nil {
+		userChannels, resolveErr := q.resolver.ChannelsForUser(ctx, row.UserID)
+		if resolveErr != nil {
+			q.logger.Error("notify: queue could not resolve per-user channels",
+				"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", resolveErr))
+			return
+		}
+		// One Fanout over the deployment channels followed by the user's
+		// channels. Any one acceptance still completes the row (fanout.go's
+		// rule 3), and an empty combined set still parks through the
+		// all-disabled arm.
+		channels := make([]Notifier, 0, len(q.channels)+len(userChannels))
+		channels = append(channels, q.channels...)
+		channels = append(channels, userChannels...)
+		inner = NewFanout(q.logger, channels...)
+	}
+
+	// THE LEASE REFRESH, immediately before the send — and AFTER the channel
+	// resolution above, because the resolver does credential reads and decryption
+	// that can outlast the lease. false means the claim was lost — the row was
+	// reclaimed at a higher attempt count or is no longer `sending` — and the row
+	// is skipped without sending. An error is logged by type and leaves the row
+	// for lease recovery; neither answer parks the row. No resolver work runs
+	// between this refresh and the send below.
+	fresh, refreshErr := q.store.RefreshNotificationLease(ctx, row.ID, row.Attempts, QueueLease)
+	if refreshErr != nil {
+		q.logger.Error("notify: queue could not refresh a row's lease",
+			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", refreshErr))
+		return
+	}
+	if !fresh {
+		// The claim was lost: another worker reclaimed the row, or it reached a
+		// terminal state. Skipping is the at-least-once answer — the row is the
+		// other worker's now, and sending would duplicate into it.
+		q.logger.Debug("notify: queue skipped a row whose claim was lost",
+			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts)
+		return
+	}
+
 	subject, body := q.prose.Prose(kind)
-	err = q.inner.Send(ctx, Message{To: address, Subject: subject, Body: body, Kind: kind})
+	err = inner.Send(ctx, Message{To: address, Subject: subject, Body: body, Kind: kind})
 	if err == nil {
-		if completeErr := q.store.CompleteNotification(ctx, row.ID); completeErr != nil {
+		if completeErr := q.store.CompleteNotification(ctx, row.ID, row.Attempts); completeErr != nil {
 			q.logger.Error("notify: queue could not complete a row",
-				"kind", string(kind), "user_id", row.UserID, "error", completeErr)
+				"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", completeErr))
 		}
 		return
 	}
@@ -234,16 +355,17 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 		q.park(ctx, row, class)
 		return
 	}
-	if rescheduleErr := q.store.RescheduleNotification(ctx, row.ID, time.Now().Add(notBefore), class); rescheduleErr != nil {
+	if rescheduleErr := q.store.RescheduleNotification(ctx, row.ID, row.Attempts, time.Now().Add(notBefore), class); rescheduleErr != nil {
 		q.logger.Error("notify: queue could not reschedule a row",
-			"kind", string(kind), "user_id", row.UserID, "error", rescheduleErr)
+			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", rescheduleErr))
 		return
 	}
 	// The sleep is the second half of Retry-After's meaning. A 65 s wait occupies this
 	// worker for 65 s, which is why the batch is one worker and one in-flight send per
 	// channel: the rate limit and the queue become the same mechanism.
 	if sleepErr := q.pause(ctx, notBefore); sleepErr != nil {
-		q.logger.Error("notify: queue stopped pausing between attempts", "error", sleepErr)
+		q.logger.Error("notify: queue stopped pausing between attempts",
+			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", sleepErr))
 	}
 }
 
@@ -255,9 +377,9 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 // logs as a problem, and url.Error.Error() embeds the full request URL — which for
 // Discord and Slack IS the token.
 func (q *Queue) park(ctx context.Context, row QueueRow, class string) {
-	if err := q.store.ParkNotification(ctx, row.ID, class); err != nil {
+	if err := q.store.ParkNotification(ctx, row.ID, row.Attempts, class); err != nil {
 		q.logger.Error("notify: queue could not park a row",
-			"kind", row.Kind, "user_id", row.UserID, "error", err)
+			"kind", row.Kind, "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", err))
 		return
 	}
 	q.logger.Error("notify: queue parked a row",

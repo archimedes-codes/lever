@@ -185,13 +185,15 @@ RETURNING q.id, q.user_id, q.kind, q.attempts`
 // the caller is the only thing that knows it. EnqueueNotification's refused parameter
 // would have been a Go `time.Now()` standing in for a column default.
 //
-// THE PLACEHOLDERS ARE $1, $2, $3 AND THE NUMBERING IS LOAD-BEARING. pgx binds
+// THE PLACEHOLDERS ARE $1, $2, $3, $4 AND THE NUMBERING IS CONTIGUOUS. pgx binds
 // positional arguments by ORDER, so the i-th argument becomes $i whatever digits the
 // text happens to use: a statement that skips a number asks PostgreSQL to type a
 // parameter no caller supplies, and the server REJECTS the statement with SQLSTATE
 // 42P18 ("could not determine data type of parameter $2"). This statement shipped as
 // $1/$3/$4 — the numbering of a five-argument draft, kept after `attempts` was dropped
-// from the SET list — so EVERY reschedule failed.
+// from the SET list — so EVERY reschedule failed. The claim fence below re-adds the
+// attempt count as a WHERE predicate, and the numbering is kept contiguous by putting
+// it last rather than renumbering the SET list.
 //
 // THE POLICY RAN; ITS EFFECT DID NOT. QueueNext computes the retry decision in Go
 // BEFORE this statement is reached, so QueueMaxAttempts, QueueBackoffBase, the full
@@ -218,13 +220,58 @@ RETURNING q.id, q.user_id, q.kind, q.attempts`
 // embeds the full request URL, and for Discord and Slack that URL IS the credential.
 // errLogNotifyFailed already renders the type and none of the text for a journal
 // line; this column is the same rule at rest.
+//
+// THE PLACEHOLDERS ARE $1, $2, $3, $4 AND THE NUMBERING IS CONTIGUOUS. pgx binds
+// positional arguments by ORDER, so the i-th argument becomes $i whatever digits the
+// text happens to use: a statement that skips a number asks PostgreSQL to type a
+// parameter no caller supplies, and the server REJECTS the statement with SQLSTATE
+// 42P18 ("could not determine data type of parameter $2"). This statement shipped as
+// $1/$3/$4 — the numbering of a five-argument draft, kept after `attempts` was dropped
+// from the SET list — so EVERY reschedule failed. The claim fence below re-adds the
+// attempt count as a WHERE predicate, and the numbering is kept contiguous by putting
+// it last rather than renumbering the SET list.
+//
+// `AND attempts = $4` IS THE CLAIM FENCE, and it is the reason this statement
+// takes the attempt count the claim returned. A row's lease can expire while a
+// worker is still working it; a second worker then reclaims the row and the
+// claim increments `attempts`. The first worker's late reschedule must then be
+// a NO-OP rather than a clobber of the row the second worker now owns, and the
+// fence is what makes that true in the database rather than in a check the
+// caller could forget. Zero rows affected is the stale-outcome signal and it is
+// NOT an error — the same mechanism completeNotificationSQL's doc gives.
 const rescheduleNotificationSQL = `UPDATE notification_queue
      SET status = 'pending',
          not_before = $2,
          last_error_class = $3,
          locked_until = NULL
    WHERE id = $1
-     AND status = 'sending'`
+     AND status = 'sending'
+     AND attempts = $4`
+
+// refreshNotificationLeaseSQL extends one claimed row's lease, and it is the
+// statement that keeps a long sequential batch from sharing one expiring lease.
+//
+// THE PREDICATE IS THE SAME FENCE AS THE OUTCOME STATEMENTS, read from the other
+// side. `status = 'sending'` says the row is still in the worker's hands, and
+// `attempts = $3` says it is still the claim THIS worker took: a row whose lease
+// expired and was reclaimed by another worker now carries a higher attempt count,
+// and this statement matches zero rows. The bool the method returns is that zero
+// rows answer, and it is the worker's cue to skip the send rather than deliver
+// into a row another worker owns.
+//
+// NO `locked_until = NULL` AND NO TERMINAL STAMP: a refresh only moves the lease
+// forward, and 0009's second CHECK ties the terminal statuses to `finalized_at`
+// rather than to the lease, so a statement that stamped one would break the tie.
+// The lease column is the only thing this statement writes.
+//
+// THE PLACEHOLDERS ARE $1, $2, $3 AND CONTIGUOUS, for the reason
+// rescheduleNotificationSQL's doc gives: pgx binds by order, and a gap is
+// SQLSTATE 42P18 on the server rather than anything a no-database test can see.
+const refreshNotificationLeaseSQL = `UPDATE notification_queue
+     SET locked_until = now() + $2::interval
+   WHERE id = $1
+     AND status = 'sending'
+     AND attempts = $3`
 
 // ClaimNotifications takes up to `limit` rows the queue owes — the DUE ones plus any
 // whose lease has EXPIRED — leases each for `lease`, and returns them. An empty slice
@@ -345,17 +392,52 @@ func (p *PG) ClaimNotifications(ctx context.Context, limit int, lease time.Durat
 // (exponential, with jitter, from an attempt count), and the worker is the only thing
 // that knows it. See rescheduleNotificationSQL.
 //
-// Zero rows affected means the row was not `sending`, and it is not an error, for the
-// reason CompleteNotification's doc gives.
+// attempts is the count the CLAIM returned, and it is the fence: the statement's
+// `AND attempts = $4` matches only while the row is still this worker's claim. A
+// worker whose lease expired and whose row was reclaimed at a higher count writes
+// zero rows, which is a stale-outcome no-op rather than an error.
+//
+// Zero rows affected means the row was not `sending` at this attempt count, and it
+// is not an error, for the reason CompleteNotification's doc gives.
 //
 // Returns ErrDisabled when no pool exists.
-func (p *PG) RescheduleNotification(ctx context.Context, id string, notBefore time.Time, errorClass string) error {
+func (p *PG) RescheduleNotification(ctx context.Context, id string, attempts int, notBefore time.Time, errorClass string) error {
 	if p.pool == nil {
 		return fmt.Errorf("store: reschedule notification: %w", ErrDisabled)
 	}
 
-	if _, err := p.pool.Exec(ctx, rescheduleNotificationSQL, id, notBefore, errorClass); err != nil {
+	if _, err := p.pool.Exec(ctx, rescheduleNotificationSQL, id, notBefore, errorClass, attempts); err != nil {
 		return fmt.Errorf("store: reschedule notification %s: %w", id, err)
 	}
 	return nil
+}
+
+// RefreshNotificationLease extends one claimed row's lease to now() + lease, and
+// reports whether the row is still THIS worker's claim.
+//
+// THE BOOL IS THE FENCE'S ANSWER, and it is why the method returns (bool, error)
+// rather than only an error. The statement's `AND status = 'sending' AND
+// attempts = $3` matches only while the row is still `sending` at the attempt
+// count this worker claimed. Zero rows affected means the claim was lost — the
+// lease expired, another worker reclaimed the row and the claim incremented
+// `attempts`, or the row reached a terminal state — and the worker must skip the
+// send rather than deliver into a row it no longer owns. That is the difference
+// between (false, nil), which is a fact about the row, and an error, which is the
+// store failing to answer at all and leaves the row for lease recovery.
+//
+// NO TRANSACTION IS HELD ACROSS THE SEND: the refresh is its own committed
+// statement, exactly like the claim, so the pool is never pinned by a worker
+// that is mid-network-send. See ClaimNotifications' doc for the arithmetic.
+//
+// Returns ErrDisabled when no pool exists.
+func (p *PG) RefreshNotificationLease(ctx context.Context, id string, attempts int, lease time.Duration) (bool, error) {
+	if p.pool == nil {
+		return false, fmt.Errorf("store: refresh notification lease: %w", ErrDisabled)
+	}
+
+	tag, err := p.pool.Exec(ctx, refreshNotificationLeaseSQL, id, lease, attempts)
+	if err != nil {
+		return false, fmt.Errorf("store: refresh notification lease %s: %w", id, err)
+	}
+	return tag.RowsAffected() > 0, nil
 }

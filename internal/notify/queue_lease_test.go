@@ -21,12 +21,15 @@ import (
 // which counted one email send, no retry decorator and no other channel. The lease
 // was 60 s against a true worst case of 92.25 s, so it could expire under a sender
 // that was still working, and a lease that expires under a live sender hands the same
-// row to a second worker: the duplicate the owner explicitly did not take.
+// row to a second worker: the duplicate the owner explicitly did not take. The
+// arithmetic was recomputed again when the final maximum fan-out (deployment plus
+// per-user channels) was settled: six sequential webhook sends at QueueHTTPTimeout,
+// 60 s on top of the email channel's 62.25 s, for 122.25 s against a lease of 180 s.
 //
 // EVERY TERM IS READ FROM THE CONSTANTS IT COMES FROM. A change to RetryAttempts,
 // sendTimeout, defaultDialTimeout, QueueHTTPTimeout or the channel count fails HERE
 // rather than in production, which is the whole point of recomputing the sum instead
-// of restating 120 s.
+// of restating 180 s.
 func TestQueueLeaseClearsTheTrueWorstCase(t *testing.T) {
 	// ONE EMAIL SEND: the dial bound and the conversation bound do not overlap,
 	// because Email.Send computes its deadline AFTER the dial returns.
@@ -45,12 +48,21 @@ func TestQueueLeaseClearsTheTrueWorstCase(t *testing.T) {
 
 	emailWorstCase := RetryAttempts*oneEmailSend + retryPauses
 
-	// THE OTHER THREE CHANNELS, each bounded by QueueHTTPTimeout over the whole
+	// THE WEBHOOK CHANNELS, each bounded by QueueHTTPTimeout over the whole
 	// exchange, and the fan-out is SEQUENTIAL so they ADD rather than overlap.
-	const webhookChannels = 3
+	// The final maximum fan-out is SIX: the deployment channel plus the per-user
+	// channels Task 4 adds — Discord, Slack and Pushover on each side.
+	const webhookChannels = 6
 	webhookWorstCase := webhookChannels * QueueHTTPTimeout
 
 	worstCase := emailWorstCase + webhookWorstCase
+	if worstCase != 122250*time.Millisecond {
+		t.Fatalf("the fan-out's worst case is %v, want 122.25s (email %v = %d×%v of dial+conversation "+
+			"plus %v of retry pauses; %d webhook channels × %v): the arithmetic the lease doc claims "+
+			"has drifted from the constants it is made of",
+			worstCase, emailWorstCase, RetryAttempts, oneEmailSend, retryPauses,
+			webhookChannels, QueueHTTPTimeout)
+	}
 	if worstCase > QueueLease {
 		t.Fatalf("the fan-out's true worst case is %v (email %v = %d×%v of dial+conversation "+
 			"plus %v of retry pauses; %d webhook channels × %v) and QueueLease is %v: the lease "+
@@ -61,9 +73,9 @@ func TestQueueLeaseClearsTheTrueWorstCase(t *testing.T) {
 	// AND THE MARGIN IS REAL RATHER THAN ARITHMETICALLY TIGHT: at least a fifth of
 	// the worst case is left for scheduler delay, a DNS resolution outside the dial
 	// bound and the store round trips either side of the send. A fifth is the
-	// threshold the number actually clears (120 s against 92.25 s leaves 27.75 s),
-	// and it is stated as a threshold rather than as "some margin" so that a future
-	// constant change that eats it fails here.
+	// threshold the number actually clears (180 s against 122.25 s leaves 57.75 s,
+	// which is more than a fifth), and it is stated as a threshold rather than as
+	// "some margin" so that a future constant change that eats it fails here.
 	if QueueLease*4 < worstCase*5 {
 		t.Errorf("QueueLease = %v leaves less than a fifth of margin over a %v worst case: the "+
 			"number is now one constant change away from expiring under a live sender",

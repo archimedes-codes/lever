@@ -6,20 +6,26 @@
 // than being appended to it — the same instruction that split internal/config's
 // config.go and internal/server's claim_budget_test.go. pairing.go is the
 // precedent for a composition-root TYPE in its own file, and this file is that
-// precedent pointed at six more — four for the website's own seams, one for
-// auth.UserStore, and one more for the session store, which session_seam.go pins
-// at compile time and needs no adapter.
+// precedent pointed at more — the website's own seams, one for auth.UserStore, and
+// one more for the session store, which session_seam.go pins at compile time and
+// needs no adapter. The adapters that outgrew this file live in web_devices.go,
+// web_settings.go and web_notification_preferences.go.
 //
-// IT WAS SPLIT ONCE, AND THE SPLIT IS web_settings.go. This file crossed the
-// tripwire in the commit that widened the users seam for users.email (ADR 0008),
-// and AGENTS.md's rule for a file about to be grown is a split in the same commit
-// rather than a follow-up card. The seam taken is this file's OWN "--- the five
-// adapters" marker: four adapters and every builder stayed, and settingsAdapter —
-// the one whose two halves live in different packages and whose argument is the
-// longest in the file — went with its own header. The arithmetic, so the next
-// reader does not re-derive it: 585 lines at the start of that commit, +38 of doc
-// and code for the widened users seam, which is 623 and past 600; moving
-// settingsAdapter's 110 lines out leaves 521 here and 150 there.
+// IT WAS SPLIT TWICE, AND THE SPLITS ARE web_settings.go AND
+// web_notification_preferences.go. This file crossed the tripwire in the commit that
+// widened the users seam for users.email (ADR 0008), and AGENTS.md's rule for a file
+// about to be grown is a split in the same commit rather than a follow-up card. The
+// first seam taken was this file's OWN "--- the five adapters" marker: four adapters
+// and every builder stayed, and settingsAdapter — the one whose two halves live in
+// different packages and whose argument is the longest in the file — went with its
+// own header. The arithmetic, so the next reader does not re-derive it: 585 lines at
+// the start of that commit, +38 of doc and code for the widened users seam, which is
+// 623 and past 600; moving settingsAdapter's 110 lines out leaves 521 here and 150
+// there. The SECOND split is this task's: the notification-preferences adapter and
+// its preferencesViewFor builder went to web_notification_preferences.go when the
+// preferences seam was added, which took this file back over 600; moving them out
+// leaves it under the breakpoint again. The seam is the same one both times — the
+// adapters section marker — so no new boundary is invented to make a number work.
 //
 // THE TWO SIBLINGS, AND WHY THE SPLIT IS THERE. login_budget.go holds the second
 // attempt budget and the middleware that renders it; sweepers.go holds the session
@@ -37,7 +43,7 @@
 // *store.PG or auth.UserService — the implementations behind its Minter,
 // DeviceLister and Provisioner seams. cmd/lever is the only package that may name
 // all of them, which makes it the only place the translations can live. THREE of
-// the five are NOT one-liners: the store's device rows are a different TYPE from
+// the six are NOT one-liners: the store's device rows are a different TYPE from
 // the website's devices, the user service returns a struct where the website wants
 // an id, and *store.PG does not satisfy auth.UserStore at all (see userStoreAdapter
 // for the measured reason).
@@ -68,16 +74,16 @@ import (
 	"github.com/archimedes-codes/lever/internal/web"
 )
 
-// --- the five adapters -------------------------------------------------------
+// --- the website adapters ---------------------------------------------------
 //
-// FOUR OF THE FIVE ARE BELOW AND THE FIFTH IS IN web_settings.go. That is a
-// FILE-SIZE SPLIT rather than a re-organisation: settingsAdapter is still one of
-// the five, its compile-time pin still sits with the other four's in the var block
-// under these, and what moved is its TYPE and its two methods — because web.go
-// crossed AGENTS.md's 600-line tripwire in the commit that widened the users seam
-// for users.email (ADR 0008), and the rule for a file about to be grown is a split
-// in the same commit rather than a follow-up card. The seam is this section marker,
-// so no new boundary is invented to make a number work.
+// FOUR OF THE SIX ARE BELOW, ONE IS IN web_settings.go AND ONE IS IN
+// web_notification_preferences.go. That is a FILE-SIZE SPLIT rather than a
+// re-organisation: settingsAdapter and notificationPreferencesAdapter are still two
+// of the six, their compile-time pins sit with the other four's in the var block
+// under these, and what moved is their TYPE and methods — because web.go crossed
+// AGENTS.md's 600-line tripwire twice, and the rule for a file about to be grown is
+// a split in the same commit rather than a follow-up card. The seam is this
+// section marker, so no new boundary is invented to make a number work.
 
 // minterAdapter is auth.PairingService seen as web.Minter.
 //
@@ -114,9 +120,10 @@ func (a minterAdapter) MintForUser(ctx context.Context, userID, deviceName strin
 
 // deviceListAdapter MOVED TO web_devices.go, and the move is a file-size split
 // rather than a re-organisation: the type, its two methods and every word of their
-// docs went with it, along the same "--- the five adapters" seam that took
-// settingsAdapter out to web_settings.go. web.go keeps the other adapters and every
-// builder, and the compile-time pin below still names all five — a pin is one line
+// docs went with it, along the same adapters seam that took settingsAdapter out to
+// web_settings.go and notificationPreferencesAdapter out to
+// web_notification_preferences.go. web.go keeps the other adapters and every
+// builder, and the compile-time pin below still names them all — a pin is one line
 // per adapter and it belongs with the block that reads as a list.
 
 // provisionerAdapter is auth.UserService seen as web.Provisioner.
@@ -163,19 +170,22 @@ func (a provisionerAdapter) Provision(ctx context.Context, issuerLabel, subject 
 	return user.ID, nil
 }
 
-// Compile-time pins: the five adapters really are the seams internal/web
+// Compile-time pins: the website's adapters really are the seams internal/web
 // declares. A rename or a signature change on either side fails HERE, at the
 // composition root, rather than silently at a seam — session_seam.go's pattern
-// pointed at the website's own five.
+// pointed at the website's own adapters. settingsAdapter's pin lives in
+// web_settings.go and notificationPreferencesAdapter's in
+// web_notification_preferences.go, beside the types that moved; this block holds
+// the four that stayed.
 //
-// THE BLOCK IS SIX LINES AND ONE OF THEM IS A DIFFERENT SUBJECT, which is worth
+// THE BLOCK IS SEVEN LINES AND ONE OF THEM IS A DIFFERENT SUBJECT, which is worth
 // saying before a reader concludes a line was forgotten. The first five are the
-// website's five ADAPTERS and they are what this block was for; the sixth is the
-// presence registry, which is a SEAM rather than an adapter of this file's — the
-// type it adapts lives in presence.go, over a registry buildApp built rather than
-// over a store — and it sits here because the point of the block is that EVERY seam
-// cmd/lever fills for the website is pinned in one place. A future reader adding a
-// seventh website seam adds it here too, and TestPresenceRegistryAdapterIsNot-
+// website's ADAPTERS that stayed in this file and they are what this block was for;
+// the sixth is the presence registry, which is a SEAM rather than an adapter of this
+// file's — the type it adapts lives in presence.go, over a registry buildApp built
+// rather than over a store — and it sits here because the point of the block is that
+// EVERY seam cmd/lever fills for the website is pinned in one place. A future reader
+// adding another website seam adds it here too, and TestPresenceRegistryAdapterIsNot-
 // Structural in presence_test.go is the assertion that this one is not satisfied by
 // accident the way deviceListAdapter's is.
 var (
@@ -564,6 +574,15 @@ func buildWeb(
 		// Devices and Protection splits that run in two and the literal stops
 		// reading as one list.
 		Settings: settingsViewFor(pg, settings, cfg),
+		// Preferences is nil EXACTLY WHEN the deployment has no way to manage a
+		// per-user notification credential — no database, no settings service, or
+		// no notification cipher — because it is built from the SAME values the
+		// API's queue resolver is built from: the same *store.PG and the same
+		// LEVER_SETTINGS_MASTER_KEY. The website and the queued delivery can
+		// therefore never disagree about whether a per-user credential can be
+		// sealed. It sits after Settings because gofmt aligns a run of keys per
+		// comment group: a comment between them splits that run in two.
+		Preferences: preferencesViewFor(pg, settings, cfg),
 	})
 	return router, nil
 }

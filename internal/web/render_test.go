@@ -51,7 +51,7 @@ func TestEveryTemplateParses(t *testing.T) {
 	// from the day the settings page landed, and the list below is now the four.
 	// It went one short again when sync.html landed, which is the standing
 	// argument for deriving this list from the embed rather than typing it out.)
-	pages := []string{"login.html", "devices.html", "mint.html", "settings.html", "sync.html"}
+	pages := []string{"login.html", "devices.html", "mint.html", "settings.html", "sync.html", "notification_preferences.html"}
 	for _, page := range pages {
 		t.Run(page, func(t *testing.T) {
 			rendered, err := renderPage(page, pageData{})
@@ -222,7 +222,7 @@ func TestRenderedPageEscapesDeviceNames(t *testing.T) {
 // router and the *chi.Mux underneath is not reachable from outside, so there is no
 // tree to walk from inside this package. Reaching past the wrapper would pin the
 // package's private wiring rather than its table, so registeredRoutes below registers
-// the same fifteen lines against the same constants and reports the pairs chi would.
+// the same seventeen lines against the same constants and reports the pairs chi would.
 //
 // THE COMPANION TEST IS WHAT MAKES THIS A PIN ON THE TABLE AND NOT ONLY ON A LIST:
 // TestTheDecisionRouteIsMountedAndNotA404 drives the real NewRouter and proves
@@ -239,7 +239,7 @@ func TestRenderedPageEscapesDeviceNames(t *testing.T) {
 func TestWebsiteRouteCountIsPinned(t *testing.T) {
 	got := registeredRoutes(t)
 
-	// THE FIFTEEN, and it is a hardcode on purpose: a count is the loudest form a pin
+	// THE SEVENTEEN, and it is a hardcode on purpose: a count is the loudest form a pin
 	// can take, and the list below is what says WHICH route moved. Update both in the
 	// same commit as the route.
 	//
@@ -247,11 +247,11 @@ func TestWebsiteRouteCountIsPinned(t *testing.T) {
 	// entries and not one: routes.go registers the landing page and the devices page
 	// as two lines over the same handler, and chi keeps both patterns — so a reader
 	// counting routes.go's registration lines gets the same number this does.
-	if len(got) != 15 {
-		t.Errorf("the website registers %d routes, want 15:\n%s", len(got), strings.Join(got, "\n"))
+	if len(got) != 17 {
+		t.Errorf("the website registers %d routes, want 17:\n%s", len(got), strings.Join(got, "\n"))
 	}
 
-	// The list and the count are the same fifteen, and both directions are asserted
+	// The list and the count are the same seventeen, and both directions are asserted
 	// below, so the list can neither miss a route the tree holds nor carry one it does
 	// not.
 	want := []string{
@@ -267,12 +267,14 @@ func TestWebsiteRouteCountIsPinned(t *testing.T) {
 		"POST /mint",
 		"GET /settings",
 		"POST /settings/reset",
+		"GET /settings/notifications",
+		"POST /settings/notifications",
 		"GET /static/sync.js",
 		"GET /sync",
 		"GET /sync/export",
 	}
-	if len(want) != 15 {
-		t.Fatalf("the pinned list has %d entries, want 15: it was edited without this count", len(want))
+	if len(want) != 17 {
+		t.Fatalf("the pinned list has %d entries, want 17: it was edited without this count", len(want))
 	}
 	for _, route := range want {
 		if !slices.Contains(got, route) {
@@ -352,6 +354,8 @@ func registeredRoutes(t *testing.T) []string {
 	r.Post(mintPath, noop)
 	r.Get(settingsPath, noop)
 	r.Post(settingsPath+"/reset", noop)
+	r.Get(notificationPreferencesPath, noop)
+	r.Post(notificationPreferencesPath, noop)
 	r.Get(syncPath, noop)
 	r.Get(syncExportPath, noop)
 	r.Get(staticPath, noop)
@@ -373,6 +377,8 @@ func registeredRoutes(t *testing.T) []string {
 		http.MethodPost + " " + mintPath,
 		http.MethodGet + " " + settingsPath,
 		http.MethodPost + " " + settingsPath + "/reset",
+		http.MethodGet + " " + notificationPreferencesPath,
+		http.MethodPost + " " + notificationPreferencesPath,
 		http.MethodGet + " " + syncPath,
 		http.MethodGet + " " + syncExportPath,
 		http.MethodGet + " " + staticPath,

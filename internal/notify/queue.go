@@ -44,11 +44,29 @@ var ErrQueueTableMissing = errors.New("notify: notification_queue table is missi
 // type is checked ONCE, at the wiring site, where both packages are nameable. The
 // cost is one assertion in one file; the alternative is a dependency edge the
 // design does not draw.
+//
+// THE OUTCOME METHODS ARE FENCED BY THE ATTEMPT COUNT THE CLAIM RETURNED, and
+// that is why they take `attempts` rather than only the id. A row's lease can
+// expire while a worker is still working it, a second worker can reclaim it and
+// increment `attempts`, and the first worker's late completion must then be a
+// NO-OP rather than a clobber of the row the second worker now owns. The
+// statement carries `AND attempts = $n`, so a stale worker's write matches zero
+// rows and changes nothing — the fencing lives in the SQL, not in a check the
+// caller could forget. RefreshNotificationLease is the same fence read from the
+// other side: it extends `locked_until` only while the row is still `sending`
+// at the attempts this worker claimed, and reports false when the claim was
+// lost, which is the worker's cue to skip the send.
 type QueueStore interface {
 	ClaimNotifications(ctx context.Context, limit int, lease time.Duration) ([]any, error)
-	CompleteNotification(ctx context.Context, id string) error
-	RescheduleNotification(ctx context.Context, id string, notBefore time.Time, errorClass string) error
-	ParkNotification(ctx context.Context, id string, errorClass string) error
+	CompleteNotification(ctx context.Context, id string, attempts int) error
+	RescheduleNotification(ctx context.Context, id string, attempts int, notBefore time.Time, errorClass string) error
+	ParkNotification(ctx context.Context, id string, attempts int, errorClass string) error
+	// RefreshNotificationLease extends one claimed row's lease. It reports
+	// (false, nil) when the row is no longer this worker's claim — reclaimed by
+	// another worker at a higher attempt count, or no longer `sending` — and
+	// (true, nil) when the lease was extended. An error means the store could
+	// not answer at all, and the row is left for lease recovery.
+	RefreshNotificationLease(ctx context.Context, id string, attempts int, lease time.Duration) (bool, error)
 	PurgeNotifications(ctx context.Context, before time.Time) (int, error)
 }
 

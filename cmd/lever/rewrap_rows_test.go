@@ -149,7 +149,7 @@ func TestRewrapWalkMovesEveryRowUnderTheNewKeyAgainstALiveDatabase(t *testing.T)
 		stdout: &stdout,
 		stderr: &stderr,
 	}
-	if err := rewrapWalk(ctx, pg, pg, opts, quietLogger()); err != nil {
+	if err := rewrapWalkError(rewrapWalk(ctx, pg, pg, opts, quietLogger())); err != nil {
 		t.Fatalf("the re-wrap walk must complete cleanly, got: %v", err)
 	}
 

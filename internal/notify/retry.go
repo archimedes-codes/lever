@@ -202,7 +202,11 @@ func (r *Retry) Inner() Notifier {
 // and Email.Send keeps credentials out of its own errors.
 func (r *Retry) Send(ctx context.Context, msg Message) error {
 	if err := msg.Validate(); err != nil {
-		return err
+		// The validation failure carries its Cause on the error, never inferred
+		// from its text: a bare error would degrade to CauseTransport in
+		// outcomeFromError and a queued caller would RETRY a deterministic
+		// failure instead of parking it on attempt 1.
+		return &validateOutcomeErr{err: err}
 	}
 
 	var lastErr error

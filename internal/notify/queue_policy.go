@@ -36,7 +36,7 @@ const (
 	// the base.
 	QueueBackoffCap = 15 * time.Minute
 	// QueueLease is how long a claimed row is excluded from other claims, and the
-	// number is 120 s rather than 60 s because the arithmetic below is the one that
+	// number is 180 s rather than 120 s because the arithmetic below is the one that
 	// actually holds.
 	//
 	// THE ARITHMETIC, worked rather than asserted. One row's delivery is ONE FAN-OUT
@@ -52,34 +52,31 @@ const (
 	//     their documented worst case (750 ms and 1.5 s) = 2.25 s;
 	//     3×20 s + 2.25 s = 62.25 s for the email channel ALONE.
 	//   Discord, Slack, Pushover: QueueHTTPTimeout (10 s) each, bounding the whole
-	//     exchange — dial, TLS, request, response headers and body read — so
-	//     3×10 s = 30 s.
-	//   TOTAL: 92.25 s, against a lease of 60 s. The old doc's "a 10 s send deadline
-	//   plus a 10 s dial cannot fire on a live sender" counted ONE email send and no
-	//   retry decorator and no other channel, which is why the lease could expire
-	//   under a sender that was still working — and a lease that expires under a live
-	//   sender is a DUPLICATE generator, the exact cost River's warning names.
+	//     exchange — dial, TLS, request, response headers and body read — so six
+	//     sequential webhook sends are 6×10 s = 60 s (the deployment channel plus
+	//     the per-user channels Task 4 adds, at the final maximum fan-out).
+	//   TOTAL: 62.25 s + 60 s = 122.25 s.
 	//
-	// 120 s CLEARS 92.25 s by 27.75 s — a fifth of the worst case, left for
-	//   scheduler delay, a DNS resolution outside the dial bound and the store round
-	//   trips on either side of the send. It is not a round number chosen for
+	// 180 s CLEARS 122.25 s by 57.75 s — more than a fifth of the worst case, left
+	//   for scheduler delay, a DNS resolution outside the dial bound and the store
+	//   round trips on either side of the send. It is not a round number chosen for
 	//   comfort: it is the smallest multiple of 30 s that clears the sum with that
 	//   margin, and TestQueueLeaseClearsTheTrueWorstCase recomputes the sum from the
 	//   constants it is made of rather than restating either number.
 	//
-	// WHAT THE LEASE COSTS WHEN IT IS WRONG IN THE OTHER DIRECTION, and why 120 s
+	// WHAT THE LEASE COSTS WHEN IT IS WRONG IN THE OTHER DIRECTION, and why 180 s
 	// rather than 10 minutes: a row whose worker DIES waits for the lease before the
 	// claim's expired-lease arm reclaims it (claimNotificationsSQL's second predicate
 	// arm), so a long lease is a long window in which a crashed row is unavailable.
-	// 120 s is two minutes of unavailability against a duplicate send, and the owner
+	// 180 s is three minutes of unavailability against a duplicate send, and the owner
 	// took duplicates on deliberately (Spec Decision 2) while a lost notification is
 	// not recoverable at all.
 	//
 	// AND THE ARITHMETIC IS PINNED, by TestQueueLeaseClearsTheTrueWorstCase, which
-	// recomputes the sum from the constants it is made of rather than restating 120 s
+	// recomputes the sum from the constants it is made of rather than restating 180 s
 	// — so a change to RetryAttempts, sendTimeout or QueueHTTPTimeout fails the test
 	// that justifies the lease rather than silently invalidating it.
-	QueueLease = 120 * time.Second
+	QueueLease = 180 * time.Second
 	// QueueHTTPTimeout bounds one channel POST's whole lifetime. It is declared
 	// here rather than in http.go because it is part of the queue's delivery
 	// budget rather than of any one channel's, and because it matches email.go's
@@ -201,9 +198,9 @@ const (
 //	2  CauseValidate                                park, now  0
 //	3  CauseChannelDisabled                         park, now  0
 //	4  CauseHTTP429, wait named or not              retry      max(jitter, RetryAfter)
-//	5  CauseHTTP5xx, Timeout, DNS, Refused, TLS     retry      jitter
+//	5  CauseHTTP5xx, Timeout, DNS, Refused, TLS     retry      max(jitter, RetryAfter)
 //	6  CauseHTTP4xx (not 429), CauseRedirect        park, now  0
-//	7  CauseTransport, CauseUnknown                 retry      jitter
+//	7  CauseTransport, CauseUnknown                 retry      max(jitter, RetryAfter)
 //	8  ANY cause when attempt >= max                park       0
 //
 // Rule 8 is the override and it is a single check BEFORE the dispatch, so a
@@ -246,10 +243,13 @@ func QueueNext(attempt int, max int, out QueueOutcome) (decision QueueDecision, 
 		// jitter rather than a replacement for it.
 		return QueueRetry, maxDuration(fullJitter(QueueBackoffBase, attempt), out.RetryAfter), classOf(out.Cause)
 	case CauseHTTP5xx, CauseTimeout, CauseDNS, CauseRefused, CauseTLS:
-		// Rule 5: the transport failed and nothing about the message is wrong. A
-		// 5xx that carried a Retry-After has it recorded on the outcome and is
-		// honoured through the jitter, which is the direction that cannot under-wait.
-		return QueueRetry, fullJitter(QueueBackoffBase, attempt), classOf(out.Cause)
+		// Rule 5: the transport failed and nothing about the message is wrong.
+		// A 5xx that carried a Retry-After has it recorded on the outcome, and a
+		// channel's own minimum (Pushover's five seconds after a 5xx or no-reply)
+		// rides there too. The wait is a FLOOR over the jitter for EVERY
+		// retryable arm, not only rule 4's 429: dropping it would retry inside
+		// the vendor's own named wait.
+		return QueueRetry, maxDuration(fullJitter(QueueBackoffBase, attempt), out.RetryAfter), classOf(out.Cause)
 	case CauseHTTP4xx, CauseRedirect:
 		// Rule 6. A 4xx other than 429 is a verdict about THIS request — a bad
 		// token, a bad payload, a webhook that no longer exists — and a redirect
@@ -259,14 +259,16 @@ func QueueNext(attempt int, max int, out QueueOutcome) (decision QueueDecision, 
 	case CauseTransport, CauseUnknown:
 		// Rule 7, the at-least-once flip: an error the transport could not
 		// classify is retried, and the mitigation for the duplicate is the lease
-		// rather than a rule.
-		return QueueRetry, fullJitter(QueueBackoffBase, attempt), classOf(out.Cause)
+		// rather than a rule. A wait that DID arrive on the outcome is still a
+		// floor over the jitter, for the same reason rule 5 honours it.
+		return QueueRetry, maxDuration(fullJitter(QueueBackoffBase, attempt), out.RetryAfter), classOf(out.Cause)
 	default:
 		// Unreachable for the thirteen causes above, and it is here so an added
 		// Cause cannot silently fall out of the switch. It RETRIES rather than
 		// parks: an unrecognised cause is an unrecognised failure, and an
-		// unrecognised failure is what rule 7 exists for.
-		return QueueRetry, fullJitter(QueueBackoffBase, attempt), classOf(out.Cause)
+		// unrecognised failure is what rule 7 exists for. A wait on the outcome
+		// is honoured as a floor here too.
+		return QueueRetry, maxDuration(fullJitter(QueueBackoffBase, attempt), out.RetryAfter), classOf(out.Cause)
 	}
 }
 

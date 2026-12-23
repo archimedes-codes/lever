@@ -171,6 +171,42 @@ func runRewrapIO(args []string, stdout, stderr io.Writer) error {
 	return runRewrapWalk(ctx, opts, logger)
 }
 
+// rewrapWalkResult is the settings walk's internal result: the counters, the
+// cursor the walk reached, and a hardErr for SETUP/LIST failures only. The
+// split is the card's requirement — a row-level failure (an undecryptable
+// row, a lost CAS, a write error) lives in the failed/conflicted counters and
+// is NEVER a hardErr, because it does not stop the walk and the operator can
+// resume from the cursor. A list-failure hardErr is a FIXED message, never a
+// wrap of the driver error: main prints the returned error with %v, so a
+// wrapped driver error would leak a bound row value to process stderr.
+// rewrapWalkError is the adapter back to an error for the settings-only
+// path, which keeps the old exit-status behaviour exactly.
+type rewrapWalkResult struct {
+	counters *rewrapCounters
+	cursor   string
+	hardErr  error
+}
+
+// rewrapWalkError converts a FINISHED settings walk into the run's error. A
+// hardErr is returned as-is (it is already a fixed, secret-free message);
+// row-level failures become the partial-run error the walk used to return
+// itself, so a settings-only run keeps its old exit status and message
+// verbatim.
+func rewrapWalkError(r rewrapWalkResult) error {
+	if r.hardErr != nil {
+		return r.hardErr
+	}
+	if r.counters.failed > 0 {
+		// Non-zero so a script or an operator cannot mistake a partial run
+		// for a clean one. Re-running after a partial run is safe: the walk
+		// is idempotent, because a row already under the new key is
+		// `skipped`.
+		return fmt.Errorf("%d row(s) failed; the run is partial (re-running is safe: a row already under the new key is skipped)",
+			r.counters.failed)
+	}
+	return nil
+}
+
 // runRewrapWalk is the production binding of the walk: open the store through
 // the composition root's own openStore, hand the walk a *store.PG for both
 // halves of the seam, and print the summary. It is separate from runRewrapIO
@@ -231,18 +267,94 @@ func runRewrapWalk(ctx context.Context, opts *rewrapOptions, logger *slog.Logger
 			st.Driver())
 	}
 
-	return rewrapWalk(ctx, pg, pg, opts, logger)
+	// The notification-credentials walk runs when EITHER its flag or its
+	// composite cursor was given — a cursor without the flag would otherwise
+	// be silently ignored, which is the worse operator mistake.
+
+	return runRewrapWalks(ctx, pg, pg, pg, pg, opts, logger)
+}
+
+// runRewrapWalks is the two-walk orchestration. The settings walk runs FIRST
+// and its behaviour is preserved verbatim when no notification walk is
+// requested: the same summary line, the same partial-run error, the same
+// exit status. When both walks run:
+//
+//   - a settings hardErr prints its summary and returns WITHOUT starting the
+//     notification walk — there is no point re-wrapping credentials when the
+//     settings half could not even list its rows;
+//   - settings row-level failures (no hardErr) do NOT stop the notification
+//     walk: the two credential classes are independent, and a partial run of
+//     one must not strand the other;
+//   - a notification hard list/setup error prints its PARTIAL summary and
+//     returns the error; row-level failures return a partial-run error.
+//
+// Both summaries print when both walks run; diagnostics stay on stderr and
+// stdout carries the summaries and nothing else, so a redirected stdout is
+// never empty on an abort and never carries a diagnostic.
+func runRewrapWalks(ctx context.Context,
+	settingsReader settingsRowReader, settingsWriter settingsRowWriter,
+	credReader notificationCredentialReader, credWriter notificationCredentialWriter,
+	opts *rewrapOptions, logger *slog.Logger) error {
+
+	settingsResult := rewrapWalk(ctx, settingsReader, settingsWriter, opts, logger)
+	if settingsResult.hardErr != nil {
+		// The settings summary already printed inside rewrapWalk. Return the
+		// hard error and do NOT start the notification walk.
+		return settingsResult.hardErr
+	}
+
+	notificationWalk := opts.notificationCredentials || opts.notificationCursor != ""
+	if !notificationWalk {
+		// SETTINGS-ONLY: the old behaviour, verbatim — the same partial-run
+		// error and exit status as before the notification walk existed.
+		return rewrapWalkError(settingsResult)
+	}
+
+	credResult := rewrapNotificationCredentialsWalk(ctx, credReader, credWriter, opts, logger)
+	if credResult.hardErr != nil {
+		// The notification walk printed its own partial summary inside
+		// rewrapNotificationCredentialsWalk; return the hard error.
+		return credResult.hardErr
+	}
+
+	// Both walks finished. A failure OR a conflict in EITHER walk makes the
+	// run partial and non-zero; a clean run of both returns nil. A conflict
+	// is UNRESOLVED — the competing writer may have preserved the old-key
+	// ciphertext while bumping the version, so a conflicted row is not known
+	// to be current under either key and the run must not report success.
+	// The settings partial-run error is preferred when both have row-level
+	// failures, so the message names the settings counters the operator
+	// reads first.
+	if err := rewrapWalkError(settingsResult); err != nil {
+		return err
+	}
+	if settingsResult.counters.conflicted > 0 {
+		return fmt.Errorf("%d settings row(s) conflicted; the run is partial (a conflict is unresolved: the row changed under the walk and is not known to be current under either key)",
+			settingsResult.counters.conflicted)
+	}
+	if credResult.counters.failed > 0 {
+		return fmt.Errorf("%d notification credential row(s) failed; the run is partial (re-running is safe: a row already under the new key is skipped)",
+			credResult.counters.failed)
+	}
+	if credResult.counters.conflicted > 0 {
+		return fmt.Errorf("%d notification credential row(s) conflicted; the run is partial (a conflict is unresolved: the row changed under the walk and is not known to be current under either key)",
+			credResult.counters.conflicted)
+	}
+	return nil
 }
 
 // rewrapWalk is the cursor walk proper: page with ListUserSettingsAfter,
 // rewrapOneRow every row, advance the cursor, report progress to stderr
-// every page, and print the summary to stdout at the end.
+// every page, and print the summary to stdout at the end. It RETURNS the
+// walk's result struct rather than an error, so the two-walk orchestration
+// can tell a hard setup/list error (hardErr) from row-level partial failures
+// (the failed/conflicted counters) — the distinction the card requires.
 //
 // reader and writer are the two halves of the store seam (settingsRowReader
 // and settingsRowWriter above), bound to the same *store.PG in production and
 // to a test fake's halves in the tests — which is what lets the walk itself
 // run with no database.
-func rewrapWalk(ctx context.Context, reader settingsRowReader, writer settingsRowWriter, opts *rewrapOptions, logger *slog.Logger) error {
+func rewrapWalk(ctx context.Context, reader settingsRowReader, writer settingsRowWriter, opts *rewrapOptions, logger *slog.Logger) rewrapWalkResult {
 	counters := &rewrapCounters{}
 	handler := &rewrapRowHandler{
 		oldSvc:   settings.New(opts.oldKey),
@@ -268,10 +380,20 @@ func rewrapWalk(ctx context.Context, reader settingsRowReader, writer settingsRo
 			// "rows=" is the tally from the pages ALREADY walked, not a count
 			// of the rows that exist: this page's rows never arrived, so
 			// rows=0 here means "the first page failed", not "no rows exist".
-			_, _ = fmt.Fprintf(opts.stderr, "list failed at cursor %s after rows=%d (rows walked so far, not rows that exist): %v\n",
-				cursor, counters.rows, err)
+			// The error's TYPE only, never its text: a driver error can carry
+			// a row value inside, and on this route the row value is the
+			// sealed document (rewrapErrorType's rule).
+			_, _ = fmt.Fprintf(opts.stderr, "list failed at cursor %s after rows=%d (rows walked so far, not rows that exist): %s\n",
+				cursor, counters.rows, rewrapErrorType(err))
 			printRewrapSummary(opts.stdout, opts.dryRun, cursor, counters)
-			return fmt.Errorf("list rows after cursor: %w", err)
+			// THE HARD ERROR IS A FIXED MESSAGE, NOT A WRAP. main prints the
+			// returned error with %v (main.go's dispatch block), so wrapping
+			// the driver error here would put its text — potentially a bound
+			// row value — on process stderr despite the type-only diagnostic
+			// above. The operator gets the failure and the cursor; the driver
+			// detail stays internal. The hard-error vs row-level distinction
+			// is unchanged: this is still a hardErr, still aborts the walk.
+			return rewrapWalkResult{counters: counters, cursor: cursor, hardErr: fmt.Errorf("list rows after cursor %s failed (error type %s; driver detail withheld to keep row values out of stderr)", cursor, rewrapErrorType(err))}
 		}
 		if len(rows) == 0 {
 			break
@@ -294,16 +416,7 @@ func rewrapWalk(ctx context.Context, reader settingsRowReader, writer settingsRo
 	}
 
 	printRewrapSummary(opts.stdout, opts.dryRun, cursor, counters)
-
-	if counters.failed > 0 {
-		// Non-zero so a script or an operator cannot mistake a partial run
-		// for a clean one. Re-running after a partial run is safe: the walk
-		// is idempotent, because a row already under the new key is
-		// `skipped`.
-		return fmt.Errorf("%d row(s) failed; the run is partial (re-running is safe: a row already under the new key is skipped)",
-			counters.failed)
-	}
-	return nil
+	return rewrapWalkResult{counters: counters, cursor: cursor}
 }
 
 // printRewrapSummary is the one thing that ever reaches stdout: the single
@@ -347,9 +460,10 @@ func rewrapErrorType(err error) string {
 //     NOT AN EMPTY PAGE" paragraph: an overwrite against such a row would
 //     destroy the one copy that a key change might still have made readable;
 //   - the CAS loses → conflicted, no retry: the row moved between the read
-//     and the write, which means a device pushed, and whatever pushed wrote
-//     through buildSettings — i.e. the ACTIVE key — so the row is already
-//     current under it and retrying would fight the client.
+//     and the write, so it is an UNRESOLVED changed row — the competing
+//     writer may have preserved the old-key ciphertext while bumping the
+//     version, and the row is not known to be current under either key. The
+//     walk counts it and moves on; it never claims the row is current.
 //
 // WHAT IT DOES NOT DO TO version, AND WHY THAT IS THE WHOLE OF DECISION 3:
 // it calls WriteUserSettings(ctx, row.UserID, row.Version, sealed) — the
@@ -430,12 +544,13 @@ func (h *rewrapRowHandler) rewrapOneRow(ctx context.Context, row store.UserSetti
 	case err == nil:
 		h.counters.moved++
 	case errors.Is(err, store.ErrSettingsConflict):
-		// The row moved between the read and the write — a device pushed.
-		// Counted, NOT retried: the writer wrote through the ACTIVE key, so
-		// the row is already current under it and a retry would fight the
-		// client.
+		// The row moved between the read and the write. Counted, NOT
+		// retried: a conflict is an UNRESOLVED changed row — the competing
+		// writer may have kept the old-key ciphertext while bumping the
+		// version, so the row is not known to be current under either key.
+		// The cursor advances past it; a fresh full walk is the remedy.
 		h.counters.conflicted++
-		h.logger.Warn("row changed under us; already current under the active key",
+		h.logger.Warn("row changed under the re-wrap; conflict unresolved, left for a fresh full walk",
 			"user_id", row.UserID)
 	default:
 		// A hard error. Type only, per errLogSettingsFailed's rule: a pgx

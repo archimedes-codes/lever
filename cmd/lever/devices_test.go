@@ -26,6 +26,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -52,31 +53,52 @@ const devicesTestSchema = "lever_devices_test"
 // including buildApp's and the migrations' unqualified ones — resolves inside
 // the schema this test created.
 func devicesTestURL(rawURL string) string {
-	sep := "?"
-	if strings.Contains(rawURL, "?") {
-		sep = "&"
-	}
-	base := rawURL
-	for {
-		i := strings.Index(base, "search_path=")
-		if i < 0 {
-			break
-		}
-		start := i
-		for start > 0 && base[start-1] != '?' && base[start-1] != '&' {
-			start--
-		}
-		end := strings.IndexByte(base[i:], '&')
-		if end < 0 {
-			base = base[:start]
-		} else {
-			base = base[:start] + base[i+end:]
+	base, query, _ := strings.Cut(rawURL, "?")
+	parameters := url.Values{}
+	if query != "" {
+		var err error
+		parameters, err = url.ParseQuery(query)
+		if err != nil {
+			panic("invalid devices test database URL query: " + err.Error())
 		}
 	}
-	if strings.HasSuffix(base, "?") || strings.HasSuffix(base, "&") {
-		base = base[:len(base)-1]
+	parameters.Set("search_path", devicesTestSchema)
+	return base + "?" + parameters.Encode()
+}
+
+func TestDevicesTestURLReplacesSearchPathAndPreservesOtherParameters(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "no query",
+			raw:  "postgres://db.invalid/lever",
+			want: "postgres://db.invalid/lever?search_path=lever_devices_test",
+		},
+		{
+			name: "only search_path",
+			raw:  "postgres://db.invalid/lever?search_path=old_schema",
+			want: "postgres://db.invalid/lever?search_path=lever_devices_test",
+		},
+		{
+			name: "search_path plus another parameter",
+			raw:  "postgres://db.invalid/lever?search_path=old_schema&sslmode=disable",
+			want: "postgres://db.invalid/lever?search_path=lever_devices_test&sslmode=disable",
+		},
+		{
+			name: "unrelated query",
+			raw:  "postgres://db.invalid/lever?sslmode=disable",
+			want: "postgres://db.invalid/lever?search_path=lever_devices_test&sslmode=disable",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := devicesTestURL(tc.raw); got != tc.want {
+				t.Errorf("devicesTestURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
 	}
-	return base + sep + "search_path=" + devicesTestSchema
 }
 
 // buildLiveApp is the whole construction in one place: the private schema, the

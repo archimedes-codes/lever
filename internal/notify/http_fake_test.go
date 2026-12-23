@@ -66,6 +66,7 @@ type fakeChannelResponse struct {
 type recordedCall struct {
 	method      string
 	path        string
+	rawQuery    string
 	contentType string
 	body        string
 }
@@ -102,6 +103,7 @@ func newFakeChannel(t *testing.T, scripted ...fakeChannelResponse) *fakeChannel 
 		f.calls = append(f.calls, recordedCall{
 			method:      r.Method,
 			path:        r.URL.Path,
+			rawQuery:    r.URL.RawQuery,
 			contentType: r.Header.Get("Content-Type"),
 			body:        string(buf[:n]),
 		})

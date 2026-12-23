@@ -51,7 +51,7 @@ func TestNotifyQueueForPinsTheTypedNilConversion(t *testing.T) {
 // returns nil rather than a queue over a nil pool — the same fact one layer up from
 // notifyQueueFor's.
 func TestBuildNotifyQueueIsNilWithoutADatabase(t *testing.T) {
-	if got := buildNotifyQueue(nil, quietLogger(), nil); got != nil {
+	if got := buildNotifyQueue(nil, quietLogger(), nil, nil); got != nil {
 		t.Errorf("buildNotifyQueue(nil, …) = %v, want nil", got)
 	}
 }

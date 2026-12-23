@@ -250,11 +250,25 @@ different transport, and the word carries an APNs/FCM connotation); **webhook** 
 the reason "lever does not call out to a URL a client registered", and **that reason is now
 literally false and is REWRITTEN rather than deleted**: lever calls out to three webhook URLs —
 Discord, Slack and Pushover — and the distinction that keeps it safe is the one the old sentence was
-straining to state. Every one of the three is a **deployment-scoped credential in lever's own
-environment** (ADR 0009), pinned to a host inside `internal/notify` so a URL cannot be re-pointed,
+straining to state. Each of the three is now EITHER a **deployment-scoped credential in lever's own
+environment** (ADR 0009) OR a **per-user credential sealed in `notification_credentials`** under the
+same `LEVER_SETTINGS_MASTER_KEY` in the notification cipher domain (ADR 0016, which supersedes
+ADR 0009's decision 5) — pinned to a host inside `internal/notify` so a URL cannot be re-pointed,
 and **none of them is a URL a client registered** — a device still cannot choose a destination,
 which is the property the word was standing in for); **email** as a synonym for the thing — email
 is today's CHANNEL, and `Notifier` exists so the channel can change.
+
+  **AMENDED WITH THE PER-USER CHANNELS, deliberately and with a record** (ADR 0016): a signed-in user
+  can store a full credential for each of the three webhook channels — the Discord/Slack webhook URL,
+  and the Pushover application token plus user key — sealed at rest in `notification_credentials`
+  under the shared settings master key, in a notification-specific cipher domain that the settings
+  cipher cannot open and vice versa. Queued delivery resolves the owning user's current preferences
+  at delivery time, combines them with the deployment channels into ONE fan-out with any-success
+  semantics, and skips a broken channel without failing the others. Every channel still requires the
+  verified OIDC email; the synchronous fallback and the operator probe keep their deployment-scoped
+  behaviour; dead letters stay operator-only; and `lever rewrap` rotates both credential classes in
+  one pass. The website manages the credentials through a metadata-only view: no address, ciphertext,
+  plaintext, token, URL or user key ever appears in a page, a redirect or a log line.
 
 **Controller**:
 A signed-in party driving a Session on another machine. Two kinds, and the distinction is

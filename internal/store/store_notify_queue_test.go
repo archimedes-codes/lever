@@ -65,14 +65,17 @@ func TestNotificationQueueMethodsRejectADisconnectedStore(t *testing.T) {
 	if _, err := p.ClaimNotifications(ctx, 1, time.Second); !errors.Is(err, ErrDisabled) {
 		t.Errorf("ClaimNotifications() err = %v, want ErrDisabled", err)
 	}
-	if err := p.CompleteNotification(ctx, "row-1"); !errors.Is(err, ErrDisabled) {
+	if err := p.CompleteNotification(ctx, "row-1", 1); !errors.Is(err, ErrDisabled) {
 		t.Errorf("CompleteNotification() err = %v, want ErrDisabled", err)
 	}
-	if err := p.RescheduleNotification(ctx, "row-1", time.Now(), "timeout"); !errors.Is(err, ErrDisabled) {
+	if err := p.RescheduleNotification(ctx, "row-1", 1, time.Now(), "timeout"); !errors.Is(err, ErrDisabled) {
 		t.Errorf("RescheduleNotification() err = %v, want ErrDisabled", err)
 	}
-	if err := p.ParkNotification(ctx, "row-1", "http_4xx"); !errors.Is(err, ErrDisabled) {
+	if err := p.ParkNotification(ctx, "row-1", 1, "http_4xx"); !errors.Is(err, ErrDisabled) {
 		t.Errorf("ParkNotification() err = %v, want ErrDisabled", err)
+	}
+	if _, err := p.RefreshNotificationLease(ctx, "row-1", 1, time.Minute); !errors.Is(err, ErrDisabled) {
+		t.Errorf("RefreshNotificationLease() err = %v, want ErrDisabled", err)
 	}
 	if _, err := p.PurgeNotifications(ctx, time.Now()); !errors.Is(err, ErrDisabled) {
 		t.Errorf("PurgeNotifications() err = %v, want ErrDisabled", err)
@@ -152,12 +155,13 @@ func TestClaimNotificationsSQLIsACTEWithSkipLockedOverBothWorkableArms(t *testin
 // network send (store_settings.go's reason) over a row the lease already excludes.
 func TestOnlyTheClaimCarriesSkipLocked(t *testing.T) {
 	statements := map[string]string{
-		"enqueueNotificationSQL":    enqueueNotificationSQL,
-		"claimNotificationsSQL":     claimNotificationsSQL,
-		"completeNotificationSQL":   completeNotificationSQL,
-		"rescheduleNotificationSQL": rescheduleNotificationSQL,
-		"parkNotificationSQL":       parkNotificationSQL,
-		"purgeNotificationsSQL":     purgeNotificationsSQL,
+		"enqueueNotificationSQL":      enqueueNotificationSQL,
+		"claimNotificationsSQL":       claimNotificationsSQL,
+		"completeNotificationSQL":     completeNotificationSQL,
+		"rescheduleNotificationSQL":   rescheduleNotificationSQL,
+		"parkNotificationSQL":         parkNotificationSQL,
+		"refreshNotificationLeaseSQL": refreshNotificationLeaseSQL,
+		"purgeNotificationsSQL":       purgeNotificationsSQL,
 	}
 
 	for name, sql := range statements {
@@ -224,12 +228,13 @@ func TestPurgeNotificationsSQLPinsBothHalvesOfThePredicate(t *testing.T) {
 // message rather than in the test's name keeps the name true of what it loops over.
 func TestOnlyTheClaimAndTheEnqueueReturnRows(t *testing.T) {
 	for name, sql := range map[string]string{
-		"enqueueNotificationSQL":    enqueueNotificationSQL,
-		"claimNotificationsSQL":     claimNotificationsSQL,
-		"completeNotificationSQL":   completeNotificationSQL,
-		"rescheduleNotificationSQL": rescheduleNotificationSQL,
-		"parkNotificationSQL":       parkNotificationSQL,
-		"purgeNotificationsSQL":     purgeNotificationsSQL,
+		"enqueueNotificationSQL":      enqueueNotificationSQL,
+		"claimNotificationsSQL":       claimNotificationsSQL,
+		"completeNotificationSQL":     completeNotificationSQL,
+		"rescheduleNotificationSQL":   rescheduleNotificationSQL,
+		"parkNotificationSQL":         parkNotificationSQL,
+		"refreshNotificationLeaseSQL": refreshNotificationLeaseSQL,
+		"purgeNotificationsSQL":       purgeNotificationsSQL,
 	} {
 		wantReturning := name == "enqueueNotificationSQL" || name == "claimNotificationsSQL"
 		if strings.Contains(sql, "RETURNING") != wantReturning {
@@ -243,22 +248,29 @@ func TestOnlyTheClaimAndTheEnqueueReturnRows(t *testing.T) {
 // it is the mechanism claimSQL documents: zero rows affected is the LOSS SIGNAL, not an
 // error.
 //
-// Each of the THREE statements that finalise or reschedule a row carries
+// Each of the FOUR statements that finalise, reschedule or refresh a row carries
 // `AND status = 'sending'`, so a row another worker already finalised — a lease that
 // expired and was re-claimed, a row parked by hand — updates nothing. PostgreSQL
 // re-evaluates the WHERE clause against the newest committed tuple version
 // (EvalPlanQual), so two concurrent completions of one row cannot both stamp it.
 //
-// THE NAME SAYS THREE AND THE LOOP RANGES OVER THREE. It used to say "four" and
-// iterate a map of three, which is the kind of mismatch a reviewer reads as a missing
-// statement rather than a wrong word — the fourth id-keyed statement in this file is
-// purgeNotificationsSQL, and it is NOT gated on a status because a purge deletes
+// THE NAME STILL SAYS THREE BECAUSE IT NAMES THE TERMINAL/REQUEUE TRIO; the refresh
+// joined the loop in the same commit that added the claim fence, and the paragraph
+// below records that rather than renaming the test.
+//
+// THE FENCE IS ASSERTED FOR ALL FOUR ID-KEYED STATEMENTS, and the name says four
+// rather than three because the refresh joined the set: complete, reschedule,
+// park and refresh each carry `AND attempts = $n` so a worker whose lease expired
+// and whose row was reclaimed at a higher count writes zero rows and changes
+// nothing. The fourth id-keyed statement in this file is purgeNotificationsSQL,
+// and it is NOT gated on a status or an attempt count because a purge deletes
 // terminal rows by their stamp.
 func TestTheThreeIdKeyedStatementsAreGatedOnTheSendingStatus(t *testing.T) {
 	for name, sql := range map[string]string{
-		"completeNotificationSQL":   completeNotificationSQL,
-		"rescheduleNotificationSQL": rescheduleNotificationSQL,
-		"parkNotificationSQL":       parkNotificationSQL,
+		"completeNotificationSQL":     completeNotificationSQL,
+		"rescheduleNotificationSQL":   rescheduleNotificationSQL,
+		"parkNotificationSQL":         parkNotificationSQL,
+		"refreshNotificationLeaseSQL": refreshNotificationLeaseSQL,
 	} {
 		if !strings.Contains(sql, "AND status = 'sending'") {
 			t.Errorf("%s is not gated on `status = 'sending'`, so a second worker's statement "+
@@ -266,6 +278,11 @@ func TestTheThreeIdKeyedStatementsAreGatedOnTheSendingStatus(t *testing.T) {
 		}
 		if !strings.Contains(sql, "WHERE id = $1") {
 			t.Errorf("%s does not name the row by primary key:\n%s", name, sql)
+		}
+		if !strings.Contains(sql, "AND attempts = $") {
+			t.Errorf("%s lacks the claim fence `AND attempts = $n`: a late outcome from a worker "+
+				"whose row was reclaimed at a higher count would clobber the row the reclaiming "+
+				"worker now owns:\n%s", name, sql)
 		}
 	}
 
@@ -310,15 +327,23 @@ func TestTheThreeIdKeyedStatementsAreGatedOnTheSendingStatus(t *testing.T) {
 			"is stranded at 'sending' where the claim can never see it again — the retry never "+
 			"happens and the row is orphaned:\n%s", rescheduleNotificationSQL)
 	}
-	// AND IT DOES NOT TOUCH `attempts`, for the reason rescheduleNotificationSQL's doc
-	// gives: the CLAIM is the only statement that counts an attempt, so a second
-	// increment here would double-count and park a row at half its budget. 0009's
-	// section 8 used to map this method to "not_before, attempts, last_error_class" and
-	// the word `attempts` there was false about the SQL.
-	if strings.Contains(rescheduleNotificationSQL, "attempts") {
-		t.Errorf("rescheduleNotificationSQL writes the attempt counter, so one attempt is counted "+
-			"twice and a notification parks at half its budget — the claim increments and only the "+
+	// AND IT DOES NOT TOUCH `attempts` IN ITS SET LIST, for the reason
+	// rescheduleNotificationSQL's doc gives: the CLAIM is the only statement that
+	// counts an attempt, so a second increment here would double-count and park a
+	// row at half its budget. 0009's section 8 used to map this method to
+	// "not_before, attempts, last_error_class" and the word `attempts` there was
+	// false about the SQL. The fence is a WHERE PREDICATE, not a SET entry: the
+	// statement reads `attempts` to match the claim's count and writes nothing to
+	// the column, so the counter is still a property of CLAIMS and not of outcomes.
+	if strings.Contains(strings.Split(rescheduleNotificationSQL, "WHERE")[0], "attempts") {
+		t.Errorf("rescheduleNotificationSQL writes the attempt counter in its SET list, so one attempt "+
+			"is counted twice and a notification parks at half its budget — the claim increments and only the "+
 			"claim does:\n%s", rescheduleNotificationSQL)
+	}
+	if !strings.Contains(rescheduleNotificationSQL, "AND attempts = $4") {
+		t.Errorf("rescheduleNotificationSQL lacks the claim fence `AND attempts = $4`: a late reschedule "+
+			"from a worker whose row was reclaimed at a higher count would clobber the row the reclaiming "+
+			"worker now owns:\n%s", rescheduleNotificationSQL)
 	}
 }
 
@@ -371,12 +396,13 @@ func TestEnqueueNotificationBindsUserThenKindAndNamesNoDefaultedColumn(t *testin
 // horizon behind it. A BEGIN in the statement would be that mistake spelled in SQL.
 func TestTheQueueStatementsCarryNoHandWrittenTransactionControl(t *testing.T) {
 	for name, sql := range map[string]string{
-		"enqueueNotificationSQL":    enqueueNotificationSQL,
-		"claimNotificationsSQL":     claimNotificationsSQL,
-		"completeNotificationSQL":   completeNotificationSQL,
-		"rescheduleNotificationSQL": rescheduleNotificationSQL,
-		"parkNotificationSQL":       parkNotificationSQL,
-		"purgeNotificationsSQL":     purgeNotificationsSQL,
+		"enqueueNotificationSQL":      enqueueNotificationSQL,
+		"claimNotificationsSQL":       claimNotificationsSQL,
+		"completeNotificationSQL":     completeNotificationSQL,
+		"rescheduleNotificationSQL":   rescheduleNotificationSQL,
+		"parkNotificationSQL":         parkNotificationSQL,
+		"refreshNotificationLeaseSQL": refreshNotificationLeaseSQL,
+		"purgeNotificationsSQL":       purgeNotificationsSQL,
 	} {
 		for _, unwanted := range []string{"BEGIN", "COMMIT", "ROLLBACK"} {
 			if strings.Contains(sql, unwanted) {

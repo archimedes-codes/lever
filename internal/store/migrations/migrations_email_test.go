@@ -120,18 +120,18 @@ func TestUsersEmailMigrationIsDiscovered(t *testing.T) {
 	// assertion is still real and it STILL has to move — its own error string says a
 	// newest-file assertion that has not moved is a card that landed out of
 	// order — so it now points at the file that owns "last" today, whose constant is
-	// declared in 0011_pairing_code_scope_test.go and REUSED here rather than
-	// spelled a second time in this package. 0011 is that file today;
-	// 0010_control_commands.sql owned it until card #39 landed, and the pin moves
-	// again for exactly the reason it moved from 0009 to 0010.
-	if len(names) != 11 {
-		t.Errorf("Names() has %d migrations (%v), want 11 — the schema is 0001..0011", len(names), names)
+	// declared in 0013_notification_credential_instance_ids_test.go and REUSED here rather than
+	// spelled a second time in this package. 0013 is that file today;
+	// 0012_notification_credentials.sql owned it until this card landed, and the pin moves
+	// again for exactly the reason it moved from 0009 to 0010 to 0011 to 0012 to 0013.
+	if len(names) != 13 {
+		t.Errorf("Names() has %d migrations (%v), want 13 — the schema is 0001..0013", len(names), names)
 	}
-	if names[len(names)-1] != pairingCodeScopeMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0011_pairing_code_scope.sql is the newest "+
+	if names[len(names)-1] != notificationCredentialInstanceIDsMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0013_notification_credential_instance_ids.sql is the newest "+
 			"migration until a card adds one, and a newest-file assertion that has not moved "+
 			"is a card that landed out of order — the full list is %v",
-			names[len(names)-1], pairingCodeScopeMigration, names)
+			names[len(names)-1], notificationCredentialInstanceIDsMigration, names)
 	}
 }
 

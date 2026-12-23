@@ -46,6 +46,92 @@ func newPushoverForTest() *Pushover {
 	return NewPushover("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", userKeyFixture)
 }
 
+// TestPushoverOnlyStatusOneIsDelivered pins the strict verdict: Pushover accepts
+// ONLY an HTTP 200 with an explicit JSON {"status": 1}. An empty body, "{}", a
+// missing status key, a non-1 status, and a 204 must NOT mark delivery. The
+// shared verdict200 keeps its 204-is-success behaviour for Discord, so this
+// strictness lives in Pushover's own Send.
+func TestPushoverOnlyStatusOneIsDelivered(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"a 204 cannot mark delivery", http.StatusNoContent, ""},
+		{"an empty 200 body cannot mark delivery", http.StatusOK, ""},
+		{"a whitespace-only 200 body cannot mark delivery", http.StatusOK, "   \n"},
+		{"an empty object cannot mark delivery", http.StatusOK, `{}`},
+		{"a missing status key cannot mark delivery", http.StatusOK, `{"request":"abc"}`},
+		{"a null status cannot mark delivery", http.StatusOK, `{"status":null}`},
+		{"a status of 0 is the documented rejection", http.StatusOK, `{"status":0}`},
+		{"any other status number is a rejection", http.StatusOK, `{"status":2}`},
+		{"a 201 with status 1 is not the documented success", http.StatusCreated, `{"status":1}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeChannel(t, fakeChannelResponse{status: tc.status, body: tc.body})
+			channel := newPushoverForTest()
+			fake.servePushover(t, channel)
+
+			err := channel.Send(context.Background(), pushoverMessage())
+			if err == nil {
+				t.Fatalf("Send over a %d with body %q was treated as a delivery", tc.status, tc.body)
+			}
+			out := outcomeFromError(err)
+			// An invalid verdict is the channel's own permanent cause, which
+			// QueueNext parks on attempt 1 rather than retrying.
+			if out.Cause != CauseHTTP4xx {
+				t.Errorf("Cause = %v, want CauseHTTP4xx (the permanent verdict)", out.Cause)
+			}
+			decision, _, class := QueueNext(1, QueueMaxAttempts, out)
+			if decision != QueuePark || class != "http_4xx" {
+				t.Errorf("QueueNext = (%v, %q), want (park, \"http_4xx\")", decision, class)
+			}
+			assertNoSecrets(t, []error{err})
+		})
+	}
+
+	// The positive control: a 200 with an explicit status 1 succeeds.
+	fake := newFakeChannel(t, fakeChannelResponse{status: http.StatusOK, body: `{"status":1}`})
+	channel := newPushoverForTest()
+	fake.servePushover(t, channel)
+	if err := channel.Send(context.Background(), pushoverMessage()); err != nil {
+		t.Errorf("Send over a 200 with status 1 failed: %v", err)
+	}
+}
+
+// TestPushoverMalformedJSONBodyIsAPermanentVerdict is the regression for the
+// verdict the shared classifier cannot give Pushover: a 200 whose body is not
+// JSON at all. decodeVerdict fails to parse it, and an unreadable body can
+// never mark delivery — but nor is it a transport failure, because Pushover
+// DID answer. The approved plan is explicit that only HTTP 200 with an
+// explicit JSON status 1 delivers, and that an invalid verdict takes the
+// channel's own permanent cause, so the row parks on attempt 1 exactly like a
+// readable body without status 1. The body itself is never quoted in the
+// error: Pushover's error object echoes the offending parameter NAME.
+func TestPushoverMalformedJSONBodyIsAPermanentVerdict(t *testing.T) {
+	fake := newFakeChannel(t, fakeChannelResponse{status: http.StatusOK, body: "not json"})
+	channel := newPushoverForTest()
+	fake.servePushover(t, channel)
+
+	err := channel.Send(context.Background(), pushoverMessage())
+	if err == nil {
+		t.Fatal("Send over a 200 with a malformed JSON body was treated as a delivery")
+	}
+	out := outcomeFromError(err)
+	if out.Cause != CauseHTTP4xx {
+		t.Errorf("Cause = %v, want CauseHTTP4xx (the permanent invalid verdict)", out.Cause)
+	}
+	decision, notBefore, class := QueueNext(1, QueueMaxAttempts, out)
+	if decision != QueuePark || notBefore != 0 || class != "http_4xx" {
+		t.Errorf("QueueNext = (%v, %v, %q), want (park, 0, \"http_4xx\")", decision, notBefore, class)
+	}
+	assertNoSecrets(t, []error{err})
+	if strings.Contains(err.Error(), "not json") {
+		t.Errorf("the error quotes the response body: %q", err.Error())
+	}
+}
+
 // TestPushoverHappyPathIsStatusOne proves the success case: a 200 whose body carries
 // status 1.
 func TestPushoverHappyPathIsStatusOne(t *testing.T) {
@@ -210,6 +296,42 @@ func TestPushoverRetryableStatus(t *testing.T) {
 	}
 }
 
+// TestPushover5xxCarriesAFiveSecondFloor pins the minimum Pushover's own docs
+// name: after a 5xx ("no reply"), the same request may be repeated "no sooner
+// than 5 seconds". The outcome must carry that floor so QueueNext honours it
+// rather than letting the jitter alone decide. Pushover publishes no Retry-After
+// header, so this floor is recorded on the outcome by the channel, not parsed
+// from a response.
+func TestPushover5xxCarriesAFiveSecondFloor(t *testing.T) {
+	for _, status := range []int{http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprintf("status %d", status), func(t *testing.T) {
+			fake := newFakeChannel(t, fakeChannelResponse{status: status})
+			channel := newPushoverForTest()
+			fake.servePushover(t, channel)
+
+			err := channel.Send(context.Background(), pushoverMessage())
+			if err == nil {
+				t.Fatalf("Send over a %d succeeded, want a failure", status)
+			}
+			out := outcomeFromError(err)
+			if out.Cause != CauseHTTP5xx {
+				t.Errorf("Cause = %v, want CauseHTTP5xx", out.Cause)
+			}
+			if out.RetryAfter < 5*time.Second {
+				t.Errorf("RetryAfter = %v, want at least the 5-second floor Pushover's docs name", out.RetryAfter)
+			}
+			decision, notBefore, _ := QueueNext(1, QueueMaxAttempts, out)
+			if decision != QueueRetry {
+				t.Errorf("QueueNext decided %v, want a retry", decision)
+			}
+			if notBefore < 5*time.Second {
+				t.Errorf("notBefore = %v, below the 5-second floor", notBefore)
+			}
+			assertNoSecrets(t, []error{err})
+		})
+	}
+}
+
 // TestPushoverNoReplyIsATimeout covers the "no reply" case Pushover documents: the
 // connection is accepted and never answered. The client's QueueHTTPTimeout is what
 // ends it, and the cause must be CauseTimeout rather than the catch-all.
@@ -235,6 +357,12 @@ func TestPushoverNoReplyIsATimeout(t *testing.T) {
 	out := outcomeFromError(err)
 	if out.Cause != CauseTimeout {
 		t.Errorf("Cause = %v, want CauseTimeout", out.Cause)
+	}
+	// The "no reply" case is a transient Pushover failure, and the same
+	// five-second minimum the 5xx arm carries applies here: the vendor's own
+	// guidance is that the request may be repeated no sooner than 5 seconds.
+	if out.RetryAfter < 5*time.Second {
+		t.Errorf("RetryAfter = %v, want at least the 5-second floor for a no-reply", out.RetryAfter)
 	}
 	if elapsed > 5*time.Second {
 		t.Errorf("Send took %v, which is far longer than the client's own timeout", elapsed)

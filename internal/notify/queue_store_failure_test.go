@@ -156,7 +156,16 @@ func TestDrainOneRecordsAFailedRescheduleRatherThanSwallowingIt(t *testing.T) {
 	}
 
 	// THE ASSERTION THAT WAS MISSING. The journal must SAY the reschedule failed, and
-	// carry enough to diagnose it: the kind, the owner and the class.
+	// carry enough to diagnose it: the kind, the owner and the attempt count.
+	//
+	// THE ERROR IS LOGGED BY TYPE AND NEVER BY TEXT (Spec Decision 8 and the
+	// notifications_log_test.go rule). The fake's text — "pq: could not determine
+	// data type of parameter $2" — is the sentinel driver message this test used to
+	// require in the log, and requiring it was the bug: it pinned the queue to
+	// logging raw driver text, which is exactly the leak the type-only rule exists
+	// to prevent. The assertions below require the TYPE (*errors.errorString for
+	// errors.New) and FORBID the driver text, so a mutation that reverted the log
+	// to `err` fails here on the negative assertion.
 	//
 	// THE ROW ID IS NOT ASSERTED, AND THAT IS AN OPEN QUESTION RATHER THAN A RULE. No
 	// journal line in the tree carries notification_queue's id today, but that is an
@@ -172,11 +181,17 @@ func TestDrainOneRecordsAFailedRescheduleRatherThanSwallowingIt(t *testing.T) {
 	// be deciding it in the wrong place.
 	logged := buf.String()
 	for _, required := range []string{"could not reschedule", "question", "user-1",
-		"could not determine data type of parameter"} {
+		"*errors.errorString"} {
 		if !strings.Contains(logged, required) {
-			t.Errorf("the journal lacks %q, so a 42P18 on every row would be invisible:\n%s",
-				required, logged)
+			t.Errorf("the journal lacks %q, so a failed reschedule would be invisible or its "+
+				"cause unattributable:\n%s", required, logged)
 		}
+	}
+	if strings.Contains(logged, "could not determine data type of parameter") {
+		t.Errorf("the journal carries the driver error's TEXT (\"could not determine data type "+
+			"of parameter\") rather than its type alone: the type-only rule exists because a "+
+			"driver's wording can name a database user, and raw driver text is the leak it prevents:\n%s",
+			logged)
 	}
 
 	// THE LEVEL IS ASSERTED BECAUSE THE WORDING ALONE IS NOT ENOUGH, and a mutation

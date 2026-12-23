@@ -54,11 +54,16 @@ func (failingClaimStoreInner) ClaimNotifications(context.Context, int, time.Dura
 func (failingClaimStoreInner) NotifyAddress(context.Context, string) (string, bool, error) {
 	return "", false, nil
 }
-func (failingClaimStoreInner) CompleteNotification(context.Context, string) error { return nil }
-func (failingClaimStoreInner) RescheduleNotification(context.Context, string, time.Time, string) error {
+func (failingClaimStoreInner) CompleteNotification(context.Context, string, int) error { return nil }
+func (failingClaimStoreInner) RescheduleNotification(context.Context, string, int, time.Time, string) error {
 	return nil
 }
-func (failingClaimStoreInner) ParkNotification(context.Context, string, string) error { return nil }
+func (failingClaimStoreInner) ParkNotification(context.Context, string, int, string) error {
+	return nil
+}
+func (failingClaimStoreInner) RefreshNotificationLease(context.Context, string, int, time.Duration) (bool, error) {
+	return true, nil
+}
 func (failingClaimStoreInner) PurgeNotifications(context.Context, time.Time) (int, error) {
 	return 0, nil
 }
