@@ -48,9 +48,9 @@
 //     inline.
 //   - application/jsonl; charset=utf-8 — GET /sync/export, a download of the
 //     caller's OWN CIPHERTEXT, saved to the caller's own disk.
-//   - application/json; charset=utf-8 — GET /sync/vault-key, the wrapped-key
-//     delivery to the signed-in human's own browser, including its fixed error
-//     arms.
+//   - application/json; charset=utf-8 — GET /sync/vault-key's SUCCESS body, the
+//     wrapped vault key delivered to the signed-in human's own browser. Its fixed
+//     error arms answer the package's HTML messages, not JSON.
 //
 // All are named where they are written (javascriptContentType, jsonlContentType,
 // vaultKeyJSONContentType) and are pinned by the tests beside them. What still

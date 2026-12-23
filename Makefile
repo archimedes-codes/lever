@@ -6,8 +6,8 @@
 #
 # `make ci` is the gate AGENTS.md points at: fmt-check -> vet -> lint ->
 # test-race -> test-js. The last two are the test gates: test-race runs the Go
-# suite under the race detector, and test-js executes the pure browser crypto
-# asset internal/web/static/sync.js in node:vm against fixed WebCrypto vectors —
+# suite under the race detector, and test-js executes the browser assets
+# internal/web/static/sync.js and internal/web/static/sync-dom.js in node:vm —
 # the one place in the tree where the JavaScript actually RUNS rather than being
 # read as text.
 
@@ -109,23 +109,26 @@ test-race: ## Run the tests under the race detector.
 	@echo "==> go test -race ./..."
 	go test -race ./...
 
-# test-js executes the PURE browser crypto asset internal/web/static/sync.js in
-# node:vm against fixed, non-secret WebCrypto vectors. It needs Node 22 or newer
-# (for globalThis.crypto and node:test) and NOTHING else: no npm install, no
-# package.json, no lockfile. The test file lives at internal/web/sync_crypto_test.js,
-# OUTSIDE static/, so render.go's `//go:embed static/*.js` does not embed it into
-# the binary. The test runs the asset's actual source — not a reimplementation —
-# so a framing change in the asset fails here rather than in a browser.
+# test-js executes the browser assets internal/web/static/sync.js (the pure
+# crypto half) and internal/web/static/sync-dom.js (the DOM, fetch and state
+# half) in node:vm against fixed, non-secret WebCrypto vectors and a minimal
+# fake DOM. It needs Node 22 or newer (for globalThis.crypto and node:test) and
+# NOTHING else: no npm install, no package.json, no lockfile. The test files
+# live at internal/web/sync_crypto_test.js and internal/web/sync_dom_test.js,
+# OUTSIDE static/, so render.go's `//go:embed static/*.js` does not embed them
+# into the binary. The tests run the assets' actual source — not a
+# reimplementation — so a framing change in an asset fails here rather than in
+# a browser.
 .PHONY: test-js
-test-js: ## Run the browser crypto tests with Node's built-in test runner.
-	@echo "==> node --test internal/web/sync_crypto_test.js"
+test-js: ## Run the browser asset tests with Node's built-in test runner.
+	@echo "==> node --test internal/web/sync_crypto_test.js internal/web/sync_dom_test.js"
 	@command -v node >/dev/null 2>&1 || { \
 		echo "node is not installed, and 'test-js' cannot pass without it."; \
-		echo "Install Node 22 or newer from https://nodejs.org/ — the test uses"; \
+		echo "Install Node 22 or newer from https://nodejs.org/ — the tests use"; \
 		echo "node:test, node:vm and the global WebCrypto, with no npm packages."; \
 		exit 127; \
 	}
-	node --test internal/web/sync_crypto_test.js
+	node --test internal/web/sync_crypto_test.js internal/web/sync_dom_test.js
 
 .PHONY: test-integration
 test-integration: ## Run the integration tests against DATABASE_URL (needs Postgres).

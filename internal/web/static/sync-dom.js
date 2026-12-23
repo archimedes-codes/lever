@@ -49,7 +49,7 @@
 
 "use strict";
 
-// SYNC_VAULT_KEY_PATH is the wrapped-key delivery route this file fetches, and
+// SYNC_VAULT_KEY_PATH is the wrapped vault key delivery route this file fetches, and
 // it is a LITERAL rather than a constant read out of the page because the page
 // does not render it: the route exists so the browser does not have to be told
 // its own path by markup. routes.go's syncVaultKeyPath is the server's half of
@@ -157,7 +157,7 @@ async function unlock() {
   passwordNode.value = "";
 
   // THE ROUTE'S ANSWER COMES FIRST. The delivery route is the only place the
-  // wrapped key exists in the browser's reach, and its boolean says whether a
+  // wrapped vault key exists in the browser's reach, and its boolean says whether a
   // row exists at all: an enrolled human gets has_vault_key true and the base64
   // blob, an unenrolled one gets false with an empty key. The page hides the
   // unlock control for the latter, but a stale page or a hand-built request can

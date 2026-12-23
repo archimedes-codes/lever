@@ -70,9 +70,10 @@ const (
 	// saved to the caller's own disk. It is a GET because it changes nothing
 	// server-side, so it carries no CSRF token — see handlers_sync.go's header.
 	syncExportPath = "/sync/export"
-	// syncVaultKeyPath is the browser vault-unlock delivery: JSON of the
-	// caller's own WRAPPED recovery key and whether a row exists. It is a GET
-	// because it changes nothing server-side, so it carries no CSRF token — see
+	// syncVaultKeyPath is the browser vault-unlock delivery: on SUCCESS, JSON of
+	// the caller's own wrapped vault key and whether a row exists; on every error
+	// arm, the package's fixed HTML message. It is a GET because it changes
+	// nothing server-side, so it carries no CSRF token — see
 	// handlers_sync_vault_delivery.go's header. It is declared beside the other
 	// two sync paths, written out rather than derived, for the reason the
 	// comment above syncExportPath gives: chi panics at boot on a duplicate
@@ -458,9 +459,19 @@ func NewRouter(cfg WebsiteConfig) http.Handler {
 	// download is the human's own ciphertext, the delivery is the human's own
 	// wrapped key, and the scripts only ever do anything on a page that renders
 	// behind the session.
+	//
+	// THE DELIVERY ROUTE CARRIES ONE EXTRA MIDDLEWARE, MOUNTED BEFORE session:
+	// syncVaultKeyNoStoreMiddleware sets Cache-Control: no-store on every
+	// response the route can produce. chi applies r.With's middlewares in the
+	// order listed, first listed outermost, so the no-store header is on the
+	// response writer before RequireHumanSession answers — which is what covers
+	// the 401 redirect, the 503 unavailable and the 500 misconfiguration the
+	// middleware writes itself, arms a handler-first statement can never reach.
+	// No other route carries it: the assets keep their public max-age=300 and
+	// the pages keep no directive of their own.
 	r.With(session).Get(syncPath, syncHandler(cfg))
 	r.With(session).Get(syncExportPath, syncExportHandler(cfg))
-	r.With(session).Get(syncVaultKeyPath, syncVaultKeyHandler(cfg))
+	r.With(syncVaultKeyNoStoreMiddleware, session).Get(syncVaultKeyPath, syncVaultKeyHandler(cfg))
 	r.With(session).Get(staticPath, syncStaticHandler())
 	r.With(session).Get(staticDOMPath, syncStaticHandler())
 

@@ -206,7 +206,7 @@ type SyncReader interface {
 	// store.ReadVaultKey gives, and is NOT an error: it is the state a human who
 	// never enrolled arrives in.
 	//
-	// THE KEY LEAVES THE STORE HERE AND NOW HERE: web.SyncManifest's HasVaultKey,
+	// THE KEY LEAVES THE STORE HERE, IN THIS METHOD: web.SyncManifest's HasVaultKey,
 	// KDFParams, KDFVersion and KDFSalt are the derivation inputs only, and
 	// store.ReadVaultKey selects them and NOT the key so that GET /v1/sync/vault
 	// never answers with it (0007 section 8). Browser unlock is the explicit

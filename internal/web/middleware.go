@@ -45,14 +45,16 @@ const (
 // NAMED HERE SO THIS COMMENT CANNOT MISLEAD. Total sync added three non-HTML
 // responses, and none is a page:
 //
-//   - javascriptContentType (application/javascript; charset=utf-8) — the one
-//     same-origin .js asset, static/sync.js, which exists because the browser
-//     decrypts the records and `script-src 'self'` forbids doing that inline.
+//   - javascriptContentType (application/javascript; charset=utf-8) — the two
+//     same-origin .js assets, static/sync.js and static/sync-dom.js, which exist
+//     because the browser decrypts the records and `script-src 'self'` forbids
+//     doing that inline.
 //   - jsonlContentType (application/jsonl; charset=utf-8) — GET /sync/export, a
 //     download of the caller's OWN CIPHERTEXT, saved to the caller's own disk.
 //   - vaultKeyJSONContentType (application/json; charset=utf-8) — GET
-//     /sync/vault-key, the wrapped-key delivery to the signed-in human's own
-//     browser, including its fixed error arms.
+//     /sync/vault-key's SUCCESS body, the wrapped vault key delivered to the
+//     signed-in human's own browser. The route's fixed error arms answer the
+//     package's HTML messages, not JSON.
 //
 // What did NOT change: no response is untyped, nothing here is JSON served as an
 // API (that stays internal/server's /v1 contract), and no plaintext body is ever

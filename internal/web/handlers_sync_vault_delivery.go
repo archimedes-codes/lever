@@ -25,6 +25,15 @@
 // line could read as plaintext. What the route adds to the trust boundary is
 // DELIVERY TO THE RIGHT HUMAN, not decryption.
 //
+// THE RESPONSE SHAPE IS ONE JSON OBJECT ON SUCCESS AND FIXED HTML ON ERROR.
+// The success body carries exactly wrapped_key and has_vault_key — the two
+// fields the committed plan pins. Every error arm (nil collaborator, missing
+// human, read or marshal failure) answers respondHTML's fixed minimal HTML
+// message, the same shape the session middleware uses, and never a wrapped
+// error's text. Cache-Control: no-store rides on every response through the
+// route-scoped syncVaultKeyNoStoreMiddleware, mounted before the session
+// middleware so it also covers the arms the middleware answers itself.
+//
 // NO SECRET REACHES A LOG LINE HERE. The audit record carries the human's id,
 // the route and a BOOLEAN — identity and shape, nothing the key contains — and
 // the 500 arm logs the error's TYPE through errLogSyncFailed rather than its
@@ -43,8 +52,18 @@ import (
 	"net/http"
 )
 
-// vaultKeyJSONContentType is the delivery route's content type, and it is the
-// THIRD non-HTML one this package writes.
+// vaultKeyJSONContentType is the delivery route's SUCCESS content type. It is
+// the THIRD non-HTML one this package writes, and it is used on ONE arm only:
+// the 200 that carries the wrapped key.
+//
+// THE ERROR ARMS ANSWER HTML, NOT JSON. The route's fixed error responses are
+// respondHTML's — the same minimal HTML the session middleware answers with —
+// so a browser that follows the route's failure never receives a second wire
+// format. JSON is the shape of the SUCCESS body (wrapped_key and has_vault_key)
+// and of nothing else: the committed plan pins those two fields on success and
+// fixed error responses, and does not require JSON errors. Keeping JSON only
+// where the key travels also means a cache or a log line that caught an error
+// arm sees a fixed HTML message, never a structure that looks like a delivery.
 //
 // IT IS SET EXPLICITLY AND BEFORE THE FIRST WRITE for the reason
 // jsonlContentType gives: securityHeaders puts `X-Content-Type-Options:
@@ -78,28 +97,63 @@ type vaultKeyDeliveryResponse struct {
 // vaultKeyUnavailableMessage answers a nil SyncReader on the delivery route.
 //
 // IT IS syncUnavailableMessage's OWN constant rather than the shared one, and
-// the reason is the response TYPE: this route answers JSON on its success arm
-// and a fixed message on its error arms, and the 503 is one of those error
-// arms. Reusing the HTML-rendered message constant here would read as one more
-// reason the two files' vocabularies drifted. The sentence is the same fact —
-// the deployment has no total-sync collaborator — in this route's words.
+// the reason is the route's own vocabulary: the error arms answer the fixed
+// HTML messages (respondHTML), so this constant is a sentence in this route's
+// words, not a shared constant borrowed across files. The sentence is the same
+// fact — the deployment has no total-sync collaborator — in this route's words.
 const vaultKeyUnavailableMessage = "vault key delivery is unavailable: lever cannot read your key right now"
 
 // vaultKeyInternalMessage is the catch-all on a read or marshal failure, so a
 // failed delivery does not read alike to the page's own 500.
 const vaultKeyInternalMessage = "your vault key could not be delivered"
 
-// syncVaultKeyNoStore is the cache directive on EVERY response this route
-// writes, success and error alike.
+// syncVaultKeyNoStore is the cache directive on EVERY response this route can
+// produce, success and error alike — including the responses the session
+// middleware writes BEFORE the handler runs (the 401 redirect, the 503
+// unavailable and the 500 misconfiguration).
 //
 // THE DIRECTIVE IS `no-store` AND NOT `no-cache`, and the difference is the
 // point: no-cache permits a stored copy to be revalidated, and a revalidated
 // copy of a wrapped key is a copy of a wrapped key sitting in a browser cache
 // or a proxy's. no-store forbids storing the response at all, which is the only
 // directive that keeps the key out of every cache between the browser and the
-// server. The header is set as the handler's FIRST statement, before the nil
-// check, so no arm — 503, 401, 500 or 200 — can answer without it.
+// server.
+//
+// THE HEADER IS NOT SET BY THE HANDLER. A handler-first statement cannot cover
+// the arms the middleware answers before the handler is ever invoked, so the
+// directive is set by syncVaultKeyNoStoreMiddleware, mounted on this route
+// BEFORE RequireHumanSession in routes.go: chi's chain applies the middlewares
+// in the order listed, first listed outermost, so the no-store header is on the
+// response writer before the session middleware writes any status line. The
+// handler keeps no statement of its own for it — the middleware is the one
+// authority, and the route's tests assert the header on every arm, middleware's
+// included.
 const syncVaultKeyNoStore = "no-store"
+
+// syncVaultKeyNoStoreMiddleware returns middleware that sets Cache-Control:
+// no-store on every response that passes through it, whatever status line or
+// body the next handler or middleware writes.
+//
+// IT IS MOUNTED ON GET /sync/vault-key BEFORE RequireHumanSession, in routes.go,
+// and on NO OTHER route. The route delivers the one column sync_vault_keys holds
+// that a valid credential could use, so a response carrying it — or answering
+// for it — must never be stored by a browser cache or a proxy. The mount order
+// is the whole point: chi's chain applies middlewares in the order listed, first
+// listed outermost, so this middleware runs BEFORE the session middleware and its
+// header is already on the response writer when RequireHumanSession answers its
+// own 401 redirect, 503 unavailable or 500 misconfiguration. A handler-first
+// statement cannot do this: those arms never reach the handler.
+//
+// THE SCOPE IS THE ROUTE AND THE ROUTE ONLY. The other sync routes and every
+// page keep their own cache policy (the static assets answer public,
+// max-age=300); this middleware is registered with r.With on the one delivery
+// line and nowhere else.
+func syncVaultKeyNoStoreMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", syncVaultKeyNoStore)
+		next.ServeHTTP(w, r)
+	})
+}
 
 // syncVaultKeyHandler answers GET /sync/vault-key with the signed-in human's
 // wrapped recovery key, base64'd, and whether a row exists at all.
@@ -111,22 +165,27 @@ const syncVaultKeyNoStore = "no-store"
 // renderPageResponse's marshal-first rule, so a marshal failure can still
 // answer its fixed 500 rather than leaving a status line already sent.
 //
+// THE SUCCESS ARM IS JSON WITH EXACTLY wrapped_key AND has_vault_KEY; EVERY
+// ERROR ARM IS respondHTML's FIXED HTML MESSAGE, the same shape the session
+// middleware answers with. The committed plan pins the two JSON fields on
+// success and fixed error responses, and does not require JSON errors — so
+// JSON is retained only where the key travels. Cache-Control: no-store is set
+// by syncVaultKeyNoStoreMiddleware before the session middleware runs; the
+// handler does not set it, and every arm — including the middleware's own —
+// carries it.
+//
 // IT IS A GET WITH NO CSRF MOUNT, AND THAT IS CORRECT FOR THE SAME REASON THE
 // EXPORT IS: the route changes nothing server-side, so there is no state to
 // forge a request against. It is read-only, it takes no parameter, and the
 // owner is the session's human and nobody else's.
 func syncVaultKeyHandler(cfg WebsiteConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// THE NO-STORE DIRECTIVE IS THE FIRST STATEMENT, before the nil check:
-		// every arm of this route — 503, 401, 500 and 200 — carries it, and a
-		// wrapped key that lands in a shared cache is a leak whichever status
-		// line arrived with it.
-		w.Header().Set("Cache-Control", syncVaultKeyNoStore)
-
-		// First statement after the header: a deployment with no sync
+		// First statement after the routing: a deployment with no sync
 		// collaborator must not spend a request's worth of work to answer 503.
+		// Cache-Control: no-store is already on the response writer — the
+		// route-scoped middleware set it before the session middleware ran.
 		if cfg.Sync == nil {
-			writeVaultKeyError(w, http.StatusServiceUnavailable, vaultKeyUnavailableMessage)
+			respondHTML(w, http.StatusServiceUnavailable, vaultKeyUnavailableMessage)
 			return
 		}
 
@@ -135,7 +194,7 @@ func syncVaultKeyHandler(cfg WebsiteConfig) http.HandlerFunc {
 		// id and answer a question about a user that does not exist.
 		human, ok := HumanFrom(r.Context())
 		if !ok {
-			writeVaultKeyError(w, http.StatusUnauthorized, notSignedInMessage)
+			respondHTML(w, http.StatusUnauthorized, notSignedInMessage)
 			return
 		}
 
@@ -150,7 +209,7 @@ func syncVaultKeyHandler(cfg WebsiteConfig) http.HandlerFunc {
 			// table the bound value IS the wrapped key.
 			cfg.LoggerOr(defaultLogger).Error("web: read wrapped vault key failed",
 				"error", errLogSyncFailed(err))
-			writeVaultKeyError(w, http.StatusInternalServerError, vaultKeyInternalMessage)
+			respondHTML(w, http.StatusInternalServerError, vaultKeyInternalMessage)
 			return
 		}
 
@@ -167,7 +226,7 @@ func syncVaultKeyHandler(cfg WebsiteConfig) http.HandlerFunc {
 		if err != nil {
 			cfg.LoggerOr(defaultLogger).Error("web: build vault key delivery failed",
 				"error", errLogSyncFailed(err))
-			writeVaultKeyError(w, http.StatusInternalServerError, vaultKeyInternalMessage)
+			respondHTML(w, http.StatusInternalServerError, vaultKeyInternalMessage)
 			return
 		}
 
@@ -188,27 +247,4 @@ func syncVaultKeyHandler(cfg WebsiteConfig) http.HandlerFunc {
 		// response left to make; the client sees a short body and retries.
 		_, _ = w.Write(body)
 	}
-}
-
-// writeVaultKeyError answers one of the delivery route's error arms with a
-// fixed message and the route's own content type.
-//
-// THE CONTENT TYPE IS JSON RATHER THAN HTML ON PURPOSE, and the reason is the
-// route's contract: a browser fetching the key expects one shape from this
-// route, and an HTML error page from a JSON route is a different wire format
-// arriving without anybody asking for it. The message is a fixed literal and
-// never a wrapped error's text — a wrapped error can carry SQL, a row value or
-// a connection string, and these responses go to a browser.
-//
-// Cache-Control was already set by the handler's first statement, so every
-// error arm carries no-store along with the status.
-func writeVaultKeyError(w http.ResponseWriter, status int, message string) {
-	w.Header().Set("Content-Type", vaultKeyJSONContentType)
-	w.WriteHeader(status)
-	// The status line is already sent, so a failed write has no useful response
-	// left to make; the client sees a short body and retries. The body is a
-	// fixed literal rendered as JSON, never user input and never an error's
-	// text.
-	body, _ := json.Marshal(map[string]string{"error": message})
-	_, _ = w.Write(body)
 }
