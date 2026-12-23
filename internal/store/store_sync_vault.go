@@ -9,7 +9,7 @@
 // table and its version sequence are one subject (a push allocates, a pull reads
 // keyset), and "the wrapped recovery key plus the derivation inputs beside it"
 // is another — a different table, a different reader (a human's browser rather
-// than a device's pull), a different secrecy story, and two statements instead
+// than a device's pull), a different secrecy story, and three statements instead
 // of six. Each half now reads in one pass, which is the test AGENTS.md actually
 // applies.
 //
@@ -43,7 +43,7 @@
 // the response-side pin and selectVaultKeySQL is the statement-side one. The key
 // leaves the table only through a path that explicitly asks for it.
 //
-// THE OWNERSHIP PREDICATE IS IN BOTH STATEMENTS, on revokeOwnedDeviceSQL's rule
+// THE OWNERSHIP PREDICATE IS IN ALL THREE STATEMENTS, on revokeOwnedDeviceSQL's rule
 // store_sync.go's header states: it lives in the SQL rather than in a Go check
 // the next caller can forget. `user_id` is the primary key here, so
 // `WHERE user_id = $1` addresses at most the caller's one row.
@@ -149,6 +149,41 @@ func (p *PG) ReadVaultKey(ctx context.Context, userID string) (row VaultKeyRow, 
 	return row, true, nil
 }
 
+// ReadWrappedVaultKey returns the user's wrapped recovery key and whether the
+// row exists at all.
+//
+// THIS READ IS THE EXPLICIT KEY-LEAVING PATH, and it is deliberately separate
+// from ReadVaultKey: the metadata read serves `GET /v1/sync/vault`, which must
+// never answer with the key (0007 section 8), while browser unlock needs the
+// same row's wrapped_key bytes to derive and open the key. Selecting only
+// wrapped_key keeps that need from widening the metadata-only contract.
+//
+// FOUND IS FALSE WHEN THE USER HAS NEVER STORED A VAULT KEY, AND THAT IS NOT AN
+// ERROR: it is the same miss shape as ReadVaultKey and ReadUserSettings. The
+// bool distinguishes "no row" from "a row" without exposing pgx.ErrNoRows to
+// the caller.
+//
+// THE OWNERSHIP PREDICATE IS `WHERE user_id = $1` ON THE PRIMARY KEY, so the
+// statement addresses at most the caller's one row. No salt, params or
+// wrapped-key byte is named in any error's text; the wraps carry the operation
+// name only.
+//
+// Returns ErrDisabled when no pool exists.
+func (p *PG) ReadWrappedVaultKey(ctx context.Context, userID string) (wrappedKey []byte, found bool, err error) {
+	if p.pool == nil {
+		return nil, false, fmt.Errorf("store: read wrapped vault key: %w", ErrDisabled)
+	}
+
+	err = p.pool.QueryRow(ctx, selectWrappedVaultKeySQL, userID).Scan(&wrappedKey)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("store: read wrapped vault key: %w", err)
+	}
+	return wrappedKey, true, nil
+}
+
 // WriteVaultKey stores the user's wrapped recovery key together with the three
 // derivation inputs that make it openable, replacing any row the user already had.
 //
@@ -209,6 +244,21 @@ func (p *PG) WriteVaultKey(ctx context.Context, userID, kdfParams string, kdfVer
 // THE OWNERSHIP PREDICATE IS THE PRIMARY KEY: user_id is the key, so the
 // statement addresses at most the caller's one row.
 const selectVaultKeySQL = `SELECT kdf_params, kdf_version, kdf_salt
+     FROM sync_vault_keys
+     WHERE user_id = $1`
+
+// selectWrappedVaultKeySQL reads ONLY the wrapped key for the row owned by
+// userID.
+//
+// THIS IS THE EXPLICIT COUNTERPART TO selectVaultKeySQL's no-key projection:
+// browser unlock asks for the key by name, while the metadata read and the
+// `GET /v1/sync/vault` response continue to exclude it. The statement selects
+// no derivation input, because this read returns the key alone and the caller
+// that needs the inputs uses ReadVaultKey.
+//
+// THE OWNERSHIP PREDICATE IS THE PRIMARY KEY: user_id is the key, so the
+// statement addresses at most the caller's one row.
+const selectWrappedVaultKeySQL = `SELECT wrapped_key
      FROM sync_vault_keys
      WHERE user_id = $1`
 

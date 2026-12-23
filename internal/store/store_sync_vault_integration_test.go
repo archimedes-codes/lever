@@ -12,11 +12,11 @@ import (
 // whose primary key IS the owner.
 //
 // ITS TWINS ARE store_sync_vault_test.go, which covers these statements' TEXT and
-// the two methods' shapes with no database, and store_sync_integration_test.go,
+// the three methods' shapes with no database, and store_sync_integration_test.go,
 // which covers the record table's sequence, keyset pull and byte bound. The split
 // is the production split (AGENTS.md's "tests mirror their production file", and a
 // split file gets a split test file), and it is also why this file stays small:
-// the vault key is two statements, and a 650-line integration file holding three
+// the vault key is three statements, and a 650-line integration file holding three
 // subjects is three files.
 //
 // openLivePG is the shared helper — unexported in package store, defined in
@@ -68,6 +68,14 @@ func TestVaultKeyRoundTrips(t *testing.T) {
 		t.Errorf("ReadVaultKey before any write = (%+v, %v), want a zero row and false: "+
 			"a miss is the state a first write arrives in", row, found)
 	}
+	wrapped, found, err := pg.ReadWrappedVaultKey(ctx, user)
+	if err != nil {
+		t.Fatalf("ReadWrappedVaultKey before any write returned an error: %v", err)
+	}
+	if found || wrapped != nil {
+		t.Errorf("ReadWrappedVaultKey before any write = (%x, %v), want nil and false: "+
+			"a miss is the state a first write arrives in", wrapped, found)
+	}
 
 	// THE FIRST WRITE IS THE UPSERT'S CREATE ARM. sync_vault_keys has a PRIMARY KEY
 	// on user_id and no seed row, so a bare INSERT would collide on the second write
@@ -82,6 +90,14 @@ func TestVaultKeyRoundTrips(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("ReadVaultKey after the write = found false, want a row")
+	}
+	wrapped, found, err = pg.ReadWrappedVaultKey(ctx, user)
+	if err != nil {
+		t.Fatalf("ReadWrappedVaultKey after the first write returned an error: %v", err)
+	}
+	if !found || !bytes.Equal(wrapped, []byte("wrapped-key-material")) {
+		t.Errorf("ReadWrappedVaultKey after the first write = (%q, %v), want the first key's bytes whole and true",
+			string(wrapped), found)
 	}
 	if row.KDFParams != params1 {
 		t.Errorf("kdf_params = %q, want %q verbatim", row.KDFParams, params1)
@@ -105,6 +121,14 @@ func TestVaultKeyRoundTrips(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("ReadVaultKey after the replacement = found false, want a row")
+	}
+	wrapped, found, err = pg.ReadWrappedVaultKey(ctx, user)
+	if err != nil {
+		t.Fatalf("ReadWrappedVaultKey after the replacement returned an error: %v", err)
+	}
+	if !found || !bytes.Equal(wrapped, []byte("wrapped-key-material-2")) {
+		t.Errorf("ReadWrappedVaultKey after the replacement = (%q, %v), want the second key's bytes whole and true",
+			string(wrapped), found)
 	}
 	if row.KDFParams != params2 {
 		t.Errorf("kdf_params after the replacement = %q, want %q", row.KDFParams, params2)
@@ -172,12 +196,28 @@ func TestVaultKeyRowIsScopedToItsOwner(t *testing.T) {
 	if !found || !bytes.Equal(rowA.KDFSalt, saltA) {
 		t.Errorf("ReadVaultKey(owner) = (%+v, %v), want owner's own salt %x", rowA, found, saltA)
 	}
+	wrappedA, found, err := pg.ReadWrappedVaultKey(ctx, owner)
+	if err != nil {
+		t.Fatalf("ReadWrappedVaultKey(owner) returned an error: %v", err)
+	}
+	if !found || !bytes.Equal(wrappedA, []byte("key-a")) {
+		t.Errorf("ReadWrappedVaultKey(owner) = (%q, %v), want the owner's own key bytes and true",
+			string(wrappedA), found)
+	}
 	rowB, found, err := pg.ReadVaultKey(ctx, other)
 	if err != nil {
 		t.Fatalf("ReadVaultKey(other) returned an error: %v", err)
 	}
 	if !found || !bytes.Equal(rowB.KDFSalt, saltB) {
 		t.Errorf("ReadVaultKey(other) = (%+v, %v), want other's own salt %x", rowB, found, saltB)
+	}
+	wrappedB, found, err := pg.ReadWrappedVaultKey(ctx, other)
+	if err != nil {
+		t.Fatalf("ReadWrappedVaultKey(other) returned an error: %v", err)
+	}
+	if !found || !bytes.Equal(wrappedB, []byte("key-b")) {
+		t.Errorf("ReadWrappedVaultKey(other) = (%q, %v), want the other user's own key bytes and true",
+			string(wrappedB), found)
 	}
 
 	// A user who never wrote one is a MISS even though two other users have rows.
@@ -190,5 +230,13 @@ func TestVaultKeyRowIsScopedToItsOwner(t *testing.T) {
 	if found || !bytes.Equal(rowAbsent.KDFSalt, nil) {
 		t.Errorf("ReadVaultKey(absent) = (%+v, %v), want a zero row and false: another "+
 			"user's row must never be answerable for this one", rowAbsent, found)
+	}
+	wrappedAbsent, found, err := pg.ReadWrappedVaultKey(ctx, absent)
+	if err != nil {
+		t.Fatalf("ReadWrappedVaultKey(absent) returned an error: %v", err)
+	}
+	if found || wrappedAbsent != nil {
+		t.Errorf("ReadWrappedVaultKey(absent) = (%q, %v), want nil and false: another "+
+			"user's wrapped key must never be answerable for this one", string(wrappedAbsent), found)
 	}
 }
