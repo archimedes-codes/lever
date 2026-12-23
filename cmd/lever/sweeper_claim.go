@@ -53,10 +53,13 @@
 // reader checking it will look. Its tests moved WITH the rename, the way the
 // production file did: sweeper_claim_join_test.go is the join's own test, and the
 // OTHER sweeper test files (sweeper_background_test.go, sweeper_pairing_test.go,
-// sweeper_session_test.go, sweeper_storage_test.go) test the SET's loops, conversions
-// and sweeps and keep their names. FIVE sweeper test files exist in the package in
-// total, and the count is checkable: `ls cmd/lever/sweeper_*_test.go | wc -l` prints 5,
-// this file's own test among them. The fifth is sweeper_storage_test.go, added with the
+// sweeper_session_test.go, sweeper_storage_test.go, sweeper_storage_loop_test.go,
+// sweeper_storage_fake_test.go) test the SET's loops, conversions
+// and sweeps and keep their names. SEVEN sweeper test files exist in the package in
+// total, and the count is checkable: `ls cmd/lever/sweeper_*_test.go | wc -l` prints 7,
+// this file's own test among them. The storage tripwire's tests are split across
+// sweeper_storage_test.go (the sweep/record pins), sweeper_storage_loop_test.go (the
+// loop and LIE pins) and sweeper_storage_fake_test.go (the shared double), added with the
 // storage tripwire; the figure and the prose moved together, because a count that has
 // stopped being true is the failure this repo's ADR culture exists to prevent.
 //
