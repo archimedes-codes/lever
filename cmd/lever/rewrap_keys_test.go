@@ -413,6 +413,13 @@ func TestRewrapValidatesTheDatabaseEnvVarsOnTheNewKeySuppliedBranch(t *testing.T
 // the value is a resume point, and a malformed one must not be repeated back
 // into a log or an error where a secret could ride along in it.
 func TestRewrapParsesTheNotificationCursor(t *testing.T) {
+	if got := formatNotificationCursor("", ""); got != "" {
+		t.Errorf("formatNotificationCursor with an empty cursor = %q, want empty", got)
+	}
+	if got := formatNotificationCursor("user-123", "discord"); got != "user-123/discord" {
+		t.Errorf("formatNotificationCursor with a composite cursor = %q, want user-123/discord", got)
+	}
+
 	tests := []struct {
 		name        string
 		value       string

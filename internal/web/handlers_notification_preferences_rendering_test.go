@@ -114,6 +114,32 @@ func TestThePageOffersAPasswordTypeSecretInput(t *testing.T) {
 	}
 }
 
+func TestThePageAssociatesVisibleCredentialLabelsWithInputs(t *testing.T) {
+	prefs := newFakeNotificationPreferences()
+	prefs.set("user-1", ChannelStatus{Channel: "pushover", Configured: true, Enabled: true, Usable: true, Version: 4, InstanceID: preferencesTestInstanceID, UpdatedAt: preferencesTime()})
+	prefs.set("user-1", ChannelStatus{Channel: "discord", Configured: true, Enabled: true, Usable: true, Version: 4, InstanceID: preferencesTestInstanceID, UpdatedAt: preferencesTime()})
+	router, cookie, _ := preferencesRouter(t, prefs, "user-1")
+
+	req := httptest.NewRequest(http.MethodGet, notificationPreferencesPath, nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	body := rec.Body.String()
+	for _, association := range []string{
+		`<label for="pushover-token">Pushover token</label>`,
+		`<input id="pushover-token" type="password" name="token"`,
+		`<label for="pushover-user-key">Pushover user key</label>`,
+		`<input id="pushover-user-key" type="password" name="user"`,
+		`<label for="discord-webhook-url">Webhook URL</label>`,
+		`<input id="discord-webhook-url" type="password" name="url"`,
+	} {
+		if !strings.Contains(body, association) {
+			t.Errorf("the page does not render the associated label/input %q:\n%s", association, body)
+		}
+	}
+}
+
 func TestMissingRowRendersEmptyInstanceIdentity(t *testing.T) {
 	prefs := newFakeNotificationPreferences()
 	router, cookie, _ := preferencesRouter(t, prefs, "user-1")

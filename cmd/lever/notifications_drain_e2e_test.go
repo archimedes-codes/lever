@@ -28,6 +28,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -86,31 +87,52 @@ func openE2ENotificationPG(t *testing.T) *store.PG {
 // e2eTestURL points the connection at the private schema, replacing any existing
 // search_path rather than appending to it.
 func e2eTestURL(rawURL string) string {
-	sep := "?"
-	if strings.Contains(rawURL, "?") {
-		sep = "&"
-	}
-	base := rawURL
-	for {
-		i := strings.Index(base, "search_path=")
-		if i < 0 {
-			break
-		}
-		start := i
-		for start > 0 && base[start-1] != '?' && base[start-1] != '&' {
-			start--
-		}
-		end := strings.IndexByte(base[i:], '&')
-		if end < 0 {
-			base = base[:start]
-		} else {
-			base = base[:start] + base[i+end:]
+	base, query, _ := strings.Cut(rawURL, "?")
+	parameters := url.Values{}
+	if query != "" {
+		var err error
+		parameters, err = url.ParseQuery(query)
+		if err != nil {
+			panic("invalid e2e database URL query: " + err.Error())
 		}
 	}
-	if strings.HasSuffix(base, "?") || strings.HasSuffix(base, "&") {
-		base = base[:len(base)-1]
+	parameters.Set("search_path", e2eNotificationSchema)
+	return base + "?" + parameters.Encode()
+}
+
+func TestE2ETestURLReplacesSearchPathAndPreservesOtherParameters(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "no query",
+			raw:  "postgres://db.invalid/lever",
+			want: "postgres://db.invalid/lever?search_path=lever_notify_e2e_test",
+		},
+		{
+			name: "only search_path",
+			raw:  "postgres://db.invalid/lever?search_path=old_schema",
+			want: "postgres://db.invalid/lever?search_path=lever_notify_e2e_test",
+		},
+		{
+			name: "search_path plus another parameter",
+			raw:  "postgres://db.invalid/lever?search_path=old_schema&sslmode=disable",
+			want: "postgres://db.invalid/lever?search_path=lever_notify_e2e_test&sslmode=disable",
+		},
+		{
+			name: "unrelated query",
+			raw:  "postgres://db.invalid/lever?sslmode=disable",
+			want: "postgres://db.invalid/lever?search_path=lever_notify_e2e_test&sslmode=disable",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := e2eTestURL(tc.raw); got != tc.want {
+				t.Errorf("e2eTestURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
 	}
-	return base + sep + "search_path=" + e2eNotificationSchema
 }
 
 // e2eTestUser provisions one human through the real writer, so the foreign key

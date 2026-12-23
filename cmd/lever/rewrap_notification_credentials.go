@@ -128,8 +128,9 @@ func rewrapNotificationCredentialsWalk(ctx context.Context, reader notificationC
 			// the diagnostic names the cursor position (identity, not a
 			// secret) and the error's TYPE — never the error's text, which a
 			// driver error could carry a row value inside.
-			_, _ = fmt.Fprintf(opts.stderr, "list notification credentials failed at cursor %s/%s after rows=%d: %s\n",
-				cursorUserID, cursorChannel, counters.rows, rewrapErrorType(err))
+			cursor := formatNotificationCursor(cursorUserID, cursorChannel)
+			_, _ = fmt.Fprintf(opts.stderr, "list notification credentials failed at cursor %s after rows=%d: %s\n",
+				cursor, counters.rows, rewrapErrorType(err))
 			printNotificationRewrapSummary(opts.stdout, opts.dryRun, cursorUserID, cursorChannel, counters)
 			// THE HARD ERROR IS A FIXED MESSAGE, NOT A WRAP. main prints the
 			// returned error with %v (main.go's dispatch block), so wrapping
@@ -140,8 +141,8 @@ func rewrapNotificationCredentialsWalk(ctx context.Context, reader notificationC
 			// internal. The hard-error vs row-level distinction is unchanged.
 			return notificationRewrapWalkResult{
 				counters: counters,
-				cursor:   cursorUserID + "/" + cursorChannel,
-				hardErr:  fmt.Errorf("list notification credentials after cursor %s/%s failed (error type %s; driver detail withheld to keep credential values out of stderr)", cursorUserID, cursorChannel, rewrapErrorType(err)),
+				cursor:   formatNotificationCursor(cursorUserID, cursorChannel),
+				hardErr:  fmt.Errorf("list notification credentials after cursor %s failed (error type %s; driver detail withheld to keep credential values out of stderr)", formatNotificationCursor(cursorUserID, cursorChannel), rewrapErrorType(err)),
 			}
 		}
 		if len(rows) == 0 {
@@ -170,7 +171,7 @@ func rewrapNotificationCredentialsWalk(ctx context.Context, reader notificationC
 	printNotificationRewrapSummary(opts.stdout, opts.dryRun, cursorUserID, cursorChannel, counters)
 	return notificationRewrapWalkResult{
 		counters: counters,
-		cursor:   cursorUserID + "/" + cursorChannel,
+		cursor:   formatNotificationCursor(cursorUserID, cursorChannel),
 	}
 }
 
@@ -186,8 +187,8 @@ func printNotificationRewrapSummary(w io.Writer, dryRun bool, cursorUserID, curs
 	}
 	// Best-effort like every other summary write: a write error here cannot
 	// change the run's outcome.
-	_, _ = fmt.Fprintf(w, "rewrap notification credentials complete: cursor=%s/%s rows=%d %s skipped=%d conflicted=%d failed=%d\n",
-		cursorUserID, cursorChannel, c.rows, movedField, c.skipped, c.conflicted, c.failed)
+	_, _ = fmt.Fprintf(w, "rewrap notification credentials complete: cursor=%s rows=%d %s skipped=%d conflicted=%d failed=%d\n",
+		formatNotificationCursor(cursorUserID, cursorChannel), c.rows, movedField, c.skipped, c.conflicted, c.failed)
 }
 
 // rewrapOneRow is the notification-domain row handler, and its cases mirror

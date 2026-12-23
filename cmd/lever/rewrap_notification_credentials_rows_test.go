@@ -103,12 +103,18 @@ func TestRewrapWalksMoveEveryCredentialUnderTheNewKeyAgainstALiveDatabase(t *tes
 	}
 
 	out := stdout.String()
-	if !strings.Contains(out, "rewrap complete") || !strings.Contains(out, "rewrap notification credentials complete") {
-		t.Errorf("both summaries must print when both walks run, got %q", out)
+	if !strings.Contains(out, "rewrap complete") {
+		t.Errorf("the settings summary must print when both walks run, got %q", out)
 	}
-	if !strings.Contains(out, "moved=3") || !strings.Contains(out, "failed=0") ||
-		!strings.Contains(out, "skipped=0") || !strings.Contains(out, "conflicted=0") {
-		t.Errorf("the notification summary must report moved=3 and every other counter zero, got %q", out)
+	_, notificationSummary, found := strings.Cut(out, "rewrap notification credentials complete:")
+	if !found {
+		t.Fatalf("the notification summary line is missing, got %q", out)
+	}
+	notificationSummary, _, _ = strings.Cut(notificationSummary, "\n")
+	for _, counter := range []string{"moved=3", "failed=0", "skipped=0", "conflicted=0"} {
+		if !strings.Contains(notificationSummary, counter) {
+			t.Errorf("the notification summary must report %s, got %q", counter, out)
+		}
 	}
 
 	// The properties, per credential, read back through the real store.

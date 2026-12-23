@@ -95,6 +95,67 @@ func TestRewrapNotificationCredentialsWalkAdvancesTheCompositeCursor(t *testing.
 	}
 }
 
+// TestRewrapNotificationCredentialsWalkEmptyCursorFormatsAsEmpty proves that a
+// walk which never advanced past the initial cursor reports an empty cursor in
+// both its result and its completion summary, not a slash with two empty halves.
+func TestRewrapNotificationCredentialsWalkEmptyCursorFormatsAsEmpty(t *testing.T) {
+	oldKey, newKey := rewrapCredentialFixtureKeys(t)
+	reader := &rewrapFakeCredentialReader{}
+	var stdout, stderr bytes.Buffer
+	opts := &rewrapOptions{
+		oldKey: oldKey, newKey: newKey, limit: 10,
+		stdout: &stdout, stderr: &stderr,
+	}
+
+	result := rewrapNotificationCredentialsWalk(t.Context(), reader, &rewrapFakeCredentialWriter{}, opts, quietLogger())
+
+	if result.hardErr != nil {
+		t.Fatalf("an empty walk must complete cleanly, got %v", result.hardErr)
+	}
+	if result.cursor != "" {
+		t.Errorf("the empty walk result cursor = %q, want empty", result.cursor)
+	}
+	if !strings.Contains(stdout.String(), "rewrap notification credentials complete: cursor= rows=0") {
+		t.Errorf("the empty walk summary must render an empty cursor field, got %q", stdout.String())
+	}
+	if strings.Contains(stdout.String(), "cursor=/") {
+		t.Errorf("the empty walk summary must not invent a slash cursor, got %q", stdout.String())
+	}
+}
+
+// TestRewrapNotificationCredentialsWalkInitialListFailureFormatsEmptyCursor
+// pins the same empty-cursor shape on the abort path, including the returned
+// result, hard error and stderr diagnostic.
+func TestRewrapNotificationCredentialsWalkInitialListFailureFormatsEmptyCursor(t *testing.T) {
+	oldKey, newKey := rewrapCredentialFixtureKeys(t)
+	reader := &rewrapFakeCredentialReader{err: errors.New("connection reset by peer")}
+	var stdout, stderr bytes.Buffer
+	opts := &rewrapOptions{
+		oldKey: oldKey, newKey: newKey, limit: 10,
+		stdout: &stdout, stderr: &stderr,
+	}
+
+	result := rewrapNotificationCredentialsWalk(t.Context(), reader, &rewrapFakeCredentialWriter{}, opts, quietLogger())
+
+	if result.hardErr == nil {
+		t.Fatal("an initial list failure must remain a hard error")
+	}
+	if result.cursor != "" {
+		t.Errorf("the failed walk result cursor = %q, want empty", result.cursor)
+	}
+	if !strings.Contains(stdout.String(), "rewrap notification credentials complete: cursor= rows=0") {
+		t.Errorf("the partial summary must render an empty cursor field, got %q", stdout.String())
+	}
+	if strings.Contains(result.hardErr.Error(), "after cursor / failed") ||
+		strings.Contains(stderr.String(), "failed at cursor / after") {
+		t.Errorf("the empty cursor must not be rendered as / in the error or diagnostic: error=%q stderr=%q", result.hardErr, stderr.String())
+	}
+	if !strings.Contains(result.hardErr.Error(), "after cursor  failed") ||
+		!strings.Contains(stderr.String(), "failed at cursor  after rows=0") {
+		t.Errorf("the empty cursor must remain an empty field in the error and diagnostic: error=%q stderr=%q", result.hardErr, stderr.String())
+	}
+}
+
 // TestRewrapNotificationCredentialsWalkListFailureHardErrIsSecretFree pins
 // the review fix in rewrap_notification_credentials.go's list-failure arm:
 // the hardErr the walk RETURNS must be a fixed message with no driver text.

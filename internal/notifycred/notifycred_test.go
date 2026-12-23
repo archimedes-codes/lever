@@ -304,12 +304,21 @@ func TestSettingsCipherCannotOpenANotificationCredential(t *testing.T) {
 // TestNothingPlaintextReachesTheLogs pins the shape mitigation the settings
 // package documents for itself: Service holds no logger, no counter and no
 // field a document could live in, so there is no log line to leak into. The
-// test runs every operation over a slog buffer and asserts the plaintext and
-// the sealed bytes never appear.
+// test installs a default slog logger backed by a buffer and first proves that
+// the buffer captures records, then runs every operation and asserts the
+// plaintext and the sealed bytes never appear.
 func TestNothingPlaintextReachesTheLogs(t *testing.T) {
 	var buf strings.Builder
-	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	_ = logger // the Service takes no logger; this pins that by construction
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	// Prove the capture seam works before relying on its absence of secrets.
+	slog.Info("notifycred log capture probe")
+	if !strings.Contains(buf.String(), "notifycred log capture probe") {
+		t.Fatalf("the default logger did not write to the capture buffer: %q", buf.String())
+	}
+	buf.Reset()
 
 	svc := notifycred.New([]byte(testMasterKey))
 	ctx := context.Background()
@@ -326,7 +335,7 @@ func TestNothingPlaintextReachesTheLogs(t *testing.T) {
 	}
 
 	out := buf.String()
-	for _, forbidden := range []string{plaintext, "discord.example.com", "tok", "usr"} {
+	for _, forbidden := range []string{plaintext, "discord.example.com", "tok", "usr", string(sealed)} {
 		if strings.Contains(out, forbidden) {
 			t.Errorf("log output contains %q: the cipher must never log or retain plaintext\n%s", forbidden, out)
 		}

@@ -36,11 +36,14 @@ looks like the right one, and it is the first thing this runbook says: the insti
 the key" is a data-loss event, not a rotation. A key change is a rotation **only** if `lever rewrap`
 runs first (step 5).
 
-**Since ADR 0016 the same key also seals every per-user notification credential**, and the symptom
-there is quieter than the settings 500: an undecryptable credential is a broken-channel **skip** on
-queued delivery — the channel is skipped, the row is not failed, and the delivery logs carry no key
-failure. The operator finds it by reading the re-wrap counters, not the delivery logs. A key change
-with no re-wrap therefore strands BOTH classes, and the re-wrap must cover both.
+**Since ADR 0016 the same key also seals every per-user notification credential**. On queued
+delivery, an undecryptable or otherwise broken per-user credential skips **only that channel** and
+logs an error record with the user id, channel and error type. Another channel may still accept the
+message, in which case the queue row completes successfully despite the skipped destination. If no
+usable destination remains, the row is parked with class `channel_off`; parked rows remain subject
+to the existing 14-day dead-letter retention. These delivery outcomes do **not** automatically
+reverse or redeliver the skipped channel after credentials are repaired. A key change without a
+re-wrap therefore strands BOTH classes, and the re-wrap must cover both.
 
 ### 3. The safe action available with zero new code is to UNSET the key and restart.
 
@@ -48,9 +51,11 @@ If you need to stop the exposure NOW, before a re-wrap can be arranged: remove
 `LEVER_SETTINGS_MASTER_KEY` from `/etc/lever/lever.env` (or set it empty) and restart lever.
 `GET`/`PUT /v1/settings` then answer **503** — the ciphertext stays in the database, unreadable to
 everyone including legitimate users, and it is **reversible**: put the key back and service returns.
-Queued delivery's per-user channels are likewise unavailable (every credential answers
-`ErrNotConfigured`, so each channel is skipped); the deployment channels keep sending. This is the
-only safe immediate action on the menu below. It buys time; it does not resolve
+Queued delivery's per-user credential resolution is likewise unavailable when the master key is
+unset; deployment channels can still send. **Keyless queued delivery is not automatically reversed
+or redelivered**: restoring the key or repairing a credential does not resend a per-user channel
+that was already skipped, and a row parked with no destination follows the existing retention
+policy. This is the only safe immediate action on the menu below. It buys time; it does not resolve
 anything.
 
 ### 4. Treat backups as exposed.
@@ -68,9 +73,19 @@ does and does not record, because both halves matter:
 So the step is: **answer for yourself whether a backup exists and where; nothing in this tree can
 tell you, and a backup taken under the leaked key is itself suspect.**
 
-### 5. Generate the new key and run the re-wrap.
+### 5. Stop old writers and generate the new key before running the re-wrap.
+
+**Stop every old lever writer before the final re-wrap and keep them stopped through activation of
+the new key.** An old writer can preserve old-key ciphertext while bumping a row version during the
+walk, leaving an unresolved `conflicted` row; it can also write new rows under the old key after
+the walk has passed them. There is no queue-only pause control: stop the application writers as a
+whole for this offline rotation. Do not start a replacement writer until the re-wrap is clean and
+the env file has been activated.
 
 ```sh
+# Stop all old lever application writers before the final re-wrap.
+systemctl stop lever
+
 openssl rand -base64 32            # the new key — generate it, never reuse the leaked one
 export LEVER_SETTINGS_REWRAP_NEW_KEY='<new key>'
 export LEVER_SETTINGS_PREVIOUS_MASTER_KEY='<the leaked key>'
@@ -129,16 +144,18 @@ the very rows that need attention. The fresh walk starts from the beginning and 
 A run is clean only when both summaries report `failed == 0` AND `conflicted == 0`; the walks
 converge on re-run only from a clean slate, and a conflict by itself never certifies convergence.
 
-### 7. THEN swap the env file.
+### 7. THEN swap the env file and activate the new key.
 
 Only after `failed == 0` **AND** `conflicted == 0` in **both** summaries: put the new key in as
 `LEVER_SETTINGS_MASTER_KEY` in `/etc/lever/lever.env`, unset `LEVER_SETTINGS_PREVIOUS_MASTER_KEY`
-and `LEVER_SETTINGS_REWRAP_NEW_KEY` from wherever the re-wrap read them, and restart lever. **Both
-keys must remain valid until the re-wrap is complete** — this is Azure's rule for key rotation
-stated as a hard requirement ("both old and new key versions must remain enabled until re-wrapping
-is complete"), and lever's two slots (ACTIVE / PREVIOUS, ADR 0010 Decision 2) exist to honour it.
-A `conflicted` row is unresolved — do not swap the key over a conflict, because the row may still
-be sealed under the old key; a conflict never proves new-key currency.
+and `LEVER_SETTINGS_REWRAP_NEW_KEY` from wherever the re-wrap read them, and restart lever. **All
+old writers must remain stopped from before the final re-wrap until this activation completes** —
+this prevents old-key writes during and after the walk. **Both keys must remain valid until the
+re-wrap is complete** — this is Azure's rule for key rotation stated as a hard requirement
+("both old and new key versions must remain enabled until re-wrapping is complete"), and lever's
+two slots (ACTIVE / PREVIOUS, ADR 0010 Decision 2) exist to honour it. A `conflicted` row is
+unresolved — do not swap the key over a conflict, because the row may still be sealed under the
+old key; a conflict never proves new-key currency.
 
 Expect client-visible 412s after the swap: a device holding the pre-re-wrap version as its
 `If-Match` gets one 412 per pending push, indistinguishable on the wire from an ordinary two-device
@@ -168,6 +185,10 @@ read is gone; treat the incident as a disclosure.**
   is sufficient to forge a validly-sealed credential for any `(user_id, channel)` — a webhook URL
   lever would call, or a Pushover token/user pair. The notification domain's separation from the
   settings domain does not help here: both derive from the same leaked key.
+- **Re-wrapping does not reverse queued deliveries that already skipped a broken channel.** If
+  another channel accepted the row, it completed; if no destination remained, it was parked as
+  `channel_off` and remains subject to the 14-day retention. Restoring or re-wrapping credentials
+  does not automatically resend those skipped destinations.
 - What a key leak alone does NOT buy: device impersonation. Device tokens and session hashes are
   SHA-256 digests, not derivations from this key.
 
@@ -224,7 +245,7 @@ gloss over.
 | **Reset one user's settings** | YES | Per-user, CSRF-protected, human-scoped — the website's reset (`internal/web/handlers_settings.go`). Does nothing for a leak; listed so the menu is complete. |
 | **Revoke a device / sign out sessions** | YES | Does NOT touch the document: settings are keyed on `user_id`, not on any device or session. A revoked device's already-pulled data stays pulled. |
 | **Restore from a backup** | NOTHING EXISTS | No backup tooling, no restore path, no record of where the key was put (Part A step 4). |
-| **Re-wrap properly** | YES (since `ca1d516`; both credential classes since ADR 0016) | `lever rewrap -notification-credentials`, Part A steps 5–7. The only non-destructive rotation, and it now covers `user_settings` AND `notification_credentials` in one pass. |
+| **Re-wrap properly** | YES (since `ca1d516`; both credential classes since ADR 0016) | Stop all old application writers, then run `lever rewrap -notification-credentials` with both keys available; keep writers stopped through activation. Part A steps 5–7. The only non-destructive rotation, and it now covers `user_settings` AND `notification_credentials` in one pass. Queued rows already skipped or parked are not automatically redelivered. |
 
 ## What this runbook does not cover
 

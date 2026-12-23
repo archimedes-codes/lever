@@ -179,6 +179,16 @@ func parseNotificationCursor(value string) (userID, channel string, err error) {
 	return userID, channel, nil
 }
 
+// formatNotificationCursor renders a parsed composite cursor for summaries and
+// diagnostics. The empty cursor is the start of the walk, so it must remain an
+// empty field rather than acquiring a slash that names neither half.
+func formatNotificationCursor(userID, channel string) string {
+	if userID == "" && channel == "" {
+		return ""
+	}
+	return userID + "/" + channel
+}
+
 // lookupRewrapKey resolves one key value: the flag when it is non-empty,
 // otherwise the env var. The bool reports whether EITHER source supplied a
 // non-empty value. A flag set to "" with no env value is "absent" here —

@@ -22,7 +22,7 @@ here is an inventory gap, not a documentation backlog item.
 
 | Secret | Where held | Reversible? | What breaks when it rotates |
 | --- | --- | --- | --- |
-| `LEVER_SETTINGS_MASTER_KEY` | `EnvironmentFile` (`/etc/lever/lever.env`, mode `0640 root:lever` — `lever.service:8,13`), read once at boot by `config.load`, never persisted by lever; masked `[set]`/`[unset]` in `Config.Safe()` (`internal/config/config.go`) | **Yes — and the only one whose loss is unrecoverable** | **Every user's settings document AND every per-user notification credential, permanently, if the key changes without `lever rewrap`.** The symptom on the settings routes is a 500 on `GET`/`PUT /v1/settings` for every user with no diagnostic pointing at the key: the version and format bytes still match (they are process constants, the `keyVersion` and `formatVersion` consts in `internal/settings/settings.go`), so execution reaches the AEAD, GCM fails, and `ErrUndecryptable` is mapped to a 500 whose log line carries the error's *type* only (`errLogSettingsFailed`'s `"settings: %T"` wrap and the `settingsServiceFailedMsg` constant, both in `internal/server/handlers_settings.go`). The symptom on queued delivery is quieter: an undecryptable per-user credential is a broken-channel **skip**, not an error — the channel is skipped, the row is not failed, and the delivery logs show no key failure, so the operator must read the re-wrap counters rather than the delivery logs to find it. With `lever rewrap` run first, nothing breaks: the CAS-write preserves `version` (Decision 3, `rewrapOneRow` in `cmd/lever/rewrap.go` writes the version it read), the bumped version 412s any client still holding the pre-re-wrap ETag (`internal/server/handlers_settings.go`'s `ErrSettingsConflict` arm answers `http.StatusPreconditionFailed`), and the notification walk preserves each credential row's `enabled` flag so a rotation cannot silently disable a channel. |
+| `LEVER_SETTINGS_MASTER_KEY` | `EnvironmentFile` (`/etc/lever/lever.env`, mode `0640 root:lever` — `lever.service:8,13`), read once at boot by `config.load`, never persisted by lever; masked `[set]`/`[unset]` in `Config.Safe()` (`internal/config/config.go`) | **Yes — and the only one whose loss is unrecoverable** | **Every user's settings document AND every per-user notification credential, permanently, if the key changes without `lever rewrap`.** The symptom on the settings routes is a 500 on `GET`/`PUT /v1/settings` for every user with no diagnostic pointing at the key: the version and format bytes still match (they are process constants, the `keyVersion` and `formatVersion` consts in `internal/settings/settings.go`), so execution reaches the AEAD, GCM fails, and `ErrUndecryptable` is mapped to a 500 whose log line carries the error's *type* only (`errLogSettingsFailed`'s `"settings: %T"` wrap and the `settingsServiceFailedMsg` constant, both in `internal/server/handlers_settings.go`). On queued delivery, an undecryptable or otherwise broken per-user credential skips **only that channel** and logs an error record with the user id, channel and error type. Another channel may still accept the message, so the queue row can complete successfully despite the skipped destination. If no usable destination remains, the row is parked with class `channel_off`; parked rows remain subject to the existing 14-day dead-letter retention. Repairing or re-wrapping credentials does **not** automatically reverse or redeliver a channel that was already skipped. With `lever rewrap` run first, nothing breaks: the CAS-write preserves `version` (Decision 3, `rewrapOneRow` in `cmd/lever/rewrap.go` writes the version it read), the bumped version 412s any client still holding the pre-re-wrap ETag (`internal/server/handlers_settings.go`'s `ErrSettingsConflict` arm answers `http.StatusPreconditionFailed`), and the notification walk preserves each credential row's `enabled` flag so a rotation cannot silently disable a channel. Stop all old application writers before the final re-wrap and keep them stopped through activation of the new key. |
 | `LEVER_DATABASE_URL` (the PG password in the userinfo) | `EnvironmentFile` only | Yes | **Nothing in lever breaks** — every stored credential is a hash of a client-minted value (Section 2). Operational only: the connection stops. |
 | `LEVER_SMTP_PASSWORD` | `EnvironmentFile` only | Yes | Nothing breaks; it authenticates lever *to* the relay. The cost is the relay's credential, not lever's data. |
 | OIDC per-provider `clientSecret` (inside `LEVER_OIDC_PROVIDERS`'s `\|`-delimited 5-field groups, `label\|name\|issuer\|clientID\|clientSecret`) | `EnvironmentFile`, never persisted | Yes | Nothing breaks; rotation happens at the IdP. |
@@ -47,13 +47,22 @@ imports the cipher. Since migration 0013, that CAS is keyed by **`(instance_id, 
 revision. A create uses version zero with an empty expected id; every update or delete must match
 both values. ADR 0017 records the identity contract and its cutover consequences.
 
-**Rotation gate (both credential classes).** Before swapping the key or destroying the old one,
-require `failed == 0` **AND** `conflicted == 0` in **both** re-wrap summaries. A `conflicted` row
-is an unresolved changed row — the competing writer may have kept the old-key ciphertext while
-bumping the version — so a conflict never proves the row is current under the new key. Both walks
-advance their cursors past failed and conflicted rows, so after a partial run start a **fresh full
-walk with empty cursors** rather than resuming from the printed cursor. The rotation procedure and
-its ordering live in `docs/runbooks/settings-key-compromise.md`.
+**Queued-delivery failure semantics.** A broken per-user credential skips only its own channel and
+produces an error log carrying the user id, channel and error type. The remaining fan-out keeps its
+any-success behavior: if another channel accepts the message, the queue row completes successfully
+despite the skipped channel. If no usable destination remains, the row is parked with class
+`channel_off` and retained under the existing 14-day dead-letter retention. Repairing credentials
+or completing a re-wrap does not automatically reverse or redeliver a channel that was already
+skipped.
+
+**Rotation gate (both credential classes).** Stop all old application writers before the final
+re-wrap and keep them stopped through activation of the new key. Before swapping the key or
+destroying the old one, require `failed == 0` **AND** `conflicted == 0` in **both** re-wrap
+summaries. A `conflicted` row is an unresolved changed row — the competing writer may have kept the
+old-key ciphertext while bumping the version — so a conflict never proves the row is current under
+the new key. Both walks advance their cursors past failed and conflicted rows, so after a partial
+run start a **fresh full walk with empty cursors** rather than resuming from the printed cursor.
+The rotation procedure and its ordering live in `docs/runbooks/settings-key-compromise.md`.
 
 ### Key roles — which keys exist and what each protects
 

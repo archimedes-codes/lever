@@ -49,13 +49,16 @@ func TestPreferencesPageNeverRendersOrLogsASecret(t *testing.T) {
 	// The save writes no body of its own, so the sentinel cannot appear in one —
 	// which is asserted rather than assumed, because the alternative failure is a
 	// redirect whose Location or log record carries the submitted credential.
+	const submittedURL = "https://discord.com/api/webhooks/999/s3cr3t-token"
 	post := preferencesPost("channel=discord&action=save&version=4&instance_id=" + preferencesTestInstanceID + "&url=" +
 		"https%3A%2F%2Fdiscord.com%2Fapi%2Fwebhooks%2F999%2Fs3cr3t-token")
 	post.AddCookie(cookie)
 	rec2 := httptest.NewRecorder()
 	router.ServeHTTP(rec2, post)
-	if strings.Contains(rec2.Body.String(), preferencesSentinel) {
-		t.Errorf("the save's response carried the sentinel:\n%s", rec2.Body.String())
+	if strings.Contains(rec2.Body.String(), preferencesSentinel) ||
+		strings.Contains(rec2.Body.String(), submittedURL) ||
+		strings.Contains(rec2.Body.String(), "s3cr3t-token") {
+		t.Errorf("the save's response carried the submitted credential or its URL:\n%s", rec2.Body.String())
 	}
 	if loc := rec2.Header().Get("Location"); strings.Contains(loc, preferencesSentinel) ||
 		strings.Contains(loc, "s3cr3t-token") {
@@ -211,8 +214,9 @@ func TestSaveIgnoresCredentialsCarriedOnlyInTheQueryString(t *testing.T) {
 		t.Errorf("a query-string credential reached SavePreference: %+v", prefs.saves)
 	}
 	// No query secret in the response, the redirect or the logs.
-	if strings.Contains(rec.Body.String(), "s3cr3t-token") {
-		t.Errorf("the response carried the query secret:\n%s", rec.Body.String())
+	if strings.Contains(rec.Body.String(), "s3cr3t-token") ||
+		strings.Contains(rec.Body.String(), "https://discord.com/api/webhooks/999/s3cr3t-token") {
+		t.Errorf("the response carried the query secret or its full URL:\n%s", rec.Body.String())
 	}
 	if loc := rec.Header().Get("Location"); strings.Contains(loc, "s3cr3t-token") {
 		t.Errorf("the redirect carried the query secret: %q", loc)
@@ -245,9 +249,10 @@ func TestSaveIgnoresAQueryStringCredentialWhenTheBodyCarriesTheFields(t *testing
 		t.Errorf("a query-string credential reached SavePreference: %+v", prefs.saves)
 	}
 	if strings.Contains(rec.Body.String(), "s3cr3t-token") ||
-		strings.Contains(rec.Header().Get("Location"), "s3cr3t-token") ||
-		strings.Contains(logBuf.String(), "s3cr3t-token") {
-		t.Errorf("the query secret reached a response, a redirect or the log stream")
+		strings.Contains(rec.Body.String(), "https://discord.com/api/webhooks/999/s3cr3t-token") ||
+		strings.Contains(rec.Header().Get("Location"), "https://discord.com/api/webhooks/999/s3cr3t-token") ||
+		strings.Contains(logBuf.String(), "https://discord.com/api/webhooks/999/s3cr3t-token") {
+		t.Errorf("the query secret or its full URL reached a response, a redirect or the log stream")
 	}
 }
 
