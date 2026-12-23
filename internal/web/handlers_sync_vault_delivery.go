@@ -165,7 +165,7 @@ func syncVaultKeyNoStoreMiddleware(next http.Handler) http.Handler {
 // renderPageResponse's marshal-first rule, so a marshal failure can still
 // answer its fixed 500 rather than leaving a status line already sent.
 //
-// THE SUCCESS ARM IS JSON WITH EXACTLY wrapped_key AND has_vault_KEY; EVERY
+// THE SUCCESS ARM IS JSON WITH EXACTLY wrapped_key AND has_vault_key; EVERY
 // ERROR ARM IS respondHTML's FIXED HTML MESSAGE, the same shape the session
 // middleware answers with. The committed plan pins the two JSON fields on
 // success and fixed error responses, and does not require JSON errors — so

@@ -7,7 +7,9 @@
 // helpers, the fetches, the unlock/lock/openRecords controls and the listener
 // bootstrap. The split exists because sync.js crossed the file-size breakpoint
 // when the unwrap landed, and because a pure asset can be executed unchanged in
-// node:vm by internal/web/sync_crypto_test.js while this half needs a browser.
+// node:vm by internal/web/sync_crypto_test.js while this half needs a browser for
+// manual acceptance. The file is also executed unchanged in node:vm by
+// internal/web/sync_dom_test.js against a minimal fake DOM.
 //
 // LOAD ORDER IS THE CONTRACT. sync.html loads sync.js first and this file
 // second, both with `defer`, so every function this file calls — base64ToBytes,

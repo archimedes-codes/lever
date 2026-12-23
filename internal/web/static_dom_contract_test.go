@@ -18,19 +18,20 @@
 // greps the SERVED JS for `params.iterations` and `el("sync-kdf-salt")` — both
 // present. TestThePageCarriesTheKDFInputsAndTheUnlockControlWhenAKeyExists asserts
 // the RENDERED PAGE carries the salt node with the right base64 inside it —
-// correct. Each half is pinned, both are green, and NEITHER SIDE EVER EXECUTS THE
-// OTHER. This file is the seam at the level the tree can reach: it parses the ids
-// out of both files and checks the tag/accessor pairing, so `.value` on a <div>
-// fails a test. The pure crypto half is now executed by the Node test; THIS file
-// still covers the DOM half, which needs a browser and no JS toolchain is added
-// to do it.
+// correct. Each half is pinned, both are green, and this Go file checks them
+// statically rather than executing either asset. This file is the seam at the
+// level the tree can reach: it parses the ids out of both files and checks the
+// tag/accessor pairing, so `.value` on a <div> fails a test. The pure crypto half
+// is executed by internal/web/sync_crypto_test.js, and the DOM half by
+// internal/web/sync_dom_test.js in node:vm against a minimal fake DOM. THIS file
+// remains a static contract test and adds no browser or JS toolchain.
 //
 // THE SPLIT IS THE SEAM'S SHAPE. sync.js is the pure crypto asset — no DOM, no
 // fetch, no bootstrap — and sync-dom.js is the DOM, fetch and state half. The
 // pairing below runs against the SERVED sync-dom.js, because that is the file that
 // looks elements up; both assets are fetched so the test proves they are served as
-// a pair and that the pure one carries no DOM lookups at all. No JS toolchain and
-// no node dependency are added to do it.
+// a pair and that the pure one carries no DOM lookups at all. The test adds no JS
+// toolchain or node dependency: it parses the served assets statically.
 //
 // WHAT IT CATCHES AND WHAT IT DOES NOT is written into the test that does the
 // work, because a check that quietly overclaims is worse than no check.
@@ -72,8 +73,9 @@ var (
 
 	// domNodeBindingPattern matches one `var xNode = el("…")` binding, which is the
 	// only way a property read can be attributed to an element by id. It is
-	// deliberately narrower than a parser: the tree has no JavaScript runner, and a
-	// wider heuristic would be a second implementation to get wrong.
+	// deliberately narrower than a parser: this file checks the served assets
+	// statically rather than executing the DOM half, and a wider heuristic would
+	// be a second implementation to get wrong.
 	domNodeBindingPattern = regexp.MustCompile(`var\s+(\w+)\s*=\s*el\("([^"]+)"\)`)
 )
 
@@ -241,22 +243,23 @@ func domPropertiesReadOnID(js, id string) []string {
 //   - a data-* attribute the selector-based reads depend on: `data-record-id` for
 //     `tbody tr[data-record-id]` and `data-user-id` for the AAD's user component.
 //
-// WHAT IT WOULD NOT CATCH, which is the honest boundary of a regex over two files
-// with no JavaScript runner in the tree for the DOM half:
+// WHAT IT WOULD NOT CATCH, which is the honest boundary of this file's static
+// checks over the served assets and rendered page:
 //
-//   - it never RUNS the DOM JavaScript, so a wrong COMPUTATION that happens to read
-//     the right properties passes: the AAD layout, the nonce/tag split, the tag
-//     length and the shape of kdf_params are all out of reach here. The pure crypto
-//     half's computation IS executed — by internal/web/sync_crypto_test.js in
-//     node:vm against fixed vectors — and this file's header says so rather than
-//     letting a reader think nothing runs the JavaScript;
+//   - it does not itself RUN the DOM JavaScript, so a wrong COMPUTATION that
+//     happens to read the right properties passes this test: the AAD layout, the
+//     nonce/tag split, the tag length and the shape of kdf_params are all out of
+//     reach here. Internal/web/sync_crypto_test.js executes the pure crypto half
+//     in node:vm against fixed vectors, and internal/web/sync_dom_test.js executes
+//     sync-dom.js in node:vm against a minimal fake DOM, so runtime behaviour is
+//     covered by the Node tests rather than by this Go static contract test;
 //   - property reads it cannot attribute to a named `el()` binding are REPORTED and
 //     not checked — an attribute selector, a computed name, or a value reaching a
 //     helper through a parameter would land there. The test says it did not look;
 //   - it does not check what is INSIDE a node. That a <div> carries text is not the
 //     claim that the text is the base64 the wrap used; that half belongs to
 //     TestThePageCarriesTheKDFInputsAndTheUnlockControlWhenAKeyExists, and the two
-//     together are what "neither side ever executes the other" was missing;
+//     together are what the earlier separate static and runtime checks were missing;
 //   - it pairs against the RENDERED page, so a node some template action would emit
 //     is invisible unless a fixture renders that branch. The fixture here renders
 //     the vault-key branch — records, derivation inputs, unlock control — and
@@ -483,8 +486,8 @@ func domNodeBindings(js string) map[string]string {
 // sync-dom.js that the pairing test does NOT attribute to a named el() binding,
 // and therefore does not check.
 //
-// IT IS A LIST ON PURPOSE, and it is the honest boundary of a regex over two files
-// with no JavaScript runner in the tree for the DOM half. Four groups:
+// IT IS A LIST ON PURPOSE, and it is the honest boundary of this file's static
+// pairing over the served assets. Four groups:
 //
 //   - DOM properties on nodes the pairing does not name: `dataset` and `recordId`
 //     (a row from `querySelectorAll("tbody tr[data-record-id]")`, whose attribute is
