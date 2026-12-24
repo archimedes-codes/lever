@@ -36,6 +36,8 @@ package main
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,19 +73,45 @@ func (e *pacingCauseError) QueueOutcome() notify.QueueOutcome {
 	return notify.QueueOutcome{Cause: e.cause, RetryAfter: e.retryAfter}
 }
 
-// readPacingRow reads one pacing row's cooldown_until and reserved_until, so a
-// test can assert what the gate recorded without trusting a method to
-// describe it.
-func readPacingRow(t *testing.T, pg *store.PG, key string) (cooldownUntil *time.Time, reservedUntil *time.Time) {
+// readPacingRow reads one pacing row's cooldown_until, reserved_until, and the
+// database's own now() in the same query, so assertions compare database-clock
+// timestamps against the database clock rather than the test process's clock.
+func readPacingRow(t *testing.T, pg *store.PG, key string) (cooldownUntil *time.Time, reservedUntil *time.Time, dbNow time.Time) {
 	t.Helper()
 	var cooldown, reserved *time.Time
 	err := pg.Pool().QueryRow(t.Context(),
-		`SELECT cooldown_until, reserved_until FROM notification_provider_pacing WHERE pacing_key = $1`, key).
-		Scan(&cooldown, &reserved)
+		`SELECT cooldown_until, reserved_until, now() FROM notification_provider_pacing WHERE pacing_key = $1`, key).
+		Scan(&cooldown, &reserved, &dbNow)
 	if err != nil {
 		t.Fatalf("reading notification_provider_pacing row %q: %v", key, err)
 	}
-	return cooldown, reserved
+	return cooldown, reserved, dbNow
+}
+
+// blockingPacingNotifier is a concurrency-safe notifier that signals when a
+// send enters, waits on release before returning, and tracks peak concurrency.
+type blockingPacingNotifier struct {
+	entered     chan struct{}
+	release     chan struct{}
+	enterOnce   sync.Once
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+	calls       atomic.Int32
+}
+
+func (n *blockingPacingNotifier) Send(_ context.Context, _ notify.Message) error {
+	cur := n.inFlight.Add(1)
+	for {
+		prev := n.maxInFlight.Load()
+		if cur <= prev || n.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	n.calls.Add(1)
+	n.enterOnce.Do(func() { close(n.entered) })
+	<-n.release
+	n.inFlight.Add(-1)
+	return nil
 }
 
 // TestPacingDefersASameCredentialRowAndDeliversAnUnrelatedOne is the gate's
@@ -132,35 +160,42 @@ func TestPacingDefersASameCredentialRowAndDeliversAnUnrelatedOne(t *testing.T) {
 		t.Fatalf("DrainOne worked on %d row(s), want 3", worked)
 	}
 
-	// Row A1: the partial success (Slack accepted, Discord 429) completes the
-	// row, and the release records Discord 5m / Slack 0.
+	// UPDATE ... RETURNING does not guarantee whether A1 or A2 is returned
+	// first: whichever of user A's rows runs first completes via partial
+	// success (Slack accepted, Discord 429) and records Discord 5m / Slack 0,
+	// while the other A row sees the cooling Discord key and defers with
+	// "provider_pace" and zero attempts moved.
 	rowA1 := readE2EQueueRow(t, pg, idA1)
-	if rowA1.status != "sent" {
-		t.Errorf("row A1 status = %q, want 'sent': the partial success completes the row", rowA1.status)
+	rowA2 := readE2EQueueRow(t, pg, idA2)
+	var sentRow, deferredRow *e2eQueueRow
+	for _, r := range []*e2eQueueRow{&rowA1, &rowA2} {
+		switch r.status {
+		case "sent":
+			sentRow = r
+		case "pending":
+			deferredRow = r
+		}
 	}
-	cooldownA, _ := readPacingRow(t, pg, "user:A:discord")
-	if cooldownA == nil || time.Until(*cooldownA) < 4*time.Minute {
-		t.Errorf("A's discord cooldown_until = %v, want about 5m in the future: the provider's Retry-After is recorded", cooldownA)
+	if sentRow == nil || deferredRow == nil {
+		t.Fatalf("user A rows = (A1:%q, A2:%q), want one 'sent' and one 'pending' (deferred)", rowA1.status, rowA2.status)
 	}
-	cooldownASlack, _ := readPacingRow(t, pg, "user:A:slack")
-	if cooldownASlack != nil && time.Until(*cooldownASlack) > time.Minute {
-		t.Errorf("A's slack cooldown_until = %v, want zero or past: a channel that accepted is not paced", cooldownASlack)
+	cooldownA, _, dbNowA := readPacingRow(t, pg, "user:A:discord")
+	if cooldownA == nil || cooldownA.Sub(dbNowA) < 4*time.Minute {
+		t.Errorf("A's discord cooldown_until = %v (db now = %v), want about 5m in the future: the provider's Retry-After is recorded", cooldownA, dbNowA)
+	}
+	cooldownASlack, _, dbNowSlack := readPacingRow(t, pg, "user:A:slack")
+	if cooldownASlack != nil && cooldownASlack.Sub(dbNowSlack) > time.Minute {
+		t.Errorf("A's slack cooldown_until = %v (db now = %v), want zero or past: a channel that accepted is not paced", cooldownASlack, dbNowSlack)
 	}
 
-	// Row A2: its combined set includes the cooling Discord key, so it defers
-	// with class "provider_pace" and zero attempts moved.
-	rowA2 := readE2EQueueRow(t, pg, idA2)
-	if rowA2.status != "pending" {
-		t.Errorf("row A2 status = %q, want 'pending': a pacing deferral is not a dead letter", rowA2.status)
+	if deferredRow.lastErrClass == nil || *deferredRow.lastErrClass != notify.QueueClassProviderPace {
+		t.Errorf("deferred user A row last_error_class = %v, want %q", deferredRow.lastErrClass, notify.QueueClassProviderPace)
 	}
-	if rowA2.lastErrClass == nil || *rowA2.lastErrClass != notify.QueueClassProviderPace {
-		t.Errorf("row A2 last_error_class = %v, want %q", rowA2.lastErrClass, notify.QueueClassProviderPace)
+	if deferredRow.sendAttempts != 0 || deferredRow.infraAttempts != 0 {
+		t.Errorf("deferred user A row counters = (send %d, infra %d), want (0, 0): a deferral moves neither counter", deferredRow.sendAttempts, deferredRow.infraAttempts)
 	}
-	if rowA2.sendAttempts != 0 || rowA2.infraAttempts != 0 {
-		t.Errorf("row A2 counters = (send %d, infra %d), want (0, 0): a deferral moves neither counter", rowA2.sendAttempts, rowA2.infraAttempts)
-	}
-	if !rowA2.notBefore.After(time.Now()) {
-		t.Errorf("row A2 not_before = %v, want a time in the future: the deferral is scheduled on the database clock", rowA2.notBefore)
+	if !deferredRow.notBefore.After(dbNowA) {
+		t.Errorf("deferred user A row not_before = %v, want after db now (%v): the deferral is scheduled on the database clock", deferredRow.notBefore, dbNowA)
 	}
 
 	// Row B1: a DIFFERENT credential is not paced by A's cooldown, and delivers.
@@ -174,49 +209,82 @@ func TestPacingDefersASameCredentialRowAndDeliversAnUnrelatedOne(t *testing.T) {
 }
 
 // TestPacingSerializesTwoWorkersSharingAKey proves the reservation half: two
-// Queue workers over the SAME database and the SAME deployment key cannot send
-// concurrently. The second worker's reservation sees the first worker's live
-// reserved_until and defers the whole row with class "provider_pace".
+// concurrent Queue workers over the SAME database and the SAME deployment key
+// cannot send concurrently. While worker 1 holds a live reservation mid-send,
+// worker 2's concurrent DrainOne sees the reservation and defers its row with
+// class "provider_pace" and zero attempts.
 func TestPacingSerializesTwoWorkersSharingAKey(t *testing.T) {
 	pg := openE2ENotificationPG(t)
 	ctx := t.Context()
 
 	userID := e2eTestUser(t, pg, "pacing-race")
-	id, err := pg.EnqueueNotification(ctx, userID, "question")
+	id1, err := pg.EnqueueNotification(ctx, userID, "question")
 	if err != nil {
-		t.Fatalf("EnqueueNotification() returned an error: %v", err)
+		t.Fatalf("EnqueueNotification(1) returned an error: %v", err)
 	}
 
-	// Hold the key's reservation the way a first worker mid-send would: reserve
-	// it directly through the store with a long lease, then have a second
-	// Queue try to deliver the row.
-	token, wait, acquired, err := pg.ReserveProviderPacing(ctx, []string{"deployment:email"}, time.Minute)
-	if err != nil || !acquired || token == "" || wait != 0 {
-		t.Fatalf("ReserveProviderPacing() = (%q, %v, %v, %v), want an acquired reservation", token, wait, acquired, err)
+	sharedNotifier := &blockingPacingNotifier{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
 	}
-	defer func() { _ = pg.ReleaseProviderPacing(context.WithoutCancel(ctx), token, nil) }()
-
-	inner := &e2eRecordingNotifier{}
 	resolver := &pacingResolver{channels: map[string][]notify.PacedChannel{
-		userID: {{Key: "deployment:email", Notifier: inner}},
+		userID: {{Key: "deployment:email", Notifier: sharedNotifier}},
 	}}
-	queue := notify.NewQueueWithResolver(newQueueStoreAdapter(pg), pg, notify.Prose{},
+	worker1 := notify.NewQueueWithResolver(newQueueStoreAdapter(pg), pg, notify.Prose{},
+		nil, resolver, pg, e2eQuietLogger())
+	worker2 := notify.NewQueueWithResolver(newQueueStoreAdapter(pg), pg, notify.Prose{},
 		nil, resolver, pg, e2eQuietLogger())
 
-	worked := drainOneWorked(ctx, t, queue)
-	if worked != 1 {
-		t.Fatalf("DrainOne worked on %d row(s), want 1", worked)
+	worker1Err := make(chan error, 1)
+	worker1Worked := make(chan int, 1)
+	go func() {
+		w, drainErr := worker1.DrainOne(ctx)
+		worker1Worked <- w
+		worker1Err <- drainErr
+	}()
+
+	// Wait until worker 1 has acquired the durable reservation and entered Send.
+	<-sharedNotifier.entered
+
+	// Enqueue a second row while worker 1 is mid-send and drain it on worker 2
+	// concurrently over the same database and pacing key.
+	id2, err := pg.EnqueueNotification(ctx, userID, "finished")
+	if err != nil {
+		close(sharedNotifier.release)
+		t.Fatalf("EnqueueNotification(2) returned an error: %v", err)
 	}
-	row := readE2EQueueRow(t, pg, id)
-	if row.status != "pending" || row.lastErrClass == nil || *row.lastErrClass != notify.QueueClassProviderPace {
-		t.Errorf("the row is (%q, class %v), want ('pending', %q): the second worker must defer, not send",
-			row.status, row.lastErrClass, notify.QueueClassProviderPace)
+	worked2 := drainOneWorked(ctx, t, worker2)
+	if worked2 != 1 {
+		close(sharedNotifier.release)
+		t.Fatalf("worker 2 DrainOne worked on %d row(s), want 1", worked2)
 	}
-	if row.sendAttempts != 0 {
-		t.Errorf("send_attempts = %d, want 0: a deferred row authorizes no send", row.sendAttempts)
+
+	// Let worker 1 complete its send and release its reservation.
+	close(sharedNotifier.release)
+	if err := <-worker1Err; err != nil {
+		t.Fatalf("worker 1 DrainOne failed: %v", err)
 	}
-	if len(inner.msgs) != 0 {
-		t.Errorf("the notifier was sent %d message(s), want 0: two workers cannot send concurrently over one key", len(inner.msgs))
+	if w1 := <-worker1Worked; w1 != 1 {
+		t.Fatalf("worker 1 DrainOne worked on %d row(s), want 1", w1)
+	}
+
+	if got := sharedNotifier.maxInFlight.Load(); got != 1 {
+		t.Errorf("peak concurrent sends = %d, want 1: two workers cannot send concurrently over one key", got)
+	}
+	if got := sharedNotifier.calls.Load(); got != 1 {
+		t.Errorf("total sends = %d, want 1: worker 2 must defer while worker 1 holds the reservation", got)
+	}
+	row1 := readE2EQueueRow(t, pg, id1)
+	if row1.status != "sent" {
+		t.Errorf("row 1 status = %q, want 'sent'", row1.status)
+	}
+	row2 := readE2EQueueRow(t, pg, id2)
+	if row2.status != "pending" || row2.lastErrClass == nil || *row2.lastErrClass != notify.QueueClassProviderPace {
+		t.Errorf("row 2 is (%q, class %v), want ('pending', %q): worker 2 must defer, not send",
+			row2.status, row2.lastErrClass, notify.QueueClassProviderPace)
+	}
+	if row2.sendAttempts != 0 {
+		t.Errorf("row 2 send_attempts = %d, want 0: a deferred row authorizes no send", row2.sendAttempts)
 	}
 }
 
@@ -246,7 +314,7 @@ func TestPacingCooldownSurvivesARestart(t *testing.T) {
 	if row.status != "pending" {
 		t.Fatalf("after the first worker the row is %q, want 'pending': the 429 reschedules", row.status)
 	}
-	cooldown, _ := readPacingRow(t, pg, "user:restart:discord")
+	cooldown, _, _ := readPacingRow(t, pg, "user:restart:discord")
 	if cooldown == nil {
 		t.Fatal("the first worker recorded no cooldown on the key")
 	}
@@ -322,6 +390,15 @@ func TestSpentProviderBudgetParksWithoutReservingPacing(t *testing.T) {
 	}
 	if len(inner.msgs) != 0 {
 		t.Errorf("the notifier was sent %d message(s), want 0: a spent provider budget parks without a ninth send", len(inner.msgs))
+	}
+	var pacingRows int
+	if err := pg.Pool().QueryRow(ctx,
+		`SELECT COUNT(*) FROM notification_provider_pacing WHERE pacing_key = $1`, "user:cap:discord").
+		Scan(&pacingRows); err != nil {
+		t.Fatalf("count pacing rows for user:cap:discord: %v", err)
+	}
+	if pacingRows != 0 {
+		t.Errorf("notification_provider_pacing rows for user:cap:discord = %d, want 0: a spent provider budget must park without reserving pacing", pacingRows)
 	}
 }
 

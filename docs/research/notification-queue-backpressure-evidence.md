@@ -9,7 +9,7 @@ task: tsk_1c4d6f72-6d40-4faa-8a17-dce4a7950840
 
 **Settled question:** how should provider retry scheduling and backpressure work so a long provider wait does not block unrelated rows, while credential identity, fan-out behavior, restart/multi-process behavior, timing, classification, leases, and duplicate semantics remain explicit?
 
-This is an evidence report, not an approved design or implementation plan. It supersedes no earlier report. The earlier file `docs/research/notification-queue-backpressure-design.md` remains `status: proposed` and is not an approval record.
+This is an evidence report, not an approved design or implementation plan. It supersedes no earlier report. At the time this report was written, `docs/research/notification-queue-backpressure-design.md` was `status: proposed`; the owner subsequently approved the design on 2026-12-23 (`status: current`), as noted in the resolution section below.
 
 ## Executive summary
 

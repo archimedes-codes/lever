@@ -4,8 +4,8 @@ package migrations
 
 import (
 	"context"
+	"net/url"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +32,7 @@ func providerPacingTestPool(t *testing.T) *pgxpool.Pool {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	pool, err := pgxpool.New(ctx, providerPacingTestURL(rawURL))
+	pool, err := pgxpool.New(ctx, providerPacingTestURL(t, rawURL))
 	if err != nil {
 		t.Fatalf("connect to the test database: %v", err)
 	}
@@ -49,30 +49,16 @@ func providerPacingTestPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-func providerPacingTestURL(rawURL string) string {
-	sep := "?"
-	if strings.Contains(rawURL, "?") {
-		sep = "&"
+func providerPacingTestURL(t *testing.T, rawURL string) string {
+	t.Helper()
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatalf("parse LEVER_DATABASE_URL: %v", err)
 	}
-	base := rawURL
-	for {
-		i := strings.Index(base, "search_path=")
-		if i < 0 {
-			break
-		}
-		start := i
-		for start > 0 && base[start-1] != '?' && base[start-1] != '&' {
-			start--
-		}
-		end := strings.IndexByte(base[i:], '&')
-		if end < 0 {
-			base = base[:start]
-		} else {
-			base = base[:start] + base[i+end:]
-		}
-	}
-	base = strings.TrimRight(base, "?&")
-	return base + sep + "search_path=" + providerPacingTestSchema
+	q := parsed.Query()
+	q.Set("search_path", providerPacingTestSchema)
+	parsed.RawQuery = q.Encode()
+	return parsed.String()
 }
 
 // applyProviderPacingLegacyMigrations records the real migrations through 0014,

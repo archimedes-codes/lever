@@ -80,14 +80,21 @@ func TestRescheduleNotificationClampsANegativeDelayToNow(t *testing.T) {
 		t.Fatalf("ClaimNotifications() = %d row(s), %v; want 1 row", len(claimed), err)
 	}
 
+	var dbNowBefore time.Time
+	if err := p.Pool().QueryRow(ctx, `SELECT now()`).Scan(&dbNowBefore); err != nil {
+		t.Fatalf("reading the database clock before reschedule: %v", err)
+	}
+
 	if err := p.RescheduleNotification(ctx, id, 1, -time.Hour, "timeout"); err != nil {
 		t.Fatalf("RescheduleNotification() with a negative delay returned an error: %v", err)
 	}
 
 	row := readQueueRow(t, p, id)
-	// The clamp means not_before is ~now(), not now() - 1 hour.
-	if row.notBefore.Before(time.Now().Add(-5 * time.Second)) {
-		t.Errorf("not_before = %v, want ~now() after the negative-delay clamp, not in the past", row.notBefore)
+	// The clamp means not_before is >= dbNowBefore (now() + interval '0'), not
+	// now() - 1 hour. Comparing against PostgreSQL's own clock avoids false
+	// failures under app-to-database clock skew.
+	if row.notBefore.Before(dbNowBefore.Add(-time.Second)) {
+		t.Errorf("not_before = %v, want >= %v (db now before reschedule) after the negative-delay clamp", row.notBefore, dbNowBefore)
 	}
 
 	// And the row IS claimable immediately, which is what "due now" means.
