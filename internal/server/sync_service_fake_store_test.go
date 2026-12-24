@@ -1,4 +1,4 @@
-// The test doubles and the harness behind the five /v1/sync routes.
+// The test doubles and the harness behind the six /v1/sync routes.
 //
 // THE SEAM, and it is settings_fake_store_test.go's seam restated for this
 // route: Deps.Sync is a server.SyncStore interface with exactly one
@@ -11,8 +11,8 @@
 // *store.PG and nothing else, because the server never touches the plaintext —
 // so there is no embedded real service to forward to and no arm the production
 // code can drive from a unit test. A poolless *store.PG answers
-// store.ErrDisabled from all six sync statements, which is a failure arm and
-// nothing else. This double therefore DECLARES all six SyncStore methods
+// store.ErrDisabled from all seven sync statements, which is a failure arm and
+// nothing else. This double therefore DECLARES all seven SyncStore methods
 // itself and consults injected function fields; a method whose field is nil
 // answers a fixed zero value, which is a stated answer rather than a silent
 // one — every case in handlers_sync_test.go sets the fields it depends on.
@@ -53,10 +53,10 @@ const (
 	// syncTestTokenSyncOnly is the credential that makes the widened /v1/sync*
 	// entries OBSERVABLE. Every other fixture token carries auth.ScopeDevice, so
 	// without this one a routeScopes entry could name only {auth.ScopeDevice} and
-	// all 25 router-driven sync tests would still pass — the widening would be
+	// all the router-driven sync tests would still pass — the widening would be
 	// invisible in both directions. It is the only fixture whose Scope is
 	// auth.ScopeSync, and it exists so scope_widening_test.go can prove a device
-	// holding the SECOND member is admitted by these five leaves.
+	// holding the SECOND member is admitted by these six leaves.
 	syncTestTokenSyncOnly = "lever_dev_sync-test-device-sync-only"
 
 	// The four device rows, deliberately DIFFERENT VALUES from the owner ids
@@ -74,7 +74,10 @@ const (
 	syncTestUserA = "user-sync-test-a"
 	syncTestUserB = "user-sync-test-b"
 
-	// The three route paths.
+	// The route paths. syncVaultKeyPath is declared in production code
+	// (handlers_sync_vault_key.go) because the root-level path-scoped
+	// middleware needs it at request time; the others stay here as test
+	// fixtures.
 	syncPushPath     = "/v1/sync/records"
 	syncPullPath     = "/v1/sync/records"
 	syncManifestPath = "/v1/sync/manifest"
@@ -108,6 +111,9 @@ type syncFakeStore struct {
 	manifestTruncated bool
 	// vaultPuts records the user id and wrapped key of each PutVaultKey.
 	vaultPuts []syncVaultPutCall
+	// vaultKeyBundleCalls records the user ids VaultKeyBundle was asked for,
+	// in order — the tenant assertion on the key-delivery route reads these.
+	vaultKeyBundleCalls []string
 
 	// push, when non-nil, replaces Push's default answer.
 	push func(userID string, records []store.SyncRecordIn) ([]store.SyncRecordOut, error)
@@ -119,6 +125,8 @@ type syncFakeStore struct {
 	manifest func(userID string) ([]store.SyncManifestRow, bool, error)
 	// vaultKey, when non-nil, replaces VaultKey's default answer.
 	vaultKey func(userID string) (store.VaultKeyRow, bool, error)
+	// vaultKeyBundle, when non-nil, replaces VaultKeyBundle's default answer.
+	vaultKeyBundle func(userID string) (store.VaultKeyBundle, bool, error)
 	// putVaultKey, when non-nil, replaces PutVaultKey's default answer.
 	putVaultKey func(userID, params string, version int16, salt, wrappedKey []byte) error
 }
@@ -205,6 +213,20 @@ func (f *syncFakeStore) VaultKey(ctx context.Context, userID string) (store.Vaul
 	return store.VaultKeyRow{}, false, nil
 }
 
+// VaultKeyBundle implements SyncStore.VaultKeyBundle.
+//
+// This is the ONE method of the seven whose answer IS key material: the bundle
+// carries the wrapped key and the salt together. The double records every
+// owner it was asked about so a test can prove the handler passed the
+// authenticated device's owner and never another owner or an empty one.
+func (f *syncFakeStore) VaultKeyBundle(ctx context.Context, userID string) (store.VaultKeyBundle, bool, error) {
+	f.vaultKeyBundleCalls = append(f.vaultKeyBundleCalls, userID)
+	if f.vaultKeyBundle != nil {
+		return f.vaultKeyBundle(userID)
+	}
+	return store.VaultKeyBundle{}, false, nil
+}
+
 // PutVaultKey implements SyncStore.PutVaultKey.
 func (f *syncFakeStore) PutVaultKey(ctx context.Context, userID, params string, version int16, salt, wrappedKey []byte) error {
 	f.vaultPuts = append(f.vaultPuts, syncVaultPutCall{
@@ -250,7 +272,7 @@ func (*syncVerifier) VerifyDeviceToken(_ context.Context, token string) (auth.De
 		return auth.Device{ID: syncTestDeviceUnowned, Name: "sync-test-unowned", Scope: auth.ScopeDevice}, nil
 	case syncTestTokenSyncOnly:
 		// The ONLY fixture credential whose Scope is not auth.ScopeDevice. A
-		// device minted lever:sync ALONE: it passes the three /v1/sync* keys,
+		// device minted lever:sync ALONE: it passes the four /v1/sync* keys,
 		// which name both members, and is refused on every other protected key,
 		// which name one.
 		return auth.Device{ID: syncTestDeviceSyncOnly, Name: "sync-test-sync-only", Scope: auth.ScopeSync, UserID: syncTestUserA}, nil

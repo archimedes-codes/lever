@@ -223,6 +223,14 @@ const (
 // permanent failure on the last attempt parks for the same reason a transient one
 // does and there is no second arm left to disagree with the first.
 //
+// THE PARK/RETRY DISPATCH BELOW RULE 8 IS causeDecision's, SHARED WITH THE
+// FAN-OUT. causeDecision classifies each Cause as permanent (park) or retryable
+// (retry) with no attempt and no backoff; QueueNext consults it after the cap
+// check, and fanout.go's all-failed aggregation consults it to decide whether a
+// mixed fan-out retries at all. The two therefore cannot disagree about whether
+// a cause is permanent or transient. The backoff arms below keep their own waits
+// and class strings; only the decision is shared.
+//
 // Rules 1-3 and 6 park on ATTEMPT 1 rather than at max, which is retry.go's own
 // rule ("re-attempting it three times just delays the same answer") applied to a
 // queue: a Slack webhook that says "revoked" will never succeed. Rule 7 is the
@@ -247,11 +255,19 @@ func QueueNext(attempt int, max int, out QueueOutcome) (decision QueueDecision, 
 		return QueuePark, 0, classOf(out.Cause)
 	}
 
-	switch out.Cause {
-	case CauseConfig, CauseValidate, CauseChannelDisabled:
-		// Rules 1-3: a permanent configuration fact. There is nothing to wait
-		// for, so the delay is zero rather than the jitter.
+	// THE DISPATCH IS causeDecision's, not this switch's: the retryability of a
+	// cause is ONE classification shared with the fan-out's all-failed
+	// aggregation, so a cause the fan-out calls retryable is one QueueNext
+	// retries. The backoff arms below keep their own waits and class strings;
+	// only the park/retry decision is shared.
+	if causeDecision(out.Cause) == QueuePark {
+		// Rules 1-3 and 6: a permanent configuration fact or a verdict about
+		// THIS request. There is nothing to wait for, so the delay is zero
+		// rather than the jitter.
 		return QueuePark, 0, classOf(out.Cause)
+	}
+
+	switch out.Cause {
 	case CauseHTTP429:
 		// Rule 4. A 429 that named no wait still retries, on the jitter alone —
 		// the rate limit is transient whether or not the vendor was polite about
@@ -266,12 +282,6 @@ func QueueNext(attempt int, max int, out QueueOutcome) (decision QueueDecision, 
 		// retryable arm, not only rule 4's 429: dropping it would retry inside
 		// the vendor's own named wait.
 		return QueueRetry, maxDuration(fullJitter(QueueBackoffBase, attempt), out.RetryAfter), classOf(out.Cause)
-	case CauseHTTP4xx, CauseRedirect:
-		// Rule 6. A 4xx other than 429 is a verdict about THIS request — a bad
-		// token, a bad payload, a webhook that no longer exists — and a redirect
-		// is parked because CheckRedirect refuses to follow it, so a re-attempt
-		// asks the same question and gets the same answer.
-		return QueuePark, 0, classOf(out.Cause)
 	case CauseTransport, CauseUnknown:
 		// Rule 7, the at-least-once flip: an error the transport could not
 		// classify is retried, and the mitigation for the duplicate is the lease
@@ -285,6 +295,33 @@ func QueueNext(attempt int, max int, out QueueOutcome) (decision QueueDecision, 
 		// unrecognised failure is what rule 7 exists for. A wait on the outcome
 		// is honoured as a floor here too.
 		return QueueRetry, maxDuration(fullJitter(QueueBackoffBase, attempt), out.RetryAfter), classOf(out.Cause)
+	}
+}
+
+// causeDecision is the shared retryability classification of one Cause: which
+// causes QueueNext parks and which it retries, independent of the attempt-cap
+// override (rule 8) and of the backoff arithmetic. QueueNext and the fan-out's
+// all-failed aggregation both read this one function, so the two can never
+// disagree about whether a cause is permanent or transient.
+//
+// THE LIST IS THE SAME ONE QueueNext's switch already dispatches on, and it is
+// deliberately a total function over Cause: an unrecognised value RETRIES,
+// because an unrecognised failure is what rule 7 exists for and a newly added
+// Cause must not silently become a park. The default arm below is what makes
+// that true rather than a comment about it.
+func causeDecision(cause Cause) QueueDecision {
+	switch cause {
+	case CauseConfig, CauseValidate, CauseChannelDisabled, CauseHTTP4xx, CauseRedirect:
+		// Rules 1-3 and 6: a permanent configuration fact or a verdict about
+		// THIS request. Nothing about it changes on a re-attempt, so the row
+		// parks on attempt 1 rather than spending the budget on the same
+		// answer eight times.
+		return QueuePark
+	default:
+		// Rules 4, 5 and 7, plus any Cause this build does not know: the
+		// failure is transient or unclassifiable, and an unclassifiable failure
+		// is retried under the at-least-once contract.
+		return QueueRetry
 	}
 }
 

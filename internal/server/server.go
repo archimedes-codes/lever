@@ -179,7 +179,7 @@ type Deps struct {
 
 	// Sync is the total-sync collaborator: N sealed records per user, one
 	// monotonic version sequence per user, and one wrapped recovery key per
-	// user — the collaborator the five /v1/sync routes reach. When nil, every
+	// user — the collaborator the six /v1/sync routes reach. When nil, every
 	// /v1/sync route answers 503: there is no database to read the records
 	// from, and that is the ONE fact that makes it nil — unlike Settings
 	// there is no second cause, because the server holds CIPHERTEXT ONLY on

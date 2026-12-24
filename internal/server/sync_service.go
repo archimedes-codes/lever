@@ -5,10 +5,10 @@
 // way everywhere else — routes.go registers, scope_resolver.go declares the
 // table, handlers_<feature>.go answers — and settings_service.go is this file's
 // precedent for the collaborator half: the collaborator is a type, the handlers
-// are a type, and the two files change for different reasons. handlers_sync.go
-// holds the five handlers, the degrade order, the response bodies and the
-// byte bounds; THIS file holds the collaborator, its interface and its
-// constructor.
+// are a type, and the two files change for different reasons. The sync handlers
+// are split across handlers_sync.go and its vault-key siblings; this file holds
+// the collaborator, its interface and its constructor, including the degrade
+// order and the fixed response messages.
 //
 // THE SERVER NEVER TOUCHES THE PLAINTEXT, and that is the single fact this
 // file exists to keep load-bearing. Unlike SettingsService — which pairs the
@@ -29,9 +29,10 @@ import (
 	"github.com/archimedes-codes/lever/internal/store"
 )
 
-// SyncStore is the collaborator the five /v1/sync routes reach: the push, the
-// keyset pull, the by-id sealed read, the manifest, and the two vault-key
-// reads and writes.
+// SyncStore is the collaborator the six /v1/sync routes reach: the push, the
+// keyset pull, the by-id sealed read, the manifest, the two vault-key
+// reads and writes, and the atomic bundle read that delivers the wrapped key
+// and its KDF inputs to a paired device.
 //
 // WHY THIS IS AN INTERFACE, and the reasoning is SettingsStore's verbatim in a
 // different subject: Deps' other feature fields are concrete pointers "so the
@@ -47,7 +48,7 @@ import (
 // the device), a MISSING vault key (has_vault_key false), a store holding a
 // wrapped key that a GET must never return. Every one of those is a status or
 // a body the plan names, and every one of them is unreachable over a poolless
-// *store.PG, which answers store.ErrDisabled for all six statements.
+// *store.PG, which answers store.ErrDisabled for all seven statements.
 //
 // THERE IS EXACTLY ONE IMPLEMENTATION, *SyncService, and it is the one the
 // routes use. Do NOT add a second: the seam exists so a test can drive the
@@ -83,12 +84,19 @@ type SyncStore interface {
 	// NOT in the return type and must not be added: this is what
 	// `GET /v1/sync/vault` answers from, and that route never delivers the key.
 	VaultKey(ctx context.Context, userID string) (row store.VaultKeyRow, found bool, err error)
+	// VaultKeyBundle returns the wrapped key AND all three derivation inputs
+	// from ONE row version, plus whether a row exists. found false is a miss,
+	// not an error. This is the ONE method of the interface whose answer IS key
+	// material: it backs `GET /v1/sync/vault/key`, the device delivery route,
+	// and it exists precisely so the wrap and the KDF inputs cannot come from
+	// different row versions during a vault replacement.
+	VaultKeyBundle(ctx context.Context, userID string) (bundle store.VaultKeyBundle, found bool, err error)
 	// PutVaultKey stores the user's wrapped recovery key together with the three
 	// derivation inputs that make it openable, replacing any existing row.
 	PutVaultKey(ctx context.Context, userID, params string, version int16, salt, wrappedKey []byte) error
 }
 
-// SyncService is the ONE implementation of SyncStore: the six statements of
+// SyncService is the ONE implementation of SyncStore: the seven statements of
 // internal/store/store_sync.go, reached through the *store.PG it holds and
 // nothing else.
 //
@@ -108,7 +116,7 @@ type SyncStore interface {
 // field here, and adding one would be adding a decrypt path to a route whose
 // entire contract is that the server cannot read the records.
 type SyncService struct {
-	// pg is the store the six sync statements run against. It is the ONLY
+	// pg is the store the seven sync statements run against. It is the ONLY
 	// field, and the absence of a second field is the absence of crypto — see
 	// the file header.
 	pg *store.PG
@@ -184,6 +192,21 @@ func (s *SyncService) Manifest(ctx context.Context, userID string) ([]store.Sync
 // two places to happen. Pass-through to the store's ReadVaultKey.
 func (s *SyncService) VaultKey(ctx context.Context, userID string) (row store.VaultKeyRow, found bool, err error) {
 	return s.pg.ReadVaultKey(ctx, userID)
+}
+
+// VaultKeyBundle returns the user's wrapped key and its three derivation inputs
+// from one atomic read, and whether a row exists. found false is a miss and not
+// an error, on the same convention as VaultKey.
+//
+// THIS IS THE ONE METHOD WHOSE ANSWER IS KEY MATERIAL, and that is the whole
+// reason it exists as a separate method rather than a field on VaultKey: the
+// metadata GET must never return the wrap, so the interface keeps the two
+// concerns in separate methods and a caller cannot reach the key through the
+// metadata path. Pass-through to the store's ReadVaultKeyBundle, which reads all
+// four columns in one query so the wrap and the inputs cannot come from
+// different row versions during a replacement.
+func (s *SyncService) VaultKeyBundle(ctx context.Context, userID string) (bundle store.VaultKeyBundle, found bool, err error) {
+	return s.pg.ReadVaultKeyBundle(ctx, userID)
 }
 
 // PutVaultKey stores the user's wrapped recovery key and its three derivation

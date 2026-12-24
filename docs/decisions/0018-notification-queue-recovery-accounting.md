@@ -137,12 +137,14 @@ contract (ADR 0009 decision 1): none of the three channels offers an idempotency
 duplicate window on a worker crash or a fresh budget is the owner-accepted trade, not a defect to
 engineer away.
 
-**7. Deterministic outcomes, the combined fan-out, and global credential behavior are unchanged.**
+**7. Deterministic outcomes, the combined fan-out, and global credential behavior are unchanged, except for the mixed all-failed fan-out cause selection below.**
 
 Invalid kind still parks `validate`; an address miss still parks `config`; an empty combined
 fan-out still parks `channel_off`, after the lease refresh confirms the claim and without a send
-authorization or `send_attempts` increment; provider permanent/transient outcomes use `send_attempts`
-and the existing eight `QueueNext` rules without changing any permanent/transient rule. The combined
+authorization or `send_attempts` increment. Provider permanent/transient outcomes use `send_attempts`
+and the existing eight `QueueNext` rules without changing any permanent/transient rule, except that
+when every enabled channel in the combined fan-out fails with mixed retryability, the retryable-cause
+selection rule in the amendment below determines the reschedule or park class. The combined
 deployment + per-user fan-out and its any-success semantics are unchanged: one `Fanout` over the
 deployment channels followed by the resolved user channels, any one acceptance completing the row,
 and failed channels not independently retried. **No deployment-only fallback is added**: a resolver
@@ -151,6 +153,18 @@ complete one and sending deployment-only would either omit user channels or dupl
 sends on a later full retry. Global decrypt/key behavior remains governed by ADR 0016 decision 8
 and is unchanged, and broken per-row credential skipping (undecryptable, malformed, incomplete, or
 invalid a channel skips only itself) remains unchanged.
+
+**Amendment — mixed fan-out retry classification (the exception to decision 7's otherwise-unchanged
+all-failed cause-selection rule).** `QueueNext`'s public signature, its eight rules, and provider-send
+accounting are unchanged. When every enabled channel fails and at least one failed retryably under
+`causeDecision` (the shared classification `QueueNext` also uses), the aggregate carries the most severe
+**retryable** cause and preserves the maximum `RetryAfter` within the selected cause's severity group — a transient 503 beside a
+permanent 401 now reschedules with class `http_5xx` instead of parking with `http_4xx`. Only when every
+failure is permanent does the previous most-severe permanent aggregation apply, so an all-401 fan-out
+still parks on attempt 1. Existing counters, fencing, infrastructure recovery, any-success completion,
+the absence of independent per-channel retries, the no-deployment-only-fallback rule, and the global
+credential behavior are all preserved. Design rationale:
+`docs/research/mixed-fanout-failure-retry-design.md`.
 
 **8. This ADR records the contract change; ADR 0009 and ADR 0016 remain accepted history.**
 
