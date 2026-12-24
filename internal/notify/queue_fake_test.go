@@ -80,10 +80,10 @@ type fakeQueueStore struct {
 }
 
 type rescheduledRow struct {
-	id        string
-	attempts  int
-	notBefore time.Time
-	class     string
+	id       string
+	attempts int
+	delay    time.Duration
+	class    string
 }
 
 type parkedRow struct {
@@ -99,12 +99,12 @@ type markedRow struct {
 }
 
 // infrastructureRowRecord is one RescheduleInfrastructure call: the row id, the
-// claim fence, the new infrastructure count, the backoff and the fixed class.
+// claim fence, the new infrastructure count, the backoff delay and the fixed class.
 type infrastructureRowRecord struct {
 	id            string
 	attempts      int
 	infraAttempts int
-	notBefore     time.Time
+	delay         time.Duration
 	class         string
 }
 
@@ -130,13 +130,13 @@ func (f *fakeQueueStore) CompleteNotification(_ context.Context, id string, _ in
 	return nil
 }
 
-func (f *fakeQueueStore) RescheduleNotification(_ context.Context, id string, attempts int, notBefore time.Time, errorClass string) error {
+func (f *fakeQueueStore) RescheduleNotification(_ context.Context, id string, attempts int, delay time.Duration, errorClass string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.reschedule != nil {
 		return f.reschedule
 	}
-	f.rescheduled = append(f.rescheduled, rescheduledRow{id: id, attempts: attempts, notBefore: notBefore, class: errorClass})
+	f.rescheduled = append(f.rescheduled, rescheduledRow{id: id, attempts: attempts, delay: delay, class: errorClass})
 	return nil
 }
 
@@ -179,14 +179,14 @@ func (f *fakeQueueStore) MarkSendAttempted(_ context.Context, id string, attempt
 // RescheduleInfrastructure records a confirmed pre-send infrastructure failure.
 // infrastructureErr makes the write fail; otherwise the call is recorded with
 // the new infrastructure count, the backoff and the fixed class.
-func (f *fakeQueueStore) RescheduleInfrastructure(_ context.Context, id string, attempts int, notBefore time.Time, infraAttempts int, errorClass string) error {
+func (f *fakeQueueStore) RescheduleInfrastructure(_ context.Context, id string, attempts int, delay time.Duration, infraAttempts int, errorClass string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.infrastructureErr != nil {
 		return f.infrastructureErr
 	}
 	f.infrastructure = append(f.infrastructure, infrastructureRowRecord{
-		id: id, attempts: attempts, infraAttempts: infraAttempts, notBefore: notBefore, class: errorClass,
+		id: id, attempts: attempts, infraAttempts: infraAttempts, delay: delay, class: errorClass,
 	})
 	return nil
 }
@@ -291,9 +291,7 @@ func (e *causeCarrierError) QueueOutcome() QueueOutcome { return e.out }
 // newTestQueue builds a queue over the fakes, with the sleeps free and the logger
 // discarded.
 func newTestQueue(store QueueStore, address QueueAddress, inner Notifier) *Queue {
-	q := NewQueue(store, address, fakeQueueProse{}, inner, slog.New(slog.DiscardHandler))
-	q.sleep = noSleep
-	return q
+	return NewQueue(store, address, fakeQueueProse{}, inner, slog.New(slog.DiscardHandler))
 }
 
 // queueRow is one claimed row as the fixture hands it over, wrapped in an `any` so
@@ -342,7 +340,7 @@ func (f *flakyQueueStore) ClaimNotifications(_ context.Context, _ int, _ time.Du
 }
 
 func (f *flakyQueueStore) CompleteNotification(context.Context, string, int) error { return nil }
-func (f *flakyQueueStore) RescheduleNotification(context.Context, string, int, time.Time, string) error {
+func (f *flakyQueueStore) RescheduleNotification(context.Context, string, int, time.Duration, string) error {
 	return nil
 }
 func (f *flakyQueueStore) ParkNotification(context.Context, string, int, string) error { return nil }
@@ -352,7 +350,7 @@ func (f *flakyQueueStore) RefreshNotificationLease(context.Context, string, int,
 func (f *flakyQueueStore) MarkSendAttempted(context.Context, string, int) (bool, error) {
 	return true, nil
 }
-func (f *flakyQueueStore) RescheduleInfrastructure(context.Context, string, int, time.Time, int, string) error {
+func (f *flakyQueueStore) RescheduleInfrastructure(context.Context, string, int, time.Duration, int, string) error {
 	return nil
 }
 func (f *flakyQueueStore) PurgeNotifications(context.Context, time.Time) (int, error) {

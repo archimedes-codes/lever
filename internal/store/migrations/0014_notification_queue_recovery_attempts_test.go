@@ -35,10 +35,9 @@ func TestNotificationQueueRecoveryAttemptsMigrationIsDiscovered(t *testing.T) {
 	if !found {
 		t.Fatalf("Names() = %v, want it to include %s", names, notificationQueueRecoveryAttemptsMigration)
 	}
-	if names[len(names)-1] != notificationQueueRecoveryAttemptsMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0014_notification_queue_recovery_attempts.sql "+
-			"is the newest migration — the full list is %v",
-			names[len(names)-1], notificationQueueRecoveryAttemptsMigration, names)
+	if names[len(names)-1] == notificationQueueRecoveryAttemptsMigration {
+		t.Errorf("Names() still ends with %q: 0016_notification_queue_control.sql took the newest slot — full list is %v",
+			notificationQueueRecoveryAttemptsMigration, names)
 	}
 }
 

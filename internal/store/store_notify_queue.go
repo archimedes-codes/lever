@@ -131,10 +131,21 @@ const queueMaxAttempts = 8
 // time from context. The cast is the cast deviceSQL's placeholder numbering warns
 // about in a different key — a statement whose types cannot be inferred fails with
 // SQLSTATE 42P18, and only against a real database.
-const claimNotificationsSQL = `WITH next AS (
+const claimNotificationsSQL = `WITH ctrl AS (
+    SELECT paused_at
+      FROM notification_queue_control
+     WHERE id = 1
+       FOR SHARE
+),
+next AS (
     SELECT id FROM notification_queue
-     WHERE (status = 'pending' AND not_before <= now())
-        OR (status = 'sending' AND locked_until IS NOT NULL AND locked_until < now())
+     WHERE NOT EXISTS (
+               SELECT 1 FROM ctrl WHERE paused_at IS NOT NULL
+           )
+       AND (
+               (status = 'pending' AND not_before <= now())
+            OR (status = 'sending' AND not_before <= now() AND locked_until IS NOT NULL AND locked_until < now())
+           )
      ORDER BY not_before, id
      LIMIT $1
      FOR UPDATE SKIP LOCKED
@@ -182,12 +193,10 @@ RETURNING q.id, q.user_id, q.kind, q.attempts, q.send_attempts, q.infra_attempts
 // of CLAIMS and not of outcomes, so this statement writes no attempt count at all —
 // the claim fence below re-adds it as a WHERE predicate.
 //
-// `not_before` IS $2 AND IT IS THE CALLER'S. This is the one place in the tree where
-// a Go clock legitimately enters a timestamp column, and the difference from
-// EnqueueNotification's refused `notBefore` parameter is that HERE the delay is a
-// DECISION — exponential backoff with jitter, computed from an attempt count — and
-// the caller is the only thing that knows it. EnqueueNotification's refused parameter
-// would have been a Go `time.Now()` standing in for a column default.
+// `not_before` IS EVALUATED ON POSTGRESQL'S CLOCK (`now() + GREATEST($2::interval, interval '0')`).
+// The caller supplies a delay duration (exponential backoff with jitter or provider
+// Retry-After floor) rather than an application time.Time, so app-to-database clock
+// skew can never place a durable wait in the past (ADR 0019).
 //
 // THE PLACEHOLDERS ARE $1, $2, $3, $4 AND THE NUMBERING IS CONTIGUOUS. pgx binds
 // positional arguments by ORDER, so the i-th argument becomes $i whatever digits the
@@ -245,7 +254,7 @@ RETURNING q.id, q.user_id, q.kind, q.attempts, q.send_attempts, q.infra_attempts
 // NOT an error — the same mechanism completeNotificationSQL's doc gives.
 const rescheduleNotificationSQL = `UPDATE notification_queue
      SET status = 'pending',
-         not_before = $2,
+         not_before = now() + GREATEST($2::interval, interval '0'),
          last_error_class = $3,
          locked_until = NULL
    WHERE id = $1
@@ -286,7 +295,7 @@ const markSendAttemptedSQL = `UPDATE notification_queue SET send_attempts = send
 // backoff without consuming the provider budget or parking the row.
 const rescheduleInfrastructureSQL = `UPDATE notification_queue
      SET status = 'pending',
-         not_before = $3,
+         not_before = now() + GREATEST($3::interval, interval '0'),
          infra_attempts = $4,
          last_error_class = $5,
          locked_until = NULL
@@ -408,10 +417,8 @@ func (p *PG) ClaimNotifications(ctx context.Context, limit int, lease time.Durat
 // line; this column is the same rule at rest, and the column is the operator's only
 // diagnostic on a parked row.
 //
-// notBefore is the CALLER'S and that is deliberate rather than an inconsistency with
-// EnqueueNotification's refused parameter: a backoff is a DECISION the worker computed
-// (exponential, with jitter, from an attempt count), and the worker is the only thing
-// that knows it. See rescheduleNotificationSQL.
+// delay is evaluated against PostgreSQL's own now() clock (clamped at >= 0) so
+// application-to-database clock skew cannot place a durable wait in the past.
 //
 // attempts is the count the CLAIM returned, and it is the fence: the statement's
 // `AND attempts = $4` matches only while the row is still this worker's claim. A
@@ -422,12 +429,12 @@ func (p *PG) ClaimNotifications(ctx context.Context, limit int, lease time.Durat
 // is not an error, for the reason CompleteNotification's doc gives.
 //
 // Returns ErrDisabled when no pool exists.
-func (p *PG) RescheduleNotification(ctx context.Context, id string, attempts int, notBefore time.Time, errorClass string) error {
+func (p *PG) RescheduleNotification(ctx context.Context, id string, attempts int, delay time.Duration, errorClass string) error {
 	if p.pool == nil {
 		return fmt.Errorf("store: reschedule notification: %w", ErrDisabled)
 	}
 
-	if _, err := p.pool.Exec(ctx, rescheduleNotificationSQL, id, notBefore, errorClass, attempts); err != nil {
+	if _, err := p.pool.Exec(ctx, rescheduleNotificationSQL, id, delay, errorClass, attempts); err != nil {
 		return fmt.Errorf("store: reschedule notification %s: %w", id, err)
 	}
 	return nil
@@ -480,12 +487,12 @@ func (p *PG) MarkSendAttempted(ctx context.Context, id string, attempts int) (bo
 // RescheduleInfrastructure records a confirmed pre-send infrastructure failure
 // and returns the row to pending with infrastructure backoff. Zero rows affected
 // is a stale-outcome no-op, not an error.
-func (p *PG) RescheduleInfrastructure(ctx context.Context, id string, attempts int, notBefore time.Time, infraAttempts int, errorClass string) error {
+func (p *PG) RescheduleInfrastructure(ctx context.Context, id string, attempts int, delay time.Duration, infraAttempts int, errorClass string) error {
 	if p.pool == nil {
 		return fmt.Errorf("store: reschedule infrastructure: %w", ErrDisabled)
 	}
 
-	if _, err := p.pool.Exec(ctx, rescheduleInfrastructureSQL, id, attempts, notBefore, infraAttempts, errorClass); err != nil {
+	if _, err := p.pool.Exec(ctx, rescheduleInfrastructureSQL, id, attempts, delay, infraAttempts, errorClass); err != nil {
 		return fmt.Errorf("store: reschedule infrastructure %s: %w", id, err)
 	}
 	return nil

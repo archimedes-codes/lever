@@ -64,15 +64,14 @@ func TestDrainOneRefreshesAfterChannelResolution(t *testing.T) {
 	// The resolver loses the claim DURING channel resolution — the exact window
 	// the gap lives in.
 	resolver := &fakeQueueResolver{
-		channels: map[string][]Notifier{"user-1": {&recordingNotifier{}}},
+		channels: map[string][]PacedChannel{"user-1": {{Key: "user:discord:inst-1", Notifier: &recordingNotifier{}}}},
 		onResolve: func() {
 			store.loseClaim()
 		},
 	}
 
 	q := NewQueueWithResolver(store, address, fakeQueueProse{},
-		[]Notifier{deployment}, resolver, slog.New(slog.DiscardHandler))
-	q.sleep = noSleep
+		[]PacedChannel{{Key: "deployment:email", Notifier: deployment}}, resolver, nil, slog.New(slog.DiscardHandler))
 
 	if _, err := q.DrainOne(context.Background()); err != nil {
 		t.Fatalf("DrainOne failed: %v", err)
@@ -107,7 +106,6 @@ func TestDrainOneRoutesARefreshErrorToInfrastructureRecovery(t *testing.T) {
 	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
 	inner := &recordingNotifier{}
 	q := NewQueue(store, address, fakeQueueProse{}, inner, newTestLogger(&buf))
-	q.sleep = noSleep
 
 	if _, err := q.DrainOne(context.Background()); err != nil {
 		t.Fatalf("a failing refresh should not fail the pass: %v", err)

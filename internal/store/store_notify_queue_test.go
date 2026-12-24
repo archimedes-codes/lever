@@ -68,7 +68,7 @@ func TestNotificationQueueMethodsRejectADisconnectedStore(t *testing.T) {
 	if err := p.CompleteNotification(ctx, "row-1", 1); !errors.Is(err, ErrDisabled) {
 		t.Errorf("CompleteNotification() err = %v, want ErrDisabled", err)
 	}
-	if err := p.RescheduleNotification(ctx, "row-1", 1, time.Now(), "timeout"); !errors.Is(err, ErrDisabled) {
+	if err := p.RescheduleNotification(ctx, "row-1", 1, time.Second, "timeout"); !errors.Is(err, ErrDisabled) {
 		t.Errorf("RescheduleNotification() err = %v, want ErrDisabled", err)
 	}
 	if err := p.ParkNotification(ctx, "row-1", 1, "http_4xx"); !errors.Is(err, ErrDisabled) {
@@ -80,7 +80,7 @@ func TestNotificationQueueMethodsRejectADisconnectedStore(t *testing.T) {
 	if _, err := p.MarkSendAttempted(ctx, "row-1", 1); !errors.Is(err, ErrDisabled) {
 		t.Errorf("MarkSendAttempted() err = %v, want ErrDisabled", err)
 	}
-	if err := p.RescheduleInfrastructure(ctx, "row-1", 1, time.Now(), 1, "infrastructure"); !errors.Is(err, ErrDisabled) {
+	if err := p.RescheduleInfrastructure(ctx, "row-1", 1, time.Second, 1, "infrastructure"); !errors.Is(err, ErrDisabled) {
 		t.Errorf("RescheduleInfrastructure() err = %v, want ErrDisabled", err)
 	}
 	if _, err := p.PurgeNotifications(ctx, time.Now()); !errors.Is(err, ErrDisabled) {
@@ -104,14 +104,20 @@ func TestNotificationQueueMethodsRejectADisconnectedStore(t *testing.T) {
 // terminal statement orphaned the row forever. Removing the arm fails here.
 func TestClaimNotificationsSQLIsACTEWithSkipLockedOverBothWorkableArms(t *testing.T) {
 	for _, want := range []struct{ what, needle string }{
+		{"the atomic operator pause barrier locks the singleton control row FOR SHARE so PauseNotificationQueue waits for in-flight claims",
+			"WITH ctrl AS ("},
+		{"the pause table predicate, reading the singleton control row with FOR SHARE",
+			"FROM notification_queue_control"},
 		{"the claim is a CTE, because a scalar subquery with FOR UPDATE may be re-executed\nper outer row and the batch bound would stop being the LIMIT",
-			"WITH next AS ("},
+			"next AS ("},
+		{"the pause check inside the claim CTE",
+			"WHERE NOT EXISTS ("},
 		{"the due arm, which is the queue: a `pending` row whose backoff has elapsed",
-			"WHERE (status = 'pending' AND not_before <= now())"},
+			"(status = 'pending' AND not_before <= now())"},
 		{"the due predicate compared against the DATABASE's clock, never a Go time.Time",
 			"not_before <= now()"},
-		{"THE EXPIRED-LEASE ARM, which is `locked_until`'s ONLY reader in the tree and the\nreason a worker death does not orphan its row: a `sending` row whose lease has\npassed is a row nobody is working on any more",
-			"OR (status = 'sending' AND locked_until IS NOT NULL AND locked_until < now())"},
+		{"THE EXPIRED-LEASE ARM, including the not_before <= now() guard so a crashed row\nstill honours its scheduled backoff when reclaimed",
+			"OR (status = 'sending' AND not_before <= now() AND locked_until IS NOT NULL AND locked_until < now())"},
 		{"the total order, with the id tiebreaker — two rows in one transaction share a\nnot_before to the microsecond, and a tie without a tiebreaker is a guess",
 			"ORDER BY not_before, id"},
 		{"the batch bound is the LIMIT and not an OFFSET page",
@@ -352,6 +358,9 @@ func TestTheThreeIdKeyedStatementsAreGatedOnTheSendingStatus(t *testing.T) {
 			"is counted twice and a notification parks at half its budget — the claim increments and only the "+
 			"claim does:\n%s", rescheduleNotificationSQL)
 	}
+	if !strings.Contains(rescheduleNotificationSQL, "not_before = now() + GREATEST($2::interval, interval '0')") {
+		t.Errorf("rescheduleNotificationSQL must use PostgreSQL now() + GREATEST($2::interval, interval '0'):\n%s", rescheduleNotificationSQL)
+	}
 	if !strings.Contains(rescheduleNotificationSQL, "AND attempts = $4") {
 		t.Errorf("rescheduleNotificationSQL lacks the claim fence `AND attempts = $4`: a late reschedule "+
 			"from a worker whose row was reclaimed at a higher count would clobber the row the reclaiming "+
@@ -488,7 +497,7 @@ func TestRecoveryCounterStatementsAreFencedToTheCurrentClaim(t *testing.T) {
 
 	const wantInfrastructure = `UPDATE notification_queue
      SET status = 'pending',
-         not_before = $3,
+         not_before = now() + GREATEST($3::interval, interval '0'),
          infra_attempts = $4,
          last_error_class = $5,
          locked_until = NULL

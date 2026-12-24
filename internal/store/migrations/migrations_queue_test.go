@@ -179,14 +179,14 @@ func TestNotificationQueueMigrationIsDiscovered(t *testing.T) {
 			names, notificationQueueMigration, migrationName)
 	}
 
-	if len(names) != 14 {
-		t.Errorf("Names() has %d migrations (%v), want 14 — the schema is 0001..0014, and a "+
+	if len(names) != 16 {
+		t.Errorf("Names() has %d migrations (%v), want 16 — the schema is 0001..0016, and a "+
 			"file that is not in that run means a card landed out of order", len(names), names)
 	}
-	if names[len(names)-1] != notificationQueueRecoveryAttemptsMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0014_notification_queue_recovery_attempts.sql is the newest "+
+	if names[len(names)-1] != notificationQueueControlMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0016_notification_queue_control.sql is the newest "+
 			"migration until a card adds one, and the newest migration applies last",
-			names[len(names)-1], notificationQueueRecoveryAttemptsMigration)
+			names[len(names)-1], notificationQueueControlMigration)
 	}
 }
 

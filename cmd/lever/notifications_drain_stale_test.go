@@ -78,7 +78,7 @@ func TestDrainOneStaleRescheduleAfterReclamationIsANoOp(t *testing.T) {
 
 	// Worker 1's late reschedule, fenced at attempts = 1, matches zero rows.
 	// A stale outcome is a no-op, not an error.
-	if err := pg.RescheduleNotification(ctx, id, worker1.Attempts, time.Now().Add(time.Hour), "timeout"); err != nil {
+	if err := pg.RescheduleNotification(ctx, id, worker1.Attempts, time.Hour, "timeout"); err != nil {
 		t.Fatalf("the stale RescheduleNotification() returned an error: %v: a stale outcome is a no-op, not an error", err)
 	}
 
@@ -107,7 +107,7 @@ func TestDrainOneStaleRescheduleAfterReclamationIsANoOp(t *testing.T) {
 
 	// Worker 2's own reschedule at attempts = 2 succeeds: the fence lets the
 	// CURRENT owner through.
-	if err := pg.RescheduleNotification(ctx, id, worker2.Attempts, time.Now().Add(time.Hour), "timeout"); err != nil {
+	if err := pg.RescheduleNotification(ctx, id, worker2.Attempts, time.Hour, "timeout"); err != nil {
 		t.Fatalf("the current RescheduleNotification() returned an error: %v", err)
 	}
 	row = readE2EQueueRow(t, pg, id)
@@ -282,7 +282,7 @@ func TestDrainOneStaleRecoveryCounterWritesAfterReclamationAreNoOps(t *testing.T
 	// Worker 1's late infrastructure reschedule, fenced at attempts = 1, also
 	// matches zero rows. It is a no-op, not an error, and it writes neither
 	// infra_attempts nor last_error_class.
-	if err := pg.RescheduleInfrastructure(ctx, id, worker1.Attempts, time.Now().Add(time.Hour), 9, "infrastructure"); err != nil {
+	if err := pg.RescheduleInfrastructure(ctx, id, worker1.Attempts, time.Hour, 9, "infrastructure"); err != nil {
 		t.Fatalf("the stale RescheduleInfrastructure() returned an error: %v: a stale outcome is a no-op, not an error", err)
 	}
 

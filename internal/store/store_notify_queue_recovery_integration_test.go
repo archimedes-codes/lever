@@ -31,8 +31,8 @@ func TestRecoveryCounterWritesLandInTheirOwnColumns(t *testing.T) {
 	if err != nil || !authorized {
 		t.Fatalf("MarkSendAttempted() = %v, %v; want true, nil", authorized, err)
 	}
-	notBefore := time.Now().Add(time.Minute).Truncate(time.Microsecond)
-	if err := p.RescheduleInfrastructure(ctx, id, row.Attempts, notBefore, 3, "infrastructure"); err != nil {
+	beforeReschedule := time.Now()
+	if err := p.RescheduleInfrastructure(ctx, id, row.Attempts, time.Minute, 3, "infrastructure"); err != nil {
 		t.Fatalf("RescheduleInfrastructure() returned an error: %v", err)
 	}
 
@@ -43,8 +43,8 @@ func TestRecoveryCounterWritesLandInTheirOwnColumns(t *testing.T) {
 	if got.infraAttempts != 3 {
 		t.Errorf("infra_attempts = %d, want 3", got.infraAttempts)
 	}
-	if !got.notBefore.Equal(notBefore) {
-		t.Errorf("not_before = %v, want %v", got.notBefore, notBefore)
+	if !got.notBefore.After(beforeReschedule.Add(45 * time.Second)) {
+		t.Errorf("not_before = %v, want roughly 1 minute after %v", got.notBefore, beforeReschedule)
 	}
 	if got.status != "pending" || got.lockedUntil != nil || got.lastErrClass == nil || *got.lastErrClass != "infrastructure" {
 		t.Errorf("rescheduled row = status %q, lease %v, class %v; want pending, NULL, infrastructure", got.status, got.lockedUntil, got.lastErrClass)
@@ -55,7 +55,7 @@ func TestRecoveryCounterWritesLandInTheirOwnColumns(t *testing.T) {
 	if err != nil || authorized {
 		t.Errorf("stale MarkSendAttempted() = %v, %v; want false, nil", authorized, err)
 	}
-	if err := p.RescheduleInfrastructure(ctx, id, row.Attempts+1, time.Now(), 9, "infrastructure"); err != nil {
+	if err := p.RescheduleInfrastructure(ctx, id, row.Attempts+1, time.Second, 9, "infrastructure"); err != nil {
 		t.Fatalf("stale RescheduleInfrastructure() returned an error: %v", err)
 	}
 	got = readQueueRow(t, p, id)

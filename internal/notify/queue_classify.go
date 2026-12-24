@@ -109,14 +109,22 @@ func errIsTimeout(err error) bool {
 	return false
 }
 
+// maxRetryAfterDuration bounds a parsed Retry-After header or JSON retry_after
+// value against int64/float64 overflow and absurd multi-year headers while
+// preserving Retry-After as a strict floor for all realistic provider waits.
+const (
+	maxRetryAfterDuration = 365 * 24 * time.Hour
+	maxRetryAfterSeconds  = int64(maxRetryAfterDuration / time.Second)
+)
+
 // parseRetryAfterSeconds reads a wait out of a Retry-After header, which is EITHER
 // a number of seconds or an HTTP-date (RFC 9110 §10.2.3). Both forms are real:
 // Discord and Slack send seconds, and a CDN or a load balancer in front of a
 // channel may send a date.
 //
-// A malformed or already-elapsed value is ZERO, never negative and never an error:
-// a wait that has passed is "as soon as possible", and QueueNext's floor semantics
-// mean zero falls back to the jitter rather than to an immediate retry.
+// A malformed, negative, or already-elapsed value is ZERO, never negative and
+// never an error. Values exceeding maxRetryAfterDuration (including int64
+// overflow) clamp to maxRetryAfterDuration rather than wrapping negative.
 func parseRetryAfterSeconds(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -124,25 +132,51 @@ func parseRetryAfterSeconds(value string, now time.Time) time.Duration {
 	}
 	// The integer form first, because it is what both webhook APIs send and
 	// because time.Parse's layouts would otherwise eat a date-looking number.
-	// A leading '-' makes strconv fail, which is the sign check.
 	seconds, convErr := strconv.ParseInt(value, 10, 64)
 	if convErr == nil {
-		if seconds < 0 {
+		if seconds <= 0 {
 			return 0
 		}
+		if seconds >= maxRetryAfterSeconds {
+			return maxRetryAfterDuration
+		}
 		return time.Duration(seconds) * time.Second
+	}
+	if errors.Is(convErr, strconv.ErrRange) && isAllASCIIUnsignedDigits(value) {
+		return maxRetryAfterDuration
 	}
 	for _, layout := range []string{time.RFC1123, time.RFC1123Z, time.RFC850, time.ANSIC} {
 		when, parseErr := time.Parse(layout, value)
 		if parseErr != nil {
 			continue
 		}
-		if delta := when.Sub(now); delta > 0 {
-			return delta
+		if !when.After(now) {
+			return 0
 		}
-		return 0
+		if when.After(now.Add(maxRetryAfterDuration)) {
+			return maxRetryAfterDuration
+		}
+		return when.Sub(now)
 	}
 	return 0
+}
+
+func isAllASCIIUnsignedDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '+' {
+		s = s[1:]
+		if s == "" {
+			return false
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // channelVerdict is the small set of response-body fields the three verdicts

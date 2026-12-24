@@ -55,18 +55,29 @@ attempt count and class. Parked rows remain subject to the existing 14-day dead-
 Operators must therefore inspect both the per-channel skip records and the parking record when no
 destination remains; a skipped channel is not itself a successful delivery.
 
-### 3. The safe action available with zero new code is to UNSET the key and restart.
+### 3. Immediate containment: pause the notification queue and/or unset the key.
 
-If you need to stop the exposure NOW, before a re-wrap can be arranged: remove
-`LEVER_SETTINGS_MASTER_KEY` from `/etc/lever/lever.env` (or set it empty) and restart lever.
-`GET`/`PUT /v1/settings` then answer **503** — the ciphertext stays in the database, unreadable to
-everyone including legitimate users, and it is **reversible**: put the key back and service returns.
-Queued delivery's per-user credential resolution is likewise unavailable when the master key is
-unset; deployment channels can still send. **Keyless queued delivery is not automatically reversed
-or redelivered**: restoring the key or repairing a credential does not resend a per-user channel
-that was already skipped, and a row parked with no destination follows the existing retention
-policy. This is the only safe immediate action on the menu below. It buys time; it does not resolve
-anything.
+Two immediate containment actions are available with zero data loss:
+
+- **Pause queued notification delivery without stopping the server (`lever queue pause`):**
+  ```sh
+  lever queue pause -reason "settings-key-compromise" -wait
+  ```
+  This atomically stops new notification queue claims across every `lever` process (including rows
+  enqueued during the pause and expired-lease rows), waits for in-flight deliveries to finish, and
+  preserves every row's `not_before` retry schedule without touching `notification_queue`. Use this
+  BEFORE unsetting the master key or revoking provider credentials so queued rows do not hit broken
+  credentials and skip per-user channels or park as `channel_off` / `http_4xx`.
+- **Unset `LEVER_SETTINGS_MASTER_KEY` and restart:** remove `LEVER_SETTINGS_MASTER_KEY` from
+  `/etc/lever/lever.env` (or set it empty) and restart lever. `GET`/`PUT /v1/settings` and per-user
+  notification credential reads then answer **503** — the ciphertext stays in the database,
+  unreadable to everyone including legitimate users, and it is **reversible**: put the key back and
+  service returns. If you do this WITHOUT pausing the queue first, deployment channels can still
+  send while per-user channels are skipped, and **keyless queued delivery is not automatically
+  reversed or redelivered**.
+
+Neither containment action resolves the leak or revokes provider-side credentials (see Part C);
+both buy time safely.
 
 ### 4. Treat backups as exposed.
 
@@ -83,16 +94,22 @@ does and does not record, because both halves matter:
 So the step is: **answer for yourself whether a backup exists and where; nothing in this tree can
 tell you, and a backup taken under the leaked key is itself suspect.**
 
-### 5. Stop old writers and generate the new key before running the re-wrap.
+### 5. Pause queued deliveries, stop old writers, and generate the new key before running the re-wrap.
 
-**Stop every old lever writer before the final re-wrap and keep them stopped through activation of
-the new key.** An old writer can preserve old-key ciphertext while bumping a row version during the
-walk, leaving an unresolved `conflicted` row; it can also write new rows under the old key after
-the walk has passed them. There is no queue-only pause control: stop the application writers as a
-whole for this offline rotation. Do not start a replacement writer until the re-wrap is clean and
-the env file has been activated.
+**Pause the notification queue first (`lever queue pause -reason "key-rotation" -wait`) and stop
+every old lever HTTP writer before the final re-wrap, keeping HTTP writers stopped through
+activation of the new key.** `lever queue pause -wait` halts all queue delivery workers cleanly and
+waits for in-flight sends to complete, **but it does not stop HTTP writers** (`PUT /v1/settings`
+and website notification preference saves). An active HTTP writer can still preserve old-key
+ciphertext while bumping a row version during the walk, leaving an unresolved `conflicted` row, or
+write new rows under the old key after the walk has passed them. Stop the application writers as a
+whole before the final offline re-wrap and do not start them until the re-wrap is clean and the env
+file has been activated.
 
 ```sh
+# Pause queued deliveries and wait for in-flight sends to finish.
+lever queue pause -reason "key-rotation" -wait
+
 # Stop all old lever application writers before the final re-wrap.
 systemctl stop lever
 
@@ -195,12 +212,105 @@ read is gone; treat the incident as a disclosure.**
   is sufficient to forge a validly-sealed credential for any `(user_id, channel)` — a webhook URL
   lever would call, or a Pushover token/user pair. The notification domain's separation from the
   settings domain does not help here: both derive from the same leaked key.
+- **Master-key rotation (`lever rewrap -notification-credentials`) does NOT revoke provider
+  credentials or end provider-side exposure.** Re-wrapping preserves the exact Discord webhook URL,
+  Slack webhook URL, and Pushover token/user pair inside the newly encrypted row; it only changes
+  at-rest encryption. If those credentials were exposed alongside `LEVER_SETTINGS_MASTER_KEY` (or
+  via host compromise), provider-side authority remains live until revoked and replaced at each
+  provider — follow **Part C** before resuming delivery or closing the incident.
 - **Re-wrapping does not reverse queued deliveries that already skipped a broken channel.** If
   another channel accepted the row, it completed; if no destination remained, it was parked as
   `channel_off` and remains subject to the 14-day retention. Restoring or re-wrapping credentials
   does not automatically resend those skipped destinations.
 - What a key leak alone does NOT buy: device impersonation. Device tokens and session hashes are
   SHA-256 digests, not derivations from this key.
+
+---
+
+## Part C — Provider credential revocation & replacement (Discord, Slack, Pushover)
+
+**When this section applies:** whenever `LEVER_SETTINGS_MASTER_KEY` AND `notification_credentials`
+ciphertext (database access, dump, or backup) may have been disclosed together, OR whenever the
+`lever` host was compromised (Part B, which also exposes deployment-level `LEVER_DISCORD_WEBHOOK`,
+`LEVER_SLACK_WEBHOOK`, `LEVER_PUSHOVER_TOKEN`, and `LEVER_PUSHOVER_USER` in `/etc/lever/lever.env`).
+**Master-key rotation alone never ends provider-side exposure** (ADR 0020).
+
+### C.1. Keep the notification queue paused during revocation and replacement.
+
+```sh
+lever queue pause -reason "provider-credential-revocation" -wait
+lever queue status
+```
+
+Confirm `paused=true` and `in_flight=0`. Leaving the queue running while credentials are revoked
+causes workers to receive HTTP `401`/`404` and immediately park queued notifications as `http_4xx`
+on attempt 1, or to skip broken channels with no automatic redelivery. Rows enqueued while paused
+stay `pending` with their schedules intact until Step C.5.
+
+### C.2. Inventory affected provider credentials without reading secrets.
+
+- **Deployment channels:** inspect which of `LEVER_DISCORD_WEBHOOK`, `LEVER_SLACK_WEBHOOK`,
+  `LEVER_PUSHOVER_TOKEN`, and `LEVER_PUSHOVER_USER` are set in `/etc/lever/lever.env` (never echo
+  or paste their values into tickets or logs).
+- **Per-user channels:** run a non-secret metadata query against PostgreSQL (NEVER project the
+  `credential` column):
+  ```sql
+  SELECT user_id, channel, enabled, instance_id, updated_at
+    FROM notification_credentials
+   ORDER BY user_id, channel;
+  ```
+  Record the affected `(user_id, channel, instance_id)` list as the incident revocation checklist.
+
+### C.3. Revoke compromised credentials at each provider and issue replacements.
+
+`lever` holds incoming webhook URLs and Pushover tokens that cannot self-rotate via API; the
+credential owner must revoke and replace each one at the provider:
+
+- **Discord (deployment and per-user):** in Discord Server Settings → Integrations → Webhooks,
+  delete the compromised webhook, create a replacement webhook, and save the new URL in
+  `/etc/lever/lever.env` (deployment) or the user's notification preferences page (per-user).
+- **Slack (deployment and per-user):** in the Slack App configuration (Incoming Webhooks), revoke
+  the compromised webhook URL, generate a replacement webhook URL, and save the new URL in lever.
+- **Pushover (deployment and per-user):** regenerate the compromised Application API Token (and
+  User Key if exposed) in the Pushover dashboard and save the new pair in lever.
+- **Affected humans who cannot rotate immediately:** notify every affected user from the Step C.2
+  inventory. If a user cannot replace a compromised per-user credential before the queue resumes,
+  disable or delete that row so paused notifications do not deliver through a compromised endpoint
+  (re-creating the credential later automatically mints a fresh ADR 0017 `instance_id` and fresh
+  provider pacing key).
+
+### C.4. Prove provider-side revocation BEFORE marking old credentials retired.
+
+Do not mark an exposed credential retired solely because `lever rewrap` completed or because a new
+value was saved in lever. Verify BOTH halves for every affected credential:
+
+1. **Old credential rejected at provider (revocation proof):**
+   - **Discord:** out-of-band check confirms the old webhook returns HTTP `404` (Unknown Webhook)
+     or `401` (`50027`), or deletion is verified in Discord's Server Audit Log / Integrations UI.
+   - **Slack:** out-of-band check confirms the old webhook returns HTTP `403`, `404`, or `410`
+     (revoked/no_service), or removal is verified in Slack App Incoming Webhooks settings.
+   - **Pushover:** out-of-band check confirms the old token/user pair returns HTTP `400`
+     (`status: 0`), or token regeneration is verified in the Pushover application dashboard.
+   Pass credentials to any out-of-band probe via stdin/config file (`curl -K`) rather than shell
+   arguments, and never record raw URLs or tokens in shell history, logs, or incident tickets.
+2. **Replacement credential verified:**
+   - For deployment channels: trigger `POST /v1/notifications/test` (or verify delivery to the
+     replacement channel) after restarting `lever` with the updated `/etc/lever/lever.env`.
+   - For per-user channels: confirm the updated row has a newer `updated_at` (or fresh
+     `instance_id` if recreated) in `notification_credentials`.
+
+### C.5. Resume the notification queue.
+
+Only after replacement credentials are in place (or unrotated channels disabled) and revocation
+proofs are recorded:
+
+```sh
+lever queue resume
+lever queue status
+```
+
+Confirm `paused=false`. Queued notifications (including rows enqueued during the pause) resume on
+their preserved `not_before` schedules and deliver over the replacement credentials.
 
 ---
 
@@ -249,7 +359,9 @@ gloss over.
 
 | Action | Available? | Cost |
 | --- | --- | --- |
-| **Unset the key + restart** | YES | Safe (Part A step 3). Service answers 503; ciphertext stays; reversible. |
+| **Pause / resume notification queue** | YES (`lever queue pause -wait` / `resume` / `status`, ADR 0020) | Stops new queue claims atomically across every worker and waits for in-flight deliveries without stopping `/healthz` or altering `not_before` schedules. Does NOT stop HTTP writers (`PUT /v1/settings`, website credential saves). |
+| **Unset the key + restart** | YES | Safe (Part A step 3). Service answers 503; ciphertext stays; reversible. Pause the queue first to avoid per-user skips. |
+| **Revoke & replace provider credentials** | YES (Part C, ADR 0020) | Mandatory whenever provider credentials may have leaked alongside the master key or host. Master-key re-wrap alone does NOT revoke Discord/Slack/Pushover authority. |
 | **Change the key** | YES | **Data loss that looks right** (Part A step 2). Every row 500s forever, no diagnostic. |
 | **Delete the `user_settings` table** | AVAILABLE AND WRONG | `migrations.Down` returning `DownUnsupported` (`internal/store/migrations/runner.go`) is a guardrail against the TOOL, not against a human with `psql` — so the action is available to you. ADR 0006 rejects it on the merits anyway: it would destroy data the operator may still need while doing nothing about the leak. |
 | **Reset one user's settings** | YES | Per-user, CSRF-protected, human-scoped — the website's reset (`internal/web/handlers_settings.go`). Does nothing for a leak; listed so the menu is complete. |

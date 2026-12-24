@@ -224,13 +224,14 @@ config time, so **lever refuses a socket-shaped or authority-less URL in prod ra
 it**. See §8, which is where the operator consequence actually lands.
 *ADR 0013 §2.*
 
-**Limit 3 — `lever rewrap`'s `-new-key`-supplied branch is not covered.** That branch deliberately
-never calls `config.Load()` (so a re-wrap cannot fail for an unrelated broken environment), reads
-`LEVER_DATABASE_URL` with `os.LookupEnv` (`cmd/lever/rewrap.go:205`), validates it with the same
-`config.ValidateDatabaseURL` the boot path uses, and builds
-`&config.Config{DatabaseTimeout: 5 * time.Second}` at `cmd/lever/rewrap.go:204` — so `cfg.Env` is
-`""` and a prod-gated rule cannot reach it. Its `-new-key`-absent branch *does* inherit the rule,
-because that branch calls `config.Load()` (`rewrap_keys.go:225`); `lever -migrate`
+**Limit 3 — `lever rewrap`'s `-new-key`-supplied branch and `lever queue` are not covered.** Both
+deliberately never call `config.Load()` (so a re-wrap or an emergency queue pause cannot fail for an
+unrelated broken environment), read `LEVER_DATABASE_URL` with `os.LookupEnv`
+(`cmd/lever/rewrap.go`, `cmd/lever/queue_control.go`), validate it with the same
+`config.ValidateDatabaseURL` the boot path uses, and build
+`&config.Config{DatabaseTimeout: 5 * time.Second}` — so `cfg.Env` is `""` and a prod-gated rule
+cannot reach them. `lever rewrap`'s `-new-key`-absent branch *does* inherit the rule, because that
+branch calls `config.Load()` (`rewrap_keys.go:225`); `lever -migrate`
 (`cmd/lever/migrate.go:49`) and `mintpair` (`internal/cmd/mintpair/main.go:87`) inherit it too.
 This is pinned by a regression test rather than by prose:
 `TestRewrapNewKeySuppliedBranchDoesNotApplyTheDatabaseTLSRule`
@@ -373,6 +374,52 @@ Two recovery limits matter:
 The key-rotation procedure in `docs/runbooks/settings-key-compromise.md` remains the procedure for
 rotating the shared master key. When a re-wrap is part of this cutover, stop old writers first and
 use the fresh-read and cursor rules above as well as that runbook's rotation gates.
+
+---
+
+## Notification worker & multi-process provider pacing topology
+
+**Supported notification worker topology (ADR 0019, ADR 0020):** multiple `lever` processes may
+concurrently drain the same PostgreSQL `notification_queue`. Coordination lives in PostgreSQL
+rather than in process memory:
+
+- **Row claiming and stale-worker fencing:** `ClaimNotifications` uses a CTE with
+  `FOR UPDATE SKIP LOCKED` and leases each claimed row (`locked_until`). Every outcome write
+  (`CompleteNotification`, `RescheduleNotification`, `ParkNotification`,
+  `RefreshNotificationLease`, `MarkSendAttempted`, `RescheduleInfrastructure`) is fenced by
+  `status = 'sending' AND attempts = $n`.
+- **Cross-process provider pacing (`notification_provider_pacing`, migration 0015):** workers
+  acquire a deadlock-free, sorted `FOR UPDATE` reservation across all non-secret pacing keys
+  (`deployment:<channel>` and `user:<channel>:<instance_id>`) before `MarkSendAttempted`, write
+  row outcomes first, and release reservations fenced by `reserve_token` while monotonically
+  advancing `cooldown_until` using PostgreSQL `now()`. Cooldowns survive process restarts and
+  prevent another worker from hammering a rate-limited provider during `Retry-After`.
+- **Cross-process operator pause (`notification_queue_control`, migration 0016):** running
+  `lever queue pause [-reason <note>] [-wait]` atomically halts new claims across every worker
+  sharing the database without altering any row's `not_before` retry schedule; `lever queue resume`
+  restores claiming immediately.
+- **No-database deployment unchanged:** when `LEVER_DATABASE_URL` is unset, `lever` boots with
+  `*store.Disabled`, starts no queue worker, logs synchronous notifications, and answers `/healthz`.
+
+**Honest boundaries for multi-process deployments:** while notification delivery, provider pacing,
+and queue pause/resume are multi-process safe in PostgreSQL, three other subsystems remain
+in-process memory today — HTTP/claim/login rate limiters (`internal/ratelimit`), control presence
+leases (`internal/presence`), and live control SSE streams (`server.ControlStreams`). Deployments
+running more than one `lever` instance behind a reverse proxy must account for those per-process
+subsystems (for example, sticky routing or per-instance budget sizing for control/rate-limit paths).
+
+### Migrations 0015 and 0016 stopped-writer cutover
+
+Rolling upgrades with mixed old and new workers are **not safe** across migrations `0015` and
+`0016`: old workers sleep locally, ignore `notification_provider_pacing`, ignore
+`notification_queue_control`, and write application-clock `not_before` timestamps instead of
+PostgreSQL `now() + interval`. Follow the same stopped-writer sequence as 0013/0014:
+
+1. **Stop all old `lever` processes** (every serving/worker instance).
+2. **Deploy the new binary without starting it.**
+3. **Run `./bin/lever -migrate up`** and verify that `0015_notification_provider_pacing.sql` and
+   `0016_notification_queue_control.sql` are recorded in `schema_migrations`.
+4. **Start only the new binary** and verify queue status with `lever queue status`.
 
 ---
 

@@ -80,13 +80,13 @@ func newNotifyCredentialResolver(pg *store.PG, cipher *notifycred.Service, logge
 // A row that is missing, disabled, malformed, undecryptable, or incomplete is
 // SKIPPED with a type-only log line carrying the user id and the channel. A
 // store error is RETURNED, so the queue can leave the row for lease recovery.
-func (r *notifyCredentialResolver) ChannelsForUser(ctx context.Context, userID string) ([]notify.Notifier, error) {
+func (r *notifyCredentialResolver) ChannelsForUser(ctx context.Context, userID string) ([]notify.PacedChannel, error) {
 	channels := []notifycred.Channel{
 		notifycred.ChannelDiscord,
 		notifycred.ChannelSlack,
 		notifycred.ChannelPushover,
 	}
-	out := make([]notify.Notifier, 0, len(channels))
+	out := make([]notify.PacedChannel, 0, len(channels))
 	for _, channel := range channels {
 		row, found, err := r.pg.ReadNotificationCredential(ctx, userID, string(channel))
 		if err != nil {
@@ -99,6 +99,11 @@ func (r *notifyCredentialResolver) ChannelsForUser(ctx context.Context, userID s
 		if !found || !row.Enabled {
 			continue
 		}
+		if row.InstanceID == "" {
+			r.logger.Error("notify: skipping a per-user credential missing instance_id",
+				"user_id", userID, "channel", string(channel))
+			continue
+		}
 		notifier, err := r.buildFromRow(ctx, userID, channel, row.Sealed)
 		if err != nil {
 			// A broken credential skips ONLY this channel. The line carries
@@ -108,7 +113,10 @@ func (r *notifyCredentialResolver) ChannelsForUser(ctx context.Context, userID s
 				"user_id", userID, "channel", string(channel), "error", fmt.Sprintf("%T", err))
 			continue
 		}
-		out = append(out, notifier)
+		out = append(out, notify.PacedChannel{
+			Key:      fmt.Sprintf("user:%s:%s", string(channel), row.InstanceID),
+			Notifier: notifier,
+		})
 	}
 	return out, nil
 }

@@ -21,8 +21,9 @@ import "context"
 // the adapter itself (it returns only the channels it could build), so the
 // queue never sees them.
 type QueueChannelResolver interface {
-	// ChannelsForUser returns the notifiers for one user's enabled per-user
-	// channels, in a fixed order. An empty slice means the user has no usable
-	// per-user channels; that is normal, not an error.
-	ChannelsForUser(ctx context.Context, userID string) ([]Notifier, error)
+	// ChannelsForUser returns the paced channels for one user's enabled per-user
+	// channels, in a fixed order. Each PacedChannel carries its opaque non-secret
+	// pacing key ("user:<channel>:<instance_id>"). An empty slice means the user
+	// has no usable per-user channels; that is normal, not an error.
+	ChannelsForUser(ctx context.Context, userID string) ([]PacedChannel, error)
 }

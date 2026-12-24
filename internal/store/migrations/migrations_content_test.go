@@ -225,11 +225,11 @@ func TestTotalSyncMigrationIsDiscovered(t *testing.T) {
 	// order could satisfy the negative assertion (0007 is not last) while every
 	// newest-file pin pointed at the wrong file — the negative says only "not
 	// 0007", and the positive says exactly which file IS last.
-	if names[len(names)-1] != notificationQueueRecoveryAttemptsMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0014_notification_queue_recovery_attempts.sql is the "+
+	if names[len(names)-1] != notificationQueueControlMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0016_notification_queue_control.sql is the "+
 			"newest migration until a card adds one, and a newest-file assertion that has not "+
 			"moved is a card that landed out of order — the full list is %v",
-			names[len(names)-1], notificationQueueRecoveryAttemptsMigration, names)
+			names[len(names)-1], notificationQueueControlMigration, names)
 	}
 }
 

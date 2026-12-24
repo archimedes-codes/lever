@@ -77,10 +77,14 @@ func TestChannelsForUserReturnsEnabledRowsInFixedOrder(t *testing.T) {
 		t.Fatalf("ChannelsForUser() returned %d notifier(s), want 3", len(notifiers))
 	}
 	want := []string{"*notify.Discord", "*notify.Slack", "*notify.Pushover"}
+	wantPrefix := []string{"user:discord:", "user:slack:", "user:pushover:"}
 	for i, n := range notifiers {
-		got := fmt.Sprintf("%T", n)
+		got := fmt.Sprintf("%T", n.Notifier)
 		if got != want[i] {
 			t.Errorf("notifier[%d] is %s, want %s: the order must be discord, slack, pushover", i, got, want[i])
+		}
+		if len(n.Key) <= len(wantPrefix[i]) || n.Key[:len(wantPrefix[i])] != wantPrefix[i] {
+			t.Errorf("notifier[%d].Key = %q, want prefix %q with instance_id", i, n.Key, wantPrefix[i])
 		}
 	}
 }
@@ -107,8 +111,8 @@ func TestChannelsForUserSkipsDisabledAndMissingRows(t *testing.T) {
 	if len(notifiers) != 1 {
 		t.Fatalf("ChannelsForUser() returned %d notifier(s), want 1: the disabled discord row and the missing slack row must both be skipped", len(notifiers))
 	}
-	if _, ok := notifiers[0].(*notify.Pushover); !ok {
-		t.Errorf("the one notifier is %T, want *notify.Pushover: only the enabled, well-formed row resolves", notifiers[0])
+	if _, ok := notifiers[0].Notifier.(*notify.Pushover); !ok {
+		t.Errorf("the one notifier is %T, want *notify.Pushover: only the enabled, well-formed row resolves", notifiers[0].Notifier)
 	}
 }
 
@@ -140,15 +144,15 @@ func TestChannelsForUserSkipsOnlyTheBrokenCredential(t *testing.T) {
 		t.Fatalf("ChannelsForUser() returned %d notifier(s), want 2: the broken discord row skips only itself", len(notifiers))
 	}
 	for _, n := range notifiers {
-		if _, ok := n.(*notify.Discord); ok {
+		if _, ok := n.Notifier.(*notify.Discord); ok {
 			t.Error("a notifier was built from the broken discord credential: it must be skipped")
 		}
 	}
-	if _, ok := notifiers[0].(*notify.Slack); !ok {
-		t.Errorf("notifier[0] is %T, want *notify.Slack", notifiers[0])
+	if _, ok := notifiers[0].Notifier.(*notify.Slack); !ok {
+		t.Errorf("notifier[0] is %T, want *notify.Slack", notifiers[0].Notifier)
 	}
-	if _, ok := notifiers[1].(*notify.Pushover); !ok {
-		t.Errorf("notifier[1] is %T, want *notify.Pushover", notifiers[1])
+	if _, ok := notifiers[1].Notifier.(*notify.Pushover); !ok {
+		t.Errorf("notifier[1] is %T, want *notify.Pushover", notifiers[1].Notifier)
 	}
 }
 

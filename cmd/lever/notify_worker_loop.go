@@ -79,15 +79,10 @@ const defaultShutdownDrainTimeout = 10 * time.Second
 //     LEVER_SHUTDOWN_TIMEOUT — the same number the graceful-shutdown path reads.
 //     context.WithoutCancel ALONE IS NOT A BOUND: run's context is a bare
 //     signal.NotifyContext with no deadline, so WithoutCancel leaves the drain with
-//     nothing to select on, and deliver's pause can sleep up to QueueBackoffCap
-//     (15 MINUTES) per row against a batch of QueueBatchLimit (20). The measured
-//     worst case was 15.9 s for ONE row against a 10 s budget, after which systemd
-//     SIGKILLs mid-drain — which is the loss the drain exists to prevent. So
-//     drainOnTheWayOut wraps WithoutCancel in a deadline and both the send and the
-//     pause inherit it, which means a row that cannot finish is RESCHEDULED with a
-//     not_before rather than slept on: the next process picks it up, which is
-//     exactly what the claim's expired-lease arm and the reschedule's
-//     `status = 'pending'` are for.
+//     nothing to select on while in-flight HTTP/SMTP sends or store calls run
+//     across a batch of QueueBatchLimit (20). Wrapping WithoutCancel in a deadline
+//     bounds the final pass; rows that cannot finish inside the shutdown budget
+//     stay leased until expiry or are rescheduled cleanly for the next worker.
 //
 // THE MISSING-TABLE ARM IS THE ONE ARM THIS FILE OWNS, AND IT IS AN INFO LINE RATHER
 // THAN AN ERROR. run() never calls migrations.Up (main.go does, only under -migrate),
@@ -243,16 +238,10 @@ func runNotifyQueue(ctx context.Context, logger *slog.Logger, queue *notify.Queu
 // parked — its lease expires and the next process re-claims it. That is rule 5, and
 // the alternative (dropping the batch) is a notification lost rather than delayed.
 //
-// THE BOUND IS THE FIX FOR THE UNBOUNDED DRAIN, and the measurement that demanded it:
-// WithoutCancel on run's signal context leaves the pass with NOTHING to select on,
-// and deliver's pause can sleep up to notify.QueueBackoffCap — 15 MINUTES — per row
-// against a batch of notify.QueueBatchLimit, 20. One row's worst case measured 15.9 s
-// against a 10 s LEVER_SHUTDOWN_TIMEOUT, after which systemd SIGKILLs mid-drain,
-// which is the loss the drain exists to prevent. So the deadline is wrapped AROUND
-// WithoutCancel and both the send and the pause inherit it: a row that cannot finish
-// inside the budget is rescheduled with a not_before rather than slept on, and the
-// next process picks it up. That is the at-least-once answer the claim's
-// expired-lease arm and the reschedule's `status = 'pending'` exist to make real.
+// THE BOUND BOUNDS IN-FLIGHT SENDS AND STORE CALLS: WithoutCancel on run's
+// signal context leaves the pass with no deadline, so wrapping WithoutCancel in
+// shutdownTimeout bounds outbound HTTP/SMTP sends and store calls inside the
+// systemd stop budget; provider retries no longer sleep inside deliver (ADR 0019).
 func drainOnTheWayOut(ctx context.Context, logger *slog.Logger, queue *notify.Queue,
 	shutdownTimeout time.Duration) error {
 	// THE CANCELLATION IS DROPPED AND THE DEADLINE IS ADDED, and the two halves are

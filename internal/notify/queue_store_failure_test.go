@@ -141,7 +141,6 @@ func TestDrainOneRecordsAFailedRescheduleRatherThanSwallowingIt(t *testing.T) {
 
 	var buf bytes.Buffer
 	q := NewQueue(store, address, fakeQueueProse{}, inner, newTestLogger(&buf))
-	q.sleep = noSleep
 
 	worked, err := q.DrainOne(context.Background())
 	if err != nil {

@@ -339,9 +339,9 @@ func TestBuildAppUsesEmailWhenSMTPIsConfigured(t *testing.T) {
 		t.Fatalf("the configured channel set holds %d channel(s), want 1", len(channels))
 	}
 
-	retry, ok := channels[0].(*notify.Retry)
+	retry, ok := channels[0].Notifier.(*notify.Retry)
 	if !ok {
-		t.Fatalf("the email channel is %T, want *notify.Retry wrapping *notify.Email", channels[0])
+		t.Fatalf("the email channel is %T, want *notify.Retry wrapping *notify.Email", channels[0].Notifier)
 	}
 
 	inner, ok := retry.Inner().(*notify.Email)
@@ -505,10 +505,10 @@ func TestBuildNotifierReturnsTheChannelSetItFansOutOver(t *testing.T) {
 	if len(emailChannels) != 1 {
 		t.Fatalf("buildNotifier with SMTP configured returned %d channel(s), want 1", len(emailChannels))
 	}
-	retry, ok := emailChannels[0].(*notify.Retry)
+	retry, ok := emailChannels[0].Notifier.(*notify.Retry)
 	if !ok {
 		t.Fatalf("the email channel is %T, want *notify.Retry: the queued path needs the same "+
-			"transport classification the synchronous path has", emailChannels[0])
+			"transport classification the synchronous path has", emailChannels[0].Notifier)
 	}
 	if _, ok := retry.Inner().(*notify.Email); !ok {
 		t.Errorf("the retry decorator wraps %T, want *notify.Email", retry.Inner())
@@ -532,15 +532,15 @@ func TestBuildNotifierReturnsTheChannelSetItFansOutOver(t *testing.T) {
 		t.Fatalf("buildNotifier with email, Discord and Pushover returned %d channel(s), want 3",
 			len(webhookChannels))
 	}
-	if _, ok := webhookChannels[0].(*notify.Retry); !ok {
+	if _, ok := webhookChannels[0].Notifier.(*notify.Retry); !ok {
 		t.Errorf("channel 0 is %T, want the email decorator first: the order is the priority",
-			webhookChannels[0])
+			webhookChannels[0].Notifier)
 	}
-	if _, ok := webhookChannels[1].(*notify.Discord); !ok {
-		t.Errorf("channel 1 is %T, want *notify.Discord", webhookChannels[1])
+	if _, ok := webhookChannels[1].Notifier.(*notify.Discord); !ok {
+		t.Errorf("channel 1 is %T, want *notify.Discord", webhookChannels[1].Notifier)
 	}
-	if _, ok := webhookChannels[2].(*notify.Pushover); !ok {
-		t.Errorf("channel 2 is %T, want *notify.Pushover", webhookChannels[2])
+	if _, ok := webhookChannels[2].Notifier.(*notify.Pushover); !ok {
+		t.Errorf("channel 2 is %T, want *notify.Pushover", webhookChannels[2].Notifier)
 	}
 }
 

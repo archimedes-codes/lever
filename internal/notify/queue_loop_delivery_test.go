@@ -169,13 +169,13 @@ func TestDrainOneAllowsExactlyOneSendBelowTheProviderCap(t *testing.T) {
 // state change while the resolver works, which is exactly the window the
 // lease-refresh gap lives in.
 type fakeQueueResolver struct {
-	channels  map[string][]Notifier
+	channels  map[string][]PacedChannel
 	err       error
 	calls     int
 	onResolve func()
 }
 
-func (f *fakeQueueResolver) ChannelsForUser(_ context.Context, userID string) ([]Notifier, error) {
+func (f *fakeQueueResolver) ChannelsForUser(_ context.Context, userID string) ([]PacedChannel, error) {
 	f.calls++
 	if f.onResolve != nil {
 		f.onResolve()
@@ -195,11 +195,12 @@ func TestDrainOneResolvesPerUserChannelsAndFansOutOverBothSets(t *testing.T) {
 
 	deployment := &recordingNotifier{}
 	userChannel := &recordingNotifier{}
-	resolver := &fakeQueueResolver{channels: map[string][]Notifier{"user-1": {userChannel}}}
+	resolver := &fakeQueueResolver{channels: map[string][]PacedChannel{
+		"user-1": {{Key: "user:discord:inst-1", Notifier: userChannel}},
+	}}
 
 	q := NewQueueWithResolver(store, address, fakeQueueProse{},
-		[]Notifier{deployment}, resolver, slog.New(slog.DiscardHandler))
-	q.sleep = noSleep
+		[]PacedChannel{{Key: "deployment:email", Notifier: deployment}}, resolver, nil, slog.New(slog.DiscardHandler))
 
 	if _, err := q.DrainOne(context.Background()); err != nil {
 		t.Fatalf("DrainOne failed: %v", err)
@@ -235,8 +236,7 @@ func TestDrainOneRoutesAResolverErrorToInfrastructureRecovery(t *testing.T) {
 	resolver := &fakeQueueResolver{err: errors.New("pq: connection reset")}
 
 	q := NewQueueWithResolver(store, address, fakeQueueProse{},
-		[]Notifier{&recordingNotifier{}}, resolver, newTestLogger(&buf))
-	q.sleep = noSleep
+		[]PacedChannel{{Key: "deployment:email", Notifier: &recordingNotifier{}}}, resolver, nil, newTestLogger(&buf))
 
 	if _, err := q.DrainOne(context.Background()); err != nil {
 		t.Fatalf("a resolver error should not fail the pass: %v", err)
@@ -269,11 +269,10 @@ func TestDrainOneRoutesAResolverErrorToInfrastructureRecovery(t *testing.T) {
 func TestDrainOneParksWhenNoChannelsAreUsable(t *testing.T) {
 	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
 	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
-	resolver := &fakeQueueResolver{channels: map[string][]Notifier{"user-1": {}}}
+	resolver := &fakeQueueResolver{channels: map[string][]PacedChannel{"user-1": {}}}
 
 	q := NewQueueWithResolver(store, address, fakeQueueProse{},
-		nil, resolver, slog.New(slog.DiscardHandler))
-	q.sleep = noSleep
+		nil, resolver, nil, slog.New(slog.DiscardHandler))
 
 	if _, err := q.DrainOne(context.Background()); err != nil {
 		t.Fatalf("DrainOne failed: %v", err)
@@ -298,9 +297,9 @@ func TestDrainOneParksWhenNoChannelsAreUsable(t *testing.T) {
 func TestNewQueueWithResolverStoresTheChannelSet(t *testing.T) {
 	deployment := &recordingNotifier{}
 	q := NewQueueWithResolver(&fakeQueueStore{}, &fakeQueueAddress{}, fakeQueueProse{},
-		[]Notifier{deployment}, &fakeQueueResolver{}, slog.New(slog.DiscardHandler))
-	if len(q.channels) != 1 || q.channels[0] != deployment {
-		t.Errorf("q.channels = %v, want the deployment channel set", q.channels)
+		[]PacedChannel{{Key: "deployment:email", Notifier: deployment}}, &fakeQueueResolver{}, nil, slog.New(slog.DiscardHandler))
+	if len(q.pacedChannels) != 1 || q.pacedChannels[0].Notifier != deployment || q.pacedChannels[0].Key != "deployment:email" {
+		t.Errorf("q.pacedChannels = %v, want the deployment paced channel set", q.pacedChannels)
 	}
 	if q.resolver == nil {
 		t.Error("q.resolver is nil, want the resolver passed to NewQueueWithResolver")

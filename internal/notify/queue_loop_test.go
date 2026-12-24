@@ -156,8 +156,8 @@ func TestDrainOneParksAnAddressMissWithoutSending(t *testing.T) {
 }
 
 // TestDrainOneReschedulesOnARetryableFailure is rule 4: a retryable failure
-// reschedules the row with the class QueueNext returned, and the sleep is what makes
-// Retry-After mean "not before" rather than "log a number nobody acts on".
+// reschedules the row with the class and delay QueueNext returned without
+// blocking the worker goroutine.
 func TestDrainOneReschedulesOnARetryableFailure(t *testing.T) {
 	store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
 	address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
@@ -165,15 +165,14 @@ func TestDrainOneReschedulesOnARetryableFailure(t *testing.T) {
 		out: QueueOutcome{Cause: CauseHTTP429, RetryAfter: 65 * time.Second},
 	}}
 
-	var slept []time.Duration
 	q := newTestQueue(store, address, inner)
-	q.sleep = func(_ context.Context, d time.Duration) error {
-		slept = append(slept, d)
-		return nil
-	}
 
+	start := time.Now()
 	if _, err := q.DrainOne(context.Background()); err != nil {
 		t.Fatalf("DrainOne failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Errorf("DrainOne took %v, want nonblocking return without sleeping through Retry-After", elapsed)
 	}
 	_, _, rescheduled := store.snapshot()
 	if len(rescheduled) != 1 {
@@ -182,11 +181,8 @@ func TestDrainOneReschedulesOnARetryableFailure(t *testing.T) {
 	if rescheduled[0].class != "http_429" {
 		t.Errorf("class = %q, want %q", rescheduled[0].class, "http_429")
 	}
-	if rescheduled[0].notBefore.Before(time.Now().Add(60 * time.Second)) {
-		t.Errorf("notBefore = %v, want at least 60 s out — the 65 s wait is a floor", rescheduled[0].notBefore)
-	}
-	if len(slept) != 1 || slept[0] < 65*time.Second {
-		t.Errorf("slept = %v, want one pause of at least 65 s", slept)
+	if rescheduled[0].delay < 65*time.Second {
+		t.Errorf("delay = %v, want at least 65 s — the 65 s wait is a strict floor", rescheduled[0].delay)
 	}
 }
 
@@ -362,7 +358,6 @@ func TestDrainOneLogsNoAddressAndNoErrorText(t *testing.T) {
 	}}
 
 	q := NewQueue(store, address, fakeQueueProse{}, inner, newTestLogger(&buf))
-	q.sleep = noSleep
 	if _, err := q.DrainOne(context.Background()); err != nil {
 		t.Fatalf("DrainOne failed: %v", err)
 	}
@@ -488,7 +483,6 @@ func TestDrainOneLogsErrorsByTypeOnly(t *testing.T) {
 		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
 		address := &fakeQueueAddress{err: errors.New(canary)}
 		q := NewQueue(store, address, fakeQueueProse{}, &recordingNotifier{}, newTestLogger(&buf))
-		q.sleep = noSleep
 
 		if _, err := q.DrainOne(context.Background()); err != nil {
 			t.Fatalf("DrainOne failed: %v", err)
@@ -512,7 +506,6 @@ func TestDrainOneLogsErrorsByTypeOnly(t *testing.T) {
 		}
 		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
 		q := NewQueue(store, address, fakeQueueProse{}, &recordingNotifier{}, newTestLogger(&buf))
-		q.sleep = noSleep
 
 		if _, err := q.DrainOne(context.Background()); err != nil {
 			t.Fatalf("DrainOne failed: %v", err)
@@ -535,7 +528,6 @@ func TestDrainOneLogsErrorsByTypeOnly(t *testing.T) {
 			parkErr: errors.New(canary),
 		}
 		q := NewQueue(store, &fakeQueueAddress{}, fakeQueueProse{}, &recordingNotifier{}, newTestLogger(&buf))
-		q.sleep = noSleep
 
 		if _, err := q.DrainOne(context.Background()); err != nil {
 			t.Fatalf("DrainOne failed: %v", err)
@@ -547,28 +539,6 @@ func TestDrainOneLogsErrorsByTypeOnly(t *testing.T) {
 		for _, required := range []string{"could not park a row", "sms", "user-1", "*errors.errorString"} {
 			if !strings.Contains(logged, required) {
 				t.Errorf("the park line lacks %q:\n%s", required, logged)
-			}
-		}
-	})
-
-	t.Run("pause", func(t *testing.T) {
-		var buf bytes.Buffer
-		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
-		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
-		inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP5xx}}}
-		q := NewQueue(store, address, fakeQueueProse{}, inner, newTestLogger(&buf))
-		q.sleep = func(context.Context, time.Duration) error { return errors.New(canary) }
-
-		if _, err := q.DrainOne(context.Background()); err != nil {
-			t.Fatalf("DrainOne failed: %v", err)
-		}
-		logged := buf.String()
-		if strings.Contains(logged, canary) {
-			t.Errorf("the pause line carries the error's TEXT:\n%s", logged)
-		}
-		for _, required := range []string{"stopped pausing between attempts", "question", "user-1", "*errors.errorString"} {
-			if !strings.Contains(logged, required) {
-				t.Errorf("the pause line lacks %q:\n%s", required, logged)
 			}
 		}
 	})
@@ -586,9 +556,6 @@ func TestNewQueueDefaultsAreTheDocumentedOnes(t *testing.T) {
 	}
 	if q.max != QueueMaxAttempts {
 		t.Errorf("max = %d, want QueueMaxAttempts (%d)", q.max, QueueMaxAttempts)
-	}
-	if q.sleep == nil {
-		t.Error("sleep is nil, so a retry would not pause")
 	}
 	if q.logger == nil {
 		t.Error("logger is nil, so a park would panic rather than log")

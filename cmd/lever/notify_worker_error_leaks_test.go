@@ -55,7 +55,7 @@ func (failingClaimStoreInner) NotifyAddress(context.Context, string) (string, bo
 	return "", false, nil
 }
 func (failingClaimStoreInner) CompleteNotification(context.Context, string, int) error { return nil }
-func (failingClaimStoreInner) RescheduleNotification(context.Context, string, int, time.Time, string) error {
+func (failingClaimStoreInner) RescheduleNotification(context.Context, string, int, time.Duration, string) error {
 	return nil
 }
 func (failingClaimStoreInner) ParkNotification(context.Context, string, int, string) error {
@@ -67,7 +67,7 @@ func (failingClaimStoreInner) RefreshNotificationLease(context.Context, string, 
 func (failingClaimStoreInner) MarkSendAttempted(context.Context, string, int) (bool, error) {
 	return true, nil
 }
-func (failingClaimStoreInner) RescheduleInfrastructure(context.Context, string, int, time.Time, int, string) error {
+func (failingClaimStoreInner) RescheduleInfrastructure(context.Context, string, int, time.Duration, int, string) error {
 	return nil
 }
 func (failingClaimStoreInner) PurgeNotifications(context.Context, time.Time) (int, error) {

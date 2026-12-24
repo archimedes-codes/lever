@@ -51,24 +51,13 @@ import (
 // SYNCHRONOUS. The route answers 202 whenever Deps.NotificationQueue is wired, and the
 // notifier returned here is what a nil queue falls back to — which is why the type
 // assertions in main_test.go changed shape rather than disappearing.
-func buildNotifier(cfg *config.Config, logger *slog.Logger) (notify.Notifier, []notify.Notifier) {
+func buildNotifier(cfg *config.Config, logger *slog.Logger) (notify.Notifier, []notify.PacedChannel) {
 	channels := buildNotifyChannels(cfg, logger)
-
-	// THE FAN-OUT IS THE NOTIFIER, INCLUDING WITH ONE CHANNEL, and the shape is fixed
-	// rather than special-cased on the count: a deployment that adds a second credential
-	// changes configuration and not code, and the "with no channel configured" case is a
-	// fan-out over an empty set rather than a different type.
-	//
-	// THE EMAIL CHANNEL INSIDE IT IS STILL notify.Retry over notify.Email — ChannelConfig
-	// applies the decorator — so the retry property this function used to install
-	// directly is now installed by the channel set, and the unwrap
-	// TestBuildAppUsesEmailWhenSMTPIsConfigured asserts survives one layer down.
-	//
-	// THE LOG BRANCH IS STILL DELIBERATELY NOT WRAPPED, and it is the EMPTY-set branch:
-	// the log notifier cannot fail transiently, it has no transport to retry against, and
-	// TestAppBootsWithNoDatabaseAndNoSMTP asserts a send through the default notifier
-	// succeeds and is not ErrNotConfigured. notify.Fanout is the wrapper, not Retry.
-	fanout := notify.NewFanout(logger, channels...)
+	notifiers := make([]notify.Notifier, 0, len(channels))
+	for _, ch := range channels {
+		notifiers = append(notifiers, ch.Notifier)
+	}
+	fanout := notify.NewFanout(logger, notifiers...)
 	if len(channels) == 0 {
 		logger.Warn("notifications: no channel is configured, notifications will be logged instead of sent")
 		return notify.NewLog(logger), channels

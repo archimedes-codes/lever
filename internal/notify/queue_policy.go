@@ -89,11 +89,9 @@ const (
 	// its source queue's, four days there against fourteen here — and River's
 	// JobCleaner is the in-industry precedent at seven days.
 	QueueDeadLetterRetention = 14 * 24 * time.Hour
-	// QueueBatchLimit is how many rows one claim takes. It is the batch, not a
-	// worker count: one worker and one in-flight send per channel is the shape
-	// the three vendors' rate limits ask for, and honouring Retry-After by
-	// sleeping inside the batch makes the rate limit and the queue the same
-	// mechanism.
+	// QueueBatchLimit is how many rows one claim takes per DrainOne pass.
+	// Provider pacing lives durably in PostgreSQL (ADR 0019), so rows in a
+	// batch are processed without worker-blocking sleeps.
 	QueueBatchLimit = 20
 )
 
@@ -184,7 +182,8 @@ const (
 type QueueDecision int
 
 const (
-	// QueueRetry means reschedule the row and pause until its next attempt.
+	// QueueRetry means reschedule the row with its computed delay (nonblocking;
+	// durable provider pacing coordinates retries without sleeping the worker).
 	QueueRetry QueueDecision = iota
 	// QueuePark means dead-letter it: no further attempt, and the retention sweep
 	// eventually purges it.

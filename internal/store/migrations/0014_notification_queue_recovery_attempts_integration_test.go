@@ -172,8 +172,13 @@ func TestQueueRecoveryAttemptsMigrationBackfillsWithoutChangingRows(t *testing.T
 	if err != nil {
 		t.Fatalf("Up() returned an error: %v", err)
 	}
-	if !reflect.DeepEqual(ran, []string{notificationQueueRecoveryAttemptsMigration}) {
-		t.Fatalf("Up() ran %v, want exactly [%s]", ran, notificationQueueRecoveryAttemptsMigration)
+	wantRan := []string{
+		notificationQueueRecoveryAttemptsMigration,
+		notificationProviderPacingMigration,
+		notificationQueueControlMigration,
+	}
+	if !reflect.DeepEqual(ran, wantRan) {
+		t.Fatalf("Up() ran %v, want exactly %v", ran, wantRan)
 	}
 
 	// Existing rows keep their attempts values and receive zero counters.
