@@ -124,6 +124,41 @@ func TestControlTLSSPKIPinRejectsMalformedAndOversizedValues(t *testing.T) {
 	}
 }
 
+func TestControlTLSSPKIPinOverflowClassification(t *testing.T) {
+	t.Run("valid pin with oversized lan_addrs keeps the body limit response", func(t *testing.T) {
+		h := newControlHarness(t)
+		body := `{"will":"offline","tls_spki_pin_sha256":"` + controlTestTLSSPKIPin + `","lan_addrs":["` +
+			strings.Repeat("a", maxControlBodyBytes) + `"]}`
+		if len(body) <= maxControlBodyBytes {
+			t.Fatalf("test body is %d bytes, want more than %d", len(body), maxControlBodyBytes)
+		}
+
+		rec := h.beat(t, body)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("a beat with a valid pin and oversized lan_addrs = %d, want 413 (body %q)", rec.Code, rec.Body.String())
+		}
+		if got := controlResponseBodyField(t, rec.Body.String(), "error"); got != controlTooLargeMessage {
+			t.Errorf("the oversized lan_addrs response error = %q, want %q", got, controlTooLargeMessage)
+		}
+	})
+
+	t.Run("oversized pin value keeps the pin field response", func(t *testing.T) {
+		h := newControlHarness(t)
+		body := controlTestPinBody(controlTLSSPKIPinPrefix + strings.Repeat("A", maxControlBodyBytes))
+		if len(body) <= maxControlBodyBytes {
+			t.Fatalf("test body is %d bytes, want more than %d", len(body), maxControlBodyBytes)
+		}
+
+		rec := h.beat(t, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("a beat with an oversized pin value = %d, want 400 (body %q)", rec.Code, rec.Body.String())
+		}
+		if got := controlResponseBodyField(t, rec.Body.String(), "error"); got != controlTLSSPKIPinRequiredMessage {
+			t.Errorf("the oversized pin response error = %q, want %q", got, controlTLSSPKIPinRequiredMessage)
+		}
+	})
+}
+
 func TestControlTLSSPKIPinOmittedIsBackwardCompatible(t *testing.T) {
 	h := newControlHarness(t)
 

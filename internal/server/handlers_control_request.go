@@ -140,14 +140,14 @@ func respondControlDecodeError(w http.ResponseWriter, err error) {
 // decodeControlBeatBody reads the beat's bounded body. The pin has its own exact
 // length rule: an oversized pin is a malformed field and must answer 400, while
 // the shared control-body bound still answers 413 for other oversized bodies.
-// The pre-scan is bounded by the shared control limit; it never retains or
+// The overflow pre-scan is bounded by the shared control limit; it never retains or
 // logs the request body beyond that bound.
 func decodeControlBeatBody(body io.ReadCloser, target any) error {
 	limited := http.MaxBytesReader(nil, body, maxControlBeatBodyBytes)
 	data, err := io.ReadAll(limited)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) && bytes.Contains(data, []byte("tls_spki_pin_sha256")) {
+		if errors.As(err, &tooLarge) && controlTLSSPKIPinValueOversized(data) {
 			return errControlTLSSPKIPinTooLarge
 		}
 		return err
@@ -161,6 +161,81 @@ func decodeControlBeatBody(body io.ReadCloser, target any) error {
 		return fmt.Errorf("server: decode control body: %w", errTrailingControlData)
 	}
 	return nil
+}
+
+// controlTLSSPKIPinValueOversized reports whether the bounded, truncated body
+// contains an oversized tls_spki_pin_sha256 value. The key alone is not enough: a
+// valid pin followed by oversized lan_addrs or will data has crossed the shared
+// body bound, but its pin is complete and must keep the ordinary 413 answer.
+//
+// The scan is deliberately small and syntax-aware: it reads JSON field names and
+// string values and only inspects the bounded prefix. An overlong value is a pin
+// validation failure even when its closing quote is present; a value cut off at
+// the bound is also a pin failure only when the available value already exceeds
+// the exact wire format's length.
+func controlTLSSPKIPinValueOversized(data []byte) bool {
+	decoded := json.NewDecoder(bytes.NewReader(data))
+	token, err := decoded.Token()
+	if err != nil || token != json.Delim('{') {
+		return false
+	}
+	for decoded.More() {
+		token, err = decoded.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := token.(string)
+		if !ok {
+			return false
+		}
+
+		// Token leaves the offset immediately after the key. Skip the colon and
+		// whitespace to locate the value without reading beyond the bounded data.
+		valueAt := int(decoded.InputOffset())
+		for valueAt < len(data) && isControlJSONSpace(data[valueAt]) {
+			valueAt++
+		}
+		if valueAt < len(data) && data[valueAt] == ':' {
+			valueAt++
+			for valueAt < len(data) && isControlJSONSpace(data[valueAt]) {
+				valueAt++
+			}
+		}
+		if valueAt >= len(data) || data[valueAt] != '"' {
+			return false
+		}
+
+		var value json.RawMessage
+		err = decoded.Decode(&value)
+		if key != "tls_spki_pin_sha256" {
+			if err != nil {
+				return false
+			}
+			continue
+		}
+		if err == nil {
+			var encoded string
+			if json.Unmarshal(value, &encoded) != nil {
+				// A non-string or malformed pin is not an oversized pin value.
+				continue
+			}
+			if len(encoded) > len(controlTLSSPKIPinPrefix)+controlTLSSPKIPinEncodedLength {
+				return true
+			}
+			continue
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) || valueAt >= len(data) || data[valueAt] != '"' {
+			return false
+		}
+		// The string is cut off at the bound. It is oversized only when the
+		// available content already exceeds the exact pin wire length.
+		return len(data)-valueAt-1 > len(controlTLSSPKIPinPrefix)+controlTLSSPKIPinEncodedLength
+	}
+	return false
+}
+
+func isControlJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 // maxControlBeatBodyBytes is the SAME bound as the other control routes. The
