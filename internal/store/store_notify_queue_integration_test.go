@@ -750,8 +750,7 @@ func TestRescheduleNotificationRecordsTheClassAndClearsTheLease(t *testing.T) {
 		t.Fatalf("the claim returned %d row(s), want 1", len(claimed))
 	}
 
-	notBefore := time.Now().Add(5 * time.Second)
-	if err := p.RescheduleNotification(ctx, id, 1, notBefore, "timeout"); err != nil {
+	if err := p.RescheduleNotification(ctx, id, 1, 5*time.Second, "timeout"); err != nil {
 		t.Fatalf("RescheduleNotification() returned an error: %v", err)
 	}
 

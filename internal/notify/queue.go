@@ -70,7 +70,9 @@ var ErrQueueTableMissing = errors.New("notify: notification_queue table is missi
 type QueueStore interface {
 	ClaimNotifications(ctx context.Context, limit int, lease time.Duration) ([]any, error)
 	CompleteNotification(ctx context.Context, id string, attempts int) error
-	RescheduleNotification(ctx context.Context, id string, attempts int, notBefore time.Time, errorClass string) error
+	// RescheduleNotification returns a claimed row to pending with a delay
+	// evaluated against PostgreSQL's now() clock (never an application clock).
+	RescheduleNotification(ctx context.Context, id string, attempts int, delay time.Duration, errorClass string) error
 	ParkNotification(ctx context.Context, id string, attempts int, errorClass string) error
 	// RefreshNotificationLease extends one claimed row's lease. It reports
 	// (false, nil) when the row is no longer this worker's claim — reclaimed by
@@ -88,12 +90,13 @@ type QueueStore interface {
 	// conservatively consumes one send attempt — the at-least-once window.
 	MarkSendAttempted(ctx context.Context, id string, attempts int) (bool, error)
 	// RescheduleInfrastructure records a confirmed pre-send infrastructure
-	// failure and returns the row to pending with full-jitter backoff. It sets
-	// status='pending', not_before, infra_attempts and last_error_class, clears
-	// the lease, and is fenced by the claim's attempts. There is no
-	// infrastructure cap and no infrastructure dead-letter class: zero rows
-	// affected is a stale-outcome no-op, not an error.
-	RescheduleInfrastructure(ctx context.Context, id string, attempts int, notBefore time.Time, infraAttempts int, errorClass string) error
+	// failure and returns the row to pending with a full-jitter delay evaluated
+	// against PostgreSQL's now() clock. It sets status='pending', not_before,
+	// infra_attempts and last_error_class, clears the lease, and is fenced by
+	// the claim's attempts. There is no infrastructure cap and no
+	// infrastructure dead-letter class: zero rows affected is a stale-outcome
+	// no-op, not an error.
+	RescheduleInfrastructure(ctx context.Context, id string, attempts int, delay time.Duration, infraAttempts int, errorClass string) error
 	PurgeNotifications(ctx context.Context, before time.Time) (int, error)
 }
 
@@ -120,8 +123,3 @@ type QueueAddress interface {
 type QueueProse interface {
 	Prose(kind Kind) (subject, body string)
 }
-
-// QueueSleep sleeps, and is the seam the tests replace — retry.go's
-// sleep/sleepForTests pair is the in-tree precedent for it. A test that really
-// slept would spend a minute per case proving a counting fact.
-type QueueSleep func(ctx context.Context, d time.Duration) error

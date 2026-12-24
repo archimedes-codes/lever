@@ -216,7 +216,7 @@ func (m *missingTableStore) NotifyAddress(context.Context, string) (string, bool
 }
 
 func (m *missingTableStore) CompleteNotification(context.Context, string, int) error { return nil }
-func (m *missingTableStore) RescheduleNotification(context.Context, string, int, time.Time, string) error {
+func (m *missingTableStore) RescheduleNotification(context.Context, string, int, time.Duration, string) error {
 	return nil
 }
 func (m *missingTableStore) ParkNotification(context.Context, string, int, string) error { return nil }
@@ -226,7 +226,7 @@ func (m *missingTableStore) RefreshNotificationLease(context.Context, string, in
 func (m *missingTableStore) MarkSendAttempted(context.Context, string, int) (bool, error) {
 	return true, nil
 }
-func (m *missingTableStore) RescheduleInfrastructure(context.Context, string, int, time.Time, int, string) error {
+func (m *missingTableStore) RescheduleInfrastructure(context.Context, string, int, time.Duration, int, string) error {
 	return nil
 }
 func (m *missingTableStore) PurgeNotifications(context.Context, time.Time) (int, error) {

@@ -91,8 +91,7 @@ func TestDrainOneRoutesPreSendInfrastructureErrorsThroughRescheduleInfrastructur
 		inner := &recordingNotifier{}
 		deployment := &recordingNotifier{}
 		q := NewQueueWithResolver(store, address, fakeQueueProse{},
-			[]Notifier{deployment}, resolver, slog.New(slog.DiscardHandler))
-		q.sleep = noSleep
+			[]PacedChannel{{Key: "deployment:email", Notifier: deployment}}, resolver, nil, slog.New(slog.DiscardHandler))
 
 		if _, err := q.DrainOne(context.Background()); err != nil {
 			t.Fatalf("DrainOne failed: %v", err)
@@ -191,10 +190,9 @@ func assertInfrastructureReschedule(t *testing.T, store *fakeQueueStore, id stri
 	// min(QueueBackoffCap, QueueBackoffBase*2^priorInfra). The ceiling is the
 	// proof; no lower-bound assertion against "now" — see the helper's doc.
 	ceiling := min(QueueBackoffCap, QueueBackoffBase*time.Duration(int64(1)<<uint(priorInfra)))
-	wait := time.Until(got.notBefore)
-	if wait > ceiling {
-		t.Errorf("not_before is %v from now, want a full-jitter wait no later than %v for infra attempt %d",
-			wait, ceiling, priorInfra+1)
+	if got.delay < 0 || got.delay > ceiling {
+		t.Errorf("delay is %v, want a full-jitter wait in [0, %v] for infra attempt %d",
+			got.delay, ceiling, priorInfra+1)
 	}
 }
 
@@ -272,7 +270,6 @@ func TestDrainOneLogsTheInfrastructureFailureByTypeOnly(t *testing.T) {
 		store := &fakeQueueStore{rows: []any{infrastructureRow("row-1", "user-1", "question", 3, 0, 2)}}
 		address := &fakeQueueAddress{err: errors.New(canary)}
 		q := NewQueue(store, address, fakeQueueProse{}, &recordingNotifier{}, newTestLogger(&buf))
-		q.sleep = noSleep
 
 		if _, err := q.DrainOne(context.Background()); err != nil {
 			t.Fatalf("DrainOne failed: %v", err)
@@ -299,7 +296,6 @@ func TestDrainOneLogsTheInfrastructureFailureByTypeOnly(t *testing.T) {
 		}
 		address := &fakeQueueAddress{err: errors.New(canary)}
 		q := NewQueue(store, address, fakeQueueProse{}, &recordingNotifier{}, newTestLogger(&buf))
-		q.sleep = noSleep
 
 		if _, err := q.DrainOne(context.Background()); err != nil {
 			t.Fatalf("DrainOne failed: %v", err)
@@ -344,23 +340,18 @@ func TestDrainOneLogsTheInfrastructureFailureByTypeOnly(t *testing.T) {
 
 // TestDrainOneDoesNotPauseForInfrastructureBackoff pins Spec Decision 4: the
 // infrastructure backoff is carried by not_before on the row and the worker
-// continues with other rows. deliver never sleeps for an infrastructure
-// reschedule — the sleep belongs to the provider retry path only.
+// continues with other rows without sleeping inside deliver.
 func TestDrainOneDoesNotPauseForInfrastructureBackoff(t *testing.T) {
-	var slept []time.Duration
 	store := &fakeQueueStore{rows: []any{infrastructureRow("row-1", "user-1", "question", 3, 0, 2)}}
 	address := &fakeQueueAddress{err: errors.New("pq: connection reset")}
 	q := newTestQueue(store, address, &recordingNotifier{})
-	q.sleep = func(_ context.Context, d time.Duration) error {
-		slept = append(slept, d)
-		return nil
-	}
 
+	start := time.Now()
 	if _, err := q.DrainOne(context.Background()); err != nil {
 		t.Fatalf("DrainOne failed: %v", err)
 	}
-	if len(slept) != 0 {
-		t.Errorf("the worker paused %v for an infrastructure reschedule, want no pause: not_before controls the next claim, the worker does not sleep inside deliver", slept)
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Errorf("DrainOne took %v for an infrastructure reschedule, want nonblocking return", elapsed)
 	}
 	if len(store.infrastructure) != 1 {
 		t.Fatalf("infrastructure reschedules = %+v, want exactly one", store.infrastructure)
@@ -488,10 +479,9 @@ func TestDrainOneProviderCapReadsSendAttemptsNotAttempts(t *testing.T) {
 		// base*2^(3-1) = 4*base — the post-send count, not the pre-send row
 		// copy of 2. A ceiling of 2*base would mean the pre-send count leaked
 		// into provider policy.
-		wait := time.Until(rescheduled[0].notBefore)
-		if wait > ceiling {
-			t.Errorf("not_before is %v from now, want a full-jitter wait no later than %v for send attempt 3",
-				wait, ceiling)
+		if rescheduled[0].delay < 0 || rescheduled[0].delay > ceiling {
+			t.Errorf("delay is %v, want a full-jitter wait in [0, %v] for send attempt 3",
+				rescheduled[0].delay, ceiling)
 		}
 		// AND THE LOWER BOUND: a ceiling of base*2^(2-1) = 2*base would mean the
 		// pre-send count was used. The draw must be able to exceed 2*base, which
@@ -549,7 +539,6 @@ func TestDrainOneParkedRowLogCarriesBothDurableCounters(t *testing.T) {
 	inner := &recordingNotifier{err: &causeCarrierError{out: QueueOutcome{Cause: CauseHTTP4xx}}}
 
 	q := NewQueue(store, address, fakeQueueProse{}, inner, newTestLogger(&buf))
-	q.sleep = noSleep
 	if _, err := q.DrainOne(context.Background()); err != nil {
 		t.Fatalf("DrainOne failed: %v", err)
 	}

@@ -102,10 +102,10 @@ func (a *queueStoreAdapter) CompleteNotification(ctx context.Context, id string,
 	return a.pg.CompleteNotification(ctx, id, attempts)
 }
 
-// RescheduleNotification delegates with the attempt count, the not_before the
-// queue computed and the failure's class.
-func (a *queueStoreAdapter) RescheduleNotification(ctx context.Context, id string, attempts int, notBefore time.Time, errorClass string) error {
-	return a.pg.RescheduleNotification(ctx, id, attempts, notBefore, errorClass)
+// RescheduleNotification delegates with the attempt count, the delay computed
+// by the queue (evaluated against PostgreSQL's now() clock), and the class.
+func (a *queueStoreAdapter) RescheduleNotification(ctx context.Context, id string, attempts int, delay time.Duration, errorClass string) error {
+	return a.pg.RescheduleNotification(ctx, id, attempts, delay, errorClass)
 }
 
 // ParkNotification delegates with the attempt count and the class.
@@ -125,8 +125,8 @@ func (a *queueStoreAdapter) MarkSendAttempted(ctx context.Context, id string, at
 }
 
 // RescheduleInfrastructure delegates the fenced infrastructure reschedule.
-func (a *queueStoreAdapter) RescheduleInfrastructure(ctx context.Context, id string, attempts int, notBefore time.Time, infraAttempts int, errorClass string) error {
-	return a.pg.RescheduleInfrastructure(ctx, id, attempts, notBefore, infraAttempts, errorClass)
+func (a *queueStoreAdapter) RescheduleInfrastructure(ctx context.Context, id string, attempts int, delay time.Duration, infraAttempts int, errorClass string) error {
+	return a.pg.RescheduleInfrastructure(ctx, id, attempts, delay, infraAttempts, errorClass)
 }
 
 // PurgeNotifications delegates the retention sweep.

@@ -331,21 +331,27 @@ func isRedirectStatus(status int) bool {
 // echoes the offending parameter NAME, so a body is a thing that can name a secret.
 func verdict429(body []byte, headerWait time.Duration) time.Duration {
 	if headerWait > 0 {
+		if headerWait > maxRetryAfterDuration {
+			return maxRetryAfterDuration
+		}
 		return headerWait
 	}
 	verdict, err := decodeVerdict(body)
-	if err != nil || verdict.RetryAfter == nil || *verdict.RetryAfter <= 0 {
+	if err != nil || verdict.RetryAfter == nil {
 		return 0
 	}
-	// Discord's retry_after is a FLOATING-POINT number of seconds, and a positive
-	// value must never be truncated to zero: the old code converted with
-	// time.Duration(f * float64(time.Second)), which truncates toward zero — a
-	// sub-nanosecond positive wait became 0 and the queue retried INSIDE the rate
-	// limit, and a value like 65.4 lost its fractional nanosecond. math.Ceil
-	// rounds a positive wait UP to the next nanosecond, which is the direction
-	// that cannot under-wait: a retry that comes too early is inside the limit,
-	// a retry that comes a nanosecond late is not.
-	return time.Duration(math.Ceil(*verdict.RetryAfter * float64(time.Second)))
+	sec := *verdict.RetryAfter
+	if math.IsNaN(sec) || math.IsInf(sec, -1) || sec <= 0 {
+		return 0
+	}
+	if math.IsInf(sec, 1) || sec >= float64(maxRetryAfterSeconds) {
+		return maxRetryAfterDuration
+	}
+	ns := math.Ceil(sec * float64(time.Second))
+	if ns >= float64(maxRetryAfterDuration) {
+		return maxRetryAfterDuration
+	}
+	return time.Duration(ns)
 }
 
 // verdict200 reports whether a 2xx response's BODY agrees with its status, and

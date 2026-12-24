@@ -80,6 +80,18 @@ type ChannelConfig struct {
 	PushoverUser string
 }
 
+// PacedChannel pairs one delivery channel with its opaque, non-secret provider
+// pacing identity (for example "deployment:discord" or "user:discord:<instance_id>").
+// Notifier.Send remains unchanged so synchronous senders stay clean.
+type PacedChannel struct {
+	// Key is the canonical non-secret pacing key for this channel's credential
+	// scope. An empty key means this channel participates in fan-out without a
+	// provider pacing reservation.
+	Key string
+	// Notifier is the channel implementation to invoke.
+	Notifier Notifier
+}
+
 // Channels returns the configured channels in a FIXED ORDER, and omits a channel
 // whose credential is EMPTY.
 //
@@ -91,7 +103,7 @@ type ChannelConfig struct {
 // reader can rely on.
 //
 // THE ORDER IS ALSO THE PRIORITY, and the order is email, Discord, Slack, Pushover —
-// the order buildChannels appends them in, asserted by
+// the order buildPacedChannels appends them in, asserted by
 // TestBuildNotifierReturnsTheChannelSetItFansOutOver in cmd/lever/main_test.go. Email
 // is first because it is the one channel that can address a human by an address; the
 // two webhook channels post to a CHANNEL, so a human has to go and look at them; and
@@ -99,40 +111,55 @@ type ChannelConfig struct {
 // because it is the one whose credential is two values rather than one and an
 // operator who configured only half of it gets a channel that is off.
 func (c ChannelConfig) Channels(logger *slog.Logger) []Notifier {
-	return c.buildChannels(logger)
+	paced := c.buildPacedChannels(logger)
+	channels := make([]Notifier, 0, len(paced))
+	for _, ch := range paced {
+		channels = append(channels, ch.Notifier)
+	}
+	return channels
 }
 
-// buildChannels is Channels' body, and it is a separate method for ONE reason:
-// Channels' receiver is the TYPE, so Channels is callable on a zero ChannelConfig
-// and on a ChannelConfig a caller built by hand. Both are legitimate, and the
-// nil-logger default belongs to a single implementation rather than being repeated
-// at both entry points.
-func (c ChannelConfig) buildChannels(logger *slog.Logger) []Notifier {
+// PacedChannels returns the configured deployment channels in fixed order
+// (email, discord, slack, pushover), each paired with its canonical non-secret
+// pacing key ("deployment:<channel>").
+func (c ChannelConfig) PacedChannels(logger *slog.Logger) []PacedChannel {
+	return c.buildPacedChannels(logger)
+}
+
+// buildPacedChannels is the single source of truth for constructing deployment
+// channels and their pacing keys.
+func (c ChannelConfig) buildPacedChannels(logger *slog.Logger) []PacedChannel {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	channels := make([]Notifier, 0, 4)
-	// The email branch is the ONE that carries a policy rather than a credential:
-	// it is wrapped in notify.Retry exactly as cmd/lever's buildNotifier wraps it,
-	// because the queued path needs the same transport classification the
-	// synchronous path has. Every other channel classifies itself — httpclassify.go
-	// is their shared classifier — so wrapping one of them in Retry would spend
-	// three attempts on a 4xx that QueueNext parks on the first.
+	channels := make([]PacedChannel, 0, 4)
 	if c.SMTP.Configured() {
-		channels = append(channels, NewRetry(NewEmail(c.SMTP), RetryAttempts, RetryBackoff))
+		channels = append(channels, PacedChannel{
+			Key:      "deployment:email",
+			Notifier: NewRetry(NewEmail(c.SMTP), RetryAttempts, RetryBackoff),
+		})
 	} else {
 		logger.Info("notify: the email channel is not configured (LEVER_SMTP_HOST or " +
 			"LEVER_SMTP_FROM is unset)")
 	}
 	if c.DiscordWebhook != "" {
-		channels = append(channels, NewDiscord(c.DiscordWebhook))
+		channels = append(channels, PacedChannel{
+			Key:      "deployment:discord",
+			Notifier: NewDiscord(c.DiscordWebhook),
+		})
 	}
 	if c.SlackWebhook != "" {
-		channels = append(channels, NewSlack(c.SlackWebhook))
+		channels = append(channels, PacedChannel{
+			Key:      "deployment:slack",
+			Notifier: NewSlack(c.SlackWebhook),
+		})
 	}
 	if c.PushoverToken != "" && c.PushoverUser != "" {
-		channels = append(channels, NewPushover(c.PushoverToken, c.PushoverUser))
+		channels = append(channels, PacedChannel{
+			Key:      "deployment:pushover",
+			Notifier: NewPushover(c.PushoverToken, c.PushoverUser),
+		})
 	}
 	return channels
 }
@@ -147,5 +174,16 @@ func ChannelChannels(cfg config.Config, logger *slog.Logger) []Notifier {
 		SlackWebhook:   cfg.SlackWebhook,
 		PushoverToken:  cfg.PushoverToken,
 		PushoverUser:   cfg.PushoverUser,
-	}.buildChannels(logger)
+	}.Channels(logger)
+}
+
+// ChannelPacedChannels is PacedChannels for the deployment's whole configuration.
+func ChannelPacedChannels(cfg config.Config, logger *slog.Logger) []PacedChannel {
+	return ChannelConfig{
+		SMTP:           cfg.SMTP,
+		DiscordWebhook: cfg.DiscordWebhook,
+		SlackWebhook:   cfg.SlackWebhook,
+		PushoverToken:  cfg.PushoverToken,
+		PushoverUser:   cfg.PushoverUser,
+	}.PacedChannels(logger)
 }

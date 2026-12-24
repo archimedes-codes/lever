@@ -62,12 +62,12 @@ type recoveryResolver struct {
 	// err, when non-nil, is returned by every ChannelsForUser call.
 	err error
 	// channels are returned when err is nil.
-	channels []notify.Notifier
+	channels []notify.PacedChannel
 	// calls counts ChannelsForUser invocations.
 	calls int
 }
 
-func (r *recoveryResolver) ChannelsForUser(_ context.Context, _ string) ([]notify.Notifier, error) {
+func (r *recoveryResolver) ChannelsForUser(_ context.Context, _ string) ([]notify.PacedChannel, error) {
 	r.calls++
 	if r.err != nil {
 		return nil, r.err
@@ -134,7 +134,7 @@ func TestResolverOutageNeverParksBeyondTheOldClaimCap(t *testing.T) {
 	resolver := &recoveryResolver{err: errors.New("pq: connection reset")}
 	inner := &e2eRecordingNotifier{}
 	queue := notify.NewQueueWithResolver(newQueueStoreAdapter(pg), pg, notify.Prose{},
-		[]notify.Notifier{inner}, resolver, e2eQuietLogger())
+		[]notify.PacedChannel{{Key: "deployment:email", Notifier: inner}}, resolver, pg, e2eQuietLogger())
 
 	// Drive more than QueueMaxAttempts+1 claims. Each iteration:
 	//   1. the row is due (not_before advanced by direct SQL);
@@ -230,7 +230,7 @@ func TestResolverRecoveryDeliversCombinedFanOutOnce(t *testing.T) {
 	deployment := &e2eRecordingNotifier{}
 	userChannel := &e2eRecordingNotifier{}
 	queue := notify.NewQueueWithResolver(newQueueStoreAdapter(pg), pg, notify.Prose{},
-		[]notify.Notifier{deployment}, resolver, e2eQuietLogger())
+		[]notify.PacedChannel{{Key: "deployment:email", Notifier: deployment}}, resolver, pg, e2eQuietLogger())
 
 	worked := drainOneWorked(ctx, t, queue)
 	if worked != 1 {
@@ -250,7 +250,7 @@ func TestResolverRecoveryDeliversCombinedFanOutOnce(t *testing.T) {
 	// combined fan-out is deployment-first, per-user-second, and any one
 	// acceptance completes the row.
 	resolver.err = nil
-	resolver.channels = []notify.Notifier{userChannel}
+	resolver.channels = []notify.PacedChannel{{Key: "user:discord:recovery-inst", Notifier: userChannel}}
 	advanceNotBefore(t, pg, id)
 
 	worked = drainOneWorked(ctx, t, queue)
@@ -295,7 +295,7 @@ func TestEmptyCombinedFanOutParksWithoutConsumingTheProviderBudget(t *testing.T)
 	}
 
 	queue := notify.NewQueueWithResolver(newQueueStoreAdapter(pg), pg, notify.Prose{},
-		nil, &recoveryResolver{channels: nil}, e2eQuietLogger())
+		nil, &recoveryResolver{channels: nil}, pg, e2eQuietLogger())
 	worked := drainOneWorked(ctx, t, queue)
 	if worked != 1 {
 		t.Fatalf("DrainOne worked on %d row(s), want 1", worked)

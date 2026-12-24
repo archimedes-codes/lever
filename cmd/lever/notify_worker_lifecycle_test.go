@@ -339,7 +339,7 @@ func (b *blockingStore) NotifyAddress(context.Context, string) (string, bool, er
 }
 
 func (b *blockingStore) CompleteNotification(context.Context, string, int) error { return nil }
-func (b *blockingStore) RescheduleNotification(context.Context, string, int, time.Time, string) error {
+func (b *blockingStore) RescheduleNotification(context.Context, string, int, time.Duration, string) error {
 	return nil
 }
 func (b *blockingStore) ParkNotification(context.Context, string, int, string) error { return nil }
@@ -349,7 +349,7 @@ func (b *blockingStore) RefreshNotificationLease(context.Context, string, int, t
 func (b *blockingStore) MarkSendAttempted(context.Context, string, int) (bool, error) {
 	return true, nil
 }
-func (b *blockingStore) RescheduleInfrastructure(context.Context, string, int, time.Time, int, string) error {
+func (b *blockingStore) RescheduleInfrastructure(context.Context, string, int, time.Duration, int, string) error {
 	return nil
 }
 func (b *blockingStore) PurgeNotifications(context.Context, time.Time) (int, error) {
@@ -455,7 +455,7 @@ func (s *reschedulingStore) CompleteNotification(_ context.Context, id string, _
 	return nil
 }
 
-func (s *reschedulingStore) RescheduleNotification(_ context.Context, id string, _ int, _ time.Time, _ string) error {
+func (s *reschedulingStore) RescheduleNotification(_ context.Context, id string, _ int, _ time.Duration, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rescheduled = append(s.rescheduled, id)
@@ -477,7 +477,7 @@ func (s *reschedulingStore) MarkSendAttempted(context.Context, string, int) (boo
 	return true, nil
 }
 
-func (s *reschedulingStore) RescheduleInfrastructure(context.Context, string, int, time.Time, int, string) error {
+func (s *reschedulingStore) RescheduleInfrastructure(context.Context, string, int, time.Duration, int, string) error {
 	return nil
 }
 

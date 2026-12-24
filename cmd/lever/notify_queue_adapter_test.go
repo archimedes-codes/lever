@@ -73,7 +73,7 @@ func TestQueueStoreAdapterDelegatesOutcomesToTheStore(t *testing.T) {
 	if err := adapter.CompleteNotification(ctx, "row-1", 3); !errors.Is(err, store.ErrDisabled) {
 		t.Errorf("CompleteNotification() err = %v, want ErrDisabled: the call did not reach the store", err)
 	}
-	if err := adapter.RescheduleNotification(ctx, "row-1", 3, time.Now(), "timeout"); !errors.Is(err, store.ErrDisabled) {
+	if err := adapter.RescheduleNotification(ctx, "row-1", 3, time.Second, "timeout"); !errors.Is(err, store.ErrDisabled) {
 		t.Errorf("RescheduleNotification() err = %v, want ErrDisabled: the call did not reach the store", err)
 	}
 	if err := adapter.ParkNotification(ctx, "row-1", 3, "http_4xx"); !errors.Is(err, store.ErrDisabled) {
@@ -85,7 +85,7 @@ func TestQueueStoreAdapterDelegatesOutcomesToTheStore(t *testing.T) {
 	if _, err := adapter.(*queueStoreAdapter).MarkSendAttempted(ctx, "row-1", 3); !errors.Is(err, store.ErrDisabled) {
 		t.Errorf("MarkSendAttempted() err = %v, want ErrDisabled: the call did not reach the store", err)
 	}
-	if err := adapter.(*queueStoreAdapter).RescheduleInfrastructure(ctx, "row-1", 3, time.Now(), 2, "infrastructure"); !errors.Is(err, store.ErrDisabled) {
+	if err := adapter.(*queueStoreAdapter).RescheduleInfrastructure(ctx, "row-1", 3, time.Second, 2, "infrastructure"); !errors.Is(err, store.ErrDisabled) {
 		t.Errorf("RescheduleInfrastructure() err = %v, want ErrDisabled: the call did not reach the store", err)
 	}
 	if _, err := adapter.PurgeNotifications(ctx, time.Now()); !errors.Is(err, store.ErrDisabled) {

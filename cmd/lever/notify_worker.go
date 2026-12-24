@@ -131,7 +131,7 @@ func notifyQueueFor(st store.Store) *store.PG {
 // (the claim) and queue_loop.go (DrainOne, which sends after the claim has committed)
 // are the two files that enforce it, and the comment is recorded here because this is
 // the file that wires them together.
-func buildNotifyQueue(pg *store.PG, logger *slog.Logger, channels []notify.Notifier, resolver notify.QueueChannelResolver) *notify.Queue {
+func buildNotifyQueue(pg *store.PG, logger *slog.Logger, channels []notify.PacedChannel, resolver notify.QueueChannelResolver) *notify.Queue {
 	if pg == nil {
 		// The no-database case, and it is NOT logged here: store.Open has already
 		// warned at Warn level that LEVER_DATABASE_URL is unset, and a second line
@@ -139,27 +139,15 @@ func buildNotifyQueue(pg *store.PG, logger *slog.Logger, channels []notify.Notif
 		// buildNotifierAddress's nil is silent too.
 		return nil
 	}
-	return notify.NewQueueWithResolver(newQueueStoreAdapter(pg), pg, notify.Prose{}, channels, resolver, logger)
+	return notify.NewQueueWithResolver(newQueueStoreAdapter(pg), pg, notify.Prose{}, channels, resolver, pg, logger)
 }
 
-// buildNotifyChannels is the fan-out's channel set, and it is ONE call into
-// internal/notify rather than a second spelling of the credential check.
-//
-// The order and the omission rule live in ChannelConfig.Channels; what this function
-// adds is the log line an operator needs at boot — WHICH channels are on — and
-// nothing else. It is called from buildNotifier rather than from buildApp so that the
-// probe and the queue are built from the same configuration in the same pass, and so
-// main.go's edit is one line rather than two.
-func buildNotifyChannels(cfg *config.Config, logger *slog.Logger) []notify.Notifier {
-	channels := notify.ChannelChannels(*cfg, logger)
+// buildNotifyChannels is the fan-out's paced deployment channel set, built
+// through ChannelPacedChannels so deployment channels carry their canonical
+// non-secret pacing keys ("deployment:<channel>").
+func buildNotifyChannels(cfg *config.Config, logger *slog.Logger) []notify.PacedChannel {
+	channels := notify.ChannelPacedChannels(*cfg, logger)
 	if len(channels) == 0 {
-		// The no-channel deployment is NOT LOGGED HERE, and the silence is load-bearing:
-		// buildNotifier's empty-set branch writes the same fact one layer up, at Warn —
-		// "you configured nothing and notifications will not be sent" is a Warn's worth of
-		// severity, and TWO lines for ONE fact at two levels is the class of defect
-		// notify_worker.go's missing-table arm argues against at length ("an operator in
-		// front of TWO lines for one fact"). So this function logs only the positive case
-		// it exists for, and the empty-set fact is buildNotifier's alone.
 		return nil
 	}
 	logger.Info("notifications: channels configured", "count", len(channels))

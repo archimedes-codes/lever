@@ -70,11 +70,9 @@ func TestDrainOneMixedFailureRetriesThenParksAtTheCap(t *testing.T) {
 	// Attempts 1-7: each provider failure reschedules under the transient
 	// cause, with the 65 s RetryAfter as a floor over the full-jitter backoff.
 	for attempt := 1; attempt <= 7; attempt++ {
-		before := time.Now()
 		if _, err := q.DrainOne(context.Background()); err != nil {
 			t.Fatalf("attempt %d: DrainOne failed: %v", attempt, err)
 		}
-		after := time.Now()
 
 		store.mu.Lock()
 		rescheduled := append([]rescheduledRow(nil), store.rescheduled...)
@@ -87,24 +85,17 @@ func TestDrainOneMixedFailureRetriesThenParksAtTheCap(t *testing.T) {
 			t.Errorf("attempt %d: reschedule class = %q, want %q: the transient cause must win over the permanent one",
 				attempt, row.class, "http_429")
 		}
-		// The 65 s wait is a FLOOR: notBefore can never be earlier than the
-		// vendor's own wait, measured from immediately before the pass.
-		if row.notBefore.Before(before.Add(65 * time.Second)) {
-			t.Errorf("attempt %d: notBefore = %v, before the 65s floor %v", attempt, row.notBefore, before.Add(65*time.Second))
+		if row.delay < 65*time.Second {
+			t.Errorf("attempt %d: delay = %v, below the 65s floor", attempt, row.delay)
 		}
-		// ... and it is bounded above by the full-jitter ceiling max(jitter,
-		// RetryAfter): min(cap, base*2^(attempt-1)) computed here in the test,
-		// with no production helper added for the test's sake. From attempt 3
-		// onward the jitter ceiling exceeds 65 s, so a valid draw may sit above
-		// the floor; an unbounded delay fails here.
 		ceiling := QueueBackoffCap
 		if scaled := QueueBackoffBase * time.Duration(1<<(attempt-1)); scaled < ceiling {
 			ceiling = scaled
 		}
-		latest := after.Add(maxDuration(ceiling, 65*time.Second))
-		if row.notBefore.After(latest) {
-			t.Errorf("attempt %d: notBefore = %v, after the jitter ceiling bound %v (ceiling %v)",
-				attempt, row.notBefore, latest, ceiling)
+		maxAllowed := maxDuration(ceiling, 65*time.Second)
+		if row.delay > maxAllowed {
+			t.Errorf("attempt %d: delay = %v, above the jitter ceiling bound %v (ceiling %v)",
+				attempt, row.delay, maxAllowed, ceiling)
 		}
 	}
 

@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -67,20 +68,19 @@ type Queue struct {
 	prose   QueueProse
 	inner   Notifier
 	logger  *slog.Logger
-	// channels are the DEPLOYMENT channels the queue fans out over, in the
-	// fixed order ChannelConfig.Channels returned them. They are stored rather
-	// than only wrapped in inner's Fanout so deliver can append the per-user
-	// channels the resolver returns for the row's owner.
-	channels []Notifier
+	// pacedChannels are the DEPLOYMENT channels the queue fans out over, in the
+	// fixed order ChannelConfig.PacedChannels returned them, paired with their
+	// non-secret pacing keys ("deployment:<channel>").
+	pacedChannels []PacedChannel
 	// resolver is the optional per-user channel resolver. nil means the
 	// deployment has no per-user channel wiring (no database, no master key,
 	// or a hand-built queue in a test); deliver then sends over the deployment
 	// channels alone.
 	resolver QueueChannelResolver
-	// sleep is the pause the queue takes before a retry, and it is a field so a
-	// test can make the waits free and assert on how many happened instead of
-	// waiting for them — retry.go's sleep/sleepForTests pair is the precedent.
-	sleep QueueSleep
+	// pacer is the optional durable provider-pacing gate (*store.PG in
+	// production). nil disables provider pacing (used by unit tests over a
+	// bare Notifier).
+	pacer QueuePacer
 	// batch is how many rows one claim takes; zero means QueueBatchLimit.
 	batch int
 	// max is the PROVIDER-SEND budget; zero means QueueMaxAttempts. It caps
@@ -106,48 +106,37 @@ type Queue struct {
 // a knob no operator turns — and the batch and the budget are the two constants beside
 // this type's doc.
 func NewQueue(store QueueStore, address QueueAddress, prose QueueProse, inner Notifier, logger *slog.Logger) *Queue {
-	return newQueue(store, address, prose, nil, nil, logger, inner)
+	return newQueue(store, address, prose, nil, nil, nil, logger, inner)
 }
 
 // NewQueueWithResolver returns a queue that resolves per-user channels at
-// delivery time, on top of the deployment channels.
-//
-// channels is the DEPLOYMENT channel set — the same slice buildNotifyChannels
-// returns and buildNotifier's fan-out was built over. deliver appends the
-// resolver's per-user channels AFTER these, so the fan-out order is
-// deployment-first, per-user-second, and any one acceptance still completes
-// the row (fanout.go's rule 3).
-//
-// resolver may be a real nil: a queue built with a nil resolver delivers over
-// the deployment channels alone, which is the no-database and the keyless
-// deployment's answer. A typed-nil resolver is a programming error the
-// composition root avoids by passing a real nil.
-//
-// The body is shared with NewQueue through newQueue; the two constructors
-// differ only in which fields they fill.
-func NewQueueWithResolver(store QueueStore, address QueueAddress, prose QueueProse, channels []Notifier, resolver QueueChannelResolver, logger *slog.Logger) *Queue {
-	inner := NewFanout(logger, channels...)
-	return newQueue(store, address, prose, channels, resolver, logger, inner)
+// delivery time, on top of the deployment channels, with optional durable
+// provider pacing.
+func NewQueueWithResolver(store QueueStore, address QueueAddress, prose QueueProse, channels []PacedChannel, resolver QueueChannelResolver, pacer QueuePacer, logger *slog.Logger) *Queue {
+	notifiers := make([]Notifier, 0, len(channels))
+	for _, ch := range channels {
+		notifiers = append(notifiers, ch.Notifier)
+	}
+	inner := NewFanout(logger, notifiers...)
+	return newQueue(store, address, prose, channels, resolver, pacer, logger, inner)
 }
 
 // newQueue is the ONE constructor both NewQueue and NewQueueWithResolver call.
-// It defaults the logger, the sleep, the batch and the budget, and stores
-// whatever channel set and resolver the caller passed.
-func newQueue(store QueueStore, address QueueAddress, prose QueueProse, channels []Notifier, resolver QueueChannelResolver, logger *slog.Logger, inner Notifier) *Queue {
+func newQueue(store QueueStore, address QueueAddress, prose QueueProse, channels []PacedChannel, resolver QueueChannelResolver, pacer QueuePacer, logger *slog.Logger, inner Notifier) *Queue {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Queue{
-		store:    store,
-		address:  address,
-		prose:    prose,
-		inner:    inner,
-		channels: channels,
-		resolver: resolver,
-		logger:   logger,
-		sleep:    sleepCtx,
-		batch:    QueueBatchLimit,
-		max:      QueueMaxAttempts,
+		store:         store,
+		address:       address,
+		prose:         prose,
+		inner:         inner,
+		pacedChannels: channels,
+		resolver:      resolver,
+		pacer:         pacer,
+		logger:        logger,
+		batch:         QueueBatchLimit,
+		max:           QueueMaxAttempts,
 	}
 }
 
@@ -169,10 +158,10 @@ func newQueue(store QueueStore, address QueueAddress, prose QueueProse, channels
 //     both is sent.
 //  3. Success completes the row.
 //  4. Failure builds a QueueOutcome and asks QueueNext, which either reschedules the
-//     row AND SLEEPS through the wait — the sleep is what makes Retry-After mean "not
-//     before" rather than "log a number nobody acts on" — or parks it and logs one
-//     ERROR line carrying the kind, the user id, the attempt count and the class, and
-//     NO address and NO error text.
+//     row immediately (nonblocking — durable provider pacing coordinates retries without
+//     sleeping the worker goroutine, ADR 0019) or parks it and logs one ERROR line
+//     carrying the kind, the user id, the counters and the class, and NO address and
+//     NO error text.
 //  5. After the batch the dead rows older than QueueDeadLetterRetention are purged.
 //     This is the call site for the retention, and the reason it lives here rather than
 //     in a sixth sweeper: the worker already holds the store, and a separate sweeper
@@ -252,6 +241,16 @@ func (q *Queue) DrainOne(ctx context.Context) (int, error) {
 		q.logger.Debug("notify: queue purged dead rows past their retention",
 			"purged", purged, "retention", QueueDeadLetterRetention.String())
 	}
+	if q.pacer != nil {
+		purgedPacing, paceErr := q.pacer.PurgeProviderPacing(ctx, QueueDeadLetterRetention)
+		if paceErr != nil {
+			return worked, fmt.Errorf("notify: queue: purge pacing: %w", paceErr)
+		}
+		if purgedPacing > 0 {
+			q.logger.Debug("notify: queue purged idle provider pacing rows",
+				"purged", purgedPacing, "retention", QueueDeadLetterRetention.String())
+		}
+	}
 	return worked, nil
 }
 
@@ -309,45 +308,26 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 		return
 	}
 
-	// THE CHANNEL RESOLUTION, before the lease refresh and before the send.
-	// The deployment channels come first, the user's own channels after — the
-	// fixed order fan-out.go's rule 1 promises. A resolver error is a STORE
-	// failure, not a row failure: it is logged by type and the row is left for
-	// lease recovery, exactly like a refresh error. Broken credentials never
-	// reach the queue — the adapter skips them and returns only the channels
-	// it could build.
-	inner := q.inner
+	// Channel resolution, before the lease refresh and before provider pacing.
+	usePaced := q.resolver != nil || len(q.pacedChannels) > 0
+	var combined []PacedChannel
+	if usePaced {
+		combined = make([]PacedChannel, 0, len(q.pacedChannels))
+		combined = append(combined, q.pacedChannels...)
+	}
 	if q.resolver != nil {
 		userChannels, resolveErr := q.resolver.ChannelsForUser(ctx, row.UserID)
 		if resolveErr != nil {
-			// A per-user resolver error is a confirmed pre-send infrastructure
-			// failure: credential reads and decryption could not answer. The
-			// original line keeps its type-only form, and the row goes through
-			// infrastructure recovery. No deployment-only fallback is added —
-			// the combined fan-out does not run when the resolver fails.
 			q.logger.Error("notify: queue could not resolve per-user channels",
 				"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", resolveErr))
 			q.recoverInfrastructure(ctx, row)
 			return
 		}
-		// One Fanout over the deployment channels followed by the user's
-		// channels. Any one acceptance still completes the row (fanout.go's
-		// rule 3), and an empty combined set still parks through the
-		// all-disabled arm.
-		channels := make([]Notifier, 0, len(q.channels)+len(userChannels))
-		channels = append(channels, q.channels...)
-		channels = append(channels, userChannels...)
-		inner = NewFanout(q.logger, channels...)
+		combined = append(combined, userChannels...)
 	}
 
-	// THE LEASE REFRESH, immediately before the send — and AFTER the channel
-	// resolution above, because the resolver does credential reads and decryption
-	// that can outlast the lease. false means the claim was lost — the row was
-	// reclaimed at a higher attempt count or is no longer `sending` — and the row
-	// is skipped without sending and WITHOUT any infrastructure accounting: a
-	// lost claim is a fact about the row, not a store failure. An error is a
-	// confirmed pre-send infrastructure failure and goes through infrastructure
-	// recovery. No resolver work runs between this refresh and the send below.
+	// Lease refresh, immediately after channel resolution and before pacing
+	// reservation or send authorization.
 	fresh, refreshErr := q.store.RefreshNotificationLease(ctx, row.ID, row.Attempts, QueueLease)
 	if refreshErr != nil {
 		q.logger.Error("notify: queue could not refresh a row's lease",
@@ -356,46 +336,61 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 		return
 	}
 	if !fresh {
-		// The claim was lost: another worker reclaimed the row, or it reached a
-		// terminal state. Skipping is the at-least-once answer — the row is the
-		// other worker's now, and sending would duplicate into it.
 		q.logger.Debug("notify: queue skipped a row whose claim was lost",
 			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts)
 		return
 	}
 
-	// An EMPTY combined fan-out is a deterministic channel_off outcome, not a
-	// provider attempt. Park it after the lease refresh has confirmed this worker
-	// still owns the claim, but BEFORE MarkSendAttempted: an empty fan-out calls no
-	// provider, so authorizing a send would incorrectly consume send_attempts.
-	if fanout, ok := inner.(*Fanout); ok && fanout.empty() {
+	// An empty combined fan-out is a deterministic channel_off outcome, parked
+	// before provider pacing reservation or send authorization.
+	if usePaced {
+		if len(combined) == 0 {
+			q.park(ctx, row, classOf(CauseChannelDisabled))
+			return
+		}
+	} else if fanout, ok := q.inner.(*Fanout); ok && fanout.empty() {
 		q.park(ctx, row, classOf(CauseChannelDisabled))
 		return
 	}
 
-	// THE SEND AUTHORIZATION, fenced by the claim and immediately before the
-	// send. MarkSendAttempted increments send_attempts only while the row is
-	// still `sending` at this claim's attempts value; it is the provider
-	// budget's one and only writer. (false, nil) means the claim was lost between
-	// the refresh and the authorization — the row is skipped without sending and
-	// without infrastructure accounting, exactly like a lost refresh. An error is
-	// a confirmed pre-send infrastructure failure and goes through the same
-	// recovery helper. Only after (true, nil) is the local row.SendAttempts copy
-	// incremented: deliver receives its row by value, and provider policy must
-	// see the same post-send count the database now holds. A process crash
-	// between a successful mark and the send conservatively consumes one send
-	// attempt — the unavoidable at-least-once window.
+	// Atomic durable provider pacing reservation across all pacing keys in the
+	// combined fan-out, before MarkSendAttempted. If any key is reserved or
+	// cooling down, defer the whole row with QueueClassProviderPace without
+	// consuming send_attempts or infra_attempts and continue immediately.
+	var pacingToken string
+	if q.pacer != nil {
+		if keys := pacingKeysOf(combined); len(keys) > 0 {
+			token, wait, acquired, paceErr := q.pacer.ReserveProviderPacing(ctx, keys, QueueLease)
+			if paceErr != nil {
+				q.logger.Error("notify: queue could not reserve provider pacing",
+					"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", paceErr))
+				q.recoverInfrastructure(ctx, row)
+				return
+			}
+			if !acquired {
+				if rescheduleErr := q.store.RescheduleNotification(ctx, row.ID, row.Attempts, wait, QueueClassProviderPace); rescheduleErr != nil {
+					q.logger.Error("notify: queue could not defer a paced row",
+						"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", rescheduleErr))
+				}
+				return
+			}
+			pacingToken = token
+		}
+	}
+
+	// Send authorization, fenced by the claim and immediately before the send.
+	// On error or lost claim after a pacing reservation succeeded, release the
+	// reservation immediately with zero cooldowns so keys are not stranded.
 	authorized, markErr := q.store.MarkSendAttempted(ctx, row.ID, row.Attempts)
 	if markErr != nil {
+		q.releasePacing(ctx, row, pacingToken, nil)
 		q.logger.Error("notify: queue could not authorize a send",
 			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", markErr))
 		q.recoverInfrastructure(ctx, row)
 		return
 	}
 	if !authorized {
-		// The claim was lost between the refresh and the authorization. Skipping
-		// is the at-least-once answer, and no infrastructure failure is recorded:
-		// the reclaiming worker owns the row and its budget.
+		q.releasePacing(ctx, row, pacingToken, nil)
 		q.logger.Debug("notify: queue skipped a row whose send authorization was lost",
 			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts)
 		return
@@ -403,40 +398,63 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 	row.SendAttempts++
 
 	subject, body := q.prose.Prose(kind)
-	err = inner.Send(ctx, Message{To: address, Subject: subject, Body: body, Kind: kind})
-	if err == nil {
+	msg := Message{To: address, Subject: subject, Body: body, Kind: kind}
+	var (
+		attempts []channelAttempt
+		sendErr  error
+	)
+	if usePaced {
+		attempts, sendErr = sendPaced(ctx, q.logger, combined, msg)
+	} else {
+		sendErr = q.inner.Send(ctx, msg)
+	}
+
+	if sendErr == nil {
 		if completeErr := q.store.CompleteNotification(ctx, row.ID, row.Attempts); completeErr != nil {
 			q.logger.Error("notify: queue could not complete a row",
 				"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", completeErr))
 		}
+		// Partial success still records explicit provider Retry-After cooldowns
+		// on any channel that returned one while another channel accepted.
+		q.releasePacing(ctx, row, pacingToken, computeProviderCooldowns(attempts, QueuePark, 0))
 		return
 	}
 
-	// The cause comes from the ERROR, never from its text: a channel that returned
-	// ErrChannelDisabled set CauseChannelDisabled on the way out, and an error that
-	// carries no cause at all is CauseTransport, which retries.
-	outcome := outcomeFromError(err)
-	// QueueNext's attempt argument is the durable PROVIDER count: the local
-	// row.SendAttempts copy was incremented by the successful send authorization
-	// above, so it is the same post-send count the database holds. Rule 8 parks
-	// when that count reaches max — the eighth provider failure parks with its
-	// provider cause, and a ninth claim never reaches Send.
-	decision, notBefore, class := QueueNext(row.SendAttempts, q.max, outcome)
+	// Local shutdown cancellation (context.Canceled) is a process lifecycle
+	// event, not a provider failure: release the pacing reservation with zero
+	// cooldowns so healthy sibling processes are not penalized for up to 30 s,
+	// and leave the row for lease expiry rather than writing on a canceled ctx.
+	if errors.Is(ctx.Err(), context.Canceled) {
+		q.releasePacing(ctx, row, pacingToken, nil)
+		return
+	}
+
+	outcome := outcomeFromError(sendErr)
+	decision, delay, class := QueueNext(row.SendAttempts, q.max, outcome)
 	if decision == QueuePark {
 		q.park(ctx, row, class)
+		q.releasePacing(ctx, row, pacingToken, computeProviderCooldowns(attempts, QueuePark, 0))
 		return
 	}
-	if rescheduleErr := q.store.RescheduleNotification(ctx, row.ID, row.Attempts, time.Now().Add(notBefore), class); rescheduleErr != nil {
+	if rescheduleErr := q.store.RescheduleNotification(ctx, row.ID, row.Attempts, delay, class); rescheduleErr != nil {
 		q.logger.Error("notify: queue could not reschedule a row",
 			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", rescheduleErr))
+	}
+	q.releasePacing(ctx, row, pacingToken, computeProviderCooldowns(attempts, decision, delay))
+}
+
+// releasePacing releases a held provider pacing reservation under a detached,
+// bounded context so shutdown cancellation does not strand reservations. An
+// error is logged by type only and never alters the already-written row outcome.
+func (q *Queue) releasePacing(ctx context.Context, row QueueRow, token string, cooldowns map[string]time.Duration) {
+	if q.pacer == nil || token == "" {
 		return
 	}
-	// The sleep is the second half of Retry-After's meaning. A 65 s wait occupies this
-	// worker for 65 s, which is why the batch is one worker and one in-flight send per
-	// channel: the rate limit and the queue become the same mechanism.
-	if sleepErr := q.pause(ctx, notBefore); sleepErr != nil {
-		q.logger.Error("notify: queue stopped pausing between attempts",
-			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", sleepErr))
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), QueueHTTPTimeout)
+	defer cancel()
+	if err := q.pacer.ReleaseProviderPacing(releaseCtx, token, cooldowns); err != nil {
+		q.logger.Error("notify: queue could not release provider pacing",
+			"kind", row.Kind, "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", err))
 	}
 }
 
@@ -469,12 +487,8 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 //     returns a terminal outcome, and never pauses.
 func (q *Queue) recoverInfrastructure(ctx context.Context, row QueueRow) {
 	nextInfra := row.InfraAttempts + 1
-	notBefore := time.Now().Add(maxDuration(fullJitter(QueueBackoffBase, nextInfra), 0))
-	if err := q.store.RescheduleInfrastructure(ctx, row.ID, row.Attempts, notBefore, nextInfra, "infrastructure"); err != nil {
-		// The write failed: the row is left for lease recovery, exactly like a
-		// failed provider reschedule. The line carries the error's TYPE and fixed
-		// row metadata — never its text — and the original failure's line above
-		// it is not replaced or suppressed.
+	delay := maxDuration(fullJitter(QueueBackoffBase, nextInfra), 0)
+	if err := q.store.RescheduleInfrastructure(ctx, row.ID, row.Attempts, delay, nextInfra, "infrastructure"); err != nil {
 		q.logger.Error("notify: queue could not reschedule infrastructure",
 			"kind", row.Kind, "user_id", row.UserID, "attempts", row.Attempts,
 			"infra_attempts", nextInfra, "error", fmt.Sprintf("%T", err))
@@ -500,15 +514,4 @@ func (q *Queue) park(ctx context.Context, row QueueRow, class string) {
 	q.logger.Error("notify: queue parked a row",
 		"kind", row.Kind, "user_id", row.UserID, "attempts", row.Attempts,
 		"send_attempts", row.SendAttempts, "infra_attempts", row.InfraAttempts, "class", class)
-}
-
-// pause is the queue's wait, and it is a method rather than a free function so a
-// test can replace it per Queue. The nil guard is for a Queue built as a zero value
-// rather than through NewQueue: production never sees it, and this package does not
-// panic.
-func (q *Queue) pause(ctx context.Context, d time.Duration) error {
-	if q.sleep == nil {
-		return sleepCtx(ctx, d)
-	}
-	return q.sleep(ctx, d)
 }

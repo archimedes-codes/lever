@@ -121,14 +121,14 @@ func TestUsersEmailMigrationIsDiscovered(t *testing.T) {
 	// spelled a second time in this package. 0014 is that file today;
 	// 0013_notification_credential_instance_ids.sql owned it until this card landed, and the pin moves
 	// again for exactly the reason it moved from 0009 to 0010 to 0011 to 0012 to 0013 to 0014.
-	if len(names) != 14 {
-		t.Errorf("Names() has %d migrations (%v), want 14 — the schema is 0001..0014", len(names), names)
+	if len(names) != 16 {
+		t.Errorf("Names() has %d migrations (%v), want 16 — the schema is 0001..0016", len(names), names)
 	}
-	if names[len(names)-1] != notificationQueueRecoveryAttemptsMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0014_notification_queue_recovery_attempts.sql is the newest "+
+	if names[len(names)-1] != notificationQueueControlMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0016_notification_queue_control.sql is the newest "+
 			"migration until a card adds one, and a newest-file assertion that has not moved "+
 			"is a card that landed out of order — the full list is %v",
-			names[len(names)-1], notificationQueueRecoveryAttemptsMigration, names)
+			names[len(names)-1], notificationQueueControlMigration, names)
 	}
 }
 

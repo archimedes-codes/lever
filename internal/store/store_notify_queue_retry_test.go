@@ -91,7 +91,7 @@ func TestReschedulePutsTheRowBackInTheQueueAndItIsClaimedASecondTime(t *testing.
 
 	// THE RETRYABLE FAILURE. This is the shape the worker's RescheduleNotification
 	// call has: a `not_before` in the future and a CLASS rather than an error's text.
-	if err := p.RescheduleNotification(ctx, id, 1, time.Now().Add(5*time.Second), "timeout"); err != nil {
+	if err := p.RescheduleNotification(ctx, id, 1, 5*time.Second, "timeout"); err != nil {
 		t.Fatalf("RescheduleNotification() returned an error: %v", err)
 	}
 
