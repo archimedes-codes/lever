@@ -151,3 +151,105 @@ func TestDrainOneRefreshesTheLeaseBeforeEverySend(t *testing.T) {
 		t.Errorf("RefreshNotificationLease was called %d time(s), want 1: exactly one refresh per send", store.refreshCalls)
 	}
 }
+
+// TestDrainOneRefreshesLeaseAfterPacingReservation pins the ordering between
+// durable provider pacing and the confirming lease refresh: ReserveProviderPacing
+// must run BEFORE RefreshNotificationLease so a blocking row-lock wait cannot
+// consume the row's lease ahead of send authorization, and if the claim is lost
+// during the reservation wait, the confirming refresh skips the send and
+// releases the pacing reservation immediately with zero cooldowns.
+func TestDrainOneRefreshesLeaseAfterPacingReservation(t *testing.T) {
+	t.Run("reserve runs before lease refresh and mark send attempted", func(t *testing.T) {
+		var order []string
+		store := &fakeQueueStore{
+			rows: []any{queueRow("row-1", "user-1", "question", 1)},
+			onRefresh: func() {
+				order = append(order, "refresh")
+			},
+			onMark: func() {
+				order = append(order, "mark")
+			},
+		}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		pacer := newFakeQueuePacer()
+		pacer.onReserve = func() {
+			order = append(order, "reserve")
+		}
+		q := NewQueueWithResolver(store, address, fakeQueueProse{}, []PacedChannel{
+			{Key: "deployment:discord", Notifier: &recordingNotifier{}},
+		}, nil, pacer, slog.New(slog.DiscardHandler))
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		want := []string{"reserve", "refresh", "mark"}
+		if len(order) != len(want) || order[0] != want[0] || order[1] != want[1] || order[2] != want[2] {
+			t.Errorf("call order = %v, want %v: lease refresh must run after pacing reservation and before MarkSendAttempted", order, want)
+		}
+	})
+
+	t.Run("lost claim during pacing reservation releases token with zero cooldowns", func(t *testing.T) {
+		store := &fakeQueueStore{rows: []any{queueRow("row-1", "user-1", "question", 1)}}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		ch := &recordingNotifier{}
+		pacer := newFakeQueuePacer()
+		pacer.onReserve = func() {
+			store.loseClaim()
+		}
+		q := NewQueueWithResolver(store, address, fakeQueueProse{}, []PacedChannel{
+			{Key: "deployment:discord", Notifier: ch},
+		}, nil, pacer, slog.New(slog.DiscardHandler))
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		if store.refreshCalls != 1 {
+			t.Errorf("RefreshNotificationLease calls = %d, want 1", store.refreshCalls)
+		}
+		if ch.count() != 0 {
+			t.Errorf("notifier calls = %d, want 0: lost claim must skip send", ch.count())
+		}
+		if len(store.marked) != 0 {
+			t.Errorf("MarkSendAttempted calls = %d, want 0", len(store.marked))
+		}
+		if len(store.infrastructure) != 0 {
+			t.Errorf("infrastructure reschedules = %d, want 0: lost claim is not an infrastructure failure", len(store.infrastructure))
+		}
+		if len(pacer.reserved) != 0 {
+			t.Errorf("pacer still holds reservations %v after lost claim on refresh", pacer.reserved)
+		}
+		if len(pacer.releases) != 1 || len(pacer.releases[0].cooldowns) != 0 {
+			t.Errorf("releases = %+v, want 1 zero-cooldown release", pacer.releases)
+		}
+	})
+
+	t.Run("refresh error after pacing reservation releases token and routes to infrastructure", func(t *testing.T) {
+		store := &fakeQueueStore{
+			rows:       []any{infrastructureRow("row-1", "user-1", "question", 2, 0, 1)},
+			refreshErr: errors.New("pq: connection reset"),
+		}
+		address := &fakeQueueAddress{addresses: map[string]string{"user-1": "human@example.com"}}
+		ch := &recordingNotifier{}
+		pacer := newFakeQueuePacer()
+		q := NewQueueWithResolver(store, address, fakeQueueProse{}, []PacedChannel{
+			{Key: "deployment:discord", Notifier: ch},
+		}, nil, pacer, slog.New(slog.DiscardHandler))
+
+		if _, err := q.DrainOne(context.Background()); err != nil {
+			t.Fatalf("DrainOne failed: %v", err)
+		}
+		if ch.count() != 0 {
+			t.Errorf("notifier calls = %d, want 0", ch.count())
+		}
+		if len(store.marked) != 0 {
+			t.Errorf("MarkSendAttempted calls = %d, want 0", len(store.marked))
+		}
+		assertInfrastructureReschedule(t, store, "row-1", 2, 1)
+		if len(pacer.reserved) != 0 {
+			t.Errorf("pacer still holds reservations %v after refresh error", pacer.reserved)
+		}
+		if len(pacer.releases) != 1 || len(pacer.releases[0].cooldowns) != 0 {
+			t.Errorf("releases = %+v, want 1 zero-cooldown release", pacer.releases)
+		}
+	})
+}

@@ -73,10 +73,13 @@ type fakeQueueStore struct {
 
 	// refreshCalls counts RefreshNotificationLease calls, refreshLost makes the
 	// refresh report that the claim was lost (false, nil), and refreshErr makes it
-	// fail. The zero value is a current claim: (true, nil).
+	// fail. The zero value is a current claim: (true, nil). onRefresh and onMark
+	// are optional callbacks for ordering assertions.
 	refreshCalls int
 	refreshLost  bool
 	refreshErr   error
+	onRefresh    func()
+	onMark       func()
 }
 
 type rescheduledRow struct {
@@ -155,12 +158,18 @@ func (f *fakeQueueStore) ParkNotification(_ context.Context, id string, _ int, e
 // test that does not care about the refresh is not forced to configure it.
 func (f *fakeQueueStore) RefreshNotificationLease(_ context.Context, _ string, _ int, _ time.Duration) (bool, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.refreshCalls++
-	if f.refreshErr != nil {
-		return false, f.refreshErr
+	onRefresh := f.onRefresh
+	refreshErr := f.refreshErr
+	refreshLost := f.refreshLost
+	f.mu.Unlock()
+	if onRefresh != nil {
+		onRefresh()
 	}
-	return !f.refreshLost, nil
+	if refreshErr != nil {
+		return false, refreshErr
+	}
+	return !refreshLost, nil
 }
 
 // MarkSendAttempted records the fenced send authorization. markErr makes it
@@ -168,12 +177,18 @@ func (f *fakeQueueStore) RefreshNotificationLease(_ context.Context, _ string, _
 // means the claim was lost and the send is skipped without any accounting.
 func (f *fakeQueueStore) MarkSendAttempted(_ context.Context, id string, attempts int) (bool, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.marked = append(f.marked, markedRow{id: id, attempts: attempts})
-	if f.markErr != nil {
-		return false, f.markErr
+	onMark := f.onMark
+	markErr := f.markErr
+	markLost := f.markLost
+	f.mu.Unlock()
+	if onMark != nil {
+		onMark()
 	}
-	return !f.markLost, nil
+	if markErr != nil {
+		return false, markErr
+	}
+	return !markLost, nil
 }
 
 // RescheduleInfrastructure records a confirmed pre-send infrastructure failure.
