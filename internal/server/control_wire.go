@@ -87,6 +87,30 @@ const (
 	EventRevoked = "revoked"
 )
 
+// validControlEvents is the closed set of the five SSE event names, and it is
+// the membership test SendFrame applies before a frame enters a stream's queue.
+//
+// IT IS A MAP RATHER THAN A SWITCH on the constants for the same reason
+// validCommandVerbs is a map: the membership test is the caller-side check, and
+// a sixth constant added beside the five without a map entry is refused here
+// rather than silently written to a Client that cannot parse it.
+var validControlEvents = map[string]bool{
+	EventLease:           true,
+	EventCommand:         true,
+	EventEvent:           true,
+	EventDecisionRequest: true,
+	EventRevoked:         true,
+}
+
+// IsControlEvent reports whether name is one of the five events ADR 0012
+// records.
+//
+// It exists so SendFrame can refuse a frame whose event name is outside the
+// closed set by VALUE rather than by duplicating the list: a frame that is not
+// in it is a protocol change and is refused, and a frame that is in it needs no
+// membership test beyond this one lookup.
+func IsControlEvent(name string) bool { return validControlEvents[name] }
+
 // The command verbs, matching the `verb` column's vocabulary in
 // 0010_control_commands.sql and the five members
 // internal/store/store_control.go's CommandIn documents.
@@ -169,9 +193,17 @@ func (d Decision) String() string { return string(d) }
 // mechanism: the client-issued key the Target echoes, so a retry of the same
 // command is recognisable rather than a second execution.
 //
-// THE FOUR FIELDS AND NOT A FIFTH, because a fifth is a payload and the payload is
-// the thing both the ledger's never-store rule and R1 refuse. Verb is a
-// vocabulary member from the list above; TargetID and ControllerID are ids.
+// THE FIELDS AND NOT A PAYLOAD, because a payload is the thing both the ledger's
+// never-store rule and R1 refuse. Verb is a vocabulary member from the list
+// above; TargetID and ControllerID are ids. Decision is the ONE field that is
+// neither an id nor a verb: it is the validated allow/reject answer a human
+// session gave to a Permission prompt, carried so the Target can match the answer
+// to the prompt it is waiting on. It is OMITTED when empty, so a command that is
+// not an answer carries exactly the four fields every other route's envelope
+// carries. It is validated against the closed two-member enum before it is
+// written — a value outside {allow, reject} is refused at the relay, not
+// forwarded — and it is never persisted: the ledger keeps metadata only, so the
+// answer lives on the wire and in the website's own audit line, not in a column.
 type CommandEnvelope struct {
 	// ID is the client-issued command id, echoed back so a Controller can match
 	// the command it sees on the stream to the POST it made.
@@ -182,6 +214,34 @@ type CommandEnvelope struct {
 	TargetID string `json:"target_id"`
 	// ControllerID is the device that issued it, which is the authenticated one.
 	ControllerID string `json:"controller_id"`
+	// Decision is the human's validated answer to a Permission prompt, one of the
+	// two Decision members. Empty means the command is not an answer and the key
+	// is omitted from the JSON. It is never free text and never an option id —
+	// R1's closed enum is the whole of what may cross this field.
+	Decision Decision `json:"decision,omitempty"`
+}
+
+// ControlFrame is one typed SSE frame on a control stream: the event name and
+// the data payload, carried together from the registry to the writer.
+//
+// THE QUEUE HOLDS A FRAME AND NOT A STRING, and the split from the earlier
+// data-only queue is the fix for the double-framing defect control.go's header
+// records: a queue that held a whole `event: …\ndata: …` string and a writer that
+// framed it again produced `data: event: command` inside the data line, which no
+// CommandEnvelope decoder could read. One frame, one place — the registry
+// builds the typed frame, the handler writes it, and writeSSE spells `event:`
+// and `data:` exactly once.
+//
+// Event is validated against the closed five-event set by SendFrame before the
+// frame enters the queue: a sixth name is a protocol change, not an addition,
+// and a Controller that does not know a name has to guess whether it is an
+// instruction.
+type ControlFrame struct {
+	// Event is one of the five Event* constants above.
+	Event string
+	// Data is the frame's payload — CommandEnvelope's JSON, RevokedBody's JSON,
+	// or another fixed body — with no `event:` or `data:` line inside it.
+	Data string
 }
 
 // DecisionEnvelope is the payload of EventDecisionRequest: the prompt a human has

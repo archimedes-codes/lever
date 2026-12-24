@@ -195,6 +195,20 @@ type ControlDeps struct {
 	// wires is a ratelimit.Limiter with no adapter, on the NotifierAddress
 	// precedent. See controlCommandRateLimiter for why Sweep is not in it.
 	Rate controlCommandRateLimiter
+	// CommandWindow is the refill period of the control command rate limiter, from
+	// LEVER_CONTROL_COMMAND_WINDOW (default one minute). It is the AttemptBudget
+	// .Interval half of the budget: Burst (LEVER_CONTROL_COMMAND_BURST) is how many
+	// commands one Controller may dispatch at once, and CommandWindow is the minimum
+	// gap between refills once that burst is spent.
+	//
+	// IT IS A FIELD AND NOT A PACKAGE CONSTANT IN THE HANDLER, on PresenceTTL's
+	// stated ground: internal/ratelimit takes the budget as a config.AttemptBudget
+	// and cmd/lever's buildControlDeps composes it from cfg.ControlCommandBurst and
+	// cfg.ControlCommandWindow. config.Load refuses a zero value for the key and
+	// always supplies a positive one, so an operator's environment never arrives
+	// here with a zero. The field is carried on the set so a reader of ControlDeps
+	// can see the period without re-deriving it from the limiter.
+	CommandWindow time.Duration
 }
 
 // controlRecheckInterval returns the interval this struct asks for, with the zero

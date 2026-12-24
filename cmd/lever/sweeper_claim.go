@@ -35,10 +35,10 @@
 //   - this file owns ONE limiter's eviction: the `sweeper` capability interface and
 //     runSweeper, which is the precedent the other file's header cites rather than
 //     part of the set. It is the claim budget's subject the way login_budget.go is
-//     the login budget's — and unlike the other SIX sweepers of the set it is NOT a
+//     the login budget's — and unlike the other SEVEN sweepers of the set it is NOT a
 //     field on backgroundSweepers that runSweeper feeds; runBackgroundSweepers starts
-//     the claim and login limiters ITSELF, from the two ratelimit.Limiter fields, so
-//     this file's goroutine and joins are a shape runBackgroundSweepers never calls.
+//     the claim, login and control limiters ITSELF, from the three ratelimit.Limiter
+//     fields, so this file's goroutine and joins are a shape runBackgroundSweepers never calls.
 //
 // So the merge was refused on the evidence rather than on the letter count: a merged
 // file would have held two subjects and a reader would still have had to work out
@@ -47,10 +47,10 @@
 // a file". sweeper_claim.go is that rule applied to a name that had already been
 // taken.
 //
-// runSweeper IS CALLED FROM PRODUCTION — main.go's run starts the claim and login
-// limiters itself, through the two ratelimit.Limiter fields on backgroundSweepers,
-// and never routes through this function — which is the fact above stated where a
-// reader checking it will look. Its tests moved WITH the rename, the way the
+// runSweeper IS CALLED FROM PRODUCTION — main.go's run starts the claim, login and
+// control command limiters itself, through the three ratelimit.Limiter fields on
+// backgroundSweepers, and never routes through this function — which is the fact above
+// stated where a reader checking it will look. Its tests moved WITH the rename, the way the
 // production file did: sweeper_claim_join_test.go is the join's own test, and the
 // OTHER sweeper test files (sweeper_background_test.go, sweeper_pairing_test.go,
 // sweeper_session_test.go, sweeper_storage_test.go, sweeper_storage_loop_test.go,
@@ -63,12 +63,12 @@
 // storage tripwire; the figure and the prose moved together, because a count that has
 // stopped being true is the failure this repo's ADR culture exists to prevent.
 //
-// WHAT IS NOT HERE. The other SIX members of the set — the session sweeper, the
-// pairing-code sweeper, the notification queue's worker, the login budget, the
-// presence registry and the storage tripwire — and runBackgroundSweepers, which owns
-// and JOINS all SEVEN: those are sweepers.go's, with the pairing-code sweeper's four
-// declarations in sweeper_pairing.go and the storage tripwire's four in
-// sweeper_storage.go (the split that file's header argues for). The typed-nil guard,
+// WHAT IS NOT HERE. The other SEVEN members of the set — the session sweeper, the
+// pairing-code sweeper, the notification queue's worker, the login budget, the control
+// command budget, the presence registry and the storage tripwire — and
+// runBackgroundSweepers, which owns and JOINS all EIGHT: those are sweepers.go's, with
+// the pairing-code sweeper's four declarations in sweeper_pairing.go and the storage
+// tripwire's four in sweeper_storage.go (the split that file's header argues for). The typed-nil guard,
 // pairingSweeperFor, went with the pairing sweeper rather than staying behind, and
 // syncStorageSweeperFor went with the storage one. This
 // file is the ONE that came first, and its two declarations are unchanged apart from
@@ -86,35 +86,35 @@
 // rather than the sentence rotting.
 //
 // AND THE FIRST GREP HAS MOVED FILE AND INDENT SINCE, which is the same lesson arriving a
-// second time: the seven join lines are inside the closure joinBackgroundSweepers in
+// second time: the eight join lines are inside the closure joinBackgroundSweepers in
 // cmd/lever/sweepers_join.go now, at TWO tabs rather than the three they had as statements
 // inside a nested func literal. That is why the command below is a PCRE and not a literal
 // run of tabs — a literal one would have kept printing 0 across the move. The struct did
 // not move, so the second grep still names sweepers.go: the two point at different files,
 // and that is the split rather than a mistake in either command.
 //
-//	grep -cP '^\t\tjoin\("' cmd/lever/sweepers_join.go                   # 7
-//	grep -cE '^	(sessions|pairing|claim|login|queue|presence|storage) [a-zA-Z*]' \
-//	    cmd/lever/sweepers.go                                              # 7
+//	grep -cP '^\t\tjoin\("' cmd/lever/sweepers_join.go                   # 8
+//	grep -cE '^	(sessions|pairing|claim|login|control|queue|presence|storage) [a-zA-Z*]' \
+//	    cmd/lever/sweepers.go                                              # 8
 //
-// The first counts the seven JOIN LINES and the second counts the seven COLLABORATOR
-// FIELDS on backgroundSweepers — the ones whose names the joins wait for. `storage` was
-// added to the second's alternation by the card that added the sweeper, and without it the
-// grep would have kept printing 6 against a seventeen-field struct while looking like it
-// was working. Both print 7 on this tree, and the equivalence they support is that each
-// join waits for one collaborator: queueDone←queue, claimDone←claim, loginDone←login,
-// sessionDone←sessions, pairingDone←pairing, presenceDone←presence,
-// storageDone←storage.
+// The first counts the eight JOIN LINES and the second counts the eight COLLABORATOR
+// FIELDS on backgroundSweepers — the ones whose names the joins wait for. `storage` and
+// `control` were added to the second's alternation by the cards that added their
+// sweepers, and without them the grep would have kept printing 6 against an
+// eighteen-field struct while looking like it was working. Both print 8 on this tree,
+// and the equivalence they support is that each join waits for one collaborator:
+// queueDone←queue, claimDone←claim, loginDone←login, controlDone←control,
+// sessionDone←sessions, pairingDone←pairing, presenceDone←presence, storageDone←storage.
 //
 // THE FIELD COUNT, and it was WRONG BEFORE THIS CARD RATHER THAN MADE WRONG BY IT: the
 // sentence used to say FOURTEEN, and the struct had FIFTEEN — `started` is a THIRD test
 // seam the enumeration omitted, beside `joined` and `sessionsEntered`. Counting the fields
 // rather than incrementing the stale figure is the whole of the correction, and the
 // checkable form is `awk '/^type backgroundSweepers struct \{/,/^\}/' cmd/lever/sweepers.go
-// | grep -cE '^	[a-zA-Z][a-zA-Z0-9]* '`, which prints SEVENTEEN. They are those seven
-// collaborators, FIVE interval/timeout fields (sessionInterval, pairingInterval,
-// queueInterval, queueShutdownTimeout, storageInterval), a logger and the THREE test seams
-// (started, joined, sessionsEntered).
+// | grep -cE '^	[a-zA-Z][a-zA-Z0-9]* '`, which prints EIGHTEEN. They are those eight
+// collaborators, SIX interval/timeout fields (sessionInterval, pairingInterval,
+// queueInterval, queueShutdownTimeout, presenceInterval, storageInterval), a logger and
+// the THREE test seams (started, joined, sessionsEntered).
 package main
 
 import (

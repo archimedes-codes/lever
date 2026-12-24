@@ -354,15 +354,15 @@ type Config struct {
 	// Target, this one how long a revoked credential keeps a stream open.
 	ControlRecheckInterval time.Duration
 	// ControlCommandBurst bounds how many commands one Controller may queue against
-	// one Target at once before ControlCommandInterval governs, and zero DISABLES
+	// one Target at once before ControlCommandWindow governs, and zero DISABLES
 	// that limiter -- the same reading a zero ClaimBurst or LoginBurst already has,
 	// and the reason this is an int knob and not a duration one.
 	//
-	// THE DURATION HALF IS A CONSTANT, NOT A VARIABLE: it is ratelimit's
-	// AttemptBudget.Interval, and nothing in this package sets it for the control
-	// limiter. So a burst is a rate only in the sense "at most N in one bucket", and
-	// the pair that makes it a rate is Task 7's to compose. The default 10 is
-	// hardware-shaped -- a handful of commands per Target session -- not measured.
+	// THE DURATION HALF IS ControlCommandWindow, from LEVER_CONTROL_COMMAND_WINDOW
+	// (default one minute): it is ratelimit's AttemptBudget.Interval, and the pair
+	// (Burst, Window) is what makes the burst a rate rather than a one-shot
+	// allowance. The default 10 is hardware-shaped -- a handful of commands per
+	// Target session -- not measured.
 	//
 	// THE DEFAULT-ZERO RULE IS THE ONE THAT MATTERS, AND IT IS DECIDED AT THE READ
 	// SITE RATHER THAN HERE: internal/ratelimit's New decides its disabled case
@@ -372,6 +372,20 @@ type Config struct {
 	// "as fast as possible"; a negative burst is rejected at load so the only value
 	// that can reach that decision is the one it was written for.
 	ControlCommandBurst int
+	// ControlCommandWindow is the refill period of the control command rate
+	// limiter, from LEVER_CONTROL_COMMAND_WINDOW. It is the AttemptBudget.Interval
+	// half of the budget: Burst is how many commands one Controller may dispatch at
+	// once, and this is the minimum gap between refills once that burst is spent.
+	// It must be greater than zero: a zero interval would disable the budget, which
+	// is the fail-open reading the control surface cannot afford. The default is
+	// one minute.
+	//
+	// IT IS LIVE, and it reaches internal/ratelimit through
+	// cmd/lever's buildControlDeps, which composes the AttemptBudget from
+	// ControlCommandBurst and ControlCommandWindow and assigns the result to
+	// ControlDeps.Rate. Before this key existed the burst had no period and the
+	// field was left nil; now the pair is complete.
+	ControlCommandWindow time.Duration
 }
 
 // IsProd reports whether this instance runs in the production environment.
@@ -457,6 +471,7 @@ func (c Config) Safe() map[string]string {
 		"LEVER_PRESENCE_SWEEP_INTERVAL":  c.PresenceSweepInterval.String(),
 		"LEVER_CONTROL_RECHECK_INTERVAL": c.ControlRecheckInterval.String(),
 		"LEVER_CONTROL_COMMAND_BURST":    strconv.Itoa(c.ControlCommandBurst),
+		"LEVER_CONTROL_COMMAND_WINDOW":   c.ControlCommandWindow.String(),
 
 		// The storage tripwire's period. It renders at its real value for the same reason
 		// the four above do -- it is not a secret and not a topology detail -- and it is the
@@ -560,6 +575,8 @@ const (
 	keyPresenceSweepInterval  = "LEVER_PRESENCE_SWEEP_INTERVAL"
 	keyControlRecheckInterval = "LEVER_CONTROL_RECHECK_INTERVAL"
 	keyControlCommandBurst    = "LEVER_CONTROL_COMMAND_BURST"
+	// keyControlCommandWindow is declared in config_load_control.go beside its
+	// loader registration, which is the split that file's header argues for.
 
 	// keyStorageStatInterval is the storage tripwire's probe period, and it sits with the
 	// sweep keys for the same reason those do: it is a TABLE sweep, and its subject is

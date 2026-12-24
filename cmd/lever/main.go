@@ -140,11 +140,18 @@ type app struct {
 	// not know the website exists: Deps.Web is an http.Handler the composition root
 	// built with the budget already mounted on the leaf. run owns its sweeper.
 	loginLimiter ratelimit.Limiter
+	// controlCommandLimiter is the THIRD attempt budget, the one mounted on the
+	// control command route. It rides on app for the same reason loginLimiter does:
+	// Deps.Control holds it only as the controlCommandRateLimiter interface, and
+	// run() has to reach the value to hand it to the background sweepers for
+	// eviction. It is the SAME value Deps.Control.Rate holds, so the route's bound
+	// and the sweeper's eviction are one limiter rather than two.
+	controlCommandLimiter ratelimit.Limiter
 	// sessions is the session service the website authenticates browsers with, and
 	// the handle run's sweeper sweeps. Nil exactly when there is no database, so
 	// the website's session routes answer 503 rather than pretending.
 	sessions *web.SessionService
-	// notifyQueue is the durable outbox the route writes to and run's FIFTH background
+	// notifyQueue is the durable outbox the route writes to and run's SIXTH background
 	// goroutine drains. Nil exactly when Deps.NotificationQueue is nil — there is no
 	// second cause — and the two are the same *notify.Queue value rather than two
 	// objects, so the route and the worker cannot be wired to different stores.
@@ -153,7 +160,7 @@ type app struct {
 	// internal/server knows the queue only as its own NotificationQueue interface, and
 	// the composition root needs the concrete type to hand to runBackgroundSweepers.
 	notifyQueue *notify.Queue
-	// presence is the ONE lease registry the control surface reads, and run's SIXTH
+	// presence is the ONE lease registry the control surface reads, and run's SEVENTH
 	// background goroutine sweeps it. It rides on app for notifyQueue's reason: Deps.
 	// Control holds the registry only as the presence.Registry interface, and the
 	// sweeper needs the value run built.
@@ -186,6 +193,12 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	notifier, channels := buildNotifier(cfg, logger)
 	limiter := buildLimiter(cfg, logger)
 	loginLimiter := buildLoginLimiter(cfg, logger)
+	// THE CONTROL COMMAND BUDGET, a THIRD ratelimit.New instance keyed on the
+	// controller device id rather than the client address. It is built here and
+	// handed to BOTH buildControlDeps (for ControlDeps.Rate) and the background
+	// sweepers (for eviction), so the route's bound and the sweeper's eviction are
+	// one limiter rather than two.
+	controlCommandLimiter := buildControlCommandLimiter(cfg, logger)
 	pairing, verifier := buildPairing(st, logger)
 	devices := buildDevices(st, logger)
 	settings := buildSettingsService(st, cfg)
@@ -222,7 +235,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 	// THE CONTROL COLLABORATOR SET, over the same *store.PG, presence registry and
 	// stream registry the website was just handed. A struct because
 	// server.ControlDeps is one; a zero set is the no-database answer.
-	control := buildControlDeps(st, presenceRegistry, controlStreams, cfg)
+	control := buildControlDeps(st, presenceRegistry, controlStreams, cfg, controlCommandLimiter)
 
 	// The boot context is threaded into the registry builder and consumed
 	// there: buildOIDC hands it to oidc.New, which bounds the discovery fetch
@@ -254,7 +267,10 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*ap
 		store:        st,
 		notifier:     notifier,
 		loginLimiter: loginLimiter,
-		sessions:     sessions,
+		// controlCommandLimiter is the SAME value Deps.Control.Rate holds, handed to
+		// run() so the background sweepers can evict its idle buckets.
+		controlCommandLimiter: controlCommandLimiter,
+		sessions:              sessions,
 		// notifyQueue rides on app for the reason loginLimiter does: internal/server
 		// knows the QUEUE only as the Deps.NotificationQueue interface, and run() has
 		// to reach the concrete *notify.Queue to hand it to the worker. It is nil
@@ -469,7 +485,7 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		sessionService = a.sessions
 	}
 	pairingSweep = pairingSweeperFor(a.store)
-	// THE SEVENTH's CAPABILITY, AND IT IS THE SAME CONVERSION pairingSweeperFor makes one
+	// THE EIGHTH's CAPABILITY, AND IT IS THE SAME CONVERSION pairingSweeperFor makes one
 	// line above: a *store.Disabled and a nil Store both yield nil, so the no-database boot
 	// starts no probe goroutine and AGENTS.md's "the server must run with no Postgres" holds
 	// by construction rather than by an ErrDisabled return someone could forget to write.
@@ -501,17 +517,18 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		pairingInterval: cfg.PairingSweepInterval,
 		claim:           a.deps.Limiter,
 		login:           a.loginLimiter,
+		control:         a.controlCommandLimiter,
 		queue:           a.notifyQueue,
 		queueInterval:   cfg.NotifyQueueInterval,
 		// The queue's final drain is bounded by its own budget, and LEVER_SHUTDOWN_TIMEOUT
 		// is that budget: it cannot outlive the shutdown it belongs to.
 		queueShutdownTimeout: cfg.ShutdownTimeout,
-		// THE SIXTH, and the configured value is the PERIOD and not a TTL halved:
+		// THE SEVENTH, and the configured value is the PERIOD and not a TTL halved:
 		// internal/presence's own Memory.Run derives ttl/2 and would have left
 		// LEVER_PRESENCE_SWEEP_INTERVAL parsed, validated and read by nothing.
 		presence:         a.presence,
 		presenceInterval: cfg.PresenceSweepInterval,
-		// THE SEVENTH, and the configured value is the period the tripwire probes at. Its
+		// THE EIGHTH, and the configured value is the period the tripwire probes at. Its
 		// read site is a LOG LINE and not a metric — nothing scrapes it, and
 		// Config.StorageStatInterval's own doc says so before a reader goes looking for a
 		// scrape endpoint that does not exist.
@@ -550,11 +567,11 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	// ahead of `defer a.store.Close()`.)
 	logDeadLetters(ctx, logger, notifyQueueFor(a.store))
 
-	// WHAT THE SEVEN GOROUTINES ARE, and the paragraph that used to live here moved up to
+	// WHAT THE EIGHT GOROUTINES ARE, and the paragraph that used to live here moved up to
 	// the defers beside sweepCtx, because the defers are where a reader looks for them:
 	//
-	//   - the claim budget's and the login budget's, both ratelimit.Limiters whose Run
-	//     evicts idle buckets;
+	//   - the claim budget's, the login budget's and the control command budget's, all
+	//     ratelimit.Limiters whose Run evicts idle buckets;
 	//   - the session sweeper's and the pairing-code sweeper's, both table sweeps;
 	//   - the notification queue's, which CLAIMS ROWS OUT OF THE VERY STORE
 	//     `defer a.store.Close()` IS ABOUT TO CLOSE — the sharpest reason the join is
@@ -563,16 +580,16 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	//     pool reference for as long as its statement runs — which is why it joins THIRD
 	//     rather than last, and why its probe carries the deadline that makes that safe; and
 	//   - the presence registry's, which sweeps memory rather than a table, holds no pool
-	//     reference, and joins LAST of the seven.
+	//     reference, and joins LAST of the eight.
 	//
-	// cmd/lever owns all seven and internal/server never starts one: it holds a nil-able
+	// cmd/lever owns all eight and internal/server never starts one: it holds a nil-able
 	// reference to each, and "whoever opened it owns it" is the rule that put the
 	// limiter's sweeper in this package. The session service is reached through the
 	// sessionSweeper capability interface rather than through *web.SessionService, and the
 	// pairing sweeper through pairingSweeper rather than through *store.PG, so the
 	// dependency is on the METHOD — the same move the sweeper interface makes for Run.
 	// runBackgroundSweepers holds the joins, and sweepers.go's note on its hand-declared
-	// `chan error` group records why adding a SEVENTH reddens nothing until a TEST is
+	// `chan error` group records why adding an EIGHTH reddens nothing until a TEST is
 	// extended by hand.
 
 	// Cancelling ctx — SIGINT, SIGTERM, or a test — triggers the graceful shutdown

@@ -147,24 +147,37 @@ func TestDecisionRelayAdapterForwardsTheFourArgumentsWhereTheSeamSays(t *testing
 	// answered as the ControllerID — which is R3 read off the wire rather than argued in
 	// a comment.
 	//
-	// THE ANSWER'S OWN VALUE IS NOT AMONG THEM, AND THAT IS A WIRE FACT RATHER THAN A
-	// GAP IN THE ADAPTER. CommandEnvelope is four ids and a verb — ID, Verb, TargetID,
-	// ControllerID — with no field for an answer, and control_wire.go's R1 is why: the
-	// vocabulary is the security boundary and a fifth payload field is a board decision.
-	// So the decision reaches the Target through the VERB (`decision`) and the ledger row
-	// it belongs to, and this test asserts the three ids plus that verb rather than
-	// pretending a value the wire does not carry is missing.
+	// THE ANSWER'S OWN VALUE IS ON THE WIRE NOW, and that is the fix this card
+	// makes. CommandEnvelope carries a Decision field — one of the two validated
+	// members {allow, reject}, omitted when empty — so the Target can match the
+	// answer to the prompt it is waiting on. It is validated at the relay before
+	// the row is built, so a value outside the closed pair never reaches the wire.
+	// The ledger keeps metadata only: the answer is not persisted, it rides the
+	// stream and lives in internal/web's own audit line.
 	select {
 	case frame := <-handle.Out():
+		if frame.Event != server.EventCommand {
+			t.Errorf("the frame's event is %q, want %q: the queue carries a typed "+
+				"ControlFrame, and the event name travels with the data", frame.Event, server.EventCommand)
+		}
 		for _, want := range []string{"request-1", "target-1", "human-1"} {
-			if !strings.Contains(frame, want) {
+			if !strings.Contains(frame.Data, want) {
 				t.Errorf("the frame the relay wrote does not carry %q, so the four arguments did "+
-					"not land where web.DecisionRelayer says they land: %s", want, frame)
+					"not land where web.DecisionRelayer says they land: %s", want, frame.Data)
 			}
 		}
-		if !strings.Contains(frame, server.CommandVerbDecision) {
+		if !strings.Contains(frame.Data, server.CommandVerbDecision) {
 			t.Errorf("the frame carries no %q verb, so the Target cannot tell an answer from a "+
-				"command: %s", server.CommandVerbDecision, frame)
+				"command: %s", server.CommandVerbDecision, frame.Data)
+		}
+		// THE ANSWER ITSELF IS ON THE WIRE, and that is the fix this card makes:
+		// CommandEnvelope.Decision carries the validated allow/reject answer so the
+		// Target can match it to the prompt it is waiting on. It is omitted when
+		// empty, so a non-answer command carries exactly the fields it always did.
+		if !strings.Contains(frame.Data, `"decision":"reject"`) {
+			t.Errorf("the frame's data does not carry the decision answer %q: the relay must "+
+				"put the validated answer on the wire as CommandEnvelope.Decision, not just "+
+				"the verb: %s", `"decision":"reject"`, frame.Data)
 		}
 	default:
 		t.Error("the relay reported a delivery and wrote no frame to the open stream")

@@ -7,14 +7,15 @@ import (
 	"time"
 )
 
-// LEVER_CONTROL_RECHECK_INTERVAL's and LEVER_CONTROL_COMMAND_BURST's pins, the two
-// CONTROL knobs ADR 0012 adds.
+// LEVER_CONTROL_RECHECK_INTERVAL's, LEVER_CONTROL_COMMAND_BURST's and
+// LEVER_CONTROL_COMMAND_WINDOW's pins, the CONTROL knobs ADR 0012 adds.
 //
-// WHY A NEW FILE, on config_sweep_test.go's stated ground: the re-check interval and
-// the command burst belong to control sessions, and burying them in config_sweep_test.go
-// (the pairing-sweep pins) or config_test.go (the generic load and error tests) would
-// make them unfindable by anyone looking for "how long before a revoked Target loses
-// its stream". config_sweep_test.go holds the two PRESENCE keys; fakeEnv stays in
+// WHY A NEW FILE, on config_sweep_test.go's stated ground: the re-check interval,
+// command burst and command window belong to control sessions, and burying them in
+// config_sweep_test.go (the pairing-sweep pins) or config_test.go (the generic load
+// and error tests) would make them unfindable by anyone looking for "how long before a
+// revoked Target loses its stream" or "how fast may a Controller dispatch commands".
+// config_sweep_test.go holds the two PRESENCE keys; fakeEnv stays in
 // config_test.go and is shared, and nothing here duplicates it.
 //
 // The shape mirrors config_notify_test.go, which is the in-tree precedent for an INT
@@ -22,8 +23,8 @@ import (
 // zero-that-disables case, a Safe() render and the empty-value-keeps-the-default case.
 
 func TestLoadDefaultsForControl(t *testing.T) {
-	// THE BOOTS-WITH-NOTHING-CONFIGURED PROPERTY again, for both keys: an empty
-	// environment must load cleanly, and neither key is required, so AGENTS.md's
+	// THE BOOTS-WITH-NOTHING-CONFIGURED PROPERTY again, for all three control keys: an empty
+	// environment must load cleanly, and none of the keys is required, so AGENTS.md's
 	// "the server runs with no Postgres and no SMTP configured" survives this card.
 	cfg, err := load(fakeEnv(map[string]string{}))
 	if err != nil {
@@ -44,6 +45,12 @@ func TestLoadDefaultsForControl(t *testing.T) {
 	// Target, not a fleet.
 	if cfg.ControlCommandBurst != 10 {
 		t.Errorf("ControlCommandBurst = %d, want the default 10", cfg.ControlCommandBurst)
+	}
+
+	// ONE MINUTE, the refill window paired with the default burst. This is the
+	// duration half of the command budget: without it the burst has no rate.
+	if cfg.ControlCommandWindow != time.Minute {
+		t.Errorf("ControlCommandWindow = %v, want the default 1m", cfg.ControlCommandWindow)
 	}
 }
 
@@ -105,7 +112,7 @@ func TestLoadReadsTheControlCommandBurst(t *testing.T) {
 	}
 }
 
-// TestControlCommandIntervalMustBePositive is the rejection table for the one control
+// TestControlRecheckIntervalMustBePositive is the rejection table for the one control
 // duration, and the row that matters is zero.
 //
 // ZERO IS REJECTED, and the reading it would get is the fail-open one ADR 0012 argues
@@ -148,14 +155,47 @@ func TestControlRecheckIntervalMustBePositive(t *testing.T) {
 	}
 }
 
-// TestControlCommandBurstRejectsWhatItCannotUse is the int knob's rejection table, in
-// config_oidc_test.go's login-budget shape: a negative count is a typo and a
-// non-numeric one is not a count at all.
-//
-// A NEGATIVE BURST IS REFUSED rather than read as zero, because the loader's contract
-// is that an absent or empty variable keeps the default and a value it cannot use is
-// reported. Zero is the documented off switch and is accepted below; "-1" is someone
-// who meant to turn something off and typed a sign.
+func TestControlCommandWindowValidValue(t *testing.T) {
+	cfg, err := load(fakeEnv(map[string]string{"LEVER_CONTROL_COMMAND_WINDOW": "90s"}))
+	if err != nil {
+		t.Fatalf("load() returned an unexpected error: %v", err)
+	}
+	if cfg.ControlCommandWindow != 90*time.Second {
+		t.Errorf("ControlCommandWindow = %v, want 90s", cfg.ControlCommandWindow)
+	}
+	if cfg.ControlCommandBurst != 10 {
+		t.Errorf("ControlCommandBurst = %d after setting only the window, want the unrelated default 10",
+			cfg.ControlCommandBurst)
+	}
+}
+
+func TestControlCommandWindowRejectsWhatItCannotUse(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{"zero", "0"},
+		{"zero with a unit", "0s"},
+		{"negative", "-1m"},
+		{"garbage", "often"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := load(fakeEnv(map[string]string{"LEVER_CONTROL_COMMAND_WINDOW": tc.value}))
+			if err == nil {
+				t.Fatalf("load() with LEVER_CONTROL_COMMAND_WINDOW=%q returned nil error, want one", tc.value)
+			}
+			var cfgErr *Error
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("load() returned %T (%v), want a *Error naming the variable", err, err)
+			}
+			if cfgErr.Key != keyControlCommandWindow {
+				t.Errorf("the error names %q, want %q", cfgErr.Key, keyControlCommandWindow)
+			}
+		})
+	}
+}
+
 func TestControlCommandBurstRejectsWhatItCannotUse(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -221,15 +261,16 @@ func TestControlCommandBurstZeroDisablesIt(t *testing.T) {
 }
 
 func TestSafeRendersTheControlKeys(t *testing.T) {
-	// logStartup prints Safe() at Info on every boot, so both control numbers belong
+	// logStartup prints Safe() at Info on every boot, so the control values belong
 	// there: "how long before a revoked Target loses its held stream" is the re-check
-	// interval, and the burst is the number an operator turns when a Controller is
-	// throttled. A duration must never be masked in the redacted dump -- neither is a
-	// secret, and masking one would cost the only line an operator can paste into an
-	// incident thread.
+	// interval, the burst is the number an operator turns when a Controller is
+	// throttled, and the window is the refill period paired with that burst. A duration
+	// must never be masked in the redacted dump -- neither is a secret, and masking one
+	// would cost the only line an operator can paste into an incident thread.
 	cfg, err := load(fakeEnv(map[string]string{
 		"LEVER_CONTROL_RECHECK_INTERVAL": "2m",
 		"LEVER_CONTROL_COMMAND_BURST":    "3",
+		"LEVER_CONTROL_COMMAND_WINDOW":   "90s",
 	}))
 	if err != nil {
 		t.Fatalf("load() returned an unexpected error: %v", err)
@@ -245,6 +286,11 @@ func TestSafeRendersTheControlKeys(t *testing.T) {
 		t.Fatal("Safe() dropped LEVER_CONTROL_COMMAND_BURST, so the startup line cannot show it")
 	} else if got != "3" {
 		t.Errorf("Safe()[LEVER_CONTROL_COMMAND_BURST] = %q, want %q", got, "3")
+	}
+	if got, ok := safe["LEVER_CONTROL_COMMAND_WINDOW"]; !ok {
+		t.Fatal("Safe() dropped LEVER_CONTROL_COMMAND_WINDOW, so the startup line cannot show it")
+	} else if got != "1m30s" {
+		t.Errorf("Safe()[LEVER_CONTROL_COMMAND_WINDOW] = %q, want %q", got, "1m30s")
 	}
 
 	// And the defaults render the same way an empty environment reads. A zero burst
@@ -263,6 +309,10 @@ func TestSafeRendersTheControlKeys(t *testing.T) {
 		t.Errorf("Safe()[LEVER_CONTROL_COMMAND_BURST] = %q with an empty environment, want %q",
 			got, "10")
 	}
+	if got := def.Safe()["LEVER_CONTROL_COMMAND_WINDOW"]; got != "1m0s" {
+		t.Errorf("Safe()[LEVER_CONTROL_COMMAND_WINDOW] = %q with an empty environment, want %q",
+			got, "1m0s")
+	}
 }
 
 func TestEmptyControlKeysKeepTheDefault(t *testing.T) {
@@ -274,6 +324,7 @@ func TestEmptyControlKeysKeepTheDefault(t *testing.T) {
 	cfg, err := load(fakeEnv(map[string]string{
 		"LEVER_CONTROL_RECHECK_INTERVAL": "",
 		"LEVER_CONTROL_COMMAND_BURST":    "",
+		"LEVER_CONTROL_COMMAND_WINDOW":   "",
 	}))
 	if err != nil {
 		t.Fatalf("load() returned an unexpected error: %v", err)
@@ -285,5 +336,9 @@ func TestEmptyControlKeysKeepTheDefault(t *testing.T) {
 	if cfg.ControlCommandBurst != 10 {
 		t.Errorf("ControlCommandBurst = %d with empty values, want the default 10",
 			cfg.ControlCommandBurst)
+	}
+	if cfg.ControlCommandWindow != time.Minute {
+		t.Errorf("ControlCommandWindow = %v with empty values, want the default 1m",
+			cfg.ControlCommandWindow)
 	}
 }

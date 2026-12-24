@@ -94,22 +94,23 @@ var errControlStreamQueueFull = errors.New("control: the target's stream is open
 // without a second map.
 //
 // OUT IS BUFFERED and its capacity is controlStreamQueueDepth. The channel is written ONLY by
-// SendCommand, from a request goroutine that is not the stream's own handler, and read ONLY by
-// that handler's select loop.
+// SendCommand and SendFrame, from request goroutines that are not the stream's own handler, and
+// read ONLY by that handler's select loop.
 type controlStream struct {
 	// targetID is the device the stream belongs to. It is read by SendCommand to find
 	// the stream a command is addressed to, and it never changes after Open.
 	targetID string
-	// out carries the command's DATA — CommandEnvelope's JSON and nothing else —
-	// newest first out of the queue's order. A send is never blocking: a full queue
-	// is the refusal SendCommand reports.
+	// out carries the typed ControlFrame — the event name and the data payload
+	// together — newest first out of the queue's order. A send is never blocking: a full
+	// queue is the refusal SendCommand and SendFrame report.
 	//
-	// IT CARRIES DATA AND NOT A WHOLE SSE FRAME, and the difference is the double
-	// framing this field used to have. writeSSE is what puts `event:` and `data:` on
-	// the wire, so a queue that already held a frame made the handler frame it a
-	// SECOND time: the client read `data: event: command\ndata: {"id":…`, which is
-	// not a decodable CommandEnvelope. One framing, one place — the writer.
-	out chan string
+	// IT CARRIES A WHOLE TYPED FRAME, and the difference from the data-only queue
+	// this field used to have is the double-framing fix control.go's SendCommand
+	// header records: writeSSE is what puts `event:` and `data:` on the wire, so a
+	// queue that already held a frame made the handler frame it a SECOND time. One
+	// frame, one place — the registry builds ControlFrame{Event, Data}, the handler's
+	// writeSSE spells the SSE once.
+	out chan ControlFrame
 }
 
 // controlStreamRegistry is the open-stream registry: the streams this process is holding, and
@@ -148,7 +149,7 @@ func (r *controlStreamRegistry) Open(targetID string) (*controlStream, int64) {
 	if r == nil {
 		return nil, 0
 	}
-	stream := &controlStream{targetID: targetID, out: make(chan string, controlStreamQueueDepth)}
+	stream := &controlStream{targetID: targetID, out: make(chan ControlFrame, controlStreamQueueDepth)}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -241,7 +242,7 @@ func (r *controlStreamRegistry) SendCommand(ctx context.Context, targetID string
 		return false, fmt.Errorf("server: control stream registry: %w", err)
 	}
 
-	frame, err := controlCommandData(command)
+	frame, err := controlCommandFrame(command)
 	if err != nil {
 		return false, fmt.Errorf("server: control stream registry: %w", err)
 	}
@@ -294,37 +295,120 @@ func (r *controlStreamRegistry) SendCommand(ctx context.Context, targetID string
 	return false, nil
 }
 
-// controlCommandData renders one ledger row as the `command` event's DATA — the
-// CommandEnvelope's JSON, and nothing else.
+// controlCommandFrame renders one ledger row as the `command` event's typed
+// ControlFrame — the event name and CommandEnvelope's JSON together, and nothing
+// else.
 //
 // IT IS THE ONLY PLACE A COMMAND BECOMES WIRE, and it goes through control_wire.go's
 // CommandEnvelope rather than interpolating a string: the envelope is the payload a Controller
-// is allowed to receive, its four fields are ids and one vocabulary member, and marshalling is
-// what keeps a newline in any of them from terminating the data line early — the same
-// discipline closeRevoked applies to its fixed body.
+// is allowed to receive, its fields are ids, one vocabulary member and (when the command is an
+// answer) one validated decision, and marshalling is what keeps a newline in any of them from
+// terminating the data line early — the same discipline closeRevoked applies to its fixed body.
 //
-// IT RENDERS THE DATA AND NOT THE FRAME, and the split is the fix for a frame that was
+// IT RENDERS THE FRAME AND NOT THE SSE, and the split is the fix for a frame that was
 // written twice. This function used to return `event: command\ndata: <json>\n\n` and hand it
 // to the stream's queue, and the handler's writeSSE then wrapped that whole string in
 // `event: …\ndata: …` of its own — so the bytes a Target read began `event: command` INSIDE the
 // data line, before the JSON, and no CommandEnvelope decoder could read them. writeSSE is the
-// one place that spells SSE, this is the one place that spells the payload, and the event name
+// one place that spells SSE, this is the one place that builds ControlFrame, and the event name
 // reaches the wire from the vocabulary constant at the write site rather than from a formatter.
 //
 // The row carries no payload to leak, which is the never-store rule read from the other side:
-// the ledger has no column that could hold a prompt, so there is nothing here to redact.
-func controlCommandData(command store.CommandRow) (string, error) {
+// the ledger has no column that could hold a prompt, so there is nothing here to redact. The
+// Decision field rides only when the row is an answer, and it is validated at the relay before
+// the row is built — a value outside the closed pair never reaches this function.
+func controlCommandFrame(command store.CommandRow) (ControlFrame, error) {
 	body, err := json.Marshal(CommandEnvelope{
 		ID:           command.CommandID,
 		Verb:         command.Verb,
 		TargetID:     command.TargetID,
 		ControllerID: command.ControllerID,
+		Decision:     Decision(command.Decision),
 	})
 	if err != nil {
-		// Unreachable in practice — four string fields — and reported rather than
+		// Unreachable in practice — four string fields and one enum — and reported rather than
 		// papered over, because a frame that cannot be encoded must not be sent as a
 		// partial line.
-		return "", err
+		return ControlFrame{}, err
 	}
-	return string(body), nil
+	return ControlFrame{Event: EventCommand, Data: string(body)}, nil
+}
+
+// SendFrame hands one typed frame to every open stream for targetID that can take it, and
+// reports whether a stream was open at all.
+//
+// DATA IS TRUSTED-INTERNAL-ONLY. SendFrame validates Event against the closed event
+// vocabulary, but it does not constrain Data for CR/LF. Callers must pass JSON produced
+// by controlCommandFrame or another fixed server-side body, never request-supplied text;
+// writeSSE is the only place that spells the SSE framing.
+//
+// IT IS THE GENERALISED FORM OF SendCommand: SendCommand builds a CommandEnvelope and calls
+// this with EventCommand, and any future frame — a lease notice, a decision-request, a revoked
+// body — goes through the same path. The frame's event name is validated against the closed
+// five-event set BEFORE the queue is touched, so a sixth name is refused here rather than
+// written to a Client that cannot parse it.
+//
+// THE BOOL AND THE ERROR ARE SendCommand's TWO ANSWERS, unchanged: false with a nil error
+// means no stream was open (a STATE, the 202); an error means a stream was there and every
+// one of them was full (the 502). The scan and the send are one non-blocking attempt under
+// one lock, exactly as SendCommand's is, so a controlRelease landing between the two cannot
+// relabel a wedged Target as an offline one.
+//
+// ctx bounds the write only in the sense that a cancelled context is refused before the
+// channel is touched: a frame for a caller who has gone away is not worth a slot in anyone's
+// queue.
+func (r *controlStreamRegistry) SendFrame(ctx context.Context, targetID string, frame ControlFrame) (bool, error) {
+	if r == nil {
+		// No registry, no streams, nothing to deliver to. The honest answer is the
+		// same one a Target with no stream gets: recorded and undelivered.
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("server: control stream registry: %w", err)
+	}
+	if !IsControlEvent(frame.Event) {
+		// A frame whose event name is outside the closed five is a protocol change,
+		// not an addition: refuse it here, before the queue is touched, rather than
+		// writing a name a Client cannot parse.
+		return false, fmt.Errorf("server: control stream registry: %q is not one of the five "+
+			"control events", frame.Event)
+	}
+
+	// ONE LOCK, TWO ANSWERS, the same scan SendCommand performs: matched is "a stream
+	// for this Target exists", full is "every stream that matched refused the write".
+	// Both are read from the same hold, so a controlRelease between them cannot turn
+	// one into the other.
+	r.mu.Lock()
+	matched, full := false, false
+	for stream := range r.streams {
+		if stream.targetID != targetID {
+			continue
+		}
+		matched = true
+		select {
+		case stream.out <- frame:
+			r.mu.Unlock()
+			return true, nil
+		default:
+			// This stream is not reading. Keep looking: a second stream for the
+			// same Target may well be, and `full` is only the answer if EVERY
+			// match refused.
+			full = true
+		}
+	}
+	r.mu.Unlock()
+
+	if !matched {
+		// No stream was open for this Target, which is the 202: recorded and
+		// undelivered, a STATE rather than a failure.
+		return false, nil
+	}
+
+	// A stream WAS open and every one of them is full, which is a write this package
+	// could not make and therefore an error rather than a quiet nothing.
+	if matched && full {
+		return false, fmt.Errorf("server: control stream registry: target %q has a stream that "+
+			"is not reading: %w", targetID, errControlStreamQueueFull)
+	}
+	return false, nil
 }

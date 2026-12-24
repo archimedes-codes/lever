@@ -50,6 +50,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/ratelimit"
 )
 
@@ -274,7 +275,7 @@ func TestControlCommandOverRateIsA429CarryingRetryAfter(t *testing.T) {
 		t.Errorf("the ledger holds %d row(s) for a rate-refused command: step (3) refuses "+
 			"BEFORE step (4) records, so nothing is written", len(h.ledger.rows))
 	}
-	if keys := h.limiter.askedAbout(); len(keys) != 1 || keys[0] != controlDeviceA {
+	if keys := h.limiter.(*controlFakeLimiter).askedAbout(); len(keys) != 1 || keys[0] != controlDeviceA {
 		t.Errorf("the limiter was asked about %v, want exactly [%s]: the budget is "+
 			"per-CONTROLLER, and the target's id is not the key", keys, controlDeviceA)
 	}
@@ -459,15 +460,17 @@ func TestControlCommandReachesTheStreamsOwnChannel(t *testing.T) {
 		t.Fatalf("the Target's stream took %d frame(s), want 1: %q", len(frames), frames)
 	}
 	frame := frames[0]
-	// THE QUEUE CARRIES THE PAYLOAD AND NOT THE FRAME, and the assertion that the
-	// framing is right lives in control_wire_frame_test.go, which reads a real SSE
-	// socket. Checking the event name HERE is what let the double framing pass: the
-	// value in the queue used to already be `event: command\ndata: …`, writeSSE
-	// framed that again, and this pin stayed green on the way past.
-	if strings.Contains(frame, "event:") || strings.Contains(frame, "data:") {
-		t.Errorf("the queue carries %q, which already looks like an SSE frame: the "+
-			"channel holds the CommandEnvelope's DATA and writeSSE is the only place "+
-			"that spells `event:` and `data:`", frame)
+	// THE QUEUE CARRIES A TYPED ControlFrame, and the assertion that the framing
+	// is right lives in control_wire_frame_test.go, which reads a real SSE socket.
+	// The event name travels with the data in the frame itself.
+	if frame.Event != EventCommand {
+		t.Errorf("the queued frame's event is %q, want %q: the queue carries a typed "+
+			"ControlFrame, and the event name travels with the data", frame.Event, EventCommand)
+	}
+	if strings.Contains(frame.Data, "event:") || strings.Contains(frame.Data, "data:") {
+		t.Errorf("the frame's data carries %q, which already looks like an SSE frame: the "+
+			"channel holds the ControlFrame's DATA and writeSSE is the only place "+
+			"that spells `event:` and `data:`", frame.Data)
 	}
 	for _, want := range []string{
 		`"id":"cmd-wire"`,
@@ -475,16 +478,16 @@ func TestControlCommandReachesTheStreamsOwnChannel(t *testing.T) {
 		`"target_id":"` + controlDeviceB + `"`,
 		`"controller_id":"` + controlDeviceA + `"`,
 	} {
-		if !strings.Contains(frame, want) {
-			t.Errorf("the frame %q does not carry %s: R4 keys a command on the "+
-				"client-issued id, and the two ids are what scope it", frame, want)
+		if !strings.Contains(frame.Data, want) {
+			t.Errorf("the frame's data %q does not carry %s: R4 keys a command on the "+
+				"client-issued id, and the two ids are what scope it", frame.Data, want)
 		}
 	}
 	// THE NEVER-STORE RULE, read off the frame: there is no payload field to leak, so
-	// the envelope's four fields are the whole body.
-	if strings.Contains(frame, "prompt") {
-		t.Errorf("the frame %q carries a `prompt` field: the ledger and the wire both hold "+
-			"metadata only", frame)
+	// the envelope's fields are the whole body.
+	if strings.Contains(frame.Data, "prompt") {
+		t.Errorf("the frame's data %q carries a `prompt` field: the ledger and the wire both hold "+
+			"metadata only", frame.Data)
 	}
 }
 
@@ -607,5 +610,43 @@ func TestControlCommandIsSafeUnderConcurrentDispatch(t *testing.T) {
 		if err := <-errs; err != nil {
 			t.Error(err)
 		}
+	}
+}
+
+// TestControlCommandProductionRateLimiterEnforcesBurstAnd429 is the production wiring
+// pin: a REAL ratelimit.Memory (not the fake) built from a config.AttemptBudget with a
+// small burst enforces the bound and answers 429 with a Retry-After once the burst is
+// spent. This is the test that proves the production limiter — not just the fake —
+// actually throttles.
+func TestControlCommandProductionRateLimiterEnforcesBurstAnd429(t *testing.T) {
+	// A real limiter with a burst of 2 and a 30-second window: two commands are
+	// allowed, the third is refused with a Retry-After of about 30 seconds
+	// (within respondRetryAfter's 600-second cap, so the header is present).
+	realLimiter := ratelimit.New(config.AttemptBudget{Burst: 2, Interval: 30 * time.Second})
+
+	h, _ := newControlHarnessLogged(t, controlOverrides{
+		limiter: realLimiter,
+	})
+
+	// Two commands are allowed (202: no stream open, recorded and undelivered).
+	for i := 0; i < 2; i++ {
+		rec := h.postCommand(t, commandBody(fmt.Sprintf("cmd-burst-%d", i), controlDeviceB, "status"))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("command %d within the burst = %d, want 202 (body %q)", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	// The third is refused with 429 and a Retry-After.
+	rec := h.postCommand(t, commandBody("cmd-burst-3", controlDeviceB, "status"))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("the third command over the burst = %d, want 429 (body %q)", rec.Code, rec.Body.String())
+	}
+	if got := rec.Result().Header.Get("Retry-After"); got == "" {
+		t.Error("the 429 carries no Retry-After header: a refusal that says \"retry now\" " +
+			"is the opposite of a rate bound")
+	}
+	// The refused command is NOT recorded: step (3) refuses before step (4) records.
+	if _, ok := h.ledger.rows["cmd-burst-3"]; ok {
+		t.Error("the rate-refused command was recorded: step (3) must refuse BEFORE step (4) records")
 	}
 }

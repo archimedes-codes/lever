@@ -32,11 +32,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/presence"
 )
 
@@ -56,8 +58,10 @@ type controlHarness struct {
 	// streams is the REAL open-stream registry, empty unless a case opened one.
 	streams *controlStreamRegistry
 	// limiter is the injected rate seam, and it is NIL unless a case installed
-	// one: a nil field is the "no bound is applied" deployment state.
-	limiter *controlFakeLimiter
+	// one: a nil field is the "no bound is applied" deployment state. The type is
+	// the controlCommandRateLimiter interface so a case can install a real
+	// ratelimit.Memory as well as the fake.
+	limiter controlCommandRateLimiter
 	// log is the harness's log stream. The mutex inside it is what makes reading it
 	// safe while a stream a case opened may still be draining.
 	log *lockedBuffer
@@ -67,8 +71,10 @@ type controlHarness struct {
 // of arguments because a case wants one of them and not the others.
 type controlOverrides struct {
 	// limiter, when non-nil, is installed as Deps.Control.Rate. It is OPT-IN and the
-	// default is nil, which is the state a deployment with no budget is in.
-	limiter *controlFakeLimiter
+	// default is nil, which is the state a deployment with no budget is in. The type is
+	// the controlCommandRateLimiter INTERFACE, not *controlFakeLimiter, so a case can
+	// install a REAL ratelimit.Memory (the production limiter) as well as the fake.
+	limiter controlCommandRateLimiter
 	// recordErr, when set, makes every RecordCommand fail with it.
 	recordErr error
 	// markErr, when set, makes every MarkCommandDelivered fail with it.
@@ -78,6 +84,12 @@ type controlOverrides struct {
 	// noControl, when set, leaves Deps.Control unwired — the no-database deployment
 	// the 503 arm stands in for.
 	noControl bool
+	// production enables LEVER_ENV=prod and an HTTPS LEVER_BASE_URL for the
+	// pin-distribution guard. The request channel is still set independently by
+	// the test, so a plaintext request cannot pass merely by changing config.
+	production bool
+	// trustedProxies is the allowlist used by the real router middleware.
+	trustedProxies []netip.Prefix
 	// presenceTTL, when non-zero, is installed as Deps.Control.PresenceTTL — the
 	// field LEVER_PRESENCE_TTL lands in. ZERO IS THE DEFAULT and it is the default
 	// on purpose: a harness that filled a TTL of its own would hide the resolver's
@@ -140,7 +152,7 @@ func newControlHarnessLogged(t *testing.T, overrides controlOverrides) (*control
 	// holds for whichever of the two is read. The will is controlWillOffline, one of the
 	// three the beat handler's vocabulary accepts.
 	if _, err := h.presence.Beat(t.Context(), controlDeviceB, controlUserA, "studio-desktop",
-		controlWillOffline, time.Now(), controlTestSeedTTL); err != nil {
+		controlWillOffline, nil, nil, time.Now(), controlTestSeedTTL); err != nil {
 		t.Fatalf("seeding the live lease: %v", err)
 	}
 
@@ -170,7 +182,13 @@ func newControlHarnessLogged(t *testing.T, overrides controlOverrides) (*control
 	}
 
 	logger := slog.New(slog.NewJSONHandler(h.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	srv, err := New(testConfig(), logger, deps)
+	cfg := testConfig()
+	cfg.TrustedProxies = overrides.trustedProxies
+	if overrides.production {
+		cfg.Env = config.EnvProd
+		cfg.BaseURL = "https://lever.example.com"
+	}
+	srv, err := New(cfg, logger, deps)
 	if err != nil {
 		t.Fatalf("New() with the control surface wired returned an error: %v", err)
 	}
@@ -235,6 +253,24 @@ func (h *controlHarness) targets(t *testing.T, query string) *httptest.ResponseR
 	return h.requestTo(t, h.srv, http.MethodGet, controlTargetsPath+query, controlTestToken, "")
 }
 
+// beatWithRequest drives one beat with an already-built request, allowing a
+// test to set TLS state or proxy headers explicitly.
+func (h *controlHarness) beatWithRequest(t *testing.T, req *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.srv.Router().ServeHTTP(rec, req)
+	return rec
+}
+
+// targetsWithRequest drives one relist with an already-built request, allowing
+// a test to set TLS state or proxy headers explicitly.
+func (h *controlHarness) targetsWithRequest(t *testing.T, req *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.srv.Router().ServeHTTP(rec, req)
+	return rec
+}
+
 // postTo drives one POST through a named server's REAL router.
 func (h *controlHarness) postTo(t *testing.T, srv *Server, path, token, body string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -280,11 +316,12 @@ func (h *controlHarness) streamForTarget(t *testing.T, targetID string) *control
 }
 
 // drain returns every frame queued for a stream, which is how a case reads what step (5)
-// actually wrote rather than only that it wrote.
-func (h *controlHarness) drain(t *testing.T, stream *controlStream) []string {
+// actually wrote rather than only that it wrote. Each frame is a ControlFrame — the
+// event name and the data payload together.
+func (h *controlHarness) drain(t *testing.T, stream *controlStream) []ControlFrame {
 	t.Helper()
 
-	var frames []string
+	var frames []ControlFrame
 	for {
 		select {
 		case frame := <-stream.out:
@@ -314,7 +351,7 @@ func wedgeStream(t *testing.T, h *controlHarness, targetID string) {
 	}
 	for range controlStreamQueueDepth {
 		select {
-		case stream.out <- "a frame that will never be read":
+		case stream.out <- ControlFrame{Event: EventCommand, Data: "a frame that will never be read"}:
 		default:
 			// A queue that was already full is the state this fixture builds, so
 			// stopping here is correct rather than an error.

@@ -522,7 +522,95 @@ Named so it is not read as covered here.
 - **A revoked Target keeps a held stream open for up to 30 s.** That is the cost of Decision 2 and it
   is stated rather than buried. Anything that needs zero must make the check event-driven and inherit
   the three rejections above with it.
-- **Out of scope, named so it is not read as covered here:** the desktop companion card; the LAN tier
-  and any direct data path; presence eviction and TTLs; command-ledger retention; the mDNS stub; and
-  the notification queue's at-least-once semantics, which R4 deliberately does not extend to a
-  control channel.
+- **Out of scope, named so it is not read as covered here:** the desktop companion card; presence
+  eviction and TTLs; command-ledger retention; the mDNS stub; and the notification queue's
+  at-least-once semantics, which R4 deliberately does not extend to a control channel.
+
+## Addendum: versioned TLS SPKI pins in presence — R1–R4 and R3 are unchanged
+
+This addendum records the Lever half of pinned-TLS presence distribution. It adds a public-key
+digest to the authenticated presence lease; it does not add a credential, a device id in the beat
+body, a policy write, or a new authority rule. **R1–R4 and R3 are unchanged.**
+
+### The Target publishes `tls_spki_pin_sha256` at beat time
+
+`POST /v1/control/beat` accepts an optional `tls_spki_pin_sha256` string. Its exact format is
+`sha256:v1:` followed by 43 unpadded base64url characters encoding a 32-byte SHA-256 digest of the
+Target's TLS SubjectPublicKeyInfo. The prefix names both the algorithm and the wire version. Malformed,
+non-canonical, wrong-version, wrong-size, null, and oversized values are refused with **400**.
+`DisallowUnknownFields` and the existing will/LAN validation remain in force.
+
+The registry stores the raw digest on `presence.Lease` and defensively copies it on `Beat`, `Live`,
+and `LiveFor`, like `LANAddrs`. `GET /v1/control/targets` returns the same versioned string on each
+same-user target and omits the key when no pin was published. No device id or bearer token is added
+to either body.
+
+### Production distribution requires authenticated HTTPS
+
+In `LEVER_ENV=prod`, pin distribution requires an HTTPS `LEVER_BASE_URL` **and** an authenticated
+HTTPS request channel. Direct TLS is accepted. A reverse-proxy deployment must declare the proxy in
+`LEVER_TRUSTED_PROXIES`; only that peer may assert `X-Forwarded-Proto: https`. A spoofed header from
+an untrusted peer is ignored. A pin write over an unauthenticated channel is refused with **400**.
+An insecure production relist refuses a pin-bearing list with **400** rather than
+disclosing its pins; old no-pin leases remain readable.
+
+Old clients may omit the pin and remain backward-compatible. **Absence is not authorization for
+plaintext fallback.** A Target that supports TLS must always publish its pin, and a Controller that
+supports TLS must enforce the pin during the handshake before sending `Authorization`, refusing a
+missing or mismatched pin rather than connecting over plaintext. Lever does not generate or persist
+the Target's keypair and does not distribute device bearer tokens.
+
+### What this addendum does NOT decide
+
+The Target's key generation, persistence, HTTPS listener, and the Controller's handshake enforcement
+are companion-desktop work. This addendum records only Lever's lease and wire contract. It does not
+weaken R1/R3, the same-user scoping rule, the authenticated-device writer rule, or the existing
+control-session authority model.
+
+## Addendum: LAN-desktop wire hints and decision shape — R1–R4 and R3 are unchanged
+
+This addendum records two narrow widenings of the control surface, both of which were explicitly
+out of scope when this ADR was first written. **R1–R4 and R3 are unchanged**: this addendum only
+records wire hints and decision shape. Neither changes those authority rules; both are additions
+inside the existing vocabulary.
+
+### The Target declares `lan_addrs` at beat time
+
+**`POST /v1/control/beat` accepts an optional `lan_addrs` array** — at most 8 entries, each at most
+64 bytes, each a valid `host:port` whose port is decimal and in `1..65535`, and whose host is an
+RFC1918 IPv4 address, an IPv6 link-local address in `fe80::/10`, or an IPv6 ULA in `fd00::/8`.
+Public addresses, loopback-only addresses, IPv4 link-local (`169.254/16`), missing or non-numeric
+ports, and out-of-range ports such as `0` and `65536` are refused with **400**. The hints are stored
+on the presence lease and returned by `GET /v1/control/targets` as `lan_addrs` on each target.
+
+**Why this is narrow and why it is safe.** The LAN-direct tier is an optimisation that may silently
+not happen (`docs/research/remote-control-design.md`): two desktops on one subnet need no STUN, no
+TURN and no lever in the data path. The hints are the Target's own declaration of where it can be
+reached on a private network; lever does not use them to route anything in v1 — they are carried so
+a future LAN-direct card has somewhere to put them. The validation is strict because a Target that
+advertises a public or loopback address is advertising a path that cannot reach another machine, and
+the never-store rule read from the wire side: the lease holds ids, a vocabulary member and at most
+eight short strings, never a payload.
+
+**What this does NOT decide.** The LAN tier itself — any direct data path, any hole punching, any
+relay reservation — is still out of scope. The hints are a declaration, not a connection. ADR 0005's
+reopening trigger is not fired by this addendum.
+
+### The human's answer rides the stream as `CommandEnvelope.Decision`
+
+**`CommandEnvelope` gains an optional `decision` field** — one of the two validated members
+`{allow, reject}`, omitted when empty. It is carried so the Target can match the human's answer to
+the Permission prompt it is waiting on. The answer is validated against the closed pair at the relay
+(`cmd/lever`'s `decisionRelayAdapter`) before the row is built, so a value outside the pair never
+reaches the wire. It is **not persisted**: the ledger keeps metadata only (the file header's
+never-store rule), so the answer lives on the wire and in internal/web's own audit line.
+
+**Why this does not widen R1.** R1 excludes policy writes — an `option_id`, a rule deletion, an
+allowlist change. A decision from the closed pair `{allow, reject}` is none of those: it is the
+answer to a prompt, not a policy. The field is validated, never free-text, and never an option id.
+A wider wire is not additive and a narrower one is; this is a narrowing of what the wire could
+already carry (the verb `decision` was always there) made explicit so the Target does not have to
+infer the answer from the verb alone.
+
+**What this does NOT decide.** Whether a remote human may approve at all — the owner's fork R3
+records stays open. This addendum records the wire shape, not the policy.

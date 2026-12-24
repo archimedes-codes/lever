@@ -120,7 +120,7 @@ var _ web.PresenceReader = presenceRegistryAdapter{}
 // operator has to go looking for.
 //
 // IT RETURNS THE LOOP'S OWN ERROR, and the return value is what
-// runBackgroundSweepers' sixth goroutine sends on the channel its join reads. THE
+// runBackgroundSweepers' background goroutine sends on the channel its join reads. THE
 // FUNCTION USED TO RETURN NOTHING and its caller sent `sweepCtx.Err()` instead, which is
 // the same value by construction and a second place to get it wrong: the loop returns
 // ctx.Err() on every path, so sending the loop's own return says what actually happened
@@ -176,7 +176,7 @@ func runPresenceSweepLoop(ctx context.Context, logger *slog.Logger, registry pre
 		// THE ERROR IS ctx.Err() OF THE ctx THIS FUNCTION WAS GIVEN, AND run() derives that
 		// ctx from the caller's rather than taking it bare: the sweepers stop when run()
 		// stops, on every return path, and a caller's context that outlives run() would
-		// leave six goroutines waiting on a signal meant for the process.
+		// leave the background sweeper goroutines waiting on a signal meant for the process.
 		return ctx.Err()
 	}
 
@@ -327,34 +327,3 @@ func (a controlAuthorizerAdapter) deviceIsDrivable(ctx context.Context, userID, 
 
 // Compile-time pin: the adapter really is the seam internal/server declares.
 var _ server.ControlAuthorizer = controlAuthorizerAdapter{}
-
-// THE ONE GAP LEFT HERE IS ControlDeps.Rate — the control command budget — and the
-// paragraph exists because an unwired field in a composition root is invisible until
-// something answers 503 for it.
-//
-// ControlDeps.Rate — the control command budget. It needs a period as well as
-// LEVER_CONTROL_COMMAND_BURST, and internal/config has NO variable for the period:
-// config.AttemptBudget.Interval is "the minimum gap between attempts once Burst is
-// spent" and internal/config's own doc on ControlCommandBurst records that "nothing
-// in this package sets it for the control limiter … the pair that makes it a rate is
-// Task 7's to compose". Composing it means inventing a constant, which is the one
-// thing an acceptance criterion of this card forbids, and inventing an env var means
-// editing internal/config outside this card's file set. So the field is left NIL,
-// which server's own doc says means NO BOUND IS APPLIED and which agrees with the
-// reading LEVER_CONTROL_COMMAND_BURST=0 already has. ratelimit.Limiter would satisfy
-// internal/server's unexported controlCommandRateLimiter with NO adapter, and
-// building one is a one-line change the day the period exists.
-//
-// THE TWO THAT USED TO BE LISTED HERE ARE CLOSED, and they are named rather than
-// dropped so a reader of this paragraph's history can see what happened to them:
-//
-//   - ControlDeps.Streams now has an exported face — server.ControlStreams and
-//     server.NewControlStreams — so buildControlDeps fills it with the SAME registry
-//     internal/web's decision relay writes through, and the shutdown count and the
-//     stream route stopped disagreeing.
-//   - ControlDeps.PresenceTTL now exists, so cfg.PresenceTTL is filled rather than
-//     left to a package constant.
-//
-// What is left to close the one above is a period for the burst, and it belongs to
-// internal/config: a new LEVER_ variable, which is a board decision rather than a
-// wiring one.

@@ -99,7 +99,7 @@ func syncStorageSweeperFor(st store.Store) syncStorageSweeper {
 // `ALTER TABLE`, or a future card's repack swap. joinSweeper waits with no timeout
 // and run() holds `defer a.store.Close()` behind every join, so an unbounded probe
 // does not delay one sweep: it hangs the WHOLE background set at shutdown, because
-// all seven joins are serial. Every other sweeper here is safe without a deadline
+// all eight joins are serial. Every other sweeper here is safe without a deadline
 // because its work is a bounded statement; a probe blocked on a lock is not.
 //
 // Both halves are needed. WithoutCancel keeps the in-flight probe from being

@@ -121,6 +121,13 @@ func (a decisionRelayAdapter) RelayDecision(ctx context.Context, targetID, reque
 		TargetID:     targetID,
 		ControllerID: humanID,
 		Verb:         server.CommandVerbDecision,
+		// THE ANSWER ITSELF, carried on the row so controlCommandFrame can put it on
+		// the wire as CommandEnvelope.Decision. It was validated against the closed
+		// pair above, so the value that reaches the Target is one of {allow, reject}
+		// and never a free-text or an option id. It is NOT persisted: the ledger
+		// keeps metadata only, and the answer lives on the wire and in internal/web's
+		// own audit line.
+		Decision: string(answer),
 	}
 
 	delivered, err := a.streams.SendCommand(ctx, targetID, row)

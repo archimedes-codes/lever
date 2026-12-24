@@ -1,4 +1,4 @@
-// The three control-presence routes' cases, and the audit read that lives beside them.
+// The beat and release control-presence routes' cases.
 //
 // EVERY REQUEST GOES THROUGH srv.Router(), on controlHarness — the router-driven harness in
 // control_fake_test.go. The presence cases used to call the handler funcs directly with a device
@@ -25,11 +25,10 @@
 //     rule is structural rather than a check;
 //   - the will is stored VERBATIM and anything outside the three-word vocabulary is refused,
 //     from both sides;
-//   - the release drops the lease and answers 204 with no body, and a release for a device that
-//     never beat is STILL a 204, because a 404 would say whether one had;
-//   - the relist returns the caller's own live leases and nothing else, clamps a limit past the
-//     ceiling DOWN rather than refusing it, and refuses a non-positive one;
-//   - no credential reaches the log stream.
+//   - the beat and release write/drop the caller's own lease and answer with the
+//     lease window or 204;
+//   - no credential reaches the log stream. The relist and audit-read cases live
+//     in their matching route test files.
 package server
 
 import (
@@ -53,18 +52,6 @@ func controlBeatBody(will string) string {
 type controlBeatResponseForTest struct {
 	ExpiresAt time.Time `json:"expires_at"`
 	Will      string    `json:"will"`
-}
-
-// controlTargetsForTest is the relist's body as a client reads it.
-type controlTargetsForTest struct {
-	Targets []struct {
-		ID        string    `json:"id"`
-		Name      string    `json:"name"`
-		ExpiresAt time.Time `json:"expires_at"`
-		Will      string    `json:"will"`
-	} `json:"targets"`
-	Limit     int  `json:"limit"`
-	Truncated bool `json:"truncated"`
 }
 
 // TestControlBeatCreatesALeaseAndReturnsAnExpiry is the beat's whole contract in one
@@ -374,134 +361,6 @@ func TestControlReleaseForAnUnknownDeviceIsStillA204(t *testing.T) {
 	}
 }
 
-// TestControlTargetsReturnsOnlyLiveLeasesOwnedByTheCaller is the relist's whole
-// contract: the caller's own live leases, and nothing else.
-//
-// THREE TARGETS ARE SEEDED AND ONLY ONE SHOULD COME BACK. controlDeviceB is
-// controlUserA's and live (the harness beat it), controlDeviceLiveOwned is
-// controlUserA's and beat with a one-second TTL — so it has EXPIRED by the instant
-// the route reads — and controlDeviceC belongs to controlUserB. The expiry is driven
-// by a VALUE rather than by sleeping, which is the reason presence.Registry takes
-// `now` as an argument.
-func TestControlTargetsReturnsOnlyLiveLeasesOwnedByTheCaller(t *testing.T) {
-	h := newControlHarness(t)
-
-	// controlUserA's second Target, beat with a TTL that has already elapsed by the
-	// time the route reads the registry.
-	if _, err := h.presence.Beat(t.Context(), controlDeviceLiveOwned, controlUserA, "stale-tablet",
-		controlWillBusy, time.Now().Add(-controlTestStaleTTL), controlTestStaleTTL); err != nil {
-		t.Fatalf("seeding the expired lease: %v", err)
-	}
-	// controlUserB's Target, live and owned by someone else.
-	if _, err := h.presence.Beat(t.Context(), controlDeviceC, controlUserB, "other-house",
-		controlWillShutdown, time.Now(), time.Hour); err != nil {
-		t.Fatalf("seeding the other user's lease: %v", err)
-	}
-
-	rec := h.targets(t, "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /v1/control/targets = %d, want 200 (body %q)", rec.Code, rec.Body.String())
-	}
-
-	var body controlTargetsForTest
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("the targets body is not JSON: %v (%q)", err, rec.Body.String())
-	}
-
-	// The owner-scoping assertion, and it is an absence: another user's device must
-	// not appear under any spelling.
-	if strings.Contains(rec.Body.String(), controlDeviceC) {
-		t.Errorf("the relist returned %q, which belongs to %q: the owner comes from the "+
-			"context and from nothing else, so another household's Target cannot appear "+
-			"(body %q)", controlDeviceC, controlUserB, rec.Body.String())
-	}
-	// The expiry assertion, as an absence too.
-	if strings.Contains(rec.Body.String(), controlDeviceLiveOwned) {
-		t.Errorf("the relist returned %q, whose lease expired before the read: a lease is "+
-			"a claim about the future and an expired one is not evidence (body %q)",
-			controlDeviceLiveOwned, rec.Body.String())
-	}
-
-	if len(body.Targets) != 1 {
-		t.Fatalf("the relist returned %d target(s), want exactly 1 (the caller's own live "+
-			"one): %s", len(body.Targets), rec.Body.String())
-	}
-	got := body.Targets[0]
-	if got.ID != controlDeviceB {
-		t.Errorf("the relist returned id %q, want %q", got.ID, controlDeviceB)
-	}
-	if got.Name != "studio-desktop" {
-		t.Errorf("the relist returned name %q, want the name the lease carries", got.Name)
-	}
-	if got.Will != controlWillOffline {
-		t.Errorf("the relist returned will %q, want %q as recorded verbatim", got.Will, controlWillOffline)
-	}
-	if !got.ExpiresAt.After(time.Now()) {
-		t.Errorf("the relist returned an expiry of %s, which is in the past", got.ExpiresAt)
-	}
-	if body.Limit != controlDefaultLimit {
-		t.Errorf("limit = %d, want the default %d echoed back", body.Limit, controlDefaultLimit)
-	}
-	if body.Truncated {
-		t.Error("truncated = true for a one-target list: a client reading that would drop " +
-			"a Target that is merely past the page")
-	}
-}
-
-// TestControlTargetsIsTheRelistAndTheStreamIsAdditiveOverIt is ADR 0006 Decision 10's
-// surviving argument asserted as a shape rather than as prose.
-//
-// THE CLAIM IS THAT THE LIST IS COMPLETE WHEN `truncated` IS FALSE, and that a limit
-// past the number of live leases does not turn a full list into a partial one. A
-// client that reconnects its stream, or one that simply wants everything, reads this
-// route; if `truncated` could be wrong in either direction the relist would be worse
-// than no relist, because the client would trust it.
-func TestControlTargetsIsTheRelistAndTheStreamIsAdditiveOverIt(t *testing.T) {
-	h := newControlHarness(t)
-
-	rec := h.targets(t, "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /v1/control/targets = %d, want 200 (body %q)", rec.Code, rec.Body.String())
-	}
-	var body controlTargetsForTest
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("the targets body is not JSON: %v (%q)", err, rec.Body.String())
-	}
-	if body.Truncated {
-		t.Errorf("truncated = true for a list of %d: every live lease the caller owns is "+
-			"here, so nothing was cut", len(body.Targets))
-	}
-
-	// The ceiling is clamped DOWN rather than refused, and the response still says so
-	// through `limit` rather than by failing a working client.
-	clamped := h.targets(t, "?limit=1000000")
-	if clamped.Code != http.StatusOK {
-		t.Fatalf("a limit past the ceiling = %d, want 200 with the ceiling applied (body %q)",
-			clamped.Code, clamped.Body.String())
-	}
-	var clampedBody controlTargetsForTest
-	if err := json.Unmarshal(clamped.Body.Bytes(), &clampedBody); err != nil {
-		t.Fatalf("the clamped targets body is not JSON: %v (%q)", err, clamped.Body.String())
-	}
-	if clampedBody.Limit != controlRecentTargetsMax {
-		t.Errorf("limit = %d after clamping, want the ceiling %d", clampedBody.Limit, controlRecentTargetsMax)
-	}
-}
-
-// TestControlTargetsRefusesANonPositiveLimit is the one query failure, and it is
-// refused rather than clamped because there is no reading of "give me -5 leases" that
-// the caller would recognise as the one it meant.
-func TestControlTargetsRefusesANonPositiveLimit(t *testing.T) {
-	h := newControlHarness(t)
-
-	for _, query := range []string{"?limit=0", "?limit=-1", "?limit=many"} {
-		rec := h.targets(t, query)
-		if rec.Code != http.StatusBadRequest {
-			t.Errorf("%s = %d, want 400 (body %q)", query, rec.Code, rec.Body.String())
-		}
-	}
-}
-
 // TestControlPresenceLogsTheDeviceAndNeverACredential is the leak assertion, and it
 // is here rather than in the commands file because the presence routes are the ones a
 // device drives on a timer and therefore the ones whose log lines an operator reads
@@ -544,53 +403,173 @@ func TestControlPresenceLogsTheDeviceAndNeverACredential(t *testing.T) {
 	}
 }
 
-// TestControlRecentCommandsReturnsMetadataAndOnlyTheCallersOwn is the audit read's
-// two claims: metadata only, and owner-scoped.
-//
-// IT IS IN THIS FILE AND NOT IN handlers_control_commands_test.go, and the reason is
-// AGENTS.md's file-size rule rather than a subject argument: that file crossed the
-// 600-line tripwire while this card was writing it, and the rule says a file that
-// crosses it is split in the same commit that grows it. The subject split is along the
-// line the harness already draws — this file holds the cases that read the registry
-// and the shared doubles, that file holds the ones that drive the six-step order — and
-// an audit read is a read, which is the half this file is for.
-func TestControlRecentCommandsReturnsMetadataAndOnlyTheCallersOwn(t *testing.T) {
-	h := newControlHarness(t)
-
-	if rec := h.postCommand(t, commandBody("cmd-audit", controlDeviceB, "status")); rec.Code != http.StatusAccepted {
-		t.Fatalf("the dispatch = %d, want 202 (body %q)", rec.Code, rec.Body.String())
-	}
-
-	rec := h.getRecent(t, "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /v1/control/commands/recent = %d, want 200 (body %q)", rec.Code, rec.Body.String())
-	}
-
-	body := rec.Body.String()
-	// METADATA ONLY, asserted as an absence: the response may name the ids and the
-	// verb, and it must carry no payload field. `prompt` as a VERB is legal; a
-	// `prompt` VALUE is what the never-store rule forbids, and the body shape has no
-	// field for one.
-	for _, forbidden := range []string{"payload", "args", "text", "body", "output"} {
-		if strings.Contains(body, `"`+forbidden+`"`) {
-			t.Errorf("the audit response carries a %q field: the ledger holds metadata "+
-				"only, never a prompt or an argument", forbidden)
-		}
-	}
-	if !strings.Contains(body, `"verb":"status"`) {
-		t.Errorf("the audit response does not carry the recorded verb: %s", body)
-	}
-	if !strings.Contains(body, `"command_id":"cmd-audit"`) {
-		t.Errorf("the audit response does not carry the key: %s", body)
-	}
-	// Owner-scoped: the rows this returns are controlUserA's because the handler
-	// passed the CONTEXT's owner, and the fake filters on it.
-	if strings.Contains(body, controlUserB) {
-		t.Errorf("the audit response names another user's id: %s", body)
-	}
-}
-
 // controlPresenceNeedsAuth is the compile-time proof that the presence fixtures still
 // satisfy the interfaces the router's middleware asks of them. It is a var rather than a
 // test because a missing method is a compile error and a test would be slower to find it.
 var _ auth.TokenVerifier = (*controlVerifier)(nil)
+
+// TestControlBeatAcceptsValidPrivateLANHints is the happy path for the LAN hints:
+// a beat carrying RFC1918 IPv4, IPv6 link-local and IPv6 ULA host:port entries is
+// accepted, the lease stores them, and the relist returns them.
+func TestControlBeatAcceptsValidPrivateLANHints(t *testing.T) {
+	h := newControlHarness(t)
+
+	body := `{"will":"offline","lan_addrs":["192.168.1.10:8080","10.0.0.5:9090","[fe80::1]:8080","[fd00::1]:8080"]}`
+	rec := h.beat(t, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("a beat with valid private LAN hints = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	// The lease, read back out of the REAL registry, carries the hints.
+	lease, live, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, time.Now())
+	if err != nil {
+		t.Fatalf("LiveFor returned an error: %v", err)
+	}
+	if !live {
+		t.Fatal("the beat wrote no live lease")
+	}
+	if len(lease.LANAddrs) != 4 {
+		t.Errorf("the lease carries %d LAN hint(s), want 4: %v", len(lease.LANAddrs), lease.LANAddrs)
+	}
+	for _, want := range []string{"192.168.1.10:8080", "10.0.0.5:9090", "[fe80::1]:8080", "[fd00::1]:8080"} {
+		found := false
+		for _, got := range lease.LANAddrs {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("the lease does not carry %q: %v", want, lease.LANAddrs)
+		}
+	}
+
+	// The relist returns the hints too.
+	rec = h.targets(t, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("the relist = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "lan_addrs") {
+		t.Errorf("the relist body does not carry lan_addrs: %q", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "192.168.1.10:8080") {
+		t.Errorf("the relist body does not carry the hint 192.168.1.10:8080: %q", rec.Body.String())
+	}
+}
+
+// TestControlLANAddrsValidPortBoundaries pins both sides of the numeric port
+// contract without going through the router: 1 and 65535 are valid TCP ports,
+// while zero, 65536 and non-decimal spellings are not LAN hints.
+func TestControlLANAddrsValidPortBoundaries(t *testing.T) {
+	tests := []struct {
+		name string
+		addr string
+		want bool
+	}{
+		{"first port", "192.168.1.1:1", true},
+		{"last port", "[fd00::1]:65535", true},
+		{"zero port", "192.168.1.1:0", false},
+		{"port above range", "192.168.1.1:65536", false},
+		{"non-numeric port", "192.168.1.1:abc", false},
+		{"empty port", "192.168.1.1:", false},
+		{"garbage after bracketed IPv6", "[fd00::1]:evil:8080", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := controlLANAddrsValid([]string{tc.addr}); got != tc.want {
+				t.Errorf("controlLANAddrsValid(%q) = %v, want %v", tc.addr, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestControlBeatRejectsInvalidLANHints is the refusal table: public addresses,
+// loopback-only, IPv4 link-local, malformed host:port, oversized entries and too
+// many entries are all refused with 400, and no lease is written.
+func TestControlBeatRejectsInvalidLANHints(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"public IPv4", `{"will":"offline","lan_addrs":["8.8.8.8:53"]}`},
+		{"loopback IPv4", `{"will":"offline","lan_addrs":["127.0.0.1:8080"]}`},
+		{"IPv4 link-local", `{"will":"offline","lan_addrs":["169.254.1.1:8080"]}`},
+		{"loopback IPv6", `{"will":"offline","lan_addrs":["[::1]:8080"]}`},
+		{"public IPv6", `{"will":"offline","lan_addrs":["[2001:db8::1]:8080"]}`},
+		{"malformed host:port", `{"will":"offline","lan_addrs":["not-an-address"]}`},
+		{"missing port", `{"will":"offline","lan_addrs":["192.168.1.1"]}`},
+		{"non-numeric port", `{"will":"offline","lan_addrs":["192.168.1.1:abc"]}`},
+		{"empty port", `{"will":"offline","lan_addrs":["192.168.1.1:"]}`},
+		{"zero port", `{"will":"offline","lan_addrs":["192.168.1.1:0"]}`},
+		{"port above the TCP range", `{"will":"offline","lan_addrs":["192.168.1.1:65536"]}`},
+		{"bracketed IPv6 with a garbage port", `{"will":"offline","lan_addrs":["[fd00::1]:evil:8080"]}`},
+		{"signed port", `{"will":"offline","lan_addrs":["192.168.1.1:+80"]}`},
+		{"empty entry", `{"will":"offline","lan_addrs":[""]}`},
+		{"oversized entry", `{"will":"offline","lan_addrs":["` + strings.Repeat("a", 100) + `:80"]}`},
+		{"too many entries", `{"will":"offline","lan_addrs":["192.168.1.1:80","192.168.1.2:80","192.168.1.3:80","192.168.1.4:80","192.168.1.5:80","192.168.1.6:80","192.168.1.7:80","192.168.1.8:80","192.168.1.9:80"]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newControlHarness(t)
+			rec := h.beat(t, tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("a beat with %s = %d, want 400 (body %q)", tc.name, rec.Code, rec.Body.String())
+			}
+			// No lease is written.
+			_, live, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, time.Now())
+			if err != nil {
+				t.Fatalf("LiveFor returned an error: %v", err)
+			}
+			// The harness seeds a lease for controlDeviceB, not for the beat's device
+			// (controlDeviceA), so a refused beat must leave controlDeviceA with no
+			// lease at all.
+			if live {
+				t.Errorf("a refused beat (%s) still wrote a lease for the sending device", tc.name)
+			}
+		})
+	}
+}
+
+// TestControlBeatWithoutLANHintsIsAccepted is the other half of the optional field:
+// a beat with no lan_addrs key is accepted and the lease carries no hints. The key
+// is omitted from the relist response in that case (omitempty).
+func TestControlBeatWithoutLANHintsIsAccepted(t *testing.T) {
+	h := newControlHarness(t)
+
+	rec := h.beat(t, controlBeatBody(controlWillOffline))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("a beat with no lan_addrs = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	lease, live, err := h.presence.LiveFor(t.Context(), controlTargetDeviceID, time.Now())
+	if err != nil {
+		t.Fatalf("LiveFor returned an error: %v", err)
+	}
+	if !live {
+		t.Fatal("the beat wrote no live lease")
+	}
+	if len(lease.LANAddrs) != 0 {
+		t.Errorf("the lease carries %d LAN hint(s), want 0: %v", len(lease.LANAddrs), lease.LANAddrs)
+	}
+
+	// The relist omits the key when there are no hints.
+	rec = h.targets(t, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("the relist = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+		t.Fatalf("the relist body is not JSON: %v", err)
+	}
+	targets, ok := decoded["targets"].([]any)
+	if !ok || len(targets) == 0 {
+		t.Fatalf("the relist has no targets: %q", rec.Body.String())
+	}
+	first, ok := targets[0].(map[string]any)
+	if !ok {
+		t.Fatalf("the first target is not a JSON object: %q", rec.Body.String())
+	}
+	if _, present := first["lan_addrs"]; present {
+		t.Errorf("the relist carries lan_addrs for a lease with no hints: the key must be omitted, not null or empty: %q", rec.Body.String())
+	}
+}

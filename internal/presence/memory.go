@@ -18,12 +18,11 @@ import (
 // guarantee can see in one place that the map holds pointers and the reads dereference
 // them.
 //
-// Per entry the *Lease is about 112 bytes -- DeviceID, UserID and Name are three
-// strings at 16 bytes each for pointer plus length, and ExpiresAt is another 24 --
-// plus the map slot. One lease per paired Target is a few kilobytes for a household
-// and for an operator's whole fleet, so unlike the claim budget's per-address set
-// this one needs no eviction of its own to stay affordable: it is bounded by the
-// device count, and an expired lease is removed by Sweep rather than by a size cap.
+// Per entry the *Lease is about 136 bytes -- DeviceID, UserID and Name are three
+// strings at 16 bytes each for pointer plus length, ExpiresAt is another 24,
+// and TLSSPKIPin and LANAddrs are two slice headers. The exact size is not a
+// contract; the bounded device count and Sweep, not a per-lease size cap, keep
+// this registry affordable.
 type Memory struct {
 	mu     sync.Mutex
 	leases map[string]*Lease
@@ -43,18 +42,24 @@ func New() *Memory {
 // Beat records or refreshes the lease for deviceID at now, extending it by ttl and
 // returning the new ExpiresAt. See Registry.Beat for the interface contract.
 //
-// A refresh rewrites ALL FIVE fields rather than only ExpiresAt, and that is
+// A refresh rewrites ALL SEVEN fields rather than only ExpiresAt, and that is
 // load-bearing rather than a convenience: the beat IS the authenticated request, so
-// a refresh carries the current owner and the current name and the registry cannot
-// drift away from devices. A lease whose owner was rewritten underneath it is the
-// tailscale#3297 failure this package exists to refuse.
+// a refresh carries the current owner, the current name, the current TLS pin and the
+// current LAN hints, and the registry cannot drift away from devices. A lease whose
+// owner was rewritten underneath it is the tailscale#3297 failure this package exists
+// to refuse.
+//
+// tlsSPKIPin and lanAddrs are COPIED into the lease on the way in, so the caller's
+// slices cannot be mutated into registry state after the beat returns. A nil or empty
+// value records a lease with no pin or LAN hints, which reads exactly like a Target
+// that declared none.
 //
 // A zero or negative ttl is NOT clamped to a minimum and is not an error. It records
 // a lease whose ExpiresAt is at or before now, so the device immediately reads as
 // not reachable -- which is the honest answer for a beat that carries no time, and
 // clamping it to some default would be this package inventing a detection window
 // nobody asked for. It does not panic, and it does not fail open.
-func (m *Memory) Beat(ctx context.Context, deviceID, userID, name, will string, now time.Time, ttl time.Duration) (time.Time, error) {
+func (m *Memory) Beat(ctx context.Context, deviceID, userID, name, will string, tlsSPKIPin []byte, lanAddrs []string, now time.Time, ttl time.Duration) (time.Time, error) {
 	// Checked before the map is touched, so a beat whose context is already dead
 	// writes nothing: a request that is already over must not leave a lease behind.
 	if err := ctx.Err(); err != nil {
@@ -67,6 +72,11 @@ func (m *Memory) Beat(ctx context.Context, deviceID, userID, name, will string, 
 		Name:      name,
 		ExpiresAt: now.Add(ttl),
 		Will:      will,
+		// BOTH SLICES ARE COPIED: a lease handed out from Live or LiveFor must
+		// not share a backing array with the caller's slices, or a caller that
+		// mutated its own value after the beat would be mutating registry state.
+		TLSSPKIPin: append([]byte(nil), tlsSPKIPin...),
+		LANAddrs:   append([]string(nil), lanAddrs...),
 	}
 
 	m.mu.Lock()
@@ -112,7 +122,13 @@ func (m *Memory) Live(ctx context.Context, userID string, now time.Time) ([]Leas
 		if !l.isLiveAt(now) {
 			continue
 		}
-		live = append(live, *l)
+		// THE COPY IS THE POINT: a lease handed out must not share its TLSSPKIPin
+		// or LANAddrs backing arrays with registry state, or a caller that mutated
+		// either slice would be mutating the registry.
+		copied := *l
+		copied.TLSSPKIPin = append([]byte(nil), l.TLSSPKIPin...)
+		copied.LANAddrs = append([]string(nil), l.LANAddrs...)
+		live = append(live, copied)
 	}
 	m.mu.Unlock()
 
@@ -137,8 +153,12 @@ func (m *Memory) LiveFor(ctx context.Context, deviceID string, now time.Time) (L
 	l, ok := m.leases[deviceID]
 	var out Lease
 	if ok {
-		// Copied out so the caller cannot reach registry state through the value.
+		// Copied out so the caller cannot reach registry state through the value,
+		// and both slices are copied too: a caller that mutated its own value
+		// after the beat would otherwise be mutating registry state.
 		out = *l
+		out.TLSSPKIPin = append([]byte(nil), l.TLSSPKIPin...)
+		out.LANAddrs = append([]string(nil), l.LANAddrs...)
 	}
 	m.mu.Unlock()
 

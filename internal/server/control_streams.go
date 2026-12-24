@@ -81,6 +81,12 @@ type ControlStreams interface {
 	// (the 502) — come from ONE scan under ONE lock, so a release landing between
 	// them cannot relabel a wedged Target as an offline one.
 	SendCommand(ctx context.Context, targetID string, command store.CommandRow) (bool, error)
+	// SendFrame hands one typed ControlFrame to the open stream for targetID, and
+	// reports whether a stream was open at all. It is the generalised form of
+	// SendCommand: the frame's event name is validated against the closed five-event
+	// set before the queue is touched, so a sixth name is refused here rather than
+	// written to a Client that cannot parse it.
+	SendFrame(ctx context.Context, targetID string, frame ControlFrame) (bool, error)
 	// Open records that one stream started for targetID and returns its handle and the
 	// count INCLUDING it.
 	//
@@ -154,12 +160,13 @@ var _ ControlStreams = (*controlStreamRegistry)(nil)
 type Stream interface {
 	// Out is the channel the stream's framed events are read from. It is buffered, it is
 	// never closed by the registry (controlRelease only removes the handle), and reading
-	// it is the caller's to bound.
-	Out() <-chan string
+	// it is the caller's to bound. Each value is a ControlFrame — the event name and the
+	// data payload together — which is exactly what the stream handler's writeSSE writes.
+	Out() <-chan ControlFrame
 }
 
 // Out returns the channel this stream's frames are read from.
-func (s *controlStream) Out() <-chan string { return s.out }
+func (s *controlStream) Out() <-chan ControlFrame { return s.out }
 
 // The registry's handles really are the narrowed face above, so a rename of the channel
 // field fails here rather than at a reader.

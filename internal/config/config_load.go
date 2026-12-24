@@ -139,6 +139,12 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 		// drives one Target, not a fleet. Zero disables the control command limiter,
 		// matching a zero ClaimBurst or LoginBurst.
 		ControlCommandBurst: 10,
+		// ONE MINUTE, the refill period of the control command budget. It is the
+		// AttemptBudget.Interval half of the pair (Burst, Window): ten commands at
+		// once, then one per minute. Zero is refused by the loader because it would
+		// disable the budget, which is the fail-open reading the control surface
+		// cannot afford. See config_load_control.go for the key and its registration.
+		ControlCommandWindow: defaultControlCommandWindow,
 		// AN HOUR, AND IT IS THE TABLE SWEEPER'S CADENCE AND NOT THE IN-MEMORY ONE'S. The
 		// two subjects in this file are 15s (a presence lease, which goes stale in seconds)
 		// and 5s (an outbox tick, which is a latency floor), while the two TABLE sweeps are
@@ -526,16 +532,21 @@ func load(lookup func(string) (string, bool)) (*Config, error) {
 	// limit" -- precisely the failure that package exists to prevent -- and this key
 	// offers zero only because the read site can say what it means.
 	l.field(keyControlCommandBurst, func(v string) error {
-		n, err := strconv.Atoi(v)
+		n, err := parseControlCommandBurst(v)
 		if err != nil {
-			return fmt.Errorf("must be a whole number of commands")
-		}
-		if n < 0 {
-			return fmt.Errorf("must not be negative, or 0 to disable the control command budget")
+			return err
 		}
 		cfg.ControlCommandBurst = n
 		return nil
 	})
+
+	// LEVER_CONTROL_COMMAND_WINDOW, the refill period of the control command
+	// budget. It is registered through config_load_control.go's
+	// registerControlCommandWindow, which keeps the control family's new key
+	// beside its own constant and default rather than in the middle of this
+	// general loader. Zero is refused: a zero interval would disable the budget,
+	// which is the fail-open reading the control surface cannot afford.
+	registerControlCommandWindow(l, cfg)
 
 	// LEVER_STORAGE_STAT_INTERVAL — the storage tripwire's probe period. THE
 	// keyPairingSweepInterval SHAPE, `d <= 0` and NOT the claim-interval shape's `d < 0`,

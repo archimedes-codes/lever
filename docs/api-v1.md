@@ -11,7 +11,7 @@ json-schema'` over the repo finds exactly one hit, a research note that mentions
 generator would be a toolchain for a document no code reads, and the settled four-direct-dependency
 count in `AGENTS.md` would move for nothing. **The executable half of the contract is the tests**, and
 the key-set assertions are the ones to trust when this file and the code disagree:
-`TestCurrentDeviceCarriesExactlyFourKeys` is the idiom, decoding a response into
+`TestCurrentDeviceCarriesExactlyFiveKeys` is the idiom, decoding a response into
 `map[string]json.RawMessage` rather than a struct, because **a struct cannot notice a key it has no
 field for**. Its settings siblings are `TestSettingsGetCarriesExactlyThreeKeys` and
 `TestSettingsPutCarriesExactlyTwoKeys`.
@@ -341,11 +341,11 @@ front of the handler can still answer one; see below this section's status table
 
 **Request.** No body and no parameters. `Authorization: Bearer <token>` is the whole request.
 
-**Response — exactly four keys**, asserted by `TestCurrentDeviceCarriesExactlyFourKeys`, which also
-asserts `revoked_at` and `id` are ABSENT by name:
+**Response — exactly five keys**, asserted by `TestCurrentDeviceCarriesExactlyFiveKeys`, which also
+asserts `revoked_at` is ABSENT by name:
 
 ```json
-{"name":"my laptop","created_at":"2026-12-14T01:52:00Z","last_used_at":"2026-12-14T02:10:31Z","owner_id":"usr_9f2c1a"}
+{"id":"dev_7c2a","name":"my laptop","created_at":"2026-12-14T01:52:00Z","last_used_at":"2026-12-14T02:10:31Z","owner_id":"usr_9f2c1a"}
 ```
 
 `last_used_at` is `null` when the device has never been seen since lever started recording it, and it
@@ -365,7 +365,7 @@ the assertion is non-vacuous.
 
 | Status | Body | When |
 | --- | --- | --- |
-| **200 OK** | the four keys above | The caller's own row. |
+| **200 OK** | the five keys above | The caller's own row. |
 | **401 Unauthorized** | `{"error":"invalid token"}` | The credential is missing, malformed, unknown, or belongs to a revoked device. The message is fixed: a revoked token and a never-minted one are the same answer, and the 401 path's header is pinned unchanged by `TestUnauthorizedHeaderIsUnchangedByScope` (a bare `WWW-Authenticate: Bearer`, no attributes). |
 | **500 Internal Server Error** | `{"error":"the device could not be read"}` | A driver failure or a cancelled context. Never a 401. |
 | **503 Service Unavailable** | `{"error":"device management is unavailable: no database is configured"}` | No database, so `Deps.Devices` is nil. |
@@ -1019,7 +1019,7 @@ no records" for a caller whose corpus exists.
 A paired device tells its owning human that a session has a question or finished. **The body carries
 one key and the recipient is never in it**: the address is the owner's own OIDC email of record,
 resolved from `devices.user_id` of the authenticating device's row in SQL, so the route is
-self-scoped by construction exactly as sections 4 to 11 are — and a device cannot choose who is
+self-scoped by construction exactly as sections 4 to 10 are — and a device cannot choose who is
 notified, nor write a word of the message, under lever's own `From:`.
 
 **Request.** `Authorization: Bearer <token>` and a JSON object with exactly one key. Unknown keys are
@@ -1224,12 +1224,12 @@ without a breaking change. They are quoted here because the sections below lean 
 | --- | --- | --- |
 | **R1** | A Controller sends **decisions, never policy**. The vocabulary contains **no** operation that writes a rule, edits Beyond-boundary policy, changes a Trusted Space flag or alters an allowlist. Not "restricted" — **absent**. | `control_wire.go`: the answer is a closed two-member enum with no `option_id`, and `TestControlVocabularyHasNoPolicyWriteField` walks every exported field in the package by reflection and fails on one named `OptionID`, `Policy`, `Rule` or `Allowlist`. |
 | **R2** | **A dropped connection is a deny.** ACP v2's normative rule: an error response is not approval, and neither is a connection that ends before the Client answers. | Nothing in the tree may look like a pending answer; the ledger is a record and not a spool, and a stream that ends writes a fixed `revoked` frame rather than promising a retry. |
-| **R3** | **Only a human session may answer a Permission prompt.** A device token proves a machine, not a person: `auth.Device` is exactly `{ID, Name, Scope, UserID}` and carries nothing about who holds it. | Section 19: `POST /v1/control/decisions` answers **403** on this side, and the route that accepts is `POST /control/decisions` on the website, behind `RequireHumanSession` — **not under `/v1`, and therefore not in this file's scope**. |
+| **R3** | **Only a human session may answer a Permission prompt.** A device token proves a machine, not a person: `auth.Device` is exactly `{ID, Name, Scope, UserID}` and carries nothing about who holds it. | Section 20: `POST /v1/control/decisions` answers **403** on this side, and the route that accepts is `POST /control/decisions` on the website, behind `RequireHumanSession` — **not under `/v1`, and therefore not in this file's scope**. |
 | **R4** | **At-most-once, keyed, never auto-retried.** Every command carries a client-issued id the stream echoes. Ordering across the two connections is lever's to guarantee, and **a Controller must not infer ordering from arrival** — a command POST and the event stream are separate TCP connections. | `internal/store/store_control.go` and `0010_control_commands.sql`: the key is recorded BEFORE the dispatch, so a crash between the two leaves a row with an `accepted_at` and no `delivered_at` — the **unknown** state, visible rather than re-runnable. |
 
 **The delivery guarantee is the OPPOSITE of the notification queue's, and the two status codes are
-where a reader meets the difference.** Section 11's queued route answers `202` for "queued, with
-bounded delivery attempts and a duplicate window on a worker crash" (ADR 0009). Section 12's probe
+where a reader meets the difference.** Section 12's queued route answers `202` for "queued, with
+bounded delivery attempts and a duplicate window on a worker crash" (ADR 0009). Section 13's probe
 never answers `202`: it sends synchronously and has no durable queue retry. These control routes
 answer `202` for "recorded, and nothing will deliver it" (R4), and the reason the two cannot share a
 semantics is ADR 0009's own: the producer→queue leg *can* be idempotent while the worker→channel leg
@@ -1260,7 +1260,7 @@ addition, because a Controller that does not know a name has to guess whether it
 | `event:` | Payload | Written when |
 | --- | --- | --- |
 | *(a comment, `: control stream open`)* | — | Once, at open. An SSE COMMENT and not an event, so the opening line does not add a sixth name to the vocabulary. |
-| `command` | `CommandEnvelope` — `{"id","verb","target_id","controller_id"}` | A recorded command reached this Target's stream (section 18's step (5)). |
+| `command` | `CommandEnvelope` — `{"id","verb","target_id","controller_id"}` plus an optional `"decision"` | A recorded command reached this Target's stream (section 18's step (5)). The optional `decision` field carries the human's validated `{allow, reject}` answer when the command is an answer to a Permission prompt; it is omitted when empty, so a plain command carries exactly the four fields it always did. |
 | `revoked` | `RevokedBody` — `{"message":"the control session was closed: the target was revoked or could not be re-checked"}` | Exactly once, immediately BEFORE the stream closes. **The order is the rule**: R2 makes a connection that ends before the Client answer a deny, and a Controller that cannot tell "revoked" from "the network blinked" has to guess. The body names WHICH check did not pass in NEITHER case, because revoked and uncheckable are one answer and naming the cause would tell a Controller when lever's database was down. |
 | `lease` | — | **Declared in the vocabulary and NOT written by any code in this tree today.** The presence notice carries no body — `GET /v1/control/targets` is the relist primitive and is where leases are read — but no handler writes the frame. A Controller must not wait for it. |
 | `event` | — | Declared, likewise unwritten: the generic lever-side state change. Its body would be a fixed id rather than a payload, for the never-store rule's reason. |
@@ -1271,12 +1271,16 @@ rather than leaving a reader to discover it from a `grep`: `handlers_control_str
 `writeSSE` call sites are the whole of it, and `TestControlEventNamesAreTheClosedSet` pins the five
 NAMES while saying nothing about which ones are written.
 
-**The frames carry ids and vocabulary members, and nothing else.** `CommandEnvelope`'s four fields
-are a key, a verb and two ids; `DecisionEnvelope`'s two are ids. **There is no prompt text, no tool argument,
+**The frames carry ids and vocabulary members, and nothing else.** `CommandEnvelope`'s fields
+are a key, a verb, two ids and — when the command is an answer — one validated decision from the
+closed pair `{allow, reject}`; `DecisionEnvelope`'s two are ids. **There is no prompt text, no tool argument,
 no tool result and no raw error text on this stream, and that is not a truncation**: ADR 0012's
 never-store rule forbids the ledger from holding them, and a stream that carried one would be the one
 channel in the tree that could refute lever's "the server holds ciphertext" posture. A human reads
-the prompt where the session is running; lever carries the fact that one is waiting.
+the prompt where the session is running; lever carries the fact that one is waiting. The decision
+answer itself rides the stream as `CommandEnvelope.Decision` — validated against the closed pair at
+the relay before the row is built, never persisted to the ledger (metadata-only audit), and never a
+free-text or an option id.
 
 **Two bounds end the stream, and NEITHER IS A LISTENER CLOSING.**
 
@@ -1338,10 +1342,11 @@ a **400**, so the writer rule is held by the body's shape rather than by a branc
 delete. A beat that could name another device would make the writer anyone, which is the
 `tailscale#3297` failure `internal/presence`'s header exists to refuse.
 
-**Request.** `Authorization: Bearer <token>` and a JSON object with exactly one key:
+**Request.** `Authorization: Bearer <token>` and a JSON object with one required key and two
+optional keys:
 
 ```json
-{"will":"offline"}
+{"will":"offline","lan_addrs":["192.168.1.10:8080","[fe80::1]:8080"],"tls_spki_pin_sha256":"sha256:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
 ```
 
 - `will` is one of THREE fixed words — `offline` ("this Target is merely away"), `busy` ("it is here
@@ -1349,8 +1354,32 @@ delete. A beat that could name another device would make the writer anyone, whic
   point**: a free-text will pushes the interpretation onto whoever reads the lease, which is exactly
   the guessing the will exists to avoid. `busy` is the one a Controller most needs before it offers a
   prompt, because "here and occupied" is a different fact from "not here".
+- `lan_addrs` is **OPTIONAL** — at most 8 entries, each at most 64 bytes, each a valid `host:port`
+  whose port is decimal and in `1..65535`, and whose host is an RFC1918 IPv4 address, an IPv6 link-local address in
+  `fe80::/10`, or an IPv6 ULA in `fd00::/8`. Public addresses, loopback-only addresses, IPv4 link-local (`169.254/16`),
+  a missing or non-numeric port, and out-of-range ports such as `0` and `65536` are refused with **400**. The hints are
+  the Target's own declaration for a LAN-direct data path (ADR 0012's wire-hints addendum); the LAN tier is an optimisation
+  that may silently not happen, so a lease without hints reads exactly like one whose Target declared none. The hints are
+  returned by `GET /v1/control/targets` as `lan_addrs` on each target.
+- `tls_spki_pin_sha256` is **OPTIONAL** and is the Target's versioned TLS
+  SubjectPublicKeyInfo pin. The exact wire format is `sha256:v1:` followed by
+  **43 unpadded base64url characters** encoding a **32-byte SHA-256 digest**.
+  The algorithm and version are part of the prefix; a new algorithm or encoding
+  requires a new prefix. `null`, another version, padded or non-canonical
+  base64, and values with the wrong decoded size are refused with **400**. The
+  pin is a public-key digest, **never a device bearer token**. In production a
+  pin may be written or returned only when `LEVER_BASE_URL` is HTTPS **and** the
+  request reached lever over an authenticated HTTPS channel: direct TLS, or
+  `X-Forwarded-Proto: https` from a peer in `LEVER_TRUSTED_PROXIES`. A spoofed
+  forwarding header is not trusted. In production, a pin-bearing target is refused with **400** on
+  an unauthenticated relist rather than disclosed; old no-pin targets remain readable. Old clients
+  that omit the field remain accepted; **absence does not authorize a Controller to fall back to
+  plaintext**. A TLS-capable Controller must enforce the pin during the handshake and refuse a
+  missing or mismatched pin.
 - The body is bounded at **`maxControlBodyBytes` = 512**, one bound for every control route rather
-  than one per route, and 512 is `maxNotificationBodyBytes`' number: the largest body on this surface
+  than one per route. An oversized `tls_spki_pin_sha256` value is a field validation error and
+  answers **400** instead of the shared body-limit **413**; other over-limit control bodies keep
+  the existing **413** behavior. 512 is `maxNotificationBodyBytes`' number: the largest body on this surface
   is a command's at roughly 150 bytes with generous indentation. **It is deliberately small enough
   that a body carrying a PROMPT would not fit**, which is the never-store rule enforced at the wire
   rather than only argued in a comment.
@@ -1390,9 +1419,11 @@ in `internal/server` would outlive the registry it swept.
 | --- | --- | --- |
 | **200 OK** | `{"expires_at":…,"will":…}` | The lease was written or refreshed. The degrade order is the tree's and it is STATEMENT ORDERED: nil control surface (503), the defensive 401, the self check, then the will, then the body — so a caller cannot make lever parse a payload it is going to refuse. `TestControlBeatCreatesALeaseAndReturnsAnExpiry` pins the write and the expiry. |
 | **400 Bad Request** | `{"error":"the beat must carry a \"will\" of \"offline\", \"busy\" or \"shutdown\""}` | `will` is absent, empty, or outside the three members. The vocabulary is named IN the message on purpose: a client sending a fourth word needs to know it is outside a closed set, and "the will is required" alone would read as though any string were welcome. |
+| **400 Bad Request** | `{"error":"\"tls_spki_pin_sha256\" must be \"sha256:v1:\" followed by 43 unpadded base64url characters encoding a 32-byte SHA-256 digest"}` | The pin is present but malformed, has the wrong algorithm/version/encoding, or has the wrong decoded size. An oversized pin is also a 400; the ordinary shared body bound still answers 413 for other over-limit control bodies. |
+| | `{"error":"TLS pin distribution requires an authenticated HTTPS Lever base URL in production"}` | A production beat tries to write a pin over plaintext HTTP or through an untrusted forwarding assertion. No lease is written. |
 | | `{"error":"the request body must be a JSON object of known fields"}` | The body is absent, unparseable, not an object, carries trailing data or an UNKNOWN KEY — including a `device_id`. ONE message for all of them, on section 12's stated rule. |
 | **401 Unauthorized** | the middleware's, or `{"error":"a device token is required"}` from the handler's defensive arm | As elsewhere; the handler's arm is unreachable through the router and is kept because a zero `Device{}` would write a lease for the empty device id. |
-| **413 Payload Too Large** | `{"error":"the control request is too large"}` | The body crosses 512 bytes. **413 and not 400**, on the notifications' stated ground that a body over the bound is a distinct client fact — and the 413 carries a body, which is why `http.MaxBytesReader` is handed a NIL response writer: the writer argument would ask the connection to CLOSE on overflow, and a closed connection would make that body undeliverable. |
+| **413 Payload Too Large** | `{"error":"the control request is too large"}` | The body crosses 512 bytes **and is not an oversized pin**: an oversized pin is instead a field validation 400 above. On the notifications' stated ground that a body over the bound is a distinct client fact — and the 413 carries a body, which is why `http.MaxBytesReader` is handed a NIL response writer: the writer argument would ask the connection to CLOSE on overflow, and a closed connection would make that body undeliverable. |
 | **500 Internal Server Error** | `{"error":"the control request could not be completed"}` | `presence.Registry.Beat` failed. Its only real error is the REQUEST CONTEXT's, checked before the map is touched, so every arm is a cancelled client — but it is still not swallowed, because **a beat that failed to land has NO lease behind it** and answering 200 would be a claim the registry cannot support. The log line carries the error's TYPE and none of its text. |
 | **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | `Deps.Control` is not ready, answered as the handler's FIRST statement so a deployment with no database spends no work on parsing. ONE constant shared with every other control route in sections 15 to 19, because it is ONE deployment fact reported wherever it arises. |
 
@@ -1457,7 +1488,7 @@ scripts.
 **Response — three keys**, and **an envelope rather than a bare array**:
 
 ```json
-{"targets":[{"id":"…","name":"my other laptop","expires_at":"2026-12-14T09:31:00Z","will":"busy"}],
+{"targets":[{"id":"…","name":"my other laptop","expires_at":"2026-12-14T09:31:00Z","will":"busy","lan_addrs":["192.168.1.10:8080"],"tls_spki_pin_sha256":"sha256:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}],
  "limit":100,"truncated":false}
 ```
 
@@ -1466,6 +1497,12 @@ scripts.
 - `expires_at` is when this lease stops being evidence, and `name` is the device name **as `internal/presence` COPIED IT AT THE LAST BEAT** — the registry stores a copy rather than looking the
   row up, because the website's devices page has no store of its own, so a rename shows at the next
   beat and that lag is the stated price of the page having no database.
+- `tls_spki_pin_sha256` is present when the Target published a pin at its last
+  beat and is omitted for old leases. It uses the same versioned format as the
+  beat. In production, a relist received over an unauthenticated channel answers
+  **400** when any visible target carries a pin; no pin is disclosed, and old
+  no-pin targets remain readable. This is a distribution safeguard, not
+  authorization for plaintext fallback.
 - **`truncated` is why this is an envelope and not a list.** A bare array would answer a truncated
   list as though it were complete, which is the one failure a relist exists to avoid: a client that
   read `[]` or a short list as "nothing is live" would drop a Target that is merely past the page.
@@ -1908,14 +1945,14 @@ control surface's. Read a bullet as covering only the surface it names.
   waits for `lease`, `event` or `decision-request` is waiting for a frame nothing sends. They are
   declared because **a vocabulary cannot be widened later for free**, and the count of five is the
   count ADR 0012 records rather than a claim about traffic.
-- **The control command limiter is NOT WIRED, and the absence is a filed gap rather than an
-  oversight.** `ControlDeps.Rate` is left nil by `cmd/lever`'s `buildControlDeps`, because the
-  limiter needs a PERIOD as well as `LEVER_CONTROL_COMMAND_BURST` and no config key supplies one —
-  so **step (3) is skipped and the 429-with-`Retry-After` row in section 18's table cannot arise on a
-  default deployment.** What DOES apply is step (0)'s bound of 32 recorded-but-undelivered commands per
-  controller, which is a package constant rather than a knob. `LEVER_CONTROL_COMMAND_BURST` is parsed,
-  bounded and rendered in `README.md`'s table today and reaches no collaborator; a reader who sets it
-  and sees no effect is not misreading the docs.
+- **The control command limiter is wired by the composition root.** `cmd/lever`'s `buildApp` builds
+  one limiter from `LEVER_CONTROL_COMMAND_BURST` and `LEVER_CONTROL_COMMAND_WINDOW`, passes it to
+  `buildControlDeps` for `ControlDeps.Rate`, and stores the same value for `run()` to hand to the
+  background sweeper. The default pair is burst 10 over a one-minute window; a non-positive burst
+  disables the limiter for a hand-built `Config`, while `config.Load` refuses a negative burst and
+  a non-positive window. Step (3)'s 429-with-`Retry-After` row in section 18's table is therefore a
+  live production path, not only a handler-level test arm. Step (0)'s separate bound of 32
+  recorded-but-undelivered commands per controller remains a package constant.
 - **A dropped connection is a deny, and the cost of that rule is on the Controller.** lever departs
   from the durable-first precedent on purpose and says so: **a Controller whose connection blinks
   after answering has answered NOTHING and must answer again**, because R4 makes a command
@@ -1940,7 +1977,7 @@ control surface's. Read a bullet as covering only the surface it names.
 | --- | --- |
 | The claim status taxonomy and its four store sentinels | `internal/server/handlers_pairing.go`, `internal/server/handlers_pairing_test.go` |
 | The claim attempt budget and its 429 | `internal/server/claim_budget.go`, `internal/server/claim_budget_test.go` |
-| The device routes' four-key body and the absent keys | `internal/server/handlers_devices.go`, `TestCurrentDeviceCarriesExactlyFourKeys` |
+| The device routes' five-key body and the absent keys | `internal/server/handlers_devices.go`, `TestCurrentDeviceCarriesExactlyFiveKeys` |
 | The 204 with no body | `internal/server/respond.go` (the 204 arm), `cmd/lever/devices_test.go` end to end |
 | The settings key sets, headers and the conditional GET | `internal/server/handlers_settings.go`, `internal/server/handlers_settings_test.go` |
 | 428 / 400 / 413 request validation | `internal/server/settings_put_validation_test.go` |
@@ -2046,9 +2083,9 @@ database. The two exceptions are the ledger's own SQL, which is integration-gate
 route, which is proved in `internal/web/handlers_control_decisions_test.go` and is **not** part of
 this file's contract (section 20). `TestControlCommandOverRateIsA429CarryingRetryAfter` reads
 `Retry-After` off `rec.Result().Header` rather than off the recorder's code, which is the mistake
-`respondRetryAfter`'s doc exists to prevent — but note that the test wires a limiter the composition
-root does not, so it proves the handler's arm and not the deployment's (see the "not a guarantee"
-bullet above).
+`respondRetryAfter`'s doc exists to prevent. The production composition root also builds and shares
+that limiter through `ControlDeps.Rate` and the background sweeper; this handler test proves the
+route's refusal arm, while `cmd/lever`'s wiring tests prove the shared-limiter construction.
 
 | The seven control routes' registrations and their flat patterns, and the seven current scope values | `internal/server/routes.go` (`routeControl`), `internal/server/scope_resolver.go` (`routeScopes` — the source for the current values, which remain `{auth.ScopeDevice}` and are NOT widened by ADR 0014), `internal/server/scope_resolver_test.go` (`TestEveryProtectedRouteHasADeclaredScope`'s pinned list — **nineteen** method+path rows, the claim route being unauthenticated — for PRESENCE, and `TestUndeclaredRouteScopeTableHasNoWebEntries`) |
 | **The closed event vocabulary (five names) and that only `command` and `revoked` are written** | `internal/server/control_wire.go`, `TestControlEventNamesAreTheClosedSet`, and the two `writeSSE` call sites in `internal/server/handlers_control_stream.go` |
@@ -2061,7 +2098,7 @@ bullet above).
 | **A command to a non-live Target is a 409 and not a queue entry** | `TestControlCommandToANonLiveTargetIsA409AndNotAQueueEntry`, step (2) of `handleControlCommand` |
 | "Not yours" and "not found" are ONE answer | `TestControlCommandToAnotherUsersTargetIsTheSameAnswerAsAMissingOne`, `controlNotYoursMessage` |
 | Same key with identical content is a replay; same key with different content is a **409** | `TestControlCommandRepeatsTheSameKeyOnceAndRecordsItOnce`, `TestControlCommandRepeatsTheSameKeyWithADifferentVerbIsRefused`, `store.ErrCommandConflict` |
-| The 429 carries `Retry-After` read off the RESPONSE, and the ledger holds no row | `TestControlCommandOverRateIsA429CarryingRetryAfter` (`rec.Result().Header`), `respondRetryAfter`'s own doc — and note `cmd/lever` wires no limiter today, so this proves the handler's arm |
+| The 429 carries `Retry-After` read off the RESPONSE, and the ledger holds no row | `TestControlCommandOverRateIsA429CarryingRetryAfter` (`rec.Result().Header`), `respondRetryAfter`'s own doc; `cmd/lever` builds the production limiter from `LEVER_CONTROL_COMMAND_BURST` and `LEVER_CONTROL_COMMAND_WINDOW` and shares it with the sweeper |
 | No stream open is a **202** with the key still recorded; a failed write is a **502** and not a 202 | `TestControlCommandWithNoStreamIsA202AndTheKeyStaysRecorded`, `TestControlCommandToAnUnreadableStreamIsA502AndNotA202` |
 | The outstanding-command bound is 32 per CONTROLLER and is not an outbox | `internal/server/control_commands_bound.go`, `TestControlCommandBoundRefusesAnUnacknowledgedBacklog`, `TestControlCommandIsSafeUnderConcurrentDispatch` |
 | A body that could carry a payload is refused | `TestControlCommandRefusesABodyThatCouldCarryAPayload`, `maxControlBodyBytes` = 512, `decodeControlBody`'s `DisallowUnknownFields` |
@@ -2074,6 +2111,6 @@ bullet above).
 | **`POST /v1/control/decisions` answers 403 on the device-token side, with and without a database** | `internal/server/handlers_control_decisions_denied.go`, `TestControlDecisionsIsForbiddenForADeviceToken` |
 | **The route that ACCEPTS is `POST /control/decisions`, behind `RequireHumanSession`, and it is NOT under `/v1`** | `internal/web/routes.go` (`controlDecisionPath`), `internal/web/handlers_control_decisions.go`, `TestControlDecisionIsNotAPathUnderV1`, `TestControlDecisionUndeliveredIsAConflictAndNotAnApproval`, `TestControlDecisionRelayFailureIsABadGateway` |
 | **The two paths are one rename apart and the shadow is silent** | both handlers' headers, `TestControlDecisionIsNotAPathUnderV1`, and `internal/web/render_test.go`'s route-count pin — chi does not panic on a duplicate method+pattern (MEASURED) |
-| The four config keys and where each one lands, including the one that reaches no collaborator | `internal/config/config_load.go`, `cmd/lever/presence_control_deps.go` (`buildControlDeps`), `README.md`'s variable table |
+| The five config keys and where each one lands | `internal/config/config_load.go`, `cmd/lever/presence_control_deps.go` (`buildControlDeps`), `README.md`'s variable table |
 | **The lease TTL is the CONFIGURED one and not a constant** | `ControlDeps.controlPresenceTTL`, `TestControlBeatUsesTheConfiguredPresenceTTL` (a 5 m value reaches the registry), `TestControlBeatWithNoConfiguredPresenceTTLUsesFortyFiveSeconds` (an unset one is the documented 45 s), `TestBuildControlDepsIsZeroWithoutADatabase` (`cmd/lever`, the field is filled from config) |
 | **The registry ticks at `LEVER_PRESENCE_SWEEP_INTERVAL`, and the package derives no period of its own** | `cmd/lever`'s `runPresenceSweepLoop`, `TestRunPresenceSweepLoopSweepsAtTheConfiguredInterval`, `internal/presence/deleted_sweeper.go` (what was removed and why) |

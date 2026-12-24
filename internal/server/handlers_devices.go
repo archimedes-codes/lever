@@ -78,6 +78,11 @@ const (
 // lever can actually supply. Adding a fifth means a precedent that has something
 // lever does not, not a tidier response.
 type currentDeviceResponse struct {
+	// ID is the devices.id primary key of this device. It is IDENTITY, never a
+	// credential — auth.Device.ID's own doc says it is safe to log beside Name —
+	// and it is read from the AUTHENTICATING device's context value, in the same
+	// place Name and OwnerID are read from, not from a second store query.
+	ID string `json:"id"`
 	// Name is the device's human-supplied label.
 	Name string `json:"name"`
 	// CreatedAt is when the device paired, RFC 3339.
@@ -135,6 +140,7 @@ func (s *Server) handleCurrentDevice(w http.ResponseWriter, r *http.Request) {
 	switch { //nolint:staticcheck // QF1002: the tagged-switch rewrite is the same program with a keyword, and is not taken here — see the note at the end of handleCurrentDevice.
 	case err == nil:
 		respondJSON(w, http.StatusOK, currentDeviceResponse{
+			ID:         device.ID,
 			Name:       current.Name,
 			CreatedAt:  current.CreatedAt,
 			LastUsedAt: current.LastUsedAt,

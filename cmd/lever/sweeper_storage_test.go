@@ -480,7 +480,7 @@ func TestSweepStorageStatReportsTheSentinelTripwireAsUnknownRatherThanAsTrue(t *
 // behind any ACCESS EXCLUSIVE holder — a `VACUUM FULL sync_records`, a `REINDEX TABLE`, an
 // `ALTER TABLE`, or a future card's repack swap. joinSweeper waits with NO timeout, and
 // run() holds `defer a.store.Close()` behind every join, so an unbounded probe does not
-// delay one sweep: it hangs the WHOLE background set at shutdown, because all seven joins
+// delay one sweep: it hangs the WHOLE background set at shutdown, because all eight joins
 // are serial. Every other sweeper in the set is safe without a deadline because its work
 // is a bounded statement; a probe blocked on a lock is not.
 //
