@@ -7,25 +7,25 @@
 // PostgreSQL or SMTP. A missing or invalid value yields a typed *Error naming
 // the offending variable; this package never calls os.Exit or panic.
 //
-// This file holds the control-session environment keys: LEVER_CONTROL_COMMAND_
-// WINDOW and the control family's loader registrations, split out of
-// config_load.go when that file crossed AGENTS.md's 600-line tripwire.
+// This file holds only the control-session command-window key and the command
+// burst parser, split out of config_load.go when that file crossed AGENTS.md's
+// 600-line tripwire. The other control keys' registrations remain in
+// config_load.go.
 //
 // THE SEAM IS THE SUBJECT, not the line count: config_load.go's load() names
-// every variable it accepts, and the control family (presence TTL, presence
-// sweep, re-check interval, command burst, and now the command window) has its
-// own defaults and its own validation shape — durations that refuse zero, an int
+// every variable it accepts, and the command window and command burst have their
+// own defaults and validation shapes — a duration that refuses zero and an int
 // that accepts zero as "disabled". This file holds the command window's key,
 // default and registration, plus the command burst parser used by config_load.go;
 // the other control keys' registrations remain in config_load.go.
 //
 // WHAT STAYS IN config_load.go: the general defaults literal entries for the
-// control keys (they are part of the one Config literal load() builds), and the
-// other key families. What moves HERE: the key constants for the control
-// window, the default, and the loader registration for LEVER_CONTROL_COMMAND_
-// WINDOW. The other four control keys stay in config_load.go because they were
-// already there and the file is not being re-arranged beyond what the new key
-// needs.
+// control keys (they are part of the one Config literal load() builds), the
+// other control keys' registrations, and the other key families. What moves HERE:
+// the command window's key constant, default and loader registration, plus the
+// command burst parser. The other control keys stay in config_load.go because
+// they were already there and the file is not being rearranged beyond what these
+// two pieces need.
 package config
 
 import (

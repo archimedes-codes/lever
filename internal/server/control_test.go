@@ -456,7 +456,7 @@ func TestControlStreamRoutePatternSurvivesTheHandlerIsTheOnechiRecycles(t *testi
 	}
 }
 
-// TestControlSendFrameRefusesA SixthEvent is the closed-set pin for SendFrame: a frame
+// TestControlSendFrameRefusesASixthEvent is the closed-set pin for SendFrame: a frame
 // whose event name is outside the five ADR 0012 records is refused before the queue is
 // touched, because a Client that does not know a name has to guess whether it is an
 // instruction.
