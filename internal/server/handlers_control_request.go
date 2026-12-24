@@ -15,21 +15,16 @@
 //
 //   - THE SUBJECT IS THE REQUEST, not the lease. Nothing here reads a lease, a ledger or a
 //     stream: it answers "was this request well-formed, and if not what status and what log
-//     line". Presence's three routes and the command routes ask the same questions of their
-//     bodies, so they share the answer.
+//     line". The control routes ask the same questions of their bodies, so they share the answer.
 //   - THE ?limit= RULES LIVE IN ONE PARSER AND ONE ROUTE RE-STATES NOTHING. Both
 //     ?limit= routes go through controlLimitFromQuery, which holds absent-is-the-default
 //     and non-positive-is-refused; the CALLER owns its own ceiling and clamps over the
 //     ceiling DOWN, in two lines on top. What must not drift is the rules, and two
 //     callers of one parser body is what makes that a fact rather than an agreement
 //     between two readers.
-//   - WHAT STAYS IN THE PRESENCE FILE is the presence subject and its own vocabulary: the will's
-//     three words, controlWillIsVocabulary, the four wire types, the beat, the goodbye, the
-//     relist, and controlTargetsLimit — the other of the two ?limit= callers, kept here
-//     because its ceiling and sign check are the lease route's own policy, so it reads
-//     beside the route that asks it. It reads controlLimitFromQuery rather than restating
-//     it: the three rules used to be written twice, once here and once inline, and the
-//     inline copy is gone.
+//   - WHAT STAYS IN THE TARGETS FILE is the relist: its wire types, handler,
+//     ceiling and controlTargetsLimit. The beat/release subject stays in
+//     handlers_control_presence.go.
 //   - WHAT STAYS IN THE COMMANDS FILE is the dispatch subject: the verb set, the two command wire
 //     types, that route's message block, the outstanding bound and the fail-closed ownership
 //     helper.
@@ -46,6 +41,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,7 +59,7 @@ import (
 // MEASURED, the sharing is two callers and not one: `grep -rn "controlLimitFromQuery("
 // internal/server/*.go | grep -v '^.*://'` finds this definition plus
 // handlers_control_recent.go's controlRecentCommandsLimit and
-// handlers_control_presence.go's controlTargetsLimit — three hits, one definition, two
+// handlers_control_targets.go's controlTargetsLimit — three hits, one definition, two
 // callers. An earlier version of this doc said "both control routes share" while
 // controlTargetsLimit re-implemented the same three rules inline, which made the sentence
 // false and left the rules written twice; the inline copy is now gone, so the claim is the
@@ -129,6 +125,10 @@ func parseControlInt(value string) (int, error) {
 // that a body over the bound is a distinct client fact and folding it into a 400
 // hides a version skew behind a syntax error.
 func respondControlDecodeError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errControlTLSSPKIPinInvalid) || errors.Is(err, errControlTLSSPKIPinTooLarge) {
+		respondError(w, http.StatusBadRequest, controlTLSSPKIPinRequiredMessage)
+		return
+	}
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
 		respondError(w, http.StatusRequestEntityTooLarge, controlTooLargeMessage)
@@ -136,6 +136,39 @@ func respondControlDecodeError(w http.ResponseWriter, err error) {
 	}
 	respondError(w, http.StatusBadRequest, controlMalformedBodyMessage)
 }
+
+// decodeControlBeatBody reads the beat's bounded body. The pin has its own exact
+// length rule: an oversized pin is a malformed field and must answer 400, while
+// the shared control-body bound still answers 413 for other oversized bodies.
+// The pre-scan is bounded by the shared control limit; it never retains or
+// logs the request body beyond that bound.
+func decodeControlBeatBody(body io.ReadCloser, target any) error {
+	limited := http.MaxBytesReader(nil, body, maxControlBeatBodyBytes)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) && bytes.Contains(data, []byte("tls_spki_pin_sha256")) {
+			return errControlTLSSPKIPinTooLarge
+		}
+		return err
+	}
+	decoded := json.NewDecoder(bytes.NewReader(data))
+	decoded.DisallowUnknownFields()
+	if err := decoded.Decode(target); err != nil {
+		return fmt.Errorf("server: decode control body: %w", err)
+	}
+	if decoded.More() {
+		return fmt.Errorf("server: decode control body: %w", errTrailingControlData)
+	}
+	return nil
+}
+
+// maxControlBeatBodyBytes is the SAME bound as the other control routes. The
+// beat decoder reads at most this many bytes so an oversized pin can be
+// classified without weakening the existing body contract.
+const maxControlBeatBodyBytes = maxControlBodyBytes
+
+var errControlTLSSPKIPinTooLarge = errors.New("server: TLS pin is too large")
 
 // decodeControlBody reads one bounded body into target, refusing everything the
 // control surface's contract does not allow.

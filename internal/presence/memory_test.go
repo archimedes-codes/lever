@@ -21,7 +21,7 @@ const defaultTTL = 30 * time.Second
 // not have to be read four times. It returns the new ExpiresAt.
 func beat(t *testing.T, m *Memory, deviceID, userID, name, will string, now time.Time, ttl time.Duration) time.Time {
 	t.Helper()
-	expiresAt, err := m.Beat(t.Context(), deviceID, userID, name, will, nil, now, ttl)
+	expiresAt, err := m.Beat(t.Context(), deviceID, userID, name, will, nil, nil, now, ttl)
 	if err != nil {
 		t.Fatalf("Beat(%q, %q, %+v) = %v, want a nil error", deviceID, userID, now.Sub(now), err)
 	}
@@ -275,7 +275,7 @@ func TestReleaseRemovesTheLease(t *testing.T) {
 
 	// And a released device can beat again: Release removes the lease, it does not
 	// retire the device.
-	if _, err := m.Beat(t.Context(), deviceID, "usr_1", "target", "", nil, now, defaultTTL); err != nil {
+	if _, err := m.Beat(t.Context(), deviceID, "usr_1", "target", "", nil, nil, now, defaultTTL); err != nil {
 		t.Fatalf("Beat() after Release = %v, want a nil error", err)
 	}
 	if _, live, err := m.LiveFor(t.Context(), deviceID, now); err != nil {
@@ -407,7 +407,7 @@ func TestBeatRefusesADeadContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if _, err := m.Beat(ctx, deviceID, "usr_1", "target", "", nil, now, defaultTTL); !errors.Is(err, context.Canceled) {
+	if _, err := m.Beat(ctx, deviceID, "usr_1", "target", "", nil, nil, now, defaultTTL); !errors.Is(err, context.Canceled) {
 		t.Errorf("Beat() with a cancelled context = %v, want context.Canceled", err)
 	}
 

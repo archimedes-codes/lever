@@ -50,9 +50,15 @@ import (
 	"time"
 )
 
+const (
+	// TLSSPKIPinSize is the decoded length of a SHA-256 SubjectPublicKeyInfo
+	// digest: 32 bytes. A nil slice means the Target published no pin.
+	TLSSPKIPinSize = 32
+)
+
 // Lease is one Device's claim to be reachable.
 //
-// It carries six fields and deliberately does NOT carry an online flag or a
+// It carries seven fields and deliberately does NOT carry an online flag or a
 // "last seen" timestamp: a lease is a claim about the future, and both of the other
 // two would be a claim about the past that this package's whole subject forbids.
 type Lease struct {
@@ -85,6 +91,21 @@ type Lease struct {
 	// of carrying it is that lever never has to infer what a sudden absence meant:
 	// the device said so in advance, while it was still reachable.
 	Will string
+	// TLSSPKIPin is the versioned SHA-256 digest of the Target's TLS
+	// SubjectPublicKeyInfo. It is the raw 32-byte digest, not the JSON wire
+	// string: internal/presence is a stdlib-only leaf and the registry stores
+	// what the authenticated beat handler validated. A nil slice means the
+	// Target published no pin. The slice is DEFENSIVELY COPIED on the way in
+	// and on the way out, like LANAddrs, so a caller cannot reach registry
+	// state through a lease it was handed.
+	//
+	// Presence of this field is a transport security assertion made by the
+	// Target, not a credential and not proof that a Controller used it. A
+	// Controller that supports TLS must enforce it during the handshake and
+	// must refuse a missing or mismatched pin rather than fall back to
+	// plaintext.
+	TLSSPKIPin []byte
+
 	// LANAddrs are the Target's own host:port hints for a LAN-direct data path,
 	// declared at beat time. They are OPTIONAL and may be empty: the LAN tier is
 	// an optimisation that may silently not happen (docs/research/remote-control-design.md),
@@ -118,10 +139,13 @@ type Registry interface {
 	// it records a lease that is already expired, which reads as "not reachable"
 	// and is the honest answer for a beat that carries no time. See Memory.Beat.
 	//
+	// tlsSPKIPin is the Target's raw SHA-256 SubjectPublicKeyInfo digest, copied
+	// into the lease. It may be nil for a pre-pin client. The caller validates
+	// and decodes the wire value; the registry stores and copies the bytes.
 	// lanAddrs are the Target's LAN-direct host:port hints, copied into the lease.
 	// They may be empty. The caller validates them; the registry copies the slice
 	// so a caller cannot reach registry state through it.
-	Beat(ctx context.Context, deviceID, userID, name, will string, lanAddrs []string, now time.Time, ttl time.Duration) (time.Time, error)
+	Beat(ctx context.Context, deviceID, userID, name, will string, tlsSPKIPin []byte, lanAddrs []string, now time.Time, ttl time.Duration) (time.Time, error)
 	// Release drops a lease immediately, for a graceful goodbye.
 	//
 	// This is the ONLY path in the package that removes a lease on someone's

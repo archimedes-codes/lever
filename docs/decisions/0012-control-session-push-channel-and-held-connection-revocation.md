@@ -526,6 +526,47 @@ Named so it is not read as covered here.
   eviction and TTLs; command-ledger retention; the mDNS stub; and the notification queue's
   at-least-once semantics, which R4 deliberately does not extend to a control channel.
 
+## Addendum: versioned TLS SPKI pins in presence — R1–R4 and R3 are unchanged
+
+This addendum records the Lever half of pinned-TLS presence distribution. It adds a public-key
+digest to the authenticated presence lease; it does not add a credential, a device id in the beat
+body, a policy write, or a new authority rule. **R1–R4 and R3 are unchanged.**
+
+### The Target publishes `tls_spki_pin_sha256` at beat time
+
+`POST /v1/control/beat` accepts an optional `tls_spki_pin_sha256` string. Its exact format is
+`sha256:v1:` followed by 43 unpadded base64url characters encoding a 32-byte SHA-256 digest of the
+Target's TLS SubjectPublicKeyInfo. The prefix names both the algorithm and the wire version. Malformed,
+non-canonical, wrong-version, wrong-size, null, and oversized values are refused with **400**.
+`DisallowUnknownFields` and the existing will/LAN validation remain in force.
+
+The registry stores the raw digest on `presence.Lease` and defensively copies it on `Beat`, `Live`,
+and `LiveFor`, like `LANAddrs`. `GET /v1/control/targets` returns the same versioned string on each
+same-user target and omits the key when no pin was published. No device id or bearer token is added
+to either body.
+
+### Production distribution requires authenticated HTTPS
+
+In `LEVER_ENV=prod`, pin distribution requires an HTTPS `LEVER_BASE_URL` **and** an authenticated
+HTTPS request channel. Direct TLS is accepted. A reverse-proxy deployment must declare the proxy in
+`LEVER_TRUSTED_PROXIES`; only that peer may assert `X-Forwarded-Proto: https`. A spoofed header from
+an untrusted peer is ignored. A pin write over an unauthenticated channel is refused with **400**.
+An insecure production relist refuses a pin-bearing list with **400** rather than
+disclosing its pins; old no-pin leases remain readable.
+
+Old clients may omit the pin and remain backward-compatible. **Absence is not authorization for
+plaintext fallback.** A Target that supports TLS must always publish its pin, and a Controller that
+supports TLS must enforce the pin during the handshake before sending `Authorization`, refusing a
+missing or mismatched pin rather than connecting over plaintext. Lever does not generate or persist
+the Target's keypair and does not distribute device bearer tokens.
+
+### What this addendum does NOT decide
+
+The Target's key generation, persistence, HTTPS listener, and the Controller's handshake enforcement
+are companion-desktop work. This addendum records only Lever's lease and wire contract. It does not
+weaken R1/R3, the same-user scoping rule, the authenticated-device writer rule, or the existing
+control-session authority model.
+
 ## Addendum: LAN-desktop wire hints and decision shape — R1–R4 and R3 are unchanged
 
 This addendum records two narrow widenings of the control surface, both of which were explicitly

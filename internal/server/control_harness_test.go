@@ -32,11 +32,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/archimedes-codes/lever/internal/config"
 	"github.com/archimedes-codes/lever/internal/presence"
 )
 
@@ -82,6 +84,12 @@ type controlOverrides struct {
 	// noControl, when set, leaves Deps.Control unwired — the no-database deployment
 	// the 503 arm stands in for.
 	noControl bool
+	// production enables LEVER_ENV=prod and an HTTPS LEVER_BASE_URL for the
+	// pin-distribution guard. The request channel is still set independently by
+	// the test, so a plaintext request cannot pass merely by changing config.
+	production bool
+	// trustedProxies is the allowlist used by the real router middleware.
+	trustedProxies []netip.Prefix
 	// presenceTTL, when non-zero, is installed as Deps.Control.PresenceTTL — the
 	// field LEVER_PRESENCE_TTL lands in. ZERO IS THE DEFAULT and it is the default
 	// on purpose: a harness that filled a TTL of its own would hide the resolver's
@@ -144,7 +152,7 @@ func newControlHarnessLogged(t *testing.T, overrides controlOverrides) (*control
 	// holds for whichever of the two is read. The will is controlWillOffline, one of the
 	// three the beat handler's vocabulary accepts.
 	if _, err := h.presence.Beat(t.Context(), controlDeviceB, controlUserA, "studio-desktop",
-		controlWillOffline, nil, time.Now(), controlTestSeedTTL); err != nil {
+		controlWillOffline, nil, nil, time.Now(), controlTestSeedTTL); err != nil {
 		t.Fatalf("seeding the live lease: %v", err)
 	}
 
@@ -174,7 +182,13 @@ func newControlHarnessLogged(t *testing.T, overrides controlOverrides) (*control
 	}
 
 	logger := slog.New(slog.NewJSONHandler(h.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	srv, err := New(testConfig(), logger, deps)
+	cfg := testConfig()
+	cfg.TrustedProxies = overrides.trustedProxies
+	if overrides.production {
+		cfg.Env = config.EnvProd
+		cfg.BaseURL = "https://lever.example.com"
+	}
+	srv, err := New(cfg, logger, deps)
 	if err != nil {
 		t.Fatalf("New() with the control surface wired returned an error: %v", err)
 	}
@@ -237,6 +251,24 @@ func (h *controlHarness) release(t *testing.T) *httptest.ResponseRecorder {
 func (h *controlHarness) targets(t *testing.T, query string) *httptest.ResponseRecorder {
 	t.Helper()
 	return h.requestTo(t, h.srv, http.MethodGet, controlTargetsPath+query, controlTestToken, "")
+}
+
+// beatWithRequest drives one beat with an already-built request, allowing a
+// test to set TLS state or proxy headers explicitly.
+func (h *controlHarness) beatWithRequest(t *testing.T, req *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.srv.Router().ServeHTTP(rec, req)
+	return rec
+}
+
+// targetsWithRequest drives one relist with an already-built request, allowing
+// a test to set TLS state or proxy headers explicitly.
+func (h *controlHarness) targetsWithRequest(t *testing.T, req *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.srv.Router().ServeHTTP(rec, req)
+	return rec
 }
 
 // postTo drives one POST through a named server's REAL router.

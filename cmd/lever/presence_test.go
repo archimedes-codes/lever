@@ -76,7 +76,7 @@ func TestPresenceRegistryAdapterMapsEveryField(t *testing.T) {
 	// could name in the source, and the expiry it protected was never the part at risk.
 	beatAt := time.Now().Truncate(time.Millisecond)
 
-	expiresAt, err := registry.Beat(context.Background(), deviceID, userID, name, will, nil, beatAt, ttl)
+	expiresAt, err := registry.Beat(context.Background(), deviceID, userID, name, will, nil, nil, beatAt, ttl)
 	if err != nil {
 		t.Fatalf("Beat: %v", err)
 	}
@@ -358,7 +358,7 @@ func TestRunBackgroundSweepersPresenceJoinTerminates(t *testing.T) {
 func TestRunPresenceSweepLoopWithAZeroIntervalDoesNotPanicAndStillSweeps(t *testing.T) {
 	registry := presence.New()
 	if _, err := registry.Beat(t.Context(), "device-1", "user-1", "laptop", "",
-		nil, time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
+		nil, nil, time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
 		t.Fatalf("Beat: %v", err)
 	}
 
@@ -405,7 +405,7 @@ func TestRunPresenceSweepLoopWithAZeroIntervalDoesNotPanicAndStillSweeps(t *test
 // produced a sweep".
 func TestRunPresenceSweepLoopSweepsAtTheConfiguredInterval(t *testing.T) {
 	registry := presence.New()
-	if _, err := registry.Beat(t.Context(), "device-1", "user-1", "laptop", "", nil, time.Now(), time.Nanosecond); err != nil {
+	if _, err := registry.Beat(t.Context(), "device-1", "user-1", "laptop", "", nil, nil, time.Now(), time.Nanosecond); err != nil {
 		t.Fatalf("Beat: %v", err)
 	}
 
@@ -449,7 +449,7 @@ func TestSweepPresenceLeasesLogsTheCountAndNothingElse(t *testing.T) {
 
 	registry := presence.New()
 	if _, err := registry.Beat(t.Context(), "device-secret", "user-secret", "tablet", "offline",
-		nil, time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
+		nil, nil, time.Now().Add(-time.Minute), time.Nanosecond); err != nil {
 		t.Fatalf("Beat: %v", err)
 	}
 	busyLogger, buf := capturingLogger()

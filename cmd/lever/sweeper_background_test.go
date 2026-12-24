@@ -208,7 +208,7 @@ func TestRunBackgroundSweepersJoinsEveryGoroutine(t *testing.T) {
 	// observation that distinguishes a sweeper that ran from one that never did.
 	presences := presence.New()
 	const leaseTTL = 20 * time.Millisecond
-	if _, err := presences.Beat(ctx, "device-1", "user-1", "laptop", "", nil, time.Now(), leaseTTL); err != nil {
+	if _, err := presences.Beat(ctx, "device-1", "user-1", "laptop", "", nil, nil, time.Now(), leaseTTL); err != nil {
 		t.Fatalf("seed the presence registry: %v", err)
 	}
 

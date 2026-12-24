@@ -46,7 +46,7 @@ func TestLiveIsSortedByName(t *testing.T) {
 		{"dev_d", "delta target"},
 	}
 	for _, w := range written {
-		if _, err := m.Beat(t.Context(), w.deviceID, "usr_1", w.name, "", nil, now, defaultTTL); err != nil {
+		if _, err := m.Beat(t.Context(), w.deviceID, "usr_1", w.name, "", nil, nil, now, defaultTTL); err != nil {
 			t.Fatalf("Beat(%q) = %v, want a nil error", w.deviceID, err)
 		}
 	}
@@ -165,7 +165,7 @@ func TestLiveForReturnsACopyNotRegistryState(t *testing.T) {
 	wantExpiry := now.Add(defaultTTL)
 
 	m := New()
-	if _, err := m.Beat(t.Context(), deviceID, "usr_1", "original", "will", nil, now, defaultTTL); err != nil {
+	if _, err := m.Beat(t.Context(), deviceID, "usr_1", "original", "will", nil, nil, now, defaultTTL); err != nil {
 		t.Fatalf("Beat() = %v, want a nil error", err)
 	}
 
@@ -290,7 +290,7 @@ func TestRegistryMethodsAreSafeUnderConcurrentUse(t *testing.T) {
 			userID := fmt.Sprintf("usr_%d", w%2)
 			for i := range devices {
 				id := fmt.Sprintf("dev_%d_%d", w%2, i%devices)
-				if _, err := m.Beat(t.Context(), id, userID, "target", "", nil, now, defaultTTL); err != nil {
+				if _, err := m.Beat(t.Context(), id, userID, "target", "", nil, nil, now, defaultTTL); err != nil {
 					t.Errorf("Beat(%q) = %v, want a nil error", id, err)
 					return
 				}

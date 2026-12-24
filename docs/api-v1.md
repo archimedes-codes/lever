@@ -1342,11 +1342,11 @@ a **400**, so the writer rule is held by the body's shape rather than by a branc
 delete. A beat that could name another device would make the writer anyone, which is the
 `tailscale#3297` failure `internal/presence`'s header exists to refuse.
 
-**Request.** `Authorization: Bearer <token>` and a JSON object with one required key and one
-optional key:
+**Request.** `Authorization: Bearer <token>` and a JSON object with one required key and two
+optional keys:
 
 ```json
-{"will":"offline","lan_addrs":["192.168.1.10:8080","[fe80::1]:8080"]}
+{"will":"offline","lan_addrs":["192.168.1.10:8080","[fe80::1]:8080"],"tls_spki_pin_sha256":"sha256:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
 ```
 
 - `will` is one of THREE fixed words — `offline` ("this Target is merely away"), `busy` ("it is here
@@ -1361,8 +1361,25 @@ optional key:
   the Target's own declaration for a LAN-direct data path (ADR 0012's wire-hints addendum); the LAN tier is an optimisation
   that may silently not happen, so a lease without hints reads exactly like one whose Target declared none. The hints are
   returned by `GET /v1/control/targets` as `lan_addrs` on each target.
+- `tls_spki_pin_sha256` is **OPTIONAL** and is the Target's versioned TLS
+  SubjectPublicKeyInfo pin. The exact wire format is `sha256:v1:` followed by
+  **43 unpadded base64url characters** encoding a **32-byte SHA-256 digest**.
+  The algorithm and version are part of the prefix; a new algorithm or encoding
+  requires a new prefix. `null`, another version, padded or non-canonical
+  base64, and values with the wrong decoded size are refused with **400**. The
+  pin is a public-key digest, **never a device bearer token**. In production a
+  pin may be written or returned only when `LEVER_BASE_URL` is HTTPS **and** the
+  request reached lever over an authenticated HTTPS channel: direct TLS, or
+  `X-Forwarded-Proto: https` from a peer in `LEVER_TRUSTED_PROXIES`. A spoofed
+  forwarding header is not trusted. In production, a pin-bearing target is refused with **400** on
+  an unauthenticated relist rather than disclosed; old no-pin targets remain readable. Old clients
+  that omit the field remain accepted; **absence does not authorize a Controller to fall back to
+  plaintext**. A TLS-capable Controller must enforce the pin during the handshake and refuse a
+  missing or mismatched pin.
 - The body is bounded at **`maxControlBodyBytes` = 512**, one bound for every control route rather
-  than one per route, and 512 is `maxNotificationBodyBytes`' number: the largest body on this surface
+  than one per route. An oversized `tls_spki_pin_sha256` value is a field validation error and
+  answers **400** instead of the shared body-limit **413**; other over-limit control bodies keep
+  the existing **413** behavior. 512 is `maxNotificationBodyBytes`' number: the largest body on this surface
   is a command's at roughly 150 bytes with generous indentation. **It is deliberately small enough
   that a body carrying a PROMPT would not fit**, which is the never-store rule enforced at the wire
   rather than only argued in a comment.
@@ -1402,9 +1419,11 @@ in `internal/server` would outlive the registry it swept.
 | --- | --- | --- |
 | **200 OK** | `{"expires_at":…,"will":…}` | The lease was written or refreshed. The degrade order is the tree's and it is STATEMENT ORDERED: nil control surface (503), the defensive 401, the self check, then the will, then the body — so a caller cannot make lever parse a payload it is going to refuse. `TestControlBeatCreatesALeaseAndReturnsAnExpiry` pins the write and the expiry. |
 | **400 Bad Request** | `{"error":"the beat must carry a \"will\" of \"offline\", \"busy\" or \"shutdown\""}` | `will` is absent, empty, or outside the three members. The vocabulary is named IN the message on purpose: a client sending a fourth word needs to know it is outside a closed set, and "the will is required" alone would read as though any string were welcome. |
+| **400 Bad Request** | `{"error":"\"tls_spki_pin_sha256\" must be \"sha256:v1:\" followed by 43 unpadded base64url characters encoding a 32-byte SHA-256 digest"}` | The pin is present but malformed, has the wrong algorithm/version/encoding, or has the wrong decoded size. An oversized pin is also a 400; the ordinary shared body bound still answers 413 for other over-limit control bodies. |
+| | `{"error":"TLS pin distribution requires an authenticated HTTPS Lever base URL in production"}` | A production beat tries to write a pin over plaintext HTTP or through an untrusted forwarding assertion. No lease is written. |
 | | `{"error":"the request body must be a JSON object of known fields"}` | The body is absent, unparseable, not an object, carries trailing data or an UNKNOWN KEY — including a `device_id`. ONE message for all of them, on section 12's stated rule. |
 | **401 Unauthorized** | the middleware's, or `{"error":"a device token is required"}` from the handler's defensive arm | As elsewhere; the handler's arm is unreachable through the router and is kept because a zero `Device{}` would write a lease for the empty device id. |
-| **413 Payload Too Large** | `{"error":"the control request is too large"}` | The body crosses 512 bytes. **413 and not 400**, on the notifications' stated ground that a body over the bound is a distinct client fact — and the 413 carries a body, which is why `http.MaxBytesReader` is handed a NIL response writer: the writer argument would ask the connection to CLOSE on overflow, and a closed connection would make that body undeliverable. |
+| **413 Payload Too Large** | `{"error":"the control request is too large"}` | The body crosses 512 bytes **and is not an oversized pin**: an oversized pin is instead a field validation 400 above. On the notifications' stated ground that a body over the bound is a distinct client fact — and the 413 carries a body, which is why `http.MaxBytesReader` is handed a NIL response writer: the writer argument would ask the connection to CLOSE on overflow, and a closed connection would make that body undeliverable. |
 | **500 Internal Server Error** | `{"error":"the control request could not be completed"}` | `presence.Registry.Beat` failed. Its only real error is the REQUEST CONTEXT's, checked before the map is touched, so every arm is a cancelled client — but it is still not swallowed, because **a beat that failed to land has NO lease behind it** and answering 200 would be a claim the registry cannot support. The log line carries the error's TYPE and none of its text. |
 | **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | `Deps.Control` is not ready, answered as the handler's FIRST statement so a deployment with no database spends no work on parsing. ONE constant shared with every other control route in sections 15 to 19, because it is ONE deployment fact reported wherever it arises. |
 
@@ -1469,7 +1488,7 @@ scripts.
 **Response — three keys**, and **an envelope rather than a bare array**:
 
 ```json
-{"targets":[{"id":"…","name":"my other laptop","expires_at":"2026-12-14T09:31:00Z","will":"busy","lan_addrs":["192.168.1.10:8080"]}],
+{"targets":[{"id":"…","name":"my other laptop","expires_at":"2026-12-14T09:31:00Z","will":"busy","lan_addrs":["192.168.1.10:8080"],"tls_spki_pin_sha256":"sha256:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}],
  "limit":100,"truncated":false}
 ```
 
@@ -1478,6 +1497,12 @@ scripts.
 - `expires_at` is when this lease stops being evidence, and `name` is the device name **as `internal/presence` COPIED IT AT THE LAST BEAT** — the registry stores a copy rather than looking the
   row up, because the website's devices page has no store of its own, so a rename shows at the next
   beat and that lag is the stated price of the page having no database.
+- `tls_spki_pin_sha256` is present when the Target published a pin at its last
+  beat and is omitted for old leases. It uses the same versioned format as the
+  beat. In production, a relist received over an unauthenticated channel answers
+  **400** when any visible target carries a pin; no pin is disclosed, and old
+  no-pin targets remain readable. This is a distribution safeguard, not
+  authorization for plaintext fallback.
 - **`truncated` is why this is an envelope and not a list.** A bare array would answer a truncated
   list as though it were complete, which is the one failure a relist exists to avoid: a client that
   read `[]` or a short list as "nothing is live" would drop a Target that is merely past the page.
