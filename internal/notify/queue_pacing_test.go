@@ -27,6 +27,7 @@ type fakeQueuePacer struct {
 	purgeCalls  int
 	lastPurge   time.Duration
 	reserveKeys [][]string
+	onReserve   func()
 }
 
 type pacerReleaseRecord struct {
@@ -43,11 +44,16 @@ func newFakeQueuePacer() *fakeQueuePacer {
 
 func (f *fakeQueuePacer) ReserveProviderPacing(_ context.Context, keys []string, _ time.Duration) (string, time.Duration, bool, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	onReserve := f.onReserve
 	cp := append([]string(nil), keys...)
 	f.reserveKeys = append(f.reserveKeys, cp)
 	if f.reserveErr != nil {
-		return "", 0, false, f.reserveErr
+		err := f.reserveErr
+		f.mu.Unlock()
+		if onReserve != nil {
+			onReserve()
+		}
+		return "", 0, false, err
 	}
 	var maxWait time.Duration
 	for _, k := range keys {
@@ -59,12 +65,20 @@ func (f *fakeQueuePacer) ReserveProviderPacing(_ context.Context, keys []string,
 		}
 	}
 	if maxWait > 0 {
+		f.mu.Unlock()
+		if onReserve != nil {
+			onReserve()
+		}
 		return "", maxWait, false, nil
 	}
 	f.nextToken++
 	token := fmt.Sprintf("tok-%d", f.nextToken)
 	for _, k := range keys {
 		f.reserved[k] = token
+	}
+	f.mu.Unlock()
+	if onReserve != nil {
+		onReserve()
 	}
 	return token, 0, true, nil
 }

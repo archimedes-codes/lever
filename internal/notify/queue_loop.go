@@ -261,19 +261,18 @@ func (q *Queue) DrainOne(ctx context.Context) (int, error) {
 // for a fact that belongs to one row.
 //
 // BEFORE THE SEND, deliver refreshes the row's lease through
-// RefreshNotificationLease — AFTER address and per-user channel resolution, and
-// immediately before prose construction and the send. The claim leases a whole
-// BATCH for one QueueLease, but the rows are worked SEQUENTIALLY and a retry pause
-// can outlast the lease — so a row late in the batch could be reclaimed by another
-// worker while this one is still working it. Worse, the per-user channel resolver
-// does credential reads and decryption, which can itself outlast the lease: a
-// refresh that ran BEFORE the resolver would have seen a fresh claim, and this
-// worker would then send into a row another worker reclaimed in the meantime. The
-// refresh therefore runs LAST, with no resolver work between it and the send:
-// false means the claim was lost and the row is skipped WITHOUT sending, and an
-// error means the store could not answer, which is logged by type and leaves the
-// row for lease recovery. No transaction is held across the network send — the
-// refresh is its own committed statement, exactly like the claim.
+// RefreshNotificationLease — AFTER address resolution, per-user channel
+// resolution, and durable provider-pacing reservation, and immediately before
+// empty-fanout parking, send authorization, and the send. The claim leases a
+// whole BATCH for one QueueLease, but the rows are worked SEQUENTIALLY; both
+// per-user credential reads/decryption and a blocking provider-pacing row-lock
+// wait can outlast the lease. The refresh therefore runs LAST, with no other
+// blocking work between it and send authorization: false means the claim was
+// lost and the row is skipped WITHOUT sending, and an error is logged by type
+// and routed through infrastructure recovery. Both non-fresh arms immediately
+// release any acquired pacing reservation with zero cooldowns so keys are not
+// stranded. No transaction is held across the network send — the refresh is
+// its own committed statement, exactly like the claim.
 func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 	kind := Kind(row.Kind)
 	if !kind.Valid() {
@@ -308,7 +307,7 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 		return
 	}
 
-	// Channel resolution, before the lease refresh and before provider pacing.
+	// Channel resolution, before provider pacing and before the confirming lease refresh.
 	usePaced := q.resolver != nil || len(q.pacedChannels) > 0
 	var combined []PacedChannel
 	if usePaced {
@@ -326,35 +325,10 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 		combined = append(combined, userChannels...)
 	}
 
-	// Lease refresh, immediately after channel resolution and before pacing
-	// reservation or send authorization.
-	fresh, refreshErr := q.store.RefreshNotificationLease(ctx, row.ID, row.Attempts, QueueLease)
-	if refreshErr != nil {
-		q.logger.Error("notify: queue could not refresh a row's lease",
-			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", refreshErr))
-		q.recoverInfrastructure(ctx, row)
-		return
-	}
-	if !fresh {
-		q.logger.Debug("notify: queue skipped a row whose claim was lost",
-			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts)
-		return
-	}
-
-	// An empty combined fan-out is a deterministic channel_off outcome, parked
-	// before provider pacing reservation or send authorization.
-	if usePaced {
-		if len(combined) == 0 {
-			q.park(ctx, row, classOf(CauseChannelDisabled))
-			return
-		}
-	} else if fanout, ok := q.inner.(*Fanout); ok && fanout.empty() {
-		q.park(ctx, row, classOf(CauseChannelDisabled))
-		return
-	}
-
 	// Atomic durable provider pacing reservation across all pacing keys in the
-	// combined fan-out, before MarkSendAttempted. If any key is reserved or
+	// combined fan-out, BEFORE the confirming lease refresh and MarkSendAttempted.
+	// Reserving first prevents a blocking FOR UPDATE pacing wait from consuming
+	// the row lease ahead of send authorization. If any key is reserved or
 	// cooling down, defer the whole row with QueueClassProviderPace without
 	// consuming send_attempts or infra_attempts and continue immediately.
 	var pacingToken string
@@ -376,6 +350,37 @@ func (q *Queue) deliver(ctx context.Context, row QueueRow) {
 			}
 			pacingToken = token
 		}
+	}
+
+	// Confirming lease refresh, immediately after channel resolution and pacing
+	// reservation, and before empty-fanout parking or send authorization. If the
+	// refresh errors or reports a lost claim, immediately release any acquired
+	// pacing reservation with zero cooldowns so keys are not stranded.
+	fresh, refreshErr := q.store.RefreshNotificationLease(ctx, row.ID, row.Attempts, QueueLease)
+	if refreshErr != nil {
+		q.releasePacing(ctx, row, pacingToken, nil)
+		q.logger.Error("notify: queue could not refresh a row's lease",
+			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts, "error", fmt.Sprintf("%T", refreshErr))
+		q.recoverInfrastructure(ctx, row)
+		return
+	}
+	if !fresh {
+		q.releasePacing(ctx, row, pacingToken, nil)
+		q.logger.Debug("notify: queue skipped a row whose claim was lost",
+			"kind", string(kind), "user_id", row.UserID, "attempts", row.Attempts)
+		return
+	}
+
+	// An empty combined fan-out is a deterministic channel_off outcome, parked
+	// after the confirming lease refresh and before send authorization.
+	if usePaced {
+		if len(combined) == 0 {
+			q.park(ctx, row, classOf(CauseChannelDisabled))
+			return
+		}
+	} else if fanout, ok := q.inner.(*Fanout); ok && fanout.empty() {
+		q.park(ctx, row, classOf(CauseChannelDisabled))
+		return
 	}
 
 	// Send authorization, fenced by the claim and immediately before the send.
@@ -459,9 +464,9 @@ func (q *Queue) releasePacing(ctx context.Context, row QueueRow, token string, c
 }
 
 // recoverInfrastructure routes a CONFIRMED PRE-SEND INFRASTRUCTURE FAILURE
-// through the nonterminal recovery path. It is called for exactly four errors:
-// the address lookup, the per-user resolver, the lease refresh, and the send
-// authorization. Each is a store or credential read that could not answer
+// through the nonterminal recovery path. It is called for exactly five errors:
+// the address lookup, the per-user resolver, the pacing reservation, the lease
+// refresh, and the send authorization. Each is a store or credential read that could not answer
 // before any provider send happened, and none of them may park a row or consume
 // the provider budget. The caller has already logged the original error's
 // existing ERROR-level line (type-only, fixed row metadata); this helper adds
