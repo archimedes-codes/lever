@@ -1,17 +1,24 @@
 {{define "title"}}Notification preferences · lever{{end}}
 {{define "content"}}
 <section class="page-content" aria-label="Notification preferences">
-<div class="page-header">
+<header class="page-header">
+<div class="page-header-copy">
 <p class="eyebrow">Notifications</p>
 <h1>notification preferences</h1>
 <p>Manage where lever sends your notifications. Credentials are never displayed after saving.</p>
 </div>
+</header>
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 {{if .Preferences}}
 <div class="preferences-grid">
 {{range .Preferences}}
 <section class="preference" aria-labelledby="preference-{{.Channel}}">
+<div class="preference-head">
 <h2 id="preference-{{.Channel}}">{{.Channel}}</h2>
+<div class="chip-row">
+{{if .Configured}}{{if .Enabled}}<span class="chip chip-success">Enabled</span>{{else}}<span class="chip chip-warning">Disabled</span>{{end}}{{else}}<span class="chip">Not configured</span>{{end}}
+</div>
+</div>
 {{if .Configured}}
 <p class="sync-help">Configured{{if .Enabled}}, enabled{{else}}, disabled{{end}}{{if .Usable}}, usable{{else}}, not usable{{end}} at version {{.Version}}, updated {{.UpdatedAt.Format "2006-01-02 15:04"}}.</p>
 {{else}}
@@ -39,8 +46,8 @@
 <div class="button-row">
 <button type="submit" name="action" value="save">Save</button>
 {{if .Configured}}
-<button class="button-danger" type="submit" name="action" value="clear">Clear</button>
 <button class="button-outlined" type="submit" name="action" value="disable">Disable</button>
+<button class="button-danger" type="submit" name="action" value="clear">Clear</button>
 {{end}}
 </div>
 </form>

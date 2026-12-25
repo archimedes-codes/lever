@@ -1,17 +1,19 @@
 {{define "title"}}Your records · lever{{end}}
 {{define "content"}}
 <section class="page-content" aria-label="Your records">
-<div class="page-header">
+<header class="page-header">
+<div class="page-header-copy">
 <p class="eyebrow">End-to-end encrypted sync</p>
 <h1>your records</h1>
 <p>Browse sealed record metadata and unlock your records only in this browser tab.</p>
 </div>
+</header>
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 
 {{if .Sync}}
 {{if .Sync.Records}}
-<div class="sync-summary">
-<strong>{{len .Sync.Records}} records, {{.Sync.TotalSize}} bytes sealed.</strong>
+<div class="sync-summary chip-row">
+<strong class="chip chip-tonal">{{len .Sync.Records}} records, {{.Sync.TotalSize}} bytes sealed.</strong>
 </div>
 {{if .Sync.Truncated}}<p class="sync-help">showing the first {{len .Sync.Records}} of more records than this page renders.</p>
 {{end}}
@@ -39,9 +41,11 @@
 <h2>Unlock in this tab</h2>
 <p class="sync-help">The password is used only to derive the key in this tab. It is never sent to lever.</p>
 </div>
-<label class="field" for="sync-password">Encryption password</label>
+<div class="field">
+<label for="sync-password">Encryption password</label>
 <input type="password" id="sync-password" class="field-input" autocomplete="off"
        data-user-id="{{$.Human.ID}}">
+</div>
 <div class="button-row">
 <button type="button" id="sync-unlock">Unlock in this tab</button>
 <button class="button-outlined" type="button" id="sync-lock" hidden>Lock</button>

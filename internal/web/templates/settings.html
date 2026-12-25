@@ -1,27 +1,36 @@
 {{define "title"}}Your settings · lever{{end}}
 {{define "content"}}
 <section class="page-content" aria-label="Your settings">
-<div class="page-header">
+<header class="page-header">
+<div class="page-header-copy">
 <p class="eyebrow">Settings sync</p>
 <h1>your settings</h1>
 <p>Review your sync state or reset your machine-local settings.</p>
 </div>
+</header>
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 {{if .Settings.HasSettings}}
-<div class="card">
+<div class="settings-group">
+<div class="settings-row">
+<div class="settings-row-copy">
 <h2>Sync status</h2>
-<p>Last synced {{.Settings.UpdatedAt.Format "2006-01-02 15:04"}} at version {{.Settings.Version}}.</p>
+<p class="sync-help">Last synced {{.Settings.UpdatedAt.Format "2006-01-02 15:04"}} at version {{.Settings.Version}}.</p>
 </div>
-<form method="post" action="{{$.BaseURL}}/settings/reset" class="form-card">
-<input type="hidden" name="confirm" value="reset">
-<div>
+<div class="chip-row">
+<span class="chip chip-success">Synced</span>
+</div>
+</div>
+<div class="settings-row">
+<div class="settings-row-copy">
 <h2>Reset settings</h2>
 <p class="sync-help">This removes your saved settings from this account.</p>
 </div>
-<div class="button-row">
+<form method="post" action="{{$.BaseURL}}/settings/reset">
+<input type="hidden" name="confirm" value="reset">
 <button type="submit" class="button-danger">Reset settings</button>
-</div>
 </form>
+</div>
+</div>
 {{else}}
 <div class="empty-state">
 <h2>No settings synced</h2>

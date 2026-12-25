@@ -26,13 +26,76 @@ func TestThemeStylesheetIsServed(t *testing.T) {
 	}
 	body := rec.Body.String()
 	for _, want := range []string{
-		"--md-sys-color-primary",
+		"--md-sys-color-primary: #6750a4;",
+		"--md-sys-color-surface: #fef7ff;",
+		"--md-sys-color-secondary-container: #e8def8;",
+		"--md-sys-color-primary: #d0bcff;",
+		"--md-sys-color-surface: #181620;",
+		"--md-sys-color-surface-container: #211f2b;",
+		"--md-sys-color-surface-container-lowest: #111017;",
+		"--md-sys-color-secondary-container: #4a4458;",
+		"--md-sys-shape-corner-large-increased: 20px;",
+		"--md-sys-shape-corner-extra-extra-large: 48px;",
+		"cubic-bezier(0.42, 1.67, 0.21, 0.9)",
+		"cubic-bezier(0.31, 0.94, 0.34, 1)",
 		"@media (prefers-color-scheme: dark)",
 		"@media (prefers-reduced-motion: reduce)",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("stylesheet does not carry %q", want)
 		}
+	}
+	if strings.Contains(body, "radial-gradient(") {
+		t.Errorf("stylesheet should use Archimedes clean tonal surfaces, not radial-gradient background blobs")
+	}
+}
+
+// TestSignedInNavigationRailHighlightsActivePage pins the Archimedes-style
+// navigation rail across every signed-in view and confirms it stays off public
+// unauthenticated pages.
+func TestSignedInNavigationRailHighlightsActivePage(t *testing.T) {
+	base := "https://lever.example.com"
+	cases := []struct {
+		page     string
+		wantHref string
+	}{
+		{page: "devices.html", wantHref: base + "/devices"},
+		{page: "mint.html", wantHref: base + "/mint"},
+		{page: "sync.html", wantHref: base + "/sync"},
+		{page: "settings.html", wantHref: base + "/settings"},
+		{page: "notification_preferences.html", wantHref: base + "/settings/notifications"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.page, func(t *testing.T) {
+			rendered, err := renderPage(tc.page, pageData{
+				Human:   Human{ID: "user-1"},
+				BaseURL: base,
+			})
+			if err != nil {
+				t.Fatalf("renderPage(%q): %v", tc.page, err)
+			}
+			for _, dest := range cases {
+				if !strings.Contains(rendered, `href="`+dest.wantHref+`"`) {
+					t.Errorf("%q navigation rail missing destination %q", tc.page, dest.wantHref)
+				}
+			}
+			wantActive := `href="` + tc.wantHref + `" aria-current="page"`
+			if !strings.Contains(rendered, wantActive) {
+				t.Errorf("%q does not mark %q active with aria-current=\"page\":\n%s", tc.page, tc.wantHref, rendered)
+			}
+			if got := strings.Count(rendered, `aria-current="page"`); got != 1 {
+				t.Errorf("%q marks %d nav items active, want exactly 1", tc.page, got)
+			}
+		})
+	}
+
+	login, err := renderPage("login.html", pageData{BaseURL: base})
+	if err != nil {
+		t.Fatalf("renderPage(login.html): %v", err)
+	}
+	if strings.Contains(login, `class="nav-rail"`) {
+		t.Errorf("login.html must not render the signed-in navigation rail:\n%s", login)
 	}
 }
 

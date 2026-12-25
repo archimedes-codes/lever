@@ -207,6 +207,10 @@ type pageData struct {
 	// BaseURL is the externally reachable URL, used for the callback path the
 	// provider is sent back to.
 	BaseURL string
+	// ActiveNav identifies the current signed-in destination ("devices", "mint",
+	// "sync", "settings", "notifications") so base.html marks the active pill in
+	// the navigation rail. Populated automatically by renderPage when empty.
+	ActiveNav string
 }
 
 // providerView is one row of the login page: the display name a human reads and
@@ -287,7 +291,30 @@ func relativeDuration(d time.Duration) string {
 // blocks overwrite each other across pages. The error is wrapped and carries no
 // template body — a template error names a file and a line, which is safe to
 // log and unsafe to render.
+// activeNavForPage maps one embedded page template name to its navigation-rail
+// key so every signed-in view highlights its active pill without each handler
+// repeating the literal.
+func activeNavForPage(page string) string {
+	switch page {
+	case "devices.html":
+		return "devices"
+	case "mint.html":
+		return "mint"
+	case "sync.html":
+		return "sync"
+	case "settings.html":
+		return "settings"
+	case "notification_preferences.html":
+		return "notifications"
+	default:
+		return ""
+	}
+}
+
 func renderPage(page string, data pageData) (string, error) {
+	if data.ActiveNav == "" {
+		data.ActiveNav = activeNavForPage(page)
+	}
 	tmpl, err := pageTemplate(page)
 	if err != nil {
 		return "", fmt.Errorf("web: render %s: %w", page, err)
