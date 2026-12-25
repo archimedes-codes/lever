@@ -219,7 +219,7 @@ func respondHTML(w http.ResponseWriter, status int, message string) {
 	// left to make; the client sees a short body and retries. Keep the fixed
 	// message in the same themed shell as rendered pages, using a relative asset
 	// URL so this response does not depend on request Host or proxy headers.
-	_, _ = fmt.Fprintf(w, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>%d · lever</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><main class=\"message-page\"><section class=\"message-card card-accent\" role=\"alert\"><p class=\"eyebrow\">lever</p><h1>%d</h1><p>%s</p></section></main></body></html>\n", status, status, message)
+	_, _ = fmt.Fprintf(w, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"theme-color\" content=\"#ece6f2\" media=\"(prefers-color-scheme: light)\"><meta name=\"theme-color\" content=\"#111017\" media=\"(prefers-color-scheme: dark)\"><title>%d · lever</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body class=\"public-shell\"><main class=\"message-page\"><section class=\"message-card card-accent\" role=\"alert\"><p class=\"eyebrow\">lever · Archimedes</p><h1>%d</h1><p>%s</p></section></main></body></html>\n", status, status, message)
 }
 
 // CrossOriginProtection is the CSRF defence for the routes that change state.

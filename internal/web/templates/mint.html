@@ -1,11 +1,13 @@
 {{define "title"}}Mint a pairing code · lever{{end}}
 {{define "content"}}
 <section class="page-content" aria-label="Mint a pairing code">
-<div class="page-header">
+<header class="page-header">
+<div class="page-header-copy">
 <p class="eyebrow">Pair a device</p>
 <h1>mint a pairing code</h1>
 <p>Create a one-time code to connect a new device to your lever account.</p>
 </div>
+</header>
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 {{if .Code}}
 <div class="pairing-code" role="region" aria-label="One-time pairing code">
@@ -17,8 +19,10 @@
 </div>
 {{else}}
 <form method="post" action="{{$.BaseURL}}/mint" class="form-card">
-<label class="field" for="device-name">Device name</label>
-<input class="field-input" id="device-name" type="text" name="device_name" required autocomplete="off">
+<div class="field">
+<label for="device-name">Device name</label>
+<input class="field-input" id="device-name" type="text" name="device_name" placeholder="e.g. Work laptop" required autocomplete="off">
+</div>
 <div class="button-row">
 <button type="submit">Mint pairing code</button>
 </div>
