@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 // The client-visible messages, all fixed literals.
@@ -83,9 +84,11 @@ const humanKey contextKeyHuman = 0
 //     over plaintext). The handler is real and the collaborator is missing,
 //     which is lever's established 503 case. The check is the FIRST statement:
 //     no body is read and no cookie is parsed before it.
-//   - 401 with a Location pointing at loginPath when the browser has no valid
-//     session — no cookie, a malformed one, an unknown one, or an expired one,
-//     all answered identically so a session-id guesser learns nothing.
+//   - Unauthenticated requests: an HTML GET navigation receives a 302 redirect
+//     to loginPath; API and non-browser requests receive a 401 with a Location
+//     header. A missing, malformed, unknown, or expired session is answered
+//     identically within each response class so a session-id guesser learns
+//     nothing.
 //   - 500 when loginPath is empty, because that is a misconfigured server rather
 //     than a client fact, and a redirect to "" would be a loop.
 //
@@ -108,14 +111,14 @@ func RequireHumanSession(svc *SessionService, loginPath string) func(http.Handle
 
 			sessionID, ok := sessionCookie(r)
 			if !ok {
-				redirectToLogin(w, loginPath)
+				redirectToLogin(w, r, loginPath)
 				return
 			}
 
 			human, err := svc.Authenticate(r.Context(), sessionID)
 			switch {
 			case errors.Is(err, ErrNoSession):
-				redirectToLogin(w, loginPath)
+				redirectToLogin(w, r, loginPath)
 			case err != nil:
 				// The credential may be fine; we just cannot check it. Do not
 				// tell the browser it is signed out, and do not log the id.
@@ -161,13 +164,30 @@ func sessionCookie(r *http.Request) (string, bool) {
 	return "", false
 }
 
-// redirectToLogin answers an unauthenticated browser with a redirect to the
-// login page. It is a 401 AND a Location, not a bare 302: a 302 alone would tell
-// a scripted client its request succeeded, and a 401 alone would leave a browser
-// with nothing to do.
-func redirectToLogin(w http.ResponseWriter, loginPath string) {
+// redirectToLogin answers an unauthenticated request. HTML page navigations get
+// a real 302 so browsers follow it; API and non-browser clients keep the
+// existing 401 contract. Accept is content negotiation, not an authorization
+// decision: the credential check has already failed in both cases.
+func redirectToLogin(w http.ResponseWriter, r *http.Request, loginPath string) {
+	if r.Method == http.MethodGet && acceptsHTML(r.Header.Get("Accept")) {
+		http.Redirect(w, r, loginPath, http.StatusFound)
+		return
+	}
 	w.Header().Set("Location", loginPath)
 	respondHTML(w, http.StatusUnauthorized, notSignedInMessage)
+}
+
+// acceptsHTML reports whether the request explicitly accepts an HTML response.
+// A missing or wildcard Accept header is not treated as HTML so curl and
+// existing API clients retain the 401 response.
+func acceptsHTML(accept string) bool {
+	for _, mediaRange := range strings.Split(accept, ",") {
+		mediaType := strings.TrimSpace(strings.SplitN(mediaRange, ";", 2)[0])
+		if strings.EqualFold(mediaType, "text/html") || strings.EqualFold(mediaType, "application/xhtml+xml") {
+			return true
+		}
+	}
+	return false
 }
 
 // respondHTML writes a fixed message as a small themed HTML body.
