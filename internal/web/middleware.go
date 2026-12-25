@@ -42,9 +42,9 @@ const (
 // 405 included, and a browser-facing front door answers text/html. See ADR 0003.
 //
 // IT IS NOT THE PACKAGE'S WHOLE VOCABULARY ANY MORE, AND THE ADDITIONS ARE
-// NAMED HERE SO THIS COMMENT CANNOT MISLEAD. Total sync added three non-HTML
-// responses, and none is a page:
+// NAMED HERE SO THIS COMMENT CANNOT MISLEAD. The package's non-HTML responses are:
 //
+//   - text/css; charset=utf-8 — the public static/app.css theme used by every page.
 //   - javascriptContentType (application/javascript; charset=utf-8) — the two
 //     same-origin .js assets, static/sync.js and static/sync-dom.js, which exist
 //     because the browser decrypts the records and `script-src 'self'` forbids
@@ -170,7 +170,7 @@ func redirectToLogin(w http.ResponseWriter, loginPath string) {
 	respondHTML(w, http.StatusUnauthorized, notSignedInMessage)
 }
 
-// respondHTML writes a fixed message as a minimal HTML body.
+// respondHTML writes a fixed message as a small themed HTML body.
 //
 // The body is deliberately tiny and carries no user input, no session id and no
 // error text: this package renders HTML, so a message interpolated into it
@@ -180,8 +180,10 @@ func respondHTML(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", htmlContentType)
 	w.WriteHeader(status)
 	// The status line is already sent, so a failed write has no useful response
-	// left to make; the client sees a short body and retries.
-	_, _ = fmt.Fprintf(w, "<!doctype html><html><head><title>%d</title></head><body><p>%s</p></body></html>\n", status, message)
+	// left to make; the client sees a short body and retries. Keep the fixed
+	// message in the same themed shell as rendered pages, using a relative asset
+	// URL so this response does not depend on request Host or proxy headers.
+	_, _ = fmt.Fprintf(w, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>%d · lever</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><main class=\"message-page\"><section class=\"message-card card-accent\" role=\"alert\"><p class=\"eyebrow\">lever</p><h1>%d</h1><p>%s</p></section></main></body></html>\n", status, status, message)
 }
 
 // CrossOriginProtection is the CSRF defence for the routes that change state.

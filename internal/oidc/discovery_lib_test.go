@@ -283,6 +283,28 @@ func TestProviderMetadataJSONRoundTrips(t *testing.T) {
 // must reach go-oidc's NewProvider — the fixture's server standing in for a real
 // issuer — and must come back with the endpoints the library parsed. This is the
 // assertion that the delegation is real and not a comment.
+func TestDiscoverProviderViaLibraryAcceptsAdvertisedTrailingSlashIssuer(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{
+			"issuer":                                server.URL + "/",
+			"authorization_endpoint":                server.URL + "/authorize",
+			"token_endpoint":                        server.URL + "/token",
+			"jwks_uri":                              server.URL + "/jwks",
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	metadata, err := discoverProviderViaLibrary(context.Background(), "authentik", server.URL+"/", server.Client())
+	if err != nil {
+		t.Fatalf("discoverProviderViaLibrary: %v", err)
+	}
+	if metadata.Issuer != server.URL+"/" {
+		t.Errorf("metadata issuer = %q, want advertised issuer with trailing slash", metadata.Issuer)
+	}
+}
+
 func TestDiscoverProviderViaLibraryWiresTheFlow(t *testing.T) {
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

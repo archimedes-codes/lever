@@ -139,7 +139,7 @@ func settingsHandler(cfg WebsiteConfig) http.HandlerFunc {
 		data := pageData{
 			Human:    human,
 			Settings: status,
-			BaseURL:  baseURLOf(r),
+			BaseURL:  baseURLOf(r, cfg.BaseURL),
 		}
 		if err := renderPageResponse(w, "settings.html", data); err != nil {
 			cfg.LoggerOr(defaultLogger).Error("web: render settings page", "error", err)

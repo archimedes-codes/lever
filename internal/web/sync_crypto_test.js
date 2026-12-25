@@ -2,7 +2,7 @@
 // under Node's built-in WebCrypto and proves the vault-unwrap and record-open
 // contract against fixed, non-secret fixtures.
 //
-// WHY THIS FILE LIVES HERE AND NOT IN static/. `//go:embed static/*.js` in
+// WHY THIS FILE LIVES HERE AND NOT IN static/. `//go:embed static/*` in
 // render.go embeds everything under static/, so a test file placed there would
 // ship in the binary. This file sits beside render.go instead, is never embedded,
 // and is run by `node --test internal/web/sync_crypto_test.js` — the `test-js`

@@ -120,7 +120,7 @@ func (i Identity) String() string {
 // matching"; oauth2-proxy's CVE-2021-21291 is what a suffix match buys. There is
 // deliberately no table, no prefix match and no suffix match anywhere in this
 // package.
-const DefaultRedirectURI = "/auth/callback"
+const DefaultRedirectURI = "/auth/login/callback"
 
 // Verifier exchanges an authorization code for a verified Identity.
 type Verifier interface {

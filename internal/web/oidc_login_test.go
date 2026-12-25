@@ -88,6 +88,44 @@ func TestLoginPageListsConfiguredProviders(t *testing.T) {
 // start: a 302 at the provider's authorize URL, carrying state, the S256
 // challenge, and lever's exact callback URL — and the pre-login cookie set with
 // the short, HttpOnly, Lax attribute set.
+func TestLoginPageUsesConfiguredPublicBaseURL(t *testing.T) {
+	router := NewRouter(WebsiteConfig{
+		Registry: fixtureRegistry(t),
+		BaseURL:  "https://lever.example.com",
+	})
+	req := httptest.NewRequest(http.MethodGet, loginPath, nil)
+	req.Host = "internal.lever:8080"
+	req.Header.Set("X-Forwarded-Proto", "http")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200", loginPath, rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `href="https://lever.example.com/"`) ||
+		!strings.Contains(body, `href="https://lever.example.com/auth/login/`+fixtureLabel+`"`) {
+		t.Errorf("login page does not use configured public base URL:\n%s", body)
+	}
+	if strings.Contains(body, "internal.lever") || strings.Contains(body, `href="http://lever.example.com`) {
+		t.Errorf("login page used request host or plaintext scheme:\n%s", body)
+	}
+}
+
+func TestDefaultRedirectURIIsTheMountedCallbackRoute(t *testing.T) {
+	const want = loginPath + "/callback"
+	if oidc.DefaultRedirectURI != want {
+		t.Errorf("DefaultRedirectURI = %q, want the mounted callback route %q", oidc.DefaultRedirectURI, want)
+	}
+
+	router := NewRouter(WebsiteConfig{Registry: fixtureRegistry(t)})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, oidc.DefaultRedirectURI+"?code=x&state=y", nil))
+	if rec.Code == http.StatusNotFound {
+		t.Fatalf("GET %s answers 404: the advertised callback is not mounted", oidc.DefaultRedirectURI)
+	}
+}
+
 func TestStartRedirectsToTheProviderWithTheExactRedirectURI(t *testing.T) {
 	router := NewRouter(WebsiteConfig{Registry: fixtureRegistry(t)})
 

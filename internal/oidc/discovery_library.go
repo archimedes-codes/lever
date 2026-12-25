@@ -39,7 +39,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	oidclib "github.com/coreos/go-oidc/v3/oidc"
 )
@@ -58,14 +57,11 @@ import (
 // library's errors embed the provider's response body, and an error message is a
 // log line, so they are converted rather than wrapped.
 func discoverProviderViaLibrary(ctx context.Context, label, issuer string, client *http.Client) (*providerMetadata, error) {
-	// The library strips the trailing slash from the FETCH URL but compares the
-	// document's `iss` to the configured string verbatim, so the trailing-slash
-	// tolerance lever's own discovery has is reproduced here by passing the
-	// trimmed issuer — the same string the fetch then uses.
-	trimmed := strings.TrimSuffix(issuer, "/")
-
+	// Preserve the configured issuer verbatim for the library's exact issuer
+	// comparison. NewProvider trims a trailing slash only when constructing the
+	// discovery URL; the document's issuer must still match the configured value.
 	ctx = oidclib.ClientContext(ctx, client)
-	provider, err := oidclib.NewProvider(ctx, trimmed)
+	provider, err := oidclib.NewProvider(ctx, issuer)
 	if err != nil {
 		var mismatch *oidclib.IssuerMismatchError
 		if errors.As(err, &mismatch) {
@@ -104,7 +100,7 @@ func discoverProviderViaLibrary(ctx context.Context, label, issuer string, clien
 	}
 
 	return &providerMetadata{
-		Issuer:                trimmed,
+		Issuer:                issuer,
 		AuthorizationEndpoint: endpoint.AuthURL,
 		TokenEndpoint:         endpoint.TokenURL,
 		JWKSURI:               advertised.JWKSURI,

@@ -42,8 +42,9 @@
 // route. It is no longer the package's WHOLE vocabulary: total sync added
 // non-HTML responses, and none is a page.
 //
+//   - text/css; charset=utf-8 — static/app.css, the shared public theme.
 //   - application/javascript; charset=utf-8 — static/sync.js and
-//     static/sync-dom.js, the two same-origin assets, which exist because the
+//     static/sync-dom.js, the two same-origin JavaScript assets, which exist because the
 //     browser decrypts the records and `script-src 'self'` forbids doing that
 //     inline.
 //   - application/jsonl; charset=utf-8 — GET /sync/export, a download of the
@@ -53,7 +54,8 @@
 //     error arms answer the package's HTML messages, not JSON.
 //
 // All are named where they are written (javascriptContentType, jsonlContentType,
-// vaultKeyJSONContentType) and are pinned by the tests beside them. What still
+// vaultKeyJSONContentType, and the stylesheet's explicit CSS type) and are pinned
+// by the tests beside them. What still
 // holds without change: nothing this package writes is JSON served as an API, no
 // response is untyped, and no plaintext body is ever written — the export carries
 // ciphertext only, and the delivery carries the wrapped key, which the server
@@ -76,8 +78,8 @@ import (
 //go:embed templates/*.html
 var templatesFS embed.FS
 
-// staticFS is the embedded asset tree: the same-origin JavaScript files the
-// browser surface loads.
+// staticFS is the embedded asset tree: the JavaScript used by the browser sync
+// surface and the shared website stylesheet.
 //
 // IT IS A SECOND EMBED AND IT IS THE ONLY OPTION, for the reason the file header
 // gives of the first one. The Dockerfile is
@@ -85,10 +87,10 @@ var templatesFS embed.FS
 // today", so a runtime file read would break the image — the assets are compiled
 // in and served from memory exactly as the templates are.
 //
-// WHY A SEPARATE PATTERN RATHER THAN ONE `templates/*` OR `static/*` DIRECTIVE:
-// `//go:embed templates/*.html` does not match a `.js`, and widening either
-// pattern would pull a file type its reader does not expect into the tree it is
-// parsed from. Two patterns, two embed.FS values, two readers.
+// WHY A SEPARATE PATTERN RATHER THAN ONE `templates/*` DIRECTIVE:
+// `//go:embed templates/*.html` matches only templates. The static embed keeps
+// assets in their own tree and their own allowlisted reader. Two patterns, two
+// embed.FS values, two readers.
 //
 // WHY THE BROWSER DECRYPTS AT ALL, WHICH IS WHY THIS FILE EXISTS. Under E2EE the
 // server holds ciphertext and cannot open it, so the only party that can render a
@@ -96,24 +98,24 @@ var templatesFS embed.FS
 // .js, and `script-src 'self'` in securityHeaders is what makes it have to be an
 // external same-origin file rather than an inline block.
 //
-//go:embed static/*.js
+//go:embed static/*
 var staticFS embed.FS
 
-// staticAssetSyncJS and staticAssetSyncDOM are the TWO assets this package
-// serves, and the paths they are served from are staticPath and staticDOMPath in
-// routes.go.
+// staticAssetSyncJS, staticAssetSyncDOM and staticCSSPath are the assets this
+// package serves. Their public paths are declared in routes.go.
 //
-// IT IS A CONSTANT ALLOWLIST OF TWO ON PURPOSE. writeStaticJS matches the
-// request's path against this set and answers 404 for everything else, so an
-// asset is reached by an exact comparison and never by resolving a request
-// against a directory — which is what makes a traversal attempt a 404 rather than
-// a question. A handler that served whatever file a path named would turn
-// `/static/..%2frender.go` into a file read; an allowlist of two known assets
-// has no such surface, and adding a third asset is a deliberate edit to this list
-// rather than a new route line nobody counts.
+// IT IS A CONSTANT ALLOWLIST ON PURPOSE. writeStaticAsset matches the request's
+// path against this set and answers 404 for everything else, so an asset is
+// reached by an exact comparison and never by resolving a request against a
+// directory — which is what makes a traversal attempt a 404 rather than a
+// question. A handler that served whatever file a path named would turn
+// `/static/..%2frender.go` into a file read; an allowlist of known assets has no
+// such surface, and adding another asset is a deliberate edit to this list rather
+// than a new route line nobody counts.
 var staticAssets = map[string]string{
 	staticPath:    "static/sync.js",
 	staticDOMPath: "static/sync-dom.js",
+	staticCSSPath: "static/app.css",
 }
 
 // htmlTemplateCache holds one parsed tree per page, built on first render.
@@ -394,35 +396,41 @@ func securityHeaders(next http.Handler) http.Handler {
 // notFoundPage answers an unmatched path with a fixed HTML message. It is a
 // 404 in HTML, not JSON: every PAGE this package writes answers
 // text/html; charset=utf-8 — the 404 and the 503 included — and the /v1 JSON
-// contract is internal/server's. The non-HTML responses are named in the file
-// header: the JS assets, the ciphertext download and the wrapped-key delivery,
-// and none is a page.
+// contract is internal/server's. The non-HTML responses are the stylesheet, the
+// JavaScript assets, the ciphertext download and the wrapped-key delivery;
+// none is a page.
 func notFoundPage(w http.ResponseWriter, _ *http.Request) {
 	respondHTML(w, http.StatusNotFound, "page not found")
 }
 
-// writeStaticJS writes one of the embedded JavaScript assets, and answers 404 for
+// writeStaticAsset writes one of the embedded static assets, and answers 404 for
 // anything that is not in the allowlist.
 //
 // WHY AN EXACT COMPARISON AND NOT A DIRECTORY READ. The request's path is looked
 // up in staticAssets and nothing else is resolved: there is no path parameter on
 // the route and no filepath.Join here, so "/static/..%2frender.go" does not name
-// a file to open, it names a path that is not one of the two constants. An
-// embed.FS would answer that question too, but only after a traversal has been
-// parsed, and a package whose whole static surface is two known assets has no
-// reason to build a resolver.
+// a file to open, it names a path that is not one of the allowlisted constants.
+// An embed.FS would answer that question too, but only after a traversal has been
+// parsed, and a package whose whole static surface is a known set of assets has
+// no reason to build a resolver.
 //
 // WHY THE CACHE CONTROL IS WHAT IT IS. `public, max-age=300` because the assets
 // are identical for every browser and change only when lever is redeployed, and
 // 300 seconds rather than a year because the filenames carry no content hash — a
-// long max-age on an unhashed URL is a page that runs stale JavaScript after an
-// upgrade, and static/sync.js is the file that decides whether a vault key can be
-// unwrapped. Five minutes is the cost of an upgrade landing.
+// long max-age on an unhashed URL is a page that runs stale assets after an
+// upgrade. Five minutes is the cost of an upgrade landing.
 //
 // THE CONTENT TYPE IS SET BEFORE THE FIRST WRITE and nosniff is on every response
 // including this one (securityHeaders), so the explicit type is what makes the
-// browser accept the file as a script rather than refusing it.
-func writeStaticJS(w http.ResponseWriter, r *http.Request) {
+// browser accept the asset rather than refusing it.
+func contentTypeForStaticAsset(path string) string {
+	if path == staticCSSPath {
+		return "text/css; charset=utf-8"
+	}
+	return javascriptContentType
+}
+
+func writeStaticAsset(w http.ResponseWriter, r *http.Request) {
 	embeddedPath, ok := staticAssets[r.URL.Path]
 	if !ok {
 		respondHTML(w, http.StatusNotFound, syncStaticMessage)
@@ -437,7 +445,7 @@ func writeStaticJS(w http.ResponseWriter, r *http.Request) {
 		respondHTML(w, http.StatusInternalServerError, syncStaticMessage)
 		return
 	}
-	w.Header().Set("Content-Type", javascriptContentType)
+	w.Header().Set("Content-Type", contentTypeForStaticAsset(r.URL.Path))
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	w.WriteHeader(http.StatusOK)
 	// The status line is already sent, so a failed write has no useful response

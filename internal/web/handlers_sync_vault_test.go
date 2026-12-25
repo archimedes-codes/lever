@@ -52,10 +52,10 @@ import (
 // /static/sync-dom.js each answer with the JS content type and a short cache
 // lifetime, and everything else under /static/ is a 404 — including an encoded
 // traversal, which never becomes a path to resolve because the allowlist in
-// writeStaticJS is matched by exact path, not resolved against a directory.
+// writeStaticAsset is matched by exact path, not resolved against a directory.
 //
 // THE ROUTE SITS BEHIND THE SESSION MIDDLEWARE, like the two routes beside it, so the traversal
-// cases present a cookie: the 404 is writeStaticJS's comparison failing, not the middleware's
+// cases present a cookie: the 404 is writeStaticAsset's comparison failing, not the middleware's
 // redirect, which is the thing under test.
 func TestTheStaticAssetIsServedAndNothingElseIs(t *testing.T) {
 	reader := newFakeSyncReader()

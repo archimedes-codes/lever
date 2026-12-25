@@ -72,6 +72,13 @@ func New(ctx context.Context, providers []ProviderConfig, logger *slog.Logger) (
 	return NewWithDiscovery(ctx, providers, logger, nil, DefaultRedirectURI)
 }
 
+// NewWithRedirectURI builds a registry using the production discovery path and
+// the supplied absolute callback URI. It is used by the composition root, which
+// owns LEVER_BASE_URL; internal/oidc deliberately does not import config.
+func NewWithRedirectURI(ctx context.Context, providers []ProviderConfig, logger *slog.Logger, redirectURI string) (*Registry, error) {
+	return NewWithDiscovery(ctx, providers, logger, nil, redirectURI)
+}
+
 // NewWithDiscovery builds the registry with an explicit discovery function, HTTP
 // client and redirect URI.
 //

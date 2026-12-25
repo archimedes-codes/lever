@@ -80,13 +80,13 @@ const (
 	// pattern, and a string operation between two registrations would turn a
 	// typo into a startup failure rather than a diff line.
 	syncVaultKeyPath = "/sync/vault-key"
-	// staticPath is the first of the two same-origin JavaScript assets, served from
-	// the embedded tree by writeStaticJS.
+	// staticPath is one of the same-origin JavaScript assets, served from the
+	// embedded tree by writeStaticAsset.
 	//
 	// IT IS AN EXACT PATH AND NEVER A PATTERN. `script-src 'self'` forbids an
 	// inline script, so the browser surface has to load external files, and it
-	// has to be same-origin or the policy blocks it. writeStaticJS compares the
-	// request's path against the allowlist of the two known assets and answers 404
+	// has to be same-origin or the policy blocks it. writeStaticAsset compares the
+	// request's path against the allowlist of known assets and answers 404
 	// for anything else, so there is no directory to traverse and no path
 	// parameter to resolve.
 	staticPath = "/static/sync.js"
@@ -99,6 +99,9 @@ const (
 	// operation between two registrations would turn a typo into a startup
 	// failure rather than a diff line.
 	staticDOMPath = "/static/sync-dom.js"
+	// staticCSSPath is the shared Material 3 Expressive stylesheet. It is public
+	// because the login page loads it before a human session exists.
+	staticCSSPath = "/static/app.css"
 	// controlDecisionPath is the ONE route in lever that accepts a remote answer to
 	// a permission prompt: POST /control/decisions, behind RequireHumanSession and
 	// the CSRF protection, in handlers_control_decisions.go.
@@ -140,6 +143,11 @@ const (
 // wired. The nil checks are the handlers' FIRST statements, before any body is
 // read, per the repo's 503-versus-401 taxonomy.
 type WebsiteConfig struct {
+	// BaseURL is the deployment's configured public origin. Rendered absolute
+	// links use it so a TLS-terminating proxy does not make an HTTPS site emit
+	// plaintext links. Empty preserves the request-derived fallback for
+	// hand-built configurations and development tests.
+	BaseURL string
 	// Sessions authenticates a browser. Nil means every protected route answers
 	// 503.
 	Sessions *SessionService
@@ -445,7 +453,8 @@ func NewRouter(cfg WebsiteConfig) http.Handler {
 	r.With(session).Get(notificationPreferencesPath, preferencesHandler(cfg))
 	r.With(session, csrf).Post(notificationPreferencesPath, preferencesWriteHandler(cfg))
 	// The total-sync browser surface: the metadata table, the ciphertext download,
-	// the wrapped-key delivery, and the two same-origin assets the page loads.
+	// the wrapped-key delivery, the JavaScript assets the sync page loads, and the
+	// public stylesheet shared by every page.
 	//
 	// THE EXPORT, THE DELIVERY AND THE ASSETS ARE GETS WITH NO CSRF MOUNT AND THAT
 	// IS CORRECT rather than an omission. None changes anything server-side — the
@@ -472,6 +481,7 @@ func NewRouter(cfg WebsiteConfig) http.Handler {
 	r.With(session).Get(syncPath, syncHandler(cfg))
 	r.With(session).Get(syncExportPath, syncExportHandler(cfg))
 	r.With(syncVaultKeyNoStoreMiddleware, session).Get(syncVaultKeyPath, syncVaultKeyHandler(cfg))
+	r.Get(staticCSSPath, syncStaticHandler())
 	r.With(session).Get(staticPath, syncStaticHandler())
 	r.With(session).Get(staticDOMPath, syncStaticHandler())
 

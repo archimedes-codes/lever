@@ -27,6 +27,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -157,6 +158,47 @@ func TestBuildOIDCMapsConfigurationOntoProviders(t *testing.T) {
 // TestBuildOIDCFailsOnAnUnreachableIssuerIsTheBootTimeFailureTheRegistryPromises:
 // a provider whose discovery document cannot be fetched fails at STARTUP rather
 // than at the first login, and the error must not carry the client secret.
+func TestBuildOIDCUsesAbsoluteCallbackFromBaseURL(t *testing.T) {
+	cfg := &config.Config{
+		BaseURL: "https://lever.example.com",
+		OIDCProviders: []config.OIDCProvider{{
+			Label:    "corp",
+			Issuer:   newLoopbackIssuer(t),
+			ClientID: "lever-client",
+		}},
+	}
+	registry, err := buildOIDC(t.Context(), cfg, quietLogger())
+	if err != nil {
+		t.Fatalf("buildOIDC(): %v", err)
+	}
+	verifier, err := registry.Verifier("corp")
+	if err != nil {
+		t.Fatalf("registry.Verifier(corp): %v", err)
+	}
+	starter, ok := verifier.(interface {
+		Begin(context.Context) (oidc.PendingFlow, error)
+		AuthorizeURL(oidc.PendingFlow) (string, error)
+	})
+	if !ok {
+		t.Fatal("registry verifier does not expose the login flow")
+	}
+	pending, err := starter.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("Begin(): %v", err)
+	}
+	authorizeURL, err := starter.AuthorizeURL(pending)
+	if err != nil {
+		t.Fatalf("AuthorizeURL(): %v", err)
+	}
+	parsed, err := url.Parse(authorizeURL)
+	if err != nil {
+		t.Fatalf("parse authorize URL: %v", err)
+	}
+	if got, want := parsed.Query().Get("redirect_uri"), "https://lever.example.com/auth/login/callback"; got != want {
+		t.Errorf("redirect_uri = %q, want %q", got, want)
+	}
+}
+
 func TestBuildOIDCFailsOnAnUnreachableIssuer(t *testing.T) {
 	_, err := buildOIDC(t.Context(), &config.Config{
 		OIDCProviders: []config.OIDCProvider{{

@@ -199,50 +199,6 @@ var (
 
 // --- the builders ------------------------------------------------------------
 
-// buildOIDC builds the provider registry, or nil when no provider is configured.
-//
-// ctx is the boot context, and it is CONSUMED: buildApp hands it to oidc.New,
-// which bounds the discovery fetch every provider performs at boot. Cancelling
-// it cancels that fetch, so a shutdown during boot stops the outbound HTTPS
-// rather than letting it run to completion against a dead process.
-//
-// nil is a configuration answer, not a failure, exactly as buildLimiter's is: an
-// un-configured deployment is a deployment, and the website answers /auth/login
-// with a 503 from inside the router rather than the process refusing to start.
-// The registry is built ONCE here, at boot, and every flow's discovery document
-// and JWKS are fetched inside oidc.New — so a hit on /auth/login cannot trigger
-// an outbound fetch and a provider whose keys cannot be fetched fails at startup
-// rather than at the first login.
-//
-// This is the only place internal/config meets internal/oidc: the registry takes
-// []ProviderConfig rather than a *config.Config so that internal/oidc imports
-// nothing of ours, which is the same rule internal/auth follows.
-func buildOIDC(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*oidc.Registry, error) {
-	if len(cfg.OIDCProviders) == 0 {
-		logger.Info("OIDC: no providers configured, /auth/login will answer 503")
-		return nil, nil
-	}
-
-	providers := make([]oidc.ProviderConfig, 0, len(cfg.OIDCProviders))
-	for _, provider := range cfg.OIDCProviders {
-		providers = append(providers, oidc.ProviderConfig{
-			Label:        provider.Label,
-			Name:         provider.Name,
-			Issuer:       provider.Issuer,
-			ClientID:     provider.ClientID,
-			ClientSecret: provider.ClientSecret,
-		})
-	}
-
-	registry, err := oidc.New(ctx, providers, logger)
-	if err != nil {
-		// The error names a label or an issuer, never a client secret: oidc.New
-		// is written that way and this wrapper must not undo it.
-		return nil, fmt.Errorf("lever: build OIDC registry: %w", err)
-	}
-	return registry, nil
-}
-
 // buildSessions builds the session service, or nil when there is no database to
 // back it — nil together with buildPairing and buildDevices, so the website can
 // never disagree with the API about whether a database exists.
@@ -533,6 +489,7 @@ func buildWeb(
 	}
 
 	router := web.NewRouter(web.WebsiteConfig{
+		BaseURL:  cfg.BaseURL,
 		Sessions: sessions,
 		Registry: registry,
 		// Flows is deliberately nil: NewRouter builds the adapter over Registry.

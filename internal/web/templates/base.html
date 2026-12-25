@@ -3,17 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f7f9fc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121316" media="(prefers-color-scheme: dark)">
 <title>{{block "title" .}}lever{{end}}</title>
+<link rel="stylesheet" href="{{.BaseURL}}/static/app.css">
 </head>
 <body>
-<header><a href="{{.BaseURL}}/">lever</a></header>
+<header class="app-bar">
+<a class="brand" href="{{.BaseURL}}/" aria-label="lever home">
+<span class="brand-mark" aria-hidden="true">L</span>
+<span>lever</span>
+</a>
+{{if .Human.ID}}
+<form method="post" action="{{.BaseURL}}/auth/logout">
+<button class="button-outlined" type="submit">Sign out</button>
+</form>
+{{end}}
+</header>
 <main>
 {{template "content" .}}
 </main>
-{{if .Human.ID}}
-<form method="post" action="{{.BaseURL}}/auth/logout">
-<button type="submit">Sign out</button>
-</form>
-{{end}}
 </body>
 </html>
