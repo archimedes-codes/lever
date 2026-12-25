@@ -115,8 +115,8 @@ test-race: ## Run the tests under the race detector.
 # fake DOM. It needs Node 22 or newer (for globalThis.crypto and node:test) and
 # NOTHING else: no npm install, no package.json, no lockfile. The test files
 # live at internal/web/sync_crypto_test.js and internal/web/sync_dom_test.js,
-# OUTSIDE static/, so render.go's `//go:embed static/*.js` does not embed them
-# into the binary. The tests run the assets' actual source — not a
+# OUTSIDE static/, so render.go's `//go:embed static/*` would embed them if they
+# were placed there. They live beside render.go instead. The tests run the assets' actual source — not a
 # reimplementation — so a framing change in an asset fails here rather than in
 # a browser.
 .PHONY: test-js

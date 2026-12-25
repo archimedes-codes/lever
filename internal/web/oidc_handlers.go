@@ -55,6 +55,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/archimedes-codes/lever/internal/oidc"
 	"github.com/go-chi/chi/v5"
@@ -138,7 +140,7 @@ func loginHandler(cfg WebsiteConfig) http.HandlerFunc {
 			respondHTML(w, http.StatusServiceUnavailable, loginUnavailableMessage)
 			return
 		}
-		data := pageData{Providers: providers, BaseURL: baseURLOf(r)}
+		data := pageData{Providers: providers, BaseURL: baseURLOf(r, cfg.BaseURL)}
 		if err := renderPageResponse(w, "login.html", data); err != nil {
 			cfg.LoggerOr(defaultLogger).Error("web: render login page", "error", err)
 			respondHTML(w, http.StatusInternalServerError, loginUnavailableMessage)
@@ -397,7 +399,20 @@ func providerViews(registry *oidc.Registry) []providerView {
 // every request and this function would then call an https deployment plaintext.
 // An absolute URL in a page is a different question from a cookie attribute, and
 // the two are deliberately not shared.
-func baseURLOf(r *http.Request) string {
+func baseURLOf(r *http.Request, configuredBaseURL string) string {
+	if configuredBaseURL != "" {
+		if u, err := url.Parse(configuredBaseURL); err == nil {
+			// Query and fragment components are not path prefixes. Keeping them
+			// would make a route such as /auth/login/provider part of the
+			// configured query instead of the request path. Match the callback
+			// URL's normalization while preserving the configured path prefix.
+			u.RawQuery = ""
+			u.ForceQuery = false
+			u.Fragment = ""
+			return strings.TrimSuffix(u.String(), "/")
+		}
+		return strings.TrimSuffix(configuredBaseURL, "/")
+	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"

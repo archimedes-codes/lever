@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 )
 
 // The client-visible messages, all fixed literals.
@@ -42,9 +44,9 @@ const (
 // 405 included, and a browser-facing front door answers text/html. See ADR 0003.
 //
 // IT IS NOT THE PACKAGE'S WHOLE VOCABULARY ANY MORE, AND THE ADDITIONS ARE
-// NAMED HERE SO THIS COMMENT CANNOT MISLEAD. Total sync added three non-HTML
-// responses, and none is a page:
+// NAMED HERE SO THIS COMMENT CANNOT MISLEAD. The package's non-HTML responses are:
 //
+//   - text/css; charset=utf-8 — the public static/app.css theme used by every page.
 //   - javascriptContentType (application/javascript; charset=utf-8) — the two
 //     same-origin .js assets, static/sync.js and static/sync-dom.js, which exist
 //     because the browser decrypts the records and `script-src 'self'` forbids
@@ -83,9 +85,11 @@ const humanKey contextKeyHuman = 0
 //     over plaintext). The handler is real and the collaborator is missing,
 //     which is lever's established 503 case. The check is the FIRST statement:
 //     no body is read and no cookie is parsed before it.
-//   - 401 with a Location pointing at loginPath when the browser has no valid
-//     session — no cookie, a malformed one, an unknown one, or an expired one,
-//     all answered identically so a session-id guesser learns nothing.
+//   - Unauthenticated requests: an HTML GET navigation receives a 302 redirect
+//     to loginPath; API and non-browser requests receive a 401 with a Location
+//     header. A missing, malformed, unknown, or expired session is answered
+//     identically within each response class so a session-id guesser learns
+//     nothing.
 //   - 500 when loginPath is empty, because that is a misconfigured server rather
 //     than a client fact, and a redirect to "" would be a loop.
 //
@@ -108,14 +112,14 @@ func RequireHumanSession(svc *SessionService, loginPath string) func(http.Handle
 
 			sessionID, ok := sessionCookie(r)
 			if !ok {
-				redirectToLogin(w, loginPath)
+				redirectToLogin(w, r, loginPath)
 				return
 			}
 
 			human, err := svc.Authenticate(r.Context(), sessionID)
 			switch {
 			case errors.Is(err, ErrNoSession):
-				redirectToLogin(w, loginPath)
+				redirectToLogin(w, r, loginPath)
 			case err != nil:
 				// The credential may be fine; we just cannot check it. Do not
 				// tell the browser it is signed out, and do not log the id.
@@ -161,16 +165,48 @@ func sessionCookie(r *http.Request) (string, bool) {
 	return "", false
 }
 
-// redirectToLogin answers an unauthenticated browser with a redirect to the
-// login page. It is a 401 AND a Location, not a bare 302: a 302 alone would tell
-// a scripted client its request succeeded, and a 401 alone would leave a browser
-// with nothing to do.
-func redirectToLogin(w http.ResponseWriter, loginPath string) {
+// redirectToLogin answers an unauthenticated request. HTML page navigations get
+// a real 302 so browsers follow it; API and non-browser clients keep the
+// existing 401 contract. Accept is content negotiation, not an authorization
+// decision: the credential check has already failed in both cases.
+func redirectToLogin(w http.ResponseWriter, r *http.Request, loginPath string) {
+	if r.Method == http.MethodGet && acceptsHTML(r.Header.Get("Accept")) {
+		http.Redirect(w, r, loginPath, http.StatusFound)
+		return
+	}
 	w.Header().Set("Location", loginPath)
 	respondHTML(w, http.StatusUnauthorized, notSignedInMessage)
 }
 
-// respondHTML writes a fixed message as a minimal HTML body.
+// acceptsHTML reports whether the request explicitly accepts an HTML response.
+// A missing or wildcard Accept header is not treated as HTML so curl and
+// existing API clients retain the 401 response. A media range with q=0 is not
+// acceptable (RFC 9110 section 12.4.2), so it cannot trigger a browser redirect.
+func acceptsHTML(accept string) bool {
+	for _, mediaRange := range strings.Split(accept, ",") {
+		parts := strings.Split(mediaRange, ";")
+		mediaType := strings.TrimSpace(parts[0])
+		if !strings.EqualFold(mediaType, "text/html") && !strings.EqualFold(mediaType, "application/xhtml+xml") {
+			continue
+		}
+		acceptable := true
+		for _, parameter := range parts[1:] {
+			name, value, found := strings.Cut(parameter, "=")
+			if found && strings.EqualFold(strings.TrimSpace(name), "q") {
+				quality, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				if err != nil || quality <= 0 {
+					acceptable = false
+				}
+			}
+		}
+		if acceptable {
+			return true
+		}
+	}
+	return false
+}
+
+// respondHTML writes a fixed message as a small themed HTML body.
 //
 // The body is deliberately tiny and carries no user input, no session id and no
 // error text: this package renders HTML, so a message interpolated into it
@@ -180,8 +216,10 @@ func respondHTML(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", htmlContentType)
 	w.WriteHeader(status)
 	// The status line is already sent, so a failed write has no useful response
-	// left to make; the client sees a short body and retries.
-	_, _ = fmt.Fprintf(w, "<!doctype html><html><head><title>%d</title></head><body><p>%s</p></body></html>\n", status, message)
+	// left to make; the client sees a short body and retries. Keep the fixed
+	// message in the same themed shell as rendered pages, using a relative asset
+	// URL so this response does not depend on request Host or proxy headers.
+	_, _ = fmt.Fprintf(w, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>%d · lever</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><main class=\"message-page\"><section class=\"message-card card-accent\" role=\"alert\"><p class=\"eyebrow\">lever</p><h1>%d</h1><p>%s</p></section></main></body></html>\n", status, status, message)
 }
 
 // CrossOriginProtection is the CSRF defence for the routes that change state.

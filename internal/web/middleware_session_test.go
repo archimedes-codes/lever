@@ -44,13 +44,63 @@ func serve(t *testing.T, mw func(http.Handler) http.Handler, req *http.Request, 
 // "the middleware answered".
 func okHandler(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
 
-// TestNoCookieIs401WithARedirect pins the unauthenticated browser's answer: a
-// 401 and a Location pointing at the login page. The redirect is what makes
-// "go and sign in" reachable from a stale tab without JavaScript.
+// TestBrowserPageNavigationRedirectsToLogin pins the browser-navigation answer:
+// a real redirect that a browser follows to the login page, rather than a 401
+// with a Location header that browsers do not act on.
+func TestBrowserPageNavigationRedirectsToLogin(t *testing.T) {
+	svc, _, _ := newTestMiddleware(t)
+
+	for _, accept := range []string{
+		"text/html",
+		"application/json, text/html;q=0.9",
+		"application/xhtml+xml",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/account", nil)
+		req.Header.Set("Accept", accept)
+		rec := serve(t, RequireHumanSession(svc, "/login"), req, http.HandlerFunc(okHandler))
+
+		if rec.Code != http.StatusFound {
+			t.Errorf("Accept %q: status = %d, want 302 Found so the browser follows the redirect", accept, rec.Code)
+		}
+		if got := rec.Header().Get("Location"); got != "/login" {
+			t.Errorf("Accept %q: Location = %q, want /login", accept, got)
+		}
+	}
+}
+
+// TestZeroQualityHTMLDoesNotRedirect pins RFC 9110's q=0 exclusion: an API
+// client that explicitly rejects HTML must retain the existing 401 response,
+// even when another accepted media range is present.
+func TestZeroQualityHTMLDoesNotRedirect(t *testing.T) {
+	svc, _, _ := newTestMiddleware(t)
+
+	for _, accept := range []string{
+		"application/json, text/html;q=0",
+		"text/html;q=0.0, application/json",
+		"application/xhtml+xml;q=0",
+		"text/html;q=invalid",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/account", nil)
+		req.Header.Set("Accept", accept)
+		rec := serve(t, RequireHumanSession(svc, "/login"), req, http.HandlerFunc(okHandler))
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("Accept %q: status = %d, want 401", accept, rec.Code)
+		}
+		if got := rec.Header().Get("Location"); got != "/login" {
+			t.Errorf("Accept %q: Location = %q, want /login", accept, got)
+		}
+	}
+}
+
+// TestNoCookieIs401WithARedirect pins the non-browser API answer: a 401 and a
+// Location pointing at the login page. This contract is intentionally separate
+// from browser page navigation, which must use a real redirect.
 func TestNoCookieIs401WithARedirect(t *testing.T) {
 	svc, _, _ := newTestMiddleware(t)
 
 	req := httptest.NewRequest(http.MethodGet, "/account", nil)
+	req.Header.Set("Accept", "*/*")
 	rec := serve(t, RequireHumanSession(svc, "/login"), req, http.HandlerFunc(okHandler))
 
 	if rec.Code != http.StatusUnauthorized {

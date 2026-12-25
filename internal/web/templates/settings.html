@@ -1,14 +1,32 @@
-{{define "title"}}your settings{{end}}
+{{define "title"}}Your settings · lever{{end}}
 {{define "content"}}
+<section class="page-content" aria-label="Your settings">
+<div class="page-header">
+<p class="eyebrow">Settings sync</p>
 <h1>your settings</h1>
-{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+<p>Review your sync state or reset your machine-local settings.</p>
+</div>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 {{if .Settings.HasSettings}}
+<div class="card">
+<h2>Sync status</h2>
 <p>Last synced {{.Settings.UpdatedAt.Format "2006-01-02 15:04"}} at version {{.Settings.Version}}.</p>
-<form method="post" action="{{$.BaseURL}}/settings/reset">
+</div>
+<form method="post" action="{{$.BaseURL}}/settings/reset" class="form-card">
 <input type="hidden" name="confirm" value="reset">
-<button type="submit">Reset settings</button>
+<div>
+<h2>Reset settings</h2>
+<p class="sync-help">This removes your saved settings from this account.</p>
+</div>
+<div class="button-row">
+<button type="submit" class="button-danger">Reset settings</button>
+</div>
 </form>
 {{else}}
+<div class="empty-state">
+<h2>No settings synced</h2>
 <p>You have not synced settings yet.</p>
+</div>
 {{end}}
+</section>
 {{end}}

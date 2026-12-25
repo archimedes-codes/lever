@@ -1,10 +1,16 @@
-{{define "title"}}sign in{{end}}
+{{define "title"}}Sign in · lever{{end}}
 {{define "content"}}
-<h1>Sign in</h1>
-{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
-<ul>
+<section class="page-content" aria-labelledby="page-title">
+<div class="page-header">
+<p class="eyebrow">Welcome to lever</p>
+<h1 id="page-title">Sign in</h1>
+<p>Choose a provider to securely access your devices and synced records.</p>
+</div>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+<ul class="provider-list" aria-label="Sign-in providers">
 {{range .Providers}}
 <li><a href="{{$.BaseURL}}/auth/login/{{.Label}}">Sign in with {{.Name}}</a></li>
 {{end}}
 </ul>
+</section>
 {{end}}

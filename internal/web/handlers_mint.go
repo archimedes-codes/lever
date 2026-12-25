@@ -62,7 +62,7 @@ func mintHandler(cfg WebsiteConfig) http.HandlerFunc {
 		}
 
 		if r.Method == http.MethodGet {
-			data := pageData{Human: human, BaseURL: baseURLOf(r)}
+			data := pageData{Human: human, BaseURL: baseURLOf(r, cfg.BaseURL)}
 			if err := renderPageResponse(w, "mint.html", data); err != nil {
 				cfg.LoggerOr(defaultLogger).Error("web: render mint form", "error", err)
 				respondHTML(w, http.StatusInternalServerError, mintInternalMessage)
@@ -100,7 +100,7 @@ func mintHandler(cfg WebsiteConfig) http.HandlerFunc {
 		)
 
 		// The code is rendered ONCE, in a <code> block, and never persisted.
-		data := pageData{Human: human, Code: code, BaseURL: baseURLOf(r)}
+		data := pageData{Human: human, Code: code, BaseURL: baseURLOf(r, cfg.BaseURL)}
 		if err := renderPageResponse(w, "mint.html", data); err != nil {
 			cfg.LoggerOr(defaultLogger).Error("web: render minted code", "error", err)
 			respondHTML(w, http.StatusInternalServerError, mintInternalMessage)

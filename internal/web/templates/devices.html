@@ -1,10 +1,16 @@
-{{define "title"}}your devices{{end}}
+{{define "title"}}Your devices · lever{{end}}
 {{define "content"}}
+<section class="page-content" aria-label="Your devices">
+<div class="page-header">
+<p class="eyebrow">Device management</p>
 <h1>your devices</h1>
-{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+<p>Pair a new device or review the devices connected to your lever account.</p>
+</div>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 {{if .Devices}}
-<table>
-<thead><tr><th>Name</th><th>Paired</th><th>Last used</th>{{if .Presence}}<th>{{.ReachableHeading}}</th>{{end}}<th></th></tr></thead>
+<div class="table-container" role="region" aria-label="Devices" tabindex="0">
+<table class="data-table devices-table"{{if .Presence}} data-presence="true"{{end}}>
+<thead><tr><th scope="col">Name</th><th scope="col">Paired</th><th scope="col">Last used</th>{{if .Presence}}<th scope="col">{{.ReachableHeading}}</th>{{end}}<th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
 <tbody>
 {{range .Devices}}
 <tr>
@@ -15,15 +21,22 @@
 <td>
 <form method="post" action="{{$.BaseURL}}/devices/revoke">
 <input type="hidden" name="device_id" value="{{.ID}}">
-<button type="submit">Revoke</button>
+<button type="submit" class="button-danger">Revoke</button>
 </form>
 </td>
 </tr>
 {{end}}
 </tbody>
 </table>
+</div>
 {{else}}
+<div class="empty-state">
+<h2>No devices yet</h2>
 <p>You have no devices.</p>
+</div>
 {{end}}
-<p><a href="{{$.BaseURL}}/mint">Mint a pairing code</a></p>
+<div class="button-row">
+<a class="text-link" href="{{$.BaseURL}}/mint">Mint a pairing code</a>
+</div>
+</section>
 {{end}}

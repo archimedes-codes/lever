@@ -101,7 +101,7 @@ func devicesHandler(cfg WebsiteConfig) http.HandlerFunc {
 		data := pageData{
 			Human:            human,
 			Devices:          devices,
-			BaseURL:          baseURLOf(r),
+			BaseURL:          baseURLOf(r, cfg.BaseURL),
 			ReachableHeading: devicesReachableHeading,
 			Now:              time.Now(),
 		}

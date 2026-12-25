@@ -1,15 +1,23 @@
-{{define "title"}}your records{{end}}
+{{define "title"}}Your records · lever{{end}}
 {{define "content"}}
+<section class="page-content" aria-label="Your records">
+<div class="page-header">
+<p class="eyebrow">End-to-end encrypted sync</p>
 <h1>your records</h1>
-{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+<p>Browse sealed record metadata and unlock your records only in this browser tab.</p>
+</div>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 
 {{if .Sync}}
 {{if .Sync.Records}}
-<p>{{len .Sync.Records}} records, {{.Sync.TotalSize}} bytes sealed.</p>
-{{if .Sync.Truncated}}<p>showing the first {{len .Sync.Records}} of more records than this page renders.</p>
+<div class="sync-summary">
+<strong>{{len .Sync.Records}} records, {{.Sync.TotalSize}} bytes sealed.</strong>
+</div>
+{{if .Sync.Truncated}}<p class="sync-help">showing the first {{len .Sync.Records}} of more records than this page renders.</p>
 {{end}}
-<table>
-<thead><tr><th>Record</th><th>Size</th><th>Version</th><th>Last synced</th></tr></thead>
+<div class="table-container" role="region" aria-label="Records" tabindex="0">
+<table class="data-table records-table">
+<thead><tr><th scope="col">Record</th><th scope="col">Size</th><th scope="col">Version</th><th scope="col">Last synced</th></tr></thead>
 <tbody>
 {{range .Sync.Records}}
 <tr data-record-id="{{.RecordID}}">
@@ -21,36 +29,57 @@
 {{end}}
 </tbody>
 </table>
+</div>
 {{if .Sync.HasVaultKey}}
 <div id="sync-kdf-params" hidden>{{.Sync.KDFParams}}</div>
 <div id="sync-kdf-version" hidden>{{.Sync.KDFVersion}}</div>
 <div id="sync-kdf-salt" hidden>{{.Sync.KDFSalt}}</div>
-<form>
-<label for="sync-password">Encryption password</label>
-<input type="password" id="sync-password" autocomplete="off"
+<form class="form-card sync-unlock">
+<div>
+<h2>Unlock in this tab</h2>
+<p class="sync-help">The password is used only to derive the key in this tab. It is never sent to lever.</p>
+</div>
+<label class="field" for="sync-password">Encryption password</label>
+<input type="password" id="sync-password" class="field-input" autocomplete="off"
        data-user-id="{{$.Human.ID}}">
+<div class="button-row">
 <button type="button" id="sync-unlock">Unlock in this tab</button>
-<button type="button" id="sync-lock" hidden>Lock</button>
-<button type="button" id="sync-open">Open the records above</button>
-<p>The password is used only to derive the key in this tab. It is never sent to lever.</p>
+<button class="button-outlined" type="button" id="sync-lock" hidden>Lock</button>
+<button class="button-tonal" type="button" id="sync-open">Open the records above</button>
+</div>
 </form>
 {{else}}
+<div class="empty-state">
+<h2>No encryption password enrolled</h2>
 <p>You have not enrolled an encryption password on any device yet.</p>
+</div>
 {{end}}
-<form method="get" action="{{$.BaseURL}}/sync/export">
+<form method="get" action="{{$.BaseURL}}/sync/export" class="form-card">
 {{range .Sync.Records}}<input type="hidden" name="records" value="{{.RecordID}}">
 {{end}}
-<button type="submit">Export a snapshot to a file</button>
-<p>The file holds CIPHERTEXT. Your encryption password is never sent to lever.</p>
+<div>
+<h2>Export a snapshot</h2>
+<p class="sync-help">The file holds CIPHERTEXT. Your encryption password is never sent to lever.</p>
+</div>
+<div class="button-row">
+<button class="button-tonal" type="submit">Export a snapshot to a file</button>
+</div>
 </form>
 {{else}}
+<div class="empty-state">
+<h2>No records yet</h2>
 <p>You have not synced any records yet.</p>
+</div>
 {{end}}
 {{else}}
+<div class="empty-state">
+<h2>Records unavailable</h2>
 <p>Your records could not be read.</p>
+</div>
 {{end}}
 
-<p id="sync-status" role="status"></p>
+<p id="sync-status" class="status-message" role="status"></p>
 <script src="{{$.BaseURL}}/static/sync.js" defer></script>
 <script src="{{$.BaseURL}}/static/sync-dom.js" defer></script>
+</section>
 {{end}}

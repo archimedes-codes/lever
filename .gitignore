@@ -15,6 +15,9 @@ coverage.html
 .env.*
 !.env.example
 
+# Local deployment notes (operational details and secrets must stay out of Git).
+/DEPLOYMENT.md
+
 # Editors.
 .idea/
 .vscode/

@@ -223,7 +223,7 @@ func preferencesHandler(cfg WebsiteConfig) http.HandlerFunc {
 		data := pageData{
 			Human:       human,
 			Preferences: channels,
-			BaseURL:     baseURLOf(r),
+			BaseURL:     baseURLOf(r, cfg.BaseURL),
 		}
 		if err := renderPageResponse(w, "notification_preferences.html", data); err != nil {
 			cfg.LoggerOr(defaultLogger).Error("web: render notification preferences page", "error", err)

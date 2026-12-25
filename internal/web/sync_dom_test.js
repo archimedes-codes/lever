@@ -4,7 +4,7 @@
 // node:vm, node:assert and Node 22's globalThis.crypto are the whole toolchain.
 //
 // WHY THIS FILE LIVES BESIDE sync_crypto_test.js AND NOT IN static/: render.go's
-// `//go:embed static/*.js` embeds everything under static/, so a test placed
+// go:embed static/* embeds everything under static/, so a test placed
 // there would ship in the binary. Both test files sit beside render.go, are
 // never embedded, and are run by `node --test` — the `test-js` Make target and
 // the CI step call them both.

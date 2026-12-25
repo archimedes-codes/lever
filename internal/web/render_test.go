@@ -248,8 +248,8 @@ func TestWebsiteRouteCountIsPinned(t *testing.T) {
 	// entries and not one: routes.go registers the landing page and the devices page
 	// as two lines over the same handler, and chi keeps both patterns — so a reader
 	// counting routes.go's registration lines gets the same number this does.
-	if len(got) != 19 {
-		t.Errorf("the website registers %d routes, want 19:\n%s", len(got), strings.Join(got, "\n"))
+	if len(got) != 20 {
+		t.Errorf("the website registers %d routes, want 20:\n%s", len(got), strings.Join(got, "\n"))
 	}
 
 	// The list and the count are the same nineteen, and both directions are asserted
@@ -270,14 +270,15 @@ func TestWebsiteRouteCountIsPinned(t *testing.T) {
 		"POST /settings/reset",
 		"GET /settings/notifications",
 		"POST /settings/notifications",
+		"GET /static/app.css",
 		"GET /static/sync.js",
 		"GET /static/sync-dom.js",
 		"GET /sync",
 		"GET /sync/export",
 		"GET /sync/vault-key",
 	}
-	if len(want) != 19 {
-		t.Fatalf("the pinned list has %d entries, want 19: it was edited without this count", len(want))
+	if len(want) != 20 {
+		t.Fatalf("the pinned list has %d entries, want 20: it was edited without this count", len(want))
 	}
 	for _, route := range want {
 		if !slices.Contains(got, route) {
@@ -362,6 +363,7 @@ func registeredRoutes(t *testing.T) []string {
 	r.Get(syncPath, noop)
 	r.Get(syncExportPath, noop)
 	r.Get(syncVaultKeyPath, noop)
+	r.Get(staticCSSPath, noop)
 	r.Get(staticPath, noop)
 	r.Get(staticDOMPath, noop)
 	r.Get(loginPath, noop)
@@ -387,6 +389,7 @@ func registeredRoutes(t *testing.T) []string {
 		http.MethodGet + " " + syncPath,
 		http.MethodGet + " " + syncExportPath,
 		http.MethodGet + " " + syncVaultKeyPath,
+		http.MethodGet + " " + staticCSSPath,
 		http.MethodGet + " " + staticPath,
 		http.MethodGet + " " + staticDOMPath,
 		http.MethodGet + " " + loginPath,

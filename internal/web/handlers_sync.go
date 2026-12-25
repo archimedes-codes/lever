@@ -3,7 +3,7 @@
 //
 // TWO ROUTES, AND THE THIRD URL IS NOT A ROUTE HERE. GET /sync renders the
 // metadata table; GET /sync/export writes JSON Lines of CIPHERTEXT as a download;
-// and /static/sync.js is served by writeStaticJS in render.go through the
+// and /static/sync.js is served by writeStaticAsset in render.go through the
 // syncStaticHandler below, because an asset is not a page and its writing half
 // belongs beside the embed it reads from.
 //
@@ -65,9 +65,9 @@ const (
 	// snapshot in a way this route does not serve", and a second message would
 	// tell a prober which of two guards it tripped.
 	syncExportBadRequestMessage = "the snapshot request is not valid: name the records to export"
-	// syncStaticMessage answers a request for anything that is not the one asset.
+	// syncStaticMessage answers a request for anything that is not an allowlisted asset.
 	//
-	// IT IS DECLARED HERE AND READ IN render.go's writeStaticJS, which is the only
+	// IT IS DECLARED HERE AND READ IN render.go's writeStaticAsset, which is the only
 	// other reader: the message belongs to this route's vocabulary, and the helper
 	// that writes the asset answers 404 with it rather than inventing a second
 	// sentence for the same fact.
@@ -181,7 +181,7 @@ func syncHandler(cfg WebsiteConfig) http.HandlerFunc {
 		data := pageData{
 			Human:   human,
 			Sync:    &manifest,
-			BaseURL: baseURLOf(r),
+			BaseURL: baseURLOf(r, cfg.BaseURL),
 		}
 		if err := renderPageResponse(w, "sync.html", data); err != nil {
 			// THE TYPE, LIKE THE THREE ARMS BESIDE IT, AND THE RENDER ARM IS THE
@@ -367,9 +367,9 @@ func writeExport(w http.ResponseWriter, body []byte) {
 	_, _ = w.Write(body)
 }
 
-// syncStaticHandler answers a request under /static/ with the one asset the
-// browser surface needs. It is registered in routes.go and the writing half lives
-// in render.go, beside the embed it reads from.
+// syncStaticHandler answers requests for the package's allowlisted static assets.
+// It is registered in routes.go and the writing half lives in render.go, beside
+// the embed it reads from.
 //
 // IT IS A HANDLER RATHER THAN A PATH PARAMETER ON A PAGE ROUTE so that the asset's
 // path is a CONSTANT matched exactly. There is no wildcard and no parameter, so
@@ -378,9 +378,9 @@ func writeExport(w http.ResponseWriter, body []byte) {
 func syncStaticHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// The asset is embedded in the binary and needs no collaborator, so there
-		// is no 503 case here. The session middleware in front of the route is what
-		// keeps an unsigned browser off it; the asset itself is not a secret, it is
-		// public JavaScript, and the page that loads it is behind the session.
-		writeStaticJS(w, r)
+		// is no 503 case here. The JavaScript routes additionally sit behind the
+		// session middleware; the stylesheet is public because the login page loads
+		// it before a session exists. No asset contains a credential.
+		writeStaticAsset(w, r)
 	}
 }

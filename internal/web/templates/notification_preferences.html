@@ -1,38 +1,57 @@
-{{define "title"}}notification preferences{{end}}
+{{define "title"}}Notification preferences · lever{{end}}
 {{define "content"}}
+<section class="page-content" aria-label="Notification preferences">
+<div class="page-header">
+<p class="eyebrow">Notifications</p>
 <h1>notification preferences</h1>
-{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+<p>Manage where lever sends your notifications. Credentials are never displayed after saving.</p>
+</div>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 {{if .Preferences}}
+<div class="preferences-grid">
 {{range .Preferences}}
-<div class="preference">
-<h2>{{.Channel}}</h2>
+<section class="preference" aria-labelledby="preference-{{.Channel}}">
+<h2 id="preference-{{.Channel}}">{{.Channel}}</h2>
 {{if .Configured}}
-<p>Configured{{if .Enabled}}, enabled{{else}}, disabled{{end}}{{if .Usable}}, usable{{else}}, not usable{{end}} at version {{.Version}}, updated {{.UpdatedAt.Format "2006-01-02 15:04"}}.</p>
+<p class="sync-help">Configured{{if .Enabled}}, enabled{{else}}, disabled{{end}}{{if .Usable}}, usable{{else}}, not usable{{end}} at version {{.Version}}, updated {{.UpdatedAt.Format "2006-01-02 15:04"}}.</p>
 {{else}}
-<p>Not configured.</p>
+<p class="sync-help">Not configured.</p>
 {{end}}
 <form method="post" action="/settings/notifications">
 <input type="hidden" name="channel" value="{{.Channel}}">
 <input type="hidden" name="version" value="{{.Version}}">
 <input type="hidden" name="instance_id" value="{{.InstanceID}}">
 {{if eq .Channel "pushover"}}
+<div class="field">
 <label for="pushover-token">Pushover token</label>
-<input id="pushover-token" type="password" name="token" value="" autocomplete="off">
+<input id="pushover-token" type="password" name="token" value="" autocomplete="off" class="field-input">
+</div>
+<div class="field">
 <label for="pushover-user-key">Pushover user key</label>
-<input id="pushover-user-key" type="password" name="user" value="" autocomplete="off">
+<input id="pushover-user-key" type="password" name="user" value="" autocomplete="off" class="field-input">
+</div>
 {{else}}
+<div class="field">
 <label for="{{.Channel}}-webhook-url">Webhook URL</label>
-<input id="{{.Channel}}-webhook-url" type="password" name="url" value="" autocomplete="off">
-{{end}}
-<button type="submit" name="action" value="save">Save</button>
-{{if .Configured}}
-<button type="submit" name="action" value="disable">Disable</button>
-<button type="submit" name="action" value="clear">Clear</button>
-{{end}}
-</form>
+<input id="{{.Channel}}-webhook-url" type="password" name="url" value="" autocomplete="off" class="field-input">
 </div>
 {{end}}
-{{else}}
-<p>Notification preferences are unavailable.</p>
+<div class="button-row">
+<button type="submit" name="action" value="save">Save</button>
+{{if .Configured}}
+<button class="button-danger" type="submit" name="action" value="clear">Clear</button>
+<button class="button-outlined" type="submit" name="action" value="disable">Disable</button>
 {{end}}
+</div>
+</form>
+</section>
+{{end}}
+</div>
+{{else}}
+<div class="empty-state">
+<h2>Notifications unavailable</h2>
+<p>Notification preferences are unavailable.</p>
+</div>
+{{end}}
+</section>
 {{end}}
