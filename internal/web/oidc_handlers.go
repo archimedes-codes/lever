@@ -55,6 +55,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/archimedes-codes/lever/internal/oidc"
@@ -400,6 +401,16 @@ func providerViews(registry *oidc.Registry) []providerView {
 // the two are deliberately not shared.
 func baseURLOf(r *http.Request, configuredBaseURL string) string {
 	if configuredBaseURL != "" {
+		if u, err := url.Parse(configuredBaseURL); err == nil {
+			// Query and fragment components are not path prefixes. Keeping them
+			// would make a route such as /auth/login/provider part of the
+			// configured query instead of the request path. Match the callback
+			// URL's normalization while preserving the configured path prefix.
+			u.RawQuery = ""
+			u.ForceQuery = false
+			u.Fragment = ""
+			return strings.TrimSuffix(u.String(), "/")
+		}
 		return strings.TrimSuffix(configuredBaseURL, "/")
 	}
 	scheme := "http"

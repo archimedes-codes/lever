@@ -50,15 +50,46 @@ func okHandler(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.Stat
 func TestBrowserPageNavigationRedirectsToLogin(t *testing.T) {
 	svc, _, _ := newTestMiddleware(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/account", nil)
-	req.Header.Set("Accept", "text/html")
-	rec := serve(t, RequireHumanSession(svc, "/login"), req, http.HandlerFunc(okHandler))
+	for _, accept := range []string{
+		"text/html",
+		"application/json, text/html;q=0.9",
+		"application/xhtml+xml",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/account", nil)
+		req.Header.Set("Accept", accept)
+		rec := serve(t, RequireHumanSession(svc, "/login"), req, http.HandlerFunc(okHandler))
 
-	if rec.Code != http.StatusFound {
-		t.Errorf("status = %d, want 302 Found so the browser follows the redirect", rec.Code)
+		if rec.Code != http.StatusFound {
+			t.Errorf("Accept %q: status = %d, want 302 Found so the browser follows the redirect", accept, rec.Code)
+		}
+		if got := rec.Header().Get("Location"); got != "/login" {
+			t.Errorf("Accept %q: Location = %q, want /login", accept, got)
+		}
 	}
-	if got := rec.Header().Get("Location"); got != "/login" {
-		t.Errorf("Location = %q, want /login", got)
+}
+
+// TestZeroQualityHTMLDoesNotRedirect pins RFC 9110's q=0 exclusion: an API
+// client that explicitly rejects HTML must retain the existing 401 response,
+// even when another accepted media range is present.
+func TestZeroQualityHTMLDoesNotRedirect(t *testing.T) {
+	svc, _, _ := newTestMiddleware(t)
+
+	for _, accept := range []string{
+		"application/json, text/html;q=0",
+		"text/html;q=0.0, application/json",
+		"application/xhtml+xml;q=0",
+		"text/html;q=invalid",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/account", nil)
+		req.Header.Set("Accept", accept)
+		rec := serve(t, RequireHumanSession(svc, "/login"), req, http.HandlerFunc(okHandler))
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("Accept %q: status = %d, want 401", accept, rec.Code)
+		}
+		if got := rec.Header().Get("Location"); got != "/login" {
+			t.Errorf("Accept %q: Location = %q, want /login", accept, got)
+		}
 	}
 }
 

@@ -112,6 +112,18 @@ func TestThePageOffersAPasswordTypeSecretInput(t *testing.T) {
 	if strings.Contains(body, "<script") {
 		t.Errorf("the page carries a <script> tag; the CSP allows none:\n%s", body)
 	}
+
+	// Browser implicit submission activates the first submit button in DOM
+	// order. Save must be first so pressing Enter in a replacement credential
+	// field saves it rather than clearing the configured row.
+	save := strings.Index(body, `name="action" value="save"`)
+	clear := strings.Index(body, `name="action" value="clear"`)
+	if save < 0 || clear < 0 {
+		t.Fatalf("the configured form must offer both Save and Clear:\n%s", body)
+	}
+	if save > clear {
+		t.Errorf("Save appears after Clear; implicit submission would choose Clear:\n%s", body)
+	}
 }
 
 func TestThePageAssociatesVisibleCredentialLabelsWithInputs(t *testing.T) {

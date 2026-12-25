@@ -112,6 +112,49 @@ func TestLoginPageUsesConfiguredPublicBaseURL(t *testing.T) {
 	}
 }
 
+// TestLoginPageDropsQueryAndFragmentFromConfiguredBaseURL pins the configured
+// URL's path-prefix behavior without allowing query or fragment components to
+// swallow the provider route. These components are not valid in a base URL used
+// to build absolute page links, and the callback URL already removes them.
+func TestLoginPageDropsQueryAndFragmentFromConfiguredBaseURL(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		baseURL string
+		want    string
+	}{
+		{
+			name:    "query",
+			baseURL: "https://lever.example.com/lever/?source=setup",
+			want:    "https://lever.example.com/lever",
+		},
+		{
+			name:    "fragment",
+			baseURL: "https://lever.example.com/lever/#login",
+			want:    "https://lever.example.com/lever",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := NewRouter(WebsiteConfig{
+				Registry: fixtureRegistry(t),
+				BaseURL:  tc.baseURL,
+			})
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, loginPath, nil))
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d, want 200", loginPath, rec.Code)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, `href="`+tc.want+`/auth/login/`+fixtureLabel+`"`) {
+				t.Errorf("login page did not preserve only the configured path prefix:\n%s", body)
+			}
+			if strings.Contains(body, "source=setup") || strings.Contains(body, "#login") {
+				t.Errorf("login page retained a query or fragment in an absolute link:\n%s", body)
+			}
+		})
+	}
+}
+
 func TestDefaultRedirectURIIsTheMountedCallbackRoute(t *testing.T) {
 	const want = loginPath + "/callback"
 	if oidc.DefaultRedirectURI != want {

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -179,11 +180,26 @@ func redirectToLogin(w http.ResponseWriter, r *http.Request, loginPath string) {
 
 // acceptsHTML reports whether the request explicitly accepts an HTML response.
 // A missing or wildcard Accept header is not treated as HTML so curl and
-// existing API clients retain the 401 response.
+// existing API clients retain the 401 response. A media range with q=0 is not
+// acceptable (RFC 9110 section 12.4.2), so it cannot trigger a browser redirect.
 func acceptsHTML(accept string) bool {
 	for _, mediaRange := range strings.Split(accept, ",") {
-		mediaType := strings.TrimSpace(strings.SplitN(mediaRange, ";", 2)[0])
-		if strings.EqualFold(mediaType, "text/html") || strings.EqualFold(mediaType, "application/xhtml+xml") {
+		parts := strings.Split(mediaRange, ";")
+		mediaType := strings.TrimSpace(parts[0])
+		if !strings.EqualFold(mediaType, "text/html") && !strings.EqualFold(mediaType, "application/xhtml+xml") {
+			continue
+		}
+		acceptable := true
+		for _, parameter := range parts[1:] {
+			name, value, found := strings.Cut(parameter, "=")
+			if found && strings.EqualFold(strings.TrimSpace(name), "q") {
+				quality, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				if err != nil || quality <= 0 {
+					acceptable = false
+				}
+			}
+		}
+		if acceptable {
 			return true
 		}
 	}
