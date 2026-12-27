@@ -645,7 +645,7 @@ func TestReadSnapshotPageSeesOneConsistentViewAcrossAReplacement(t *testing.T) {
 	// A second PG handle on the SAME database gives the replacer its own
 	// connection pool, so the replacement really commits on another connection
 	// while the page read is in flight.
-	other := openLivePG(t)
+	other := secondConnectionToLiveSchema(t)
 
 	started := make(chan struct{})
 	proceed := make(chan struct{})
@@ -835,7 +835,7 @@ func TestOverlappingCreateSyncSnapshotsLeaveExactlyOneCommittedCorpus(t *testing
 		SyncRecordIn{RecordID: "r2", Payload: []byte("v2")},
 	)
 
-	other := openLivePG(t)
+	other := secondConnectionToLiveSchema(t)
 
 	start := make(chan struct{})
 	results := make(chan error, 2)
@@ -928,7 +928,7 @@ func TestPushCommittingDuringSnapshotCreation(t *testing.T) {
 
 	snapshotCorpus(ctx, t, pg, user, SyncRecordIn{RecordID: "before", Payload: []byte("b")})
 
-	other := openLivePG(t)
+	other := secondConnectionToLiveSchema(t)
 
 	// The creation starts first; the push commits on the second connection
 	// while the creation is in flight. The barrier orders the two: the creation
@@ -1017,7 +1017,7 @@ func TestPushCommittingDuringPageReads(t *testing.T) {
 		t.Fatalf("CreateSyncSnapshot returned an error: %v", err)
 	}
 
-	other := openLivePG(t)
+	other := secondConnectionToLiveSchema(t)
 
 	// Page 1 is read; a push commits on the second connection while the page
 	// sequence continues; the remaining pages must still come from the SEALED
