@@ -117,18 +117,19 @@ func TestUsersEmailMigrationIsDiscovered(t *testing.T) {
 	// newest-file slot. The assertion is still real and it STILL has to move — its own error string says a
 	// newest-file assertion that has not moved is a card that landed out of
 	// order — so it now points at the file that owns "last" today, whose constant is
-	// declared in 0014_notification_queue_recovery_attempts_test.go and REUSED here rather than
-	// spelled a second time in this package. 0014 is that file today;
-	// 0013_notification_credential_instance_ids.sql owned it until this card landed, and the pin moves
-	// again for exactly the reason it moved from 0009 to 0010 to 0011 to 0012 to 0013 to 0014.
-	if len(names) != 16 {
-		t.Errorf("Names() has %d migrations (%v), want 16 — the schema is 0001..0016", len(names), names)
+	// declared in 0017_sync_snapshots_test.go and REUSED here rather than
+	// spelled a second time in this package. 0017 is that file today;
+	// 0016_notification_queue_control.sql owned it until this card landed, and the pin moves
+	// again for exactly the reason it moved from 0009 to 0010 to 0011 to 0012 to 0013 to 0014
+	// to 0015 to 0016 to 0017.
+	if len(names) != 17 {
+		t.Errorf("Names() has %d migrations (%v), want 17 — the schema is 0001..0017", len(names), names)
 	}
-	if names[len(names)-1] != notificationQueueControlMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0016_notification_queue_control.sql is the newest "+
+	if names[len(names)-1] != syncSnapshotsMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0017_sync_snapshots.sql is the newest "+
 			"migration until a card adds one, and a newest-file assertion that has not moved "+
 			"is a card that landed out of order — the full list is %v",
-			names[len(names)-1], notificationQueueControlMigration, names)
+			names[len(names)-1], syncSnapshotsMigration, names)
 	}
 }
 

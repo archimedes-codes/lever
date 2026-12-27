@@ -176,6 +176,7 @@ func TestQueueRecoveryAttemptsMigrationBackfillsWithoutChangingRows(t *testing.T
 		notificationQueueRecoveryAttemptsMigration,
 		notificationProviderPacingMigration,
 		notificationQueueControlMigration,
+		syncSnapshotsMigration,
 	}
 	if !reflect.DeepEqual(ran, wantRan) {
 		t.Fatalf("Up() ran %v, want exactly %v", ran, wantRan)

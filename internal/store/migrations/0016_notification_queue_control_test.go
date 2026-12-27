@@ -6,7 +6,10 @@ import (
 	"testing"
 )
 
-// notificationQueueControlMigration is the newest migration in the embedded set.
+// notificationQueueControlMigration is the 0016 migration in the embedded set.
+// It is NOT the newest file: 0017_sync_snapshots.sql owns the newest slot, and
+// the positive newest-file pins point at syncSnapshotsMigration (declared in
+// 0017_sync_snapshots_test.go).
 const notificationQueueControlMigration = "0016_notification_queue_control.sql"
 
 func TestNotificationQueueControlMigrationIsDiscovered(t *testing.T) {
@@ -23,9 +26,9 @@ func TestNotificationQueueControlMigrationIsDiscovered(t *testing.T) {
 	if !found {
 		t.Fatalf("Names() = %v, want it to include %s", names, notificationQueueControlMigration)
 	}
-	if names[len(names)-1] != notificationQueueControlMigration {
-		t.Errorf("Names() ends with %q, want %q last — full list is %v",
-			names[len(names)-1], notificationQueueControlMigration, names)
+	if names[len(names)-1] == notificationQueueControlMigration {
+		t.Errorf("Names() still ends with %q: 0017_sync_snapshots.sql took the newest slot — full list is %v",
+			notificationQueueControlMigration, names)
 	}
 }
 

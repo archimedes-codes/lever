@@ -1,6 +1,6 @@
 package main
 
-// THE NO-POSTGRES BOOT PROPERTY, RE-PINNED AFTER SIX NEW ROUTES LANDED.
+// THE NO-POSTGRES BOOT PROPERTY, RE-PINNED AFTER EIGHT NEW ROUTES LANDED.
 //
 // AGENTS.md claims it in as many words — "The server must run with no Postgres and
 // no SMTP configured. `/healthz` answers, the log notifier is used." — and
@@ -11,7 +11,7 @@ package main
 // is a different fact from "the route is there and the database is not".
 //
 // NO BUILD TAG, AND THAT IS THE WHOLE POINT. cmd/lever/sync_e2e_test.go proves the
-// same six routes are mounted, but it is //go:build integration and it skips when
+// same eight routes are mounted, but it is //go:build integration and it skips when
 // LEVER_DATABASE_URL is unset — so on the default `go test ./...` loop, with no
 // Postgres and no docker, it asserts nothing at all. The property this file exists
 // for is a property of a deployment WITH NO DATABASE, so it has to be provable in
@@ -55,14 +55,15 @@ import (
 	"github.com/archimedes-codes/lever/internal/config"
 )
 
-// The six leaves routeSync registers, as the composition root mounts them.
+// The eight leaves routeSync registers, as the composition root mounts them.
 //
-// THE LIST IS SIX AND NOT FOUR, and that is the shape worth knowing before
-// someone "tidies" it: there are six HANDLERS on four flat PATTERNS, because POST
+// THE LIST IS EIGHT AND NOT SIX, and that is the shape worth knowing before
+// someone "tidies" it: there are eight HANDLERS on six flat PATTERNS, because POST
 // and GET /v1/sync/records share a pattern and GET and PUT /v1/sync/vault share
-// one. internal/server/scope_resolver.go's routeScopes carries four keys for the
-// same reason, and internal/server's
-// TestEveryProtectedRouteHasADeclaredScope enumerates the same six leaves from the
+// one, while the snapshot pair is two leaves on two patterns — the collection
+// path and the member path with its {id} parameter. internal/server/scope_resolver.go's
+// routeScopes carries six keys for the same reason, and internal/server's
+// TestEveryProtectedRouteHasADeclaredScope enumerates the same eight leaves from the
 // router's side.
 var syncBootRoutes = []struct{ method, path string }{
 	{http.MethodPost, "/v1/sync/records"},
@@ -71,11 +72,13 @@ var syncBootRoutes = []struct{ method, path string }{
 	{http.MethodGet, "/v1/sync/vault"},
 	{http.MethodPut, "/v1/sync/vault"},
 	{http.MethodGet, "/v1/sync/vault/key"},
+	{http.MethodPost, "/v1/sync/snapshots"},
+	{http.MethodGet, "/v1/sync/snapshots/sync-boot-probe-id/records"},
 }
 
 // TestAppBootsWithNoDatabaseAndEverySyncRouteAnswersNot404 is the no-Postgres
 // property over the whole route table: with LEVER_DATABASE_URL unset the process
-// still builds, still serves /healthz with 200, and every one of the six
+// still builds, still serves /healthz with 200, and every one of the eight
 // /v1/sync leaves answers a status that says "this route exists and the database
 // does not" — never 404, which would say the feature was never mounted, and never
 // 500, which would say the disabled store leaked into a request goroutine.
@@ -230,7 +233,7 @@ func TestAppBootsWithNoDatabaseAndNoSMTPKeepsTheSyncDepsNil(t *testing.T) {
 	// value's kind, so it reports true for a nil *SyncService boxed in a non-nil
 	// interface AND for a plain nil.
 	if !isNilSyncCollaborator(app.deps.Sync) {
-		t.Errorf("Deps.Sync is %#v with no database, want a nil collaborator: the six "+
+		t.Errorf("Deps.Sync is %#v with no database, want a nil collaborator: the eight "+
 			"/v1/sync routes answer 503 on that nil, and a TYPED nil here (a non-nil "+
 			"interface holding a nil *SyncService) passes a plain == nil check and "+
 			"then panics on the first call", app.deps.Sync)

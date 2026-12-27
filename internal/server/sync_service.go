@@ -29,10 +29,12 @@ import (
 	"github.com/archimedes-codes/lever/internal/store"
 )
 
-// SyncStore is the collaborator the six /v1/sync routes reach: the push, the
+// SyncStore is the collaborator the eight /v1/sync routes reach: the push, the
 // keyset pull, the by-id sealed read, the manifest, the two vault-key
-// reads and writes, and the atomic bundle read that delivers the wrapped key
-// and its KDF inputs to a paired device.
+// reads and writes, the atomic bundle read that delivers the wrapped key
+// and its KDF inputs to a paired device, and the two atomic-snapshot calls —
+// the creation that seals one consistent corpus view and the bounded keyset
+// page read that serves it to a Replace staging client.
 //
 // WHY THIS IS AN INTERFACE, and the reasoning is SettingsStore's verbatim in a
 // different subject: Deps' other feature fields are concrete pointers "so the
@@ -94,11 +96,22 @@ type SyncStore interface {
 	// PutVaultKey stores the user's wrapped recovery key together with the three
 	// derivation inputs that make it openable, replacing any existing row.
 	PutVaultKey(ctx context.Context, userID, params string, version int16, salt, wrappedKey []byte) error
+	// CreateSyncSnapshot seals one consistent view of the owner's whole synced
+	// corpus into snapshot storage inside one REPEATABLE READ transaction,
+	// replacing any prior snapshot, and returns its validation metadata. It
+	// never touches vault-key material: the snapshot is sync_records only.
+	CreateSyncSnapshot(ctx context.Context, userID string) (store.SyncSnapshotMeta, error)
+	// ReadSyncSnapshotPage returns one bounded keyset page of a snapshot: the
+	// metadata every page carries, the records at ordinals strictly greater
+	// than afterOrdinal, the last returned ordinal and whether more remains.
+	// An unknown, foreign or replaced snapshot id is store.ErrSnapshotNotFound,
+	// one answer for all three cases.
+	ReadSyncSnapshotPage(ctx context.Context, userID, snapshotID string, afterOrdinal int64) (store.SyncSnapshotPage, error)
 }
 
-// SyncService is the ONE implementation of SyncStore: the seven statements of
-// internal/store/store_sync.go, reached through the *store.PG it holds and
-// nothing else.
+// SyncService is the ONE implementation of SyncStore: the sync statements of
+// internal/store/store_sync.go and its subject siblings, reached through the
+// *store.PG it holds and nothing else.
 //
 // WHY IT IS STILL A CONCRETE STRUCT, on SettingsService's reasoning: the
 // interface is on Deps.Sync, not here; this type is the production
@@ -107,7 +120,7 @@ type SyncStore interface {
 //
 // WHY IT NAMES *store.PG DIRECTLY RATHER THAN A NARROWER INTERFACE:
 // internal/server ALREADY imports internal/store, there is no second
-// implementation to write, and the six sync statements live on *store.PG rather
+// implementation to write, and the sync statements live on *store.PG rather
 // than on the four-method store.Store interface — the same shape as 0002's
 // rule the settings statements followed.
 //
@@ -116,7 +129,7 @@ type SyncStore interface {
 // field here, and adding one would be adding a decrypt path to a route whose
 // entire contract is that the server cannot read the records.
 type SyncService struct {
-	// pg is the store the seven sync statements run against. It is the ONLY
+	// pg is the store the sync statements run against. It is the ONLY
 	// field, and the absence of a second field is the absence of crypto — see
 	// the file header.
 	pg *store.PG
@@ -220,4 +233,30 @@ func (s *SyncService) VaultKeyBundle(ctx context.Context, userID string) (bundle
 // the two travel through one call and are treated differently on the way OUT.
 func (s *SyncService) PutVaultKey(ctx context.Context, userID, params string, version int16, salt, wrappedKey []byte) error {
 	return s.pg.WriteVaultKey(ctx, userID, params, version, salt, wrappedKey)
+}
+
+// CreateSyncSnapshot seals the owner's whole visible corpus into one consistent
+// snapshot and returns its validation metadata.
+//
+// Pass-through to the store's CreateSyncSnapshot, which runs the copy inside
+// one pgx REPEATABLE READ transaction: the counter read and the record copy
+// share one MVCC view, and the commit happens before the caller writes any
+// HTTP response. The server never touches the payload bytes beyond moving
+// them — the digest is computed in the store over the canonical stream, and
+// this layer adds no line of its own.
+func (s *SyncService) CreateSyncSnapshot(ctx context.Context, userID string) (store.SyncSnapshotMeta, error) {
+	return s.pg.CreateSyncSnapshot(ctx, userID)
+}
+
+// ReadSyncSnapshotPage returns one bounded keyset page of a snapshot: the
+// metadata every page carries plus the records strictly past the cursor.
+//
+// Pass-through to the store's ReadSyncSnapshotPage. The byte and row bounds
+// live in the store, because that is where the rows and their lengths are;
+// this layer renders nothing and computes no cursor arithmetic. An unknown,
+// foreign or replaced snapshot id arrives as store.ErrSnapshotNotFound — one
+// answer, so the handler cannot be used to enumerate another tenant's
+// snapshots.
+func (s *SyncService) ReadSyncSnapshotPage(ctx context.Context, userID, snapshotID string, afterOrdinal int64) (store.SyncSnapshotPage, error) {
+	return s.pg.ReadSyncSnapshotPage(ctx, userID, snapshotID, afterOrdinal)
 }
