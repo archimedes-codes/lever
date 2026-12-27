@@ -157,6 +157,7 @@ func TestSnapshotStatementsOwnTheirUser(t *testing.T) {
 	statements := map[string]string{
 		"selectSyncSnapshotBaseVersionSQL":   selectSyncSnapshotBaseVersionSQL,
 		"copySyncSnapshotRecordsSQL":         copySyncSnapshotRecordsSQL,
+		"assertSyncSnapshotHighWaterSQL":     assertSyncSnapshotHighWaterSQL,
 		"deleteSyncSnapshotRecordsSQL":       deleteSyncSnapshotRecordsSQL,
 		"deleteSyncSnapshotMetaSQL":          deleteSyncSnapshotMetaSQL,
 		"insertSyncSnapshotRecordsSQL":       insertSyncSnapshotRecordsSQL,
@@ -176,6 +177,44 @@ func TestSnapshotStatementsOwnTheirUser(t *testing.T) {
 				t.Errorf("%s never names user_id: the ownership predicate is missing:\n%s", name, sql)
 			}
 		})
+	}
+}
+
+// TestInsertSnapshotRecordsBindsTheOwnerInTheSourcePredicate strengthens the
+// ownership pin for insertSyncSnapshotRecordsSQL beyond "user_id occurs
+// somewhere": the statement must bind the owner as the WRITE KEY in the column
+// list ($1) AND as the SOURCE-ROW PREDICATE in the WHERE clause ($3), and the
+// CreateSyncSnapshot call must pass the owner id in BOTH positions. A statement
+// that bound the owner only in the column list would copy another tenant's
+// rows into this owner's snapshot; a call that passed the owner in only one
+// position would bind a different value to the predicate. Both halves are
+// pinned here so the two cannot drift apart.
+func TestInsertSnapshotRecordsBindsTheOwnerInTheSourcePredicate(t *testing.T) {
+	sql := insertSyncSnapshotRecordsSQL
+	for _, want := range []string{
+		// The write key: user_id is the first column and $1 is its value.
+		"(user_id, snapshot_id, ordinal, record_id, payload, version, updated_at)",
+		"SELECT $1, $2,",
+		// The source-row ownership predicate: user_id = $3 leads the WHERE.
+		"WHERE user_id = $3",
+		// The high-water predicate the streaming pass guarded in Go.
+		"AND version <= $4",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("insertSyncSnapshotRecordsSQL is missing %q:\n%s", want, sql)
+		}
+	}
+
+	// The call site must bind the owner id in BOTH the write key ($1) and the
+	// source predicate ($3) positions, with the snapshot id at $2 and the base
+	// version at $4. This is read from the REAL source file, so a call-site
+	// change that swaps a parameter fails here rather than at runtime.
+	src := storeSyncSnapshotsSourceText(t)
+	call := "insertSyncSnapshotRecordsSQL, userID, snapshotID, userID, baseVersion"
+	if !strings.Contains(src, call) {
+		t.Errorf("CreateSyncSnapshot must call insertSyncSnapshotRecordsSQL with the owner id in both "+
+			"the write-key ($1) and source-predicate ($3) positions; want the call %q in store_sync_snapshots.go",
+			call)
 	}
 }
 
@@ -208,7 +247,10 @@ func TestSnapshotPageIsKeysetAndNeverOffset(t *testing.T) {
 // TestSnapshotCopyAbortsOnVersionPastBase pins the high-water guard's SQL
 // half: the copy reads only rows at or below the base version, so a visible row
 // past it can only appear if the view and the counter disagreed — the Go copy
-// aborts on that rather than silently omitting it.
+// aborts on that rather than silently omitting it. The UNFILTERED ASSERTION
+// (assertSyncSnapshotHighWaterSQL) is what makes the guard reachable: it reads
+// the owner's first row ABOVE the base with no upper-bound filter, so a
+// disagreement is seen and refused instead of filtered away.
 func TestSnapshotCopyAbortsOnVersionPastBase(t *testing.T) {
 	sql := copySyncSnapshotRecordsSQL
 	for _, want := range []string{
@@ -220,6 +262,24 @@ func TestSnapshotCopyAbortsOnVersionPastBase(t *testing.T) {
 			t.Errorf("copySyncSnapshotRecordsSQL is missing %q:\n%s", want, sql)
 		}
 	}
+
+	// The unfiltered assertion must read rows ABOVE the base with NO upper
+	// bound: a `version <= $2`-filtered assertion could never see the row the
+	// guard exists to catch.
+	assert := assertSyncSnapshotHighWaterSQL
+	for _, want := range []string{
+		"user_id = $1",
+		"version > $2",
+		"LIMIT 1",
+	} {
+		if !strings.Contains(assert, want) {
+			t.Errorf("assertSyncSnapshotHighWaterSQL is missing %q:\n%s", want, assert)
+		}
+	}
+	if strings.Contains(assert, "version <=") {
+		t.Errorf("assertSyncSnapshotHighWaterSQL carries an upper-bound filter: the assertion must be "+
+			"unfiltered so the high-water guard is reachable:\n%s", assert)
+	}
 }
 
 // TestSnapshotStatementsCarryNoLockingClauses pins the no-lock rule on the
@@ -230,6 +290,7 @@ func TestSnapshotStatementsCarryNoLockingClauses(t *testing.T) {
 	for name, sql := range map[string]string{
 		"selectSyncSnapshotBaseVersionSQL":   selectSyncSnapshotBaseVersionSQL,
 		"copySyncSnapshotRecordsSQL":         copySyncSnapshotRecordsSQL,
+		"assertSyncSnapshotHighWaterSQL":     assertSyncSnapshotHighWaterSQL,
 		"deleteSyncSnapshotRecordsSQL":       deleteSyncSnapshotRecordsSQL,
 		"deleteSyncSnapshotMetaSQL":          deleteSyncSnapshotMetaSQL,
 		"insertSyncSnapshotRecordsSQL":       insertSyncSnapshotRecordsSQL,
@@ -290,6 +351,52 @@ func TestSnapshotMethodShapesArePinned(t *testing.T) {
 		return SyncSnapshotPage{}, nil
 	}); page != want {
 		t.Errorf("(*PG).ReadSyncSnapshotPage has type %v, want %v", page, want)
+	}
+}
+
+// TestSnapshotPageReadUsesOneRepeatableReadView pins the page read's
+// consistency half: metadata and records are read in ONE pgx.RepeatableRead
+// transaction, never the pool's default read-committed Begin, so a snapshot
+// replacement between the two statements cannot tear the page. The pin reads
+// the REAL source file: the page method must begin with
+// pgx.TxOptions{IsoLevel: pgx.RepeatableRead} and must not fall back to the
+// pool's default Begin anywhere in its body.
+func TestSnapshotPageReadUsesOneRepeatableReadView(t *testing.T) {
+	src := storeSyncSnapshotsSourceText(t)
+	if !strings.Contains(src, "p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})") {
+		t.Error("ReadSyncSnapshotPage must begin one pgx.RepeatableRead transaction for metadata AND " +
+			"records, so both statements see one consistent MVCC view")
+	}
+	pageStart := strings.Index(src, "func (p *PG) ReadSyncSnapshotPage")
+	if pageStart < 0 {
+		t.Fatal("store_sync_snapshots.go no longer declares ReadSyncSnapshotPage")
+	}
+	pageBody := src[pageStart:]
+	if strings.Contains(pageBody, "p.pool.Begin(ctx)") {
+		t.Error("ReadSyncSnapshotPage still uses the pool's default read-committed Begin: metadata and " +
+			"records could see different snapshot replacements")
+	}
+}
+
+// TestSnapshotPageTreatsTheOverFetchRowAsASignal pins the row cap: the records
+// query asks for maxSyncSnapshotPageRows+1 rows, and the read loop must stop at
+// maxSyncSnapshotPageRows RETURNED rows, treating the (cap+1)-th row as the
+// has_more signal rather than appending it. The loop guard is read from the
+// REAL source file so a regression that appends the over-fetch row fails here.
+func TestSnapshotPageTreatsTheOverFetchRowAsASignal(t *testing.T) {
+	src := storeSyncSnapshotsSourceText(t)
+	pageStart := strings.Index(src, "func (p *PG) ReadSyncSnapshotPage")
+	if pageStart < 0 {
+		t.Fatal("store_sync_snapshots.go no longer declares ReadSyncSnapshotPage")
+	}
+	pageBody := src[pageStart:]
+	if !strings.Contains(pageBody, "if len(records) == maxSyncSnapshotPageRows {") {
+		t.Error("ReadSyncSnapshotPage must stop at maxSyncSnapshotPageRows returned rows and treat the " +
+			"over-fetch row as the has_more signal, not append it")
+	}
+	if !strings.Contains(pageBody, "maxSyncSnapshotPageRows+1") {
+		t.Error("ReadSyncSnapshotPage must over-fetch exactly one row (maxSyncSnapshotPageRows+1) to " +
+			"derive has_more from the query")
 	}
 }
 

@@ -31,16 +31,17 @@ func (s *Server) buildRouter() http.Handler {
 	r := chi.NewRouter()
 
 	// chi panics if Use is called after the first route, so the whole global
-	// The vault-key delivery path carries an ABSOLUTE no-store contract: every
-	// response whose request path is /v1/sync/vault/key must carry
+	// middleware chain is declared here.
+	// The vault-key delivery path AND the two snapshot paths carry an ABSOLUTE
+	// no-store contract: every response whose request path is /v1/sync/vault/key,
+	// /v1/sync/snapshots or a /v1/sync/snapshots/{id}/... member path must carry
 	// Cache-Control: no-store, whatever the method and whatever the router
 	// answers. chi resolves wrong-method 405s and not-found 404s at the mux
-	// level, before any route-group middleware runs, so the route group's own
-	// no-store middleware (mounted inside routeSync's key-delivery group) cannot
-	// cover them. vaultKeyPathNoStoreMiddleware is mounted at the ROOT, before
-	// every other middleware, and sets the header for this one path only — no
-	// sibling route's cache policy changes.
-	r.Use(vaultKeyPathNoStoreMiddleware)
+	// level, before any route-group middleware runs, so the route groups' own
+	// no-store middlewares cannot cover them. The path-scoped root middlewares
+	// are mounted here, before every other middleware, and set the header for
+	// these paths only — no sibling route's cache policy changes.
+	r.Use(vaultKeyPathNoStoreMiddleware, snapshotPathNoStoreMiddleware)
 
 	// The trusted-proxy allowlist reaches the chain here and nowhere else:
 	// it is the one piece of config the client-address rule is parameterised
@@ -398,7 +399,7 @@ func (s *Server) routeSettings(r chi.Router) {
 // headings are "## Why this reopens ADR 0002", "## Considered options",
 // "## Consequences" and "## Supersedes" — and Decision 12 is ADR 0006's, at
 // docs/decisions/0006-settings-sync.md:151.) A device minted lever:sync-only
-// passes these six leaves and is refused on the other eleven keys, which is
+// passes these eight leaves and is refused on the other thirteen keys, which is
 // ADR 0014's "What this decision does NOT close" and not an oversight of this
 // card.
 func (s *Server) routeSync(r chi.Router) {

@@ -57,7 +57,11 @@
 // runs. The snapshot carries sealed corpus ciphertext, which is exactly the
 // material a shared cache must never retain; the middleware is mounted
 // outermost on each route's own flat group in routes.go, the same mount order
-// vaultKeyNoStoreMiddleware uses on the key-delivery route.
+// vaultKeyNoStoreMiddleware uses on the key-delivery route. A PATH-SCOPED root
+// backstop (snapshotPathNoStoreMiddleware, mounted in buildRouter beside
+// vaultKeyPathNoStoreMiddleware) makes the contract absolute on the
+// wrong-method 405 and fallback 404 answers chi resolves at the mux level
+// before any route group's chain runs.
 //
 // NO PER-ROUTE NARROWING. Both routes accept a device holding EITHER
 // lever:device or lever:sync — the two-member set each /v1/sync* key in
@@ -91,10 +95,13 @@ const (
 	// the resource does not exist FOR THIS CALLER.
 	syncSnapshotNotFoundMessage = "the sync snapshot was not found"
 	// syncSnapshotBadCursorMessage answers an after_ordinal query parameter
-	// that is not an integer or is negative. The VALUE is never echoed; an
-	// out-of-range value is refused here rather than clamped, because a negative
-	// cursor would page from the beginning silently — the same class of
-	// client-arithmetic bug clampSyncCursor exists to prevent on the pull.
+	// that is not an integer, is negative, or is PRESENT BUT EMPTY. The VALUE
+	// is never echoed; an out-of-range value is refused here rather than
+	// clamped, because a negative cursor would page from the beginning
+	// silently — the same class of client-arithmetic bug clampSyncCursor
+	// exists to prevent on the pull. A present-but-empty parameter is the
+	// same refusal: it was sent with no value, which is a bad cursor, not the
+	// absent case (only a parameter the request does not carry defaults to 0).
 	syncSnapshotBadCursorMessage = "after_ordinal must be a non-negative integer"
 )
 
@@ -125,6 +132,52 @@ const syncSnapshotNoStore = "no-store"
 func snapshotNoStoreMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", syncSnapshotNoStore)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// The snapshot route paths, declared in PRODUCTION code (not a test file)
+// because the root-level path-scoped backstop snapshotPathNoStoreMiddleware
+// compares r.URL.Path against them at request time — a test-only constant
+// would be undefined in the production build. The collection path is the
+// create route's; the member prefix covers the page route's {id} segment.
+const (
+	syncSnapshotsCollectionPath = "/v1/sync/snapshots"
+	syncSnapshotsMemberPrefix   = "/v1/sync/snapshots/"
+)
+
+// snapshotPathNoStoreMiddleware is a PATH-SCOPED no-store backstop mounted at
+// the ROOT of the router, before any route registration, on
+// vaultKeyPathNoStoreMiddleware's pattern. It sets Cache-Control: no-store on
+// EVERY response whose request path is the snapshot collection path or a
+// snapshot member path, regardless of the HTTP method or whether the request
+// matched a registered route.
+//
+// WHY THIS EXISTS AND WHY THE GROUP-LEVEL MIDDLEWARE IS NOT ENOUGH: the
+// snapshot leaves' own flat groups mount snapshotNoStoreMiddleware outermost
+// (no-store → throttle → device auth → handler), which covers every response
+// that flows through a group's chain. But chi resolves wrong-method 405 and
+// not-found 404 answers at the MUX level, BEFORE any route-group middleware
+// runs. A GET to /v1/sync/snapshots (the collection path registered only for
+// POST) matches the path but no registered method, so chi answers 405 from
+// methodNotAllowedHandler inside the ROOT chain only — and a path under the
+// member prefix that matches no route at all answers the fallback 404 the same
+// way. Neither response ever passes through snapshotNoStoreMiddleware.
+//
+// The approved contract is that EVERY response from these paths carries
+// no-store — an absolute statement about the path, not about the route group.
+// The only place that can express it without touching sibling routes is a
+// path check in a root-level middleware, exactly the shape
+// vaultKeyPathNoStoreMiddleware uses for /v1/sync/vault/key. This backstop
+// does NOT alter any other path: every sibling route keeps its own cache
+// policy, and the group-level snapshotNoStoreMiddleware remains the one that
+// covers the throttle's 429 and the auth arms inside the groups.
+func snapshotPathNoStoreMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if path == syncSnapshotsCollectionPath || strings.HasPrefix(path, syncSnapshotsMemberPrefix) {
+			w.Header().Set("Cache-Control", syncSnapshotNoStore)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -276,11 +329,15 @@ func (s *Server) handleCreateSyncSnapshot(w http.ResponseWriter, r *http.Request
 // answers the same 404 as an unknown one.
 //
 // after_ordinal ABSENT means 0 (the beginning of the snapshot). A value that
-// is not an integer, or that is negative, is a 400 with a fixed message and
-// the value never echoed: a negative cursor would page from the beginning
-// silently, the same class of client-arithmetic bug clampSyncCursor prevents
-// on the pull. There is no upper clamp — any non-negative integer is a valid
-// exclusive cursor, and past the end it answers the terminal empty page.
+// is not an integer, that is negative, or that is PRESENT BUT EMPTY is a 400
+// with a fixed message and the value never echoed: a negative cursor would
+// page from the beginning silently, the same class of client-arithmetic bug
+// clampSyncCursor prevents on the pull, and a present-but-empty parameter is
+// the same slip in another spelling — the client sent the parameter with no
+// value, which is a bad cursor, NOT the absent case. Only a parameter the
+// request does not carry at all defaults to 0. There is no upper clamp — any
+// non-negative integer is a valid exclusive cursor, and past the end it
+// answers the terminal empty page.
 //
 // THE 404 IS ONE ANSWER for an unknown id, another owner's id and a replaced
 // snapshot: the store's owner-and-snapshot predicate makes the three
@@ -311,7 +368,11 @@ func (s *Server) handleReadSyncSnapshotPage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	afterOrdinal, err := syncQueryParam(r, "after_ordinal", 0)
+	// after_ordinal is read with syncQueryParamPresent, which distinguishes an
+	// ABSENT parameter (default 0) from a PRESENT-BUT-EMPTY one (a 400): the
+	// empty spelling is a client arithmetic slip, not the beginning of the
+	// snapshot. A negative or non-integer value is the same 400.
+	afterOrdinal, err := syncQueryParamPresent(r, "after_ordinal", 0)
 	if err != nil || afterOrdinal < 0 {
 		respondError(w, http.StatusBadRequest, syncSnapshotBadCursorMessage)
 		return

@@ -66,8 +66,38 @@
 // (256) and a payload-byte limit (8 MiB), with one row of over-fetch to
 // determine has_more. As with the existing pull, a single record larger than
 // the byte limit is still returned so progress is guaranteed. Metadata and
-// records are read in one short read transaction, committed before the
-// response is written.
+// records are read in one short REPEATABLE READ transaction, committed before
+// the response is written — one consistent MVCC view for the metadata and the
+// records, so a snapshot replaced mid-read cannot tear the page.
+//
+// THE FIXES THIS FILE CARRIES, applied together:
+//
+// 1. PAGE CAP: the records query over-fetches ONE row (maxSyncSnapshotPageRows+1)
+//    to determine has_more, but the read loop appended ALL fetched rows — the
+//    257th row was returned as a record, so the 256-row cap was never enforced
+//    and has_more could be false with records remaining. The loop now treats
+//    the over-fetch row as the has_more signal: it stops at maxSyncSnapshotPageRows
+//    returned rows, sets HasMore=true, and leaves NextOrdinal at the last
+//    returned row. The EXISTS continuation query is then unreachable and is
+//    removed; has_more comes from the over-fetch row or the byte bound alone.
+//
+// 2. CONSISTENT VIEW: the page read used the pool's default read-committed
+//    Begin, so the metadata read and the records read could see DIFFERENT
+//    snapshot replacements. The page now runs in ONE pgx.RepeatableRead
+//    transaction — metadata and records in the same MVCC view — and commits
+//    before the response is written. A snapshot replaced between two page
+//    requests answers ErrSnapshotNotFound, one answer for unknown/foreign/
+//    replaced.
+//
+// 3. HIGH-WATER ABORT: the copy's SQL filtered `version <= baseVersion` before
+//    the Go guard could check `version > baseVersion`, making the required
+//    abort unreachable. The unfiltered assertion assertSyncSnapshotHighWaterSQL
+//    (in store_sync_snapshots_sql.go) now reads the owner's first row above the
+//    base BEFORE the copy, so a disagreement aborts creation and leaves the
+//    prior snapshot intact.
+//
+// ONE SUBJECT PER FILE: the statements live in store_sync_snapshots_sql.go;
+// this file holds the methods, the row types and the digest.
 //
 // THE OWNERSHIP PREDICATE IS FIRST IN EVERY STATEMENT, on revokeOwnedDeviceSQL's
 // rule: `user_id = $1` leads every WHERE clause, and the upserts carry user_id
@@ -274,6 +304,18 @@ func (p *PG) CreateSyncSnapshot(ctx context.Context, userID string) (SyncSnapsho
 	// with row_number() over the same (version, record_id) order. Both steps
 	// run inside the same REPEATABLE READ transaction, so they see the same
 	// MVCC view and cannot disagree.
+	//
+	// THE HIGH-WATER GUARD IS REACHABLE, NOT FILTERED AWAY: before the copy,
+	// assertSyncSnapshotHighWaterSQL reads the owner's rows at or ABOVE the
+	// base version WITHOUT the copy's upper bound. A row the assertion finds
+	// means the MVCC view and the counter disagreed, and the copy ABORTS —
+	// leaving the prior snapshot intact. The copy's own `version <= $2`
+	// filter alone could never see such a row, which is exactly why the
+	// unfiltered assertion exists.
+	if err = assertSyncSnapshotHighWater(ctx, tx, userID, baseVersion); err != nil {
+		return SyncSnapshotMeta{}, err
+	}
+
 	rows, err := tx.Query(ctx, copySyncSnapshotRecordsSQL, userID, baseVersion)
 	if err != nil {
 		return SyncSnapshotMeta{}, fmt.Errorf("store: copy sync snapshot records: %w", err)
@@ -342,19 +384,27 @@ func (p *PG) CreateSyncSnapshot(ctx context.Context, userID string) (SyncSnapsho
 // every page carries, the records at ordinals strictly greater than
 // afterOrdinal, the last returned ordinal, and whether more is behind it.
 //
-// METADATA AND RECORDS ARE READ IN ONE SHORT READ TRANSACTION, committed
-// before the caller writes the response. The metadata read answers two
-// questions at once: whether the snapshot exists FOR THIS OWNER, and what its
-// validation metadata is. An unknown id, another owner's id, or a replaced
-// snapshot are ALL ErrSnapshotNotFound — one answer, so a page request cannot
-// enumerate another tenant's snapshots.
+// METADATA AND RECORDS ARE READ IN ONE SHORT REPEATABLE READ TRANSACTION,
+// committed before the caller writes the response. The transaction is pgx's
+// BeginTx with pgx.TxOptions{IsoLevel: pgx.RepeatableRead} — never the pool's
+// default read-committed Begin — so the metadata read and the records read
+// see ONE consistent MVCC view. A snapshot replaced between the two statements
+// cannot tear the page: both statements either see the new snapshot or both
+// see the old one, and a replaced snapshot answers ErrSnapshotNotFound. The
+// metadata read answers two questions at once: whether the snapshot exists
+// FOR THIS OWNER, and what its validation metadata is. An unknown id, another
+// owner's id, or a replaced snapshot are ALL ErrSnapshotNotFound — one answer,
+// so a page request cannot enumerate another tenant's snapshots.
 //
 // THE PAGE IS KEYSET AND NEVER A SKIP-N READ: `ordinal > after_ordinal ORDER
 // BY ordinal LIMIT n`, with the owner and snapshot predicates first. It is
 // bounded by maxSyncSnapshotPageRows rows and maxSyncSnapshotPageBytes payload
-// bytes, with one row of over-fetch to determine has_more. As with the
-// existing pull, a single record larger than the byte limit is still returned
-// so progress is guaranteed. nextOrdinal is the LAST ORDINAL ACTUALLY
+// bytes, with one row of over-fetch to determine has_more. THE OVER-FETCH ROW
+// IS A SIGNAL, NOT A RECORD: when it is fetched, the page stops at
+// maxSyncSnapshotPageRows returned rows, sets HasMore=true, and leaves
+// NextOrdinal at the last returned row — the 257th row is never returned. As
+// with the existing pull, a single record larger than the byte limit is still
+// returned so progress is guaranteed. nextOrdinal is the LAST ORDINAL ACTUALLY
 // RETURNED, never past it; a terminal empty page returns the input cursor and
 // has_more=false, and a nonterminal page always returns at least one record
 // and advances the cursor.
@@ -373,7 +423,7 @@ func (p *PG) ReadSyncSnapshotPage(ctx context.Context, userID, snapshotID string
 		return SyncSnapshotPage{}, fmt.Errorf("store: read sync snapshot page: negative after_ordinal %d", afterOrdinal)
 	}
 
-	tx, err := p.pool.Begin(ctx)
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return SyncSnapshotPage{}, fmt.Errorf("store: begin sync snapshot page: %w", err)
 	}
@@ -393,10 +443,14 @@ func (p *PG) ReadSyncSnapshotPage(ctx context.Context, userID, snapshotID string
 	}
 
 	// THE RECORDS READ, with one row of over-fetch so has_more comes from the
-	// query rather than from a length comparison against the cap. The byte
-	// bound is applied in Go over the rows actually returned, on the pull's
-	// reasoning: payload lengths are in the projection, so the loop cannot
-	// know in advance where the bound falls.
+	// query rather than from a length comparison against the cap. THE OVER-FETCH
+	// ROW IS A SIGNAL, NOT A RECORD: the query asks for maxSyncSnapshotPageRows+1
+	// rows, and the loop stops at maxSyncSnapshotPageRows RETURNED rows. When the
+	// (maxSyncSnapshotPageRows+1)-th row is fetched, the page sets HasMore=true
+	// and leaves NextOrdinal at the last returned row — the over-fetch row is
+	// never appended. The byte bound is applied in Go over the rows actually
+	// returned, on the pull's reasoning: payload lengths are in the projection,
+	// so the loop cannot know in advance where the bound falls.
 	rows, err := tx.Query(ctx, selectSyncSnapshotRecordsSQL, userID, snapshotID, afterOrdinal, maxSyncSnapshotPageRows+1)
 	if err != nil {
 		return SyncSnapshotPage{}, fmt.Errorf("store: read sync snapshot records: %w", err)
@@ -413,6 +467,13 @@ func (p *PG) ReadSyncSnapshotPage(ctx context.Context, userID, snapshotID string
 		var record SyncSnapshotRecord
 		if scanErr := rows.Scan(&record.Ordinal, &record.RecordID, &record.Payload, &record.Version, &record.UpdatedAt); scanErr != nil {
 			return SyncSnapshotPage{}, fmt.Errorf("store: read sync snapshot records: scan: %w", scanErr)
+		}
+		if len(records) == maxSyncSnapshotPageRows {
+			// THE OVER-FETCH ROW: the row cap is already full, so this row is
+			// the has_more signal and is NOT returned. The page stops with
+			// HasMore=true and NextOrdinal at the last returned row.
+			page.HasMore = true
+			break
 		}
 		if len(records) > 0 && used+int64(len(record.Payload)) > maxSyncSnapshotPageBytes {
 			// This row crosses the byte bound: it is NOT returned, and the
@@ -431,24 +492,31 @@ func (p *PG) ReadSyncSnapshotPage(ctx context.Context, userID, snapshotID string
 	}
 	rows.Close()
 
-	if !page.HasMore && len(records) == maxSyncSnapshotPageRows {
-		// The row cap was hit EXACTLY at the last fetched row and the over-fetch
-		// row was consumed as a record, so the page alone cannot say whether
-		// more is behind it. One EXISTS settles it — the same reasoning
-		// rowsComesAfter gives for the pull. An error from it is the page's
-		// error, never a swallowed "there is more".
-		var more bool
-		if err = tx.QueryRow(ctx, syncSnapshotRecordsRemainSQL, userID, snapshotID, page.NextOrdinal).Scan(&more); err != nil {
-			return SyncSnapshotPage{}, fmt.Errorf("store: read sync snapshot records: continuation: %w", err)
-		}
-		page.HasMore = more
-	}
-
 	page.Records = records
 	if err = tx.Commit(ctx); err != nil {
 		return SyncSnapshotPage{}, fmt.Errorf("store: commit sync snapshot page: %w", err)
 	}
 	return page, nil
+}
+
+// assertSyncSnapshotHighWater runs the unfiltered high-water assertion inside
+// the copy's RepeatableRead transaction: it asks for the owner's first row
+// with version > baseVersion, WITHOUT the copy's upper-bound filter. A row
+// found here means the MVCC view and the counter disagreed — under
+// RepeatableRead a committed push cannot produce that, and an uncommitted one
+// is invisible to the view — so the copy ABORTS and the prior snapshot stays
+// intact. pgx.ErrNoRows is the healthy answer: no row past the base.
+func assertSyncSnapshotHighWater(ctx context.Context, tx pgx.Tx, userID string, baseVersion int64) error {
+	var version int64
+	err := tx.QueryRow(ctx, assertSyncSnapshotHighWaterSQL, userID, baseVersion).Scan(&version)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("store: assert snapshot high water: %w", err)
+	}
+	return fmt.Errorf("store: copy sync snapshot records: row version %d exceeds base version %d",
+		version, baseVersion)
 }
 
 // newSyncSnapshotID draws the server-generated opaque snapshot id: 16 random
@@ -503,120 +571,3 @@ func foldSyncSnapshotDigest(digest hash.Hash, record SyncSnapshotRecord) {
 func canonicalSnapshotTimestamp(t time.Time) string {
 	return t.UTC().Format("2006-01-02T15:04:05.000000Z")
 }
-
-// selectSyncSnapshotBaseVersionSQL reads the owner's sequence counter in the
-// copy's MVCC view. A missing row is NOT an error: it means base_version = 0,
-// because the DDL default of 1 is not an allocated version — a user who has
-// never pushed has no row at all.
-//
-// THE OWNERSHIP PREDICATE IS FIRST, per revokeOwnedDeviceSQL's rule.
-const selectSyncSnapshotBaseVersionSQL = `SELECT next_ver
-     FROM sync_record_versions
-     WHERE user_id = $1`
-
-// copySyncSnapshotRecordsSQL streams every visible current row for the owner
-// in the copy's MVCC view, ordered by (version, record_id). The version > base
-// predicate is the high-water mark: under RepeatableRead every row visible in
-// this view has version <= the counter read in the first statement, and a row
-// past it means the view and the counter disagreed — the Go copy aborts on
-// that rather than silently omitting it.
-//
-// THE OWNERSHIP PREDICATE IS FIRST, per revokeOwnedDeviceSQL's rule. No
-// locking clause: the copy is a read of the caller's own records inside the
-// RepeatableRead transaction, and the settings file's forbidden-clause list
-// (FOR UPDATE, FOR SHARE, SKIP LOCKED, SERIALIZABLE) applies unchanged.
-const copySyncSnapshotRecordsSQL = `SELECT record_id, payload, version, updated_at
-     FROM sync_records
-     WHERE user_id = $1
-       AND version <= $2
-     ORDER BY version, record_id`
-
-// deleteSyncSnapshotRecordsSQL removes every record of the owner's prior
-// snapshot. It runs in the same short transaction as the new copy, so
-// replacement is atomic: a reader holding an old snapshot id answers 404
-// afterwards rather than reading a mixed corpus.
-//
-// THE OWNERSHIP PREDICATE IS FIRST, per revokeOwnedDeviceSQL's rule. The
-// snapshot index (snapshot_id) serves the delete's snapshot-side lookup.
-const deleteSyncSnapshotRecordsSQL = `DELETE FROM sync_snapshot_records
-     WHERE user_id = $1`
-
-// deleteSyncSnapshotMetaSQL removes the owner's prior snapshot metadata row,
-// in the same transaction as the records cleanup and the new insert.
-const deleteSyncSnapshotMetaSQL = `DELETE FROM sync_snapshot_meta
-     WHERE user_id = $1`
-
-// insertSyncSnapshotRecordsSQL copies every visible row of the owner into
-// snapshot storage in ONE set-based statement, assigning the 1-based ordinal
-// with row_number() over (version, record_id) — the same order the digest
-// pass streamed, so ordinal order IS corpus order. The owner predicate is
-// first, per revokeOwnedDeviceSQL's rule, and the version <= baseVersion
-// predicate is the same high-water mark the streaming pass guarded in Go.
-//
-// THE STATEMENT IS SET-BASED ON PURPOSE: pgx gives one connection per
-// transaction and cannot Exec while a rows iterator is open on it ("conn
-// busy"), so the copy never inserts row by row while streaming. The
-// streaming pass computes the digest and the high-water guard; this statement
-// writes the rows, inside the same REPEATABLE READ transaction and the same
-// MVCC view.
-const insertSyncSnapshotRecordsSQL = `INSERT INTO sync_snapshot_records
-     (user_id, snapshot_id, ordinal, record_id, payload, version, updated_at)
-     SELECT $1, $2, row_number() OVER (ORDER BY version, record_id),
-            record_id, payload, version, updated_at
-     FROM sync_records
-     WHERE user_id = $3
-       AND version <= $4
-     ORDER BY version, record_id`
-
-// insertSyncSnapshotMetaSQL writes the snapshot's validation metadata: the
-// opaque id, the boundary, the count and the digest. One row per user; the
-// replacement cleanup above deleted the prior row in the same transaction.
-const insertSyncSnapshotMetaSQL = `INSERT INTO sync_snapshot_meta
-     (user_id, snapshot_id, base_version, record_count, digest)
-     VALUES ($1, $2, $3, $4, $5)`
-
-// insertSyncSnapshotMetaReturningSQL is the same insert with a RETURNING
-// clause for created_at, so the creation metadata carries the SAME value every
-// page read will return — the database's now(), never a Go zero. The creation
-// path uses this form; the plain insert above stays for readers of the
-// statement text.
-const insertSyncSnapshotMetaReturningSQL = `INSERT INTO sync_snapshot_meta
-     (user_id, snapshot_id, base_version, record_count, digest)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING created_at`
-
-// selectSyncSnapshotMetaSQL reads one snapshot's metadata, predicated on BOTH
-// the owner and the snapshot id. A miss is ErrSnapshotNotFound — unknown,
-// foreign, or replaced are ONE answer, so a page request cannot enumerate
-// another tenant's snapshots.
-const selectSyncSnapshotMetaSQL = `SELECT snapshot_id, base_version, record_count, digest, created_at
-     FROM sync_snapshot_meta
-     WHERE user_id = $1
-       AND snapshot_id = $2`
-
-// selectSyncSnapshotRecordsSQL reads one bounded keyset page: ordinals
-// strictly greater than the cursor, in ascending ordinal order, with one row
-// of over-fetch so has_more comes from the query rather than from a length
-// comparison against the cap.
-//
-// THE PAGE IS KEYSET AND NEVER A SKIP-N READ, on store_sync_records_sql.go's
-// measured argument. The owner and snapshot predicates are FIRST, per
-// revokeOwnedDeviceSQL's rule. No locking clause and no skip-n read: the page is a
-// read of the caller's own snapshot inside one short read transaction.
-const selectSyncSnapshotRecordsSQL = `SELECT ordinal, record_id, payload, version, updated_at
-     FROM sync_snapshot_records
-     WHERE user_id = $1
-       AND snapshot_id = $2
-       AND ordinal > $3
-     ORDER BY ordinal
-     LIMIT $4`
-
-// syncSnapshotRecordsRemainSQL answers "is there more behind this cursor" for
-// the one case the over-fetch cannot: the row cap was hit EXACTLY at the last
-// fetched row. It is an EXISTS, not a COUNT, on rowsComesAfter's reasoning.
-const syncSnapshotRecordsRemainSQL = `SELECT EXISTS (
-         SELECT 1 FROM sync_snapshot_records
-         WHERE user_id = $1
-           AND snapshot_id = $2
-           AND ordinal > $3
-     )`

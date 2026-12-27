@@ -565,3 +565,30 @@ func syncQueryParam(r *http.Request, name string, def int64) (int64, error) {
 	}
 	return parsed, nil
 }
+
+// syncQueryParamPresent reads one integer query parameter like syncQueryParam
+// but distinguishes an ABSENT parameter from a PRESENT-BUT-EMPTY one. An absent
+// parameter returns def; a present parameter with no value (or one that is not
+// an integer) returns an error.
+//
+// THE DISTINCTION IS THE POINT for after_ordinal: "?after_ordinal=" is a
+// client that sent the cursor with no value — a bad cursor that must answer
+// the route's fixed 400 — while "?after_ordinal" absent entirely is the
+// beginning of the snapshot and defaults to 0. syncQueryParam cannot tell the
+// two apart because r.URL.Query().Get returns "" for both; this variant reads
+// the raw query values, where the key's presence is observable.
+func syncQueryParamPresent(r *http.Request, name string, def int64) (int64, error) {
+	values, present := r.URL.Query()[name]
+	if !present {
+		return def, nil
+	}
+	value := strings.TrimSpace(values[0])
+	if value == "" {
+		return 0, fmt.Errorf("server: sync query param %s is present but empty", name)
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("server: sync query param %s is not an integer", name)
+	}
+	return parsed, nil
+}

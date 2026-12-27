@@ -203,7 +203,7 @@ func TestAppBootsWithNoDatabaseAndEverySyncRouteAnswersNot404(t *testing.T) {
 }
 
 // TestAppBootsWithNoDatabaseAndNoSMTPKeepsTheSyncDepsNil is the composition half of
-// the same property, one level below the router: the six routes answer 503 for
+// the same property, one level below the router: the eight routes answer 503 for
 // the reason they SHOULD — the collaborator is a real nil — and it is a real nil
 // rather than a typed one, which is the hazard buildSyncService's doc names.
 //

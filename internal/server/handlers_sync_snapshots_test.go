@@ -42,6 +42,9 @@
 //   - TestSnapshotRoutesCarryNoStoreOnEveryArm — Cache-Control: no-store is on
 //     the 200, the 404, the 400, the 401 and the 403 arms, middleware's
 //     included;
+//   - TestSnapshotPathNoStoreOnWrongMethodAndFallback — the path-scoped root
+//     backstop puts no-store on the wrong-method 405 and fallback 404 answers
+//     chi resolves at the mux level, and does not fire on any other path;
 //   - TestSnapshotPagePaginationCursorArithmetic — next_ordinal is the last
 //     ordinal actually returned, a terminal empty page returns the input
 //     cursor, and the recorded cursors chain exclusively.
@@ -52,6 +55,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -329,9 +333,9 @@ func TestReadSnapshotPageUnknownForeignAndReplacedAreOne404(t *testing.T) {
 }
 
 // TestReadSnapshotPageAfterOrdinalContract pins the parameter rules: absent
-// means 0 (the beginning); a value that is not an integer or is negative is a
-// 400 with a fixed message and the value never echoed; and the cursor the
-// handler passed to the collaborator is the recorded one.
+// means 0 (the beginning); a value that is not an integer, is negative, or is
+// PRESENT BUT EMPTY is a 400 with a fixed message and the value never echoed;
+// and the cursor the handler passed to the collaborator is the recorded one.
 func TestReadSnapshotPageAfterOrdinalContract(t *testing.T) {
 	fake := &syncFakeStore{}
 	fake.readSnapshotPage = func(string, string, int64) (store.SyncSnapshotPage, error) {
@@ -340,7 +344,7 @@ func TestReadSnapshotPageAfterOrdinalContract(t *testing.T) {
 	d := &syncServer{srv: mustSyncRouter(t, fake), store: fake}
 	path := syncSnapshotsPath + "/" + snapshotTestMeta.SnapshotID + "/records"
 
-	for _, query := range []string{"?after_ordinal=abc", "?after_ordinal=1.5", "?after_ordinal=-1"} {
+	for _, query := range []string{"?after_ordinal=abc", "?after_ordinal=1.5", "?after_ordinal=-1", "?after_ordinal="} {
 		rec := d.get(t, path, syncTestTokenA, query)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("GET %s%s = %d, want 400 (body %q)", path, query, rec.Code, rec.Body.String())
@@ -358,18 +362,147 @@ func TestReadSnapshotPageAfterOrdinalContract(t *testing.T) {
 			t.Errorf("the 400 body echoes the caller's own value: %q", rec.Body.String())
 		}
 	}
+	// A present-but-empty after_ordinal= is NOT the absent case: the parameter
+	// was sent with no value, which is a client arithmetic slip (a cursor that
+	// was meant to be echoed but arrived empty), and it must answer the same
+	// bad-cursor 400 rather than silently paging from the beginning. The absent
+	// parameter below is the only form that defaults to 0.
+	rec := d.get(t, path, syncTestTokenA, "?after_ordinal=")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("GET with present-but-empty after_ordinal= = %d, want 400 (body %q): a present "+
+			"parameter with no value is a bad cursor, not an absent one",
+			rec.Code, rec.Body.String())
+	}
+	var emptyBody errorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &emptyBody); err != nil {
+		t.Fatalf("body %q is not an errorBody: %v", rec.Body.String(), err)
+	}
+	if emptyBody.Error != syncSnapshotBadCursorMessage {
+		t.Errorf("present-but-empty error = %q, want the fixed %q", emptyBody.Error, syncSnapshotBadCursorMessage)
+	}
 	if len(fake.snapshotPages) != 0 {
 		t.Errorf("ReadSyncSnapshotPage was reached %d times for malformed parameters, want 0",
 			len(fake.snapshotPages))
 	}
 
+	// The ABSENT parameter defaults to 0 and reaches the collaborator.
+	rec = d.get(t, path, syncTestTokenA, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET with absent after_ordinal = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if len(fake.snapshotPages) != 1 || fake.snapshotPages[0].afterOrdinal != 0 {
+		t.Errorf("the recorded calls = %+v, want exactly one call with cursor 0 (absent means 0)",
+			fake.snapshotPages)
+	}
+	fake.snapshotPages = nil
+
 	// A valid cursor is passed through verbatim.
-	rec := d.get(t, path, syncTestTokenA, "?after_ordinal=2")
+	rec = d.get(t, path, syncTestTokenA, "?after_ordinal=2")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET with after_ordinal=2 = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
 	if len(fake.snapshotPages) != 1 || fake.snapshotPages[0].afterOrdinal != 2 {
 		t.Errorf("the recorded calls = %+v, want exactly one call with cursor 2", fake.snapshotPages)
+	}
+}
+
+// TestSnapshotRoutesCarryNoStoreOnEveryArm pins the cache policy on every arm
+// the snapshot routes can produce — the 200, the 404, the 400, the 401 and the
+// 403 — including the arms the auth middleware answers before the handler runs.
+// The middleware is mounted outermost on each route's own flat group, so the
+// header is on the response writer before requireDeviceToken writes its status.
+//
+// TestSnapshotPathNoStoreOnWrongMethodAndFallback pins the PATH-LEVEL half of
+// the same contract on the PRODUCTION router: every response whose request
+// path is /v1/sync/snapshots or a /v1/sync/snapshots/{id}/... member path
+// carries Cache-Control: no-store, whatever the HTTP method and whatever the
+// router answers — including the wrong-method 405 and the fallback 404 that
+// chi resolves at the mux level before any route-group middleware runs. The
+// group-level snapshotNoStoreMiddleware cannot cover those arms; the root-level
+// snapshotPathNoStoreMiddleware backstop does.
+func TestSnapshotPathNoStoreOnWrongMethodAndFallback(t *testing.T) {
+	fake := &syncFakeStore{}
+	fake.createSnapshot = func(string) (store.SyncSnapshotMeta, error) {
+		return snapshotTestMeta, nil
+	}
+	fake.readSnapshotPage = func(string, string, int64) (store.SyncSnapshotPage, error) {
+		return snapshotTestPage(), nil
+	}
+	srv := mustSyncRouter(t, fake)
+
+	memberPath := syncSnapshotsPath + "/" + snapshotTestMeta.SnapshotID + "/records"
+
+	// A wrong method on a registered path: chi answers 405 at the mux level,
+	// before any route-group middleware runs. The path-scoped root backstop
+	// must still set no-store. GET on the collection path (registered only for
+	// POST) and POST on the member path (registered only for GET) are the two
+	// wrong-method arms; PUT and DELETE on both are the same class.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, syncSnapshotsPath},
+		{http.MethodPut, syncSnapshotsPath},
+		{http.MethodDelete, syncSnapshotsPath},
+		{http.MethodPost, memberPath},
+		{http.MethodPut, memberPath},
+		{http.MethodDelete, memberPath},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		srv.Router().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d, want 405 (body %q): the wrong-method arm must be chi's 405",
+				tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != syncSnapshotNoStore {
+			t.Errorf("%s %s carried Cache-Control %q, want %q: the wrong-method 405 must not escape "+
+				"the path-level contract", tc.method, tc.path, got, syncSnapshotNoStore)
+		}
+	}
+
+	// A fallback: a path under the member prefix that matches no registered
+	// route answers the router's JSON 404 at the mux level. The path-scoped
+	// backstop fires on the PREFIX, so the member-path fallback carries
+	// no-store even though no route group was ever entered.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, syncSnapshotsPath+"/no-such-snapshot/records/extra", nil)
+	srv.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET member fallback = %d, want 404 (body %q)", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != syncSnapshotNoStore {
+		t.Errorf("member fallback carried Cache-Control %q, want %q: the path-level contract covers "+
+			"fallback answers too", got, syncSnapshotNoStore)
+	}
+
+	// The collection path with a trailing slash is a DIFFERENT path that
+	// matches no route, but it sits UNDER the member prefix, so the backstop
+	// fires on it by design: the member prefix covers every
+	// /v1/sync/snapshots/{id}/... path, and a trailing-slash variant of the
+	// collection path is inside that prefix. The arm below pins the scoping
+	// that matters — a sibling sync route must NOT inherit no-store.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, syncSnapshotsPath+"/", nil)
+	srv.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET %s/ = %d, want 404 (body %q): the trailing-slash variant matches no route",
+			syncSnapshotsPath, rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != syncSnapshotNoStore {
+		t.Errorf("GET %s/ carried Cache-Control %q, want %q: the member prefix covers every path under "+
+			"/v1/sync/snapshots/, including this fallback", syncSnapshotsPath, got, syncSnapshotNoStore)
+	}
+
+	// Sibling sync routes must NOT inherit the path-level no-store: a wrong
+	// method or a miss on /v1/sync/vault or /v1/sync/records answers WITHOUT
+	// no-store, proving the backstop is scoped to the snapshot paths only.
+	for _, path := range []string{"/v1/sync/vault", "/v1/sync/records"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		srv.Router().ServeHTTP(rec, req)
+		if got := rec.Header().Get("Cache-Control"); got == syncSnapshotNoStore {
+			t.Errorf("GET %s carried Cache-Control %q: the path-scoped backstop must NOT fire on a "+
+				"different path — sibling routes keep their own cache policy", path, got)
+		}
 	}
 }
 

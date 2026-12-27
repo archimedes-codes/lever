@@ -4,6 +4,11 @@
 // credential row. Unlike 0012, which is pinned in place, this file is new and
 // may carry an explanatory header; the statement list below is what the
 // migration must declare, in order, with no parameters or concurrency clause.
+//
+// 0013 is NOT the newest file: 0014, 0015, 0016 and 0017 landed after it. The
+// discovery test asserts the negative historical fact (0013 is present and is
+// not last), preserving valid history while the positive newest-file pin lives
+// in 0017_sync_snapshots_test.go.
 
 package migrations
 
@@ -37,7 +42,7 @@ func TestNotificationCredentialInstanceIDsMigrationIsDiscovered(t *testing.T) {
 	}
 	// 0013 was the newest migration until 0014 landed; the negative assertion
 	// preserves that history while the positive newest-file pin lives in
-	// 0014_notification_queue_recovery_attempts_test.go.
+	// 0017_sync_snapshots_test.go.
 	if names[len(names)-1] == notificationCredentialInstanceIDsMigration {
 		t.Errorf("Names() ends with %q, want a later migration last: 0013_notification_credential_instance_ids.sql "+
 			"was the newest migration until 0014 took the slot — the full list is %v",

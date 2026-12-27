@@ -56,7 +56,7 @@ const (
 	// all the router-driven sync tests would still pass — the widening would be
 	// invisible in both directions. It is the only fixture whose Scope is
 	// auth.ScopeSync, and it exists so scope_widening_test.go can prove a device
-	// holding the SECOND member is admitted by these six leaves.
+	// holding the SECOND member is admitted by these eight leaves.
 	syncTestTokenSyncOnly = "lever_dev_sync-test-device-sync-only"
 
 	// The four device rows, deliberately DIFFERENT VALUES from the owner ids

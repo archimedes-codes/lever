@@ -282,15 +282,17 @@ on the original sync group, so sibling routes do not inherit that policy. The tw
 get their own flat no-store group on the same order and for the same reason: the snapshot page carries
 sealed corpus ciphertext, and every response it can produce must carry `Cache-Control: no-store`.
 
-**The path-level contract is absolute, and it is backed by a second middleware.** chi resolves wrong-method
-405s and not-found 404s at the mux level, BEFORE any route-group middleware runs — so the group-level
-no-store middleware cannot cover them. A root-level `vaultKeyPathNoStoreMiddleware` is therefore mounted
-before every other middleware and sets `Cache-Control: no-store` whenever the request path is exactly
-`/v1/sync/vault/key`, regardless of method or fallback. This makes the approved contract — every response
-from this path carries no-store — true for every response the router can produce, without changing any
-sibling route's cache policy. `TestVaultKeyPathNoStoreOnWrongMethodAndFallback` pins this on the production
-router: a POST/PUT/DELETE to the path answers 405 with no-store, and a sibling route's 405 does NOT inherit
-the header.
+**The path-level contract is absolute, and it is backed by path-scoped root middlewares.** chi resolves
+wrong-method 405s and not-found 404s at the mux level, BEFORE any route-group middleware runs — so the
+group-level no-store middlewares cannot cover them. Root-level `vaultKeyPathNoStoreMiddleware` and
+`snapshotPathNoStoreMiddleware` are therefore mounted before every other middleware and set
+`Cache-Control: no-store` whenever the request path is exactly `/v1/sync/vault/key`, exactly
+`/v1/sync/snapshots`, or under the `/v1/sync/snapshots/` member prefix, regardless of method or
+fallback. This makes the approved contract — every response from those paths carries no-store — true
+for every response the router can produce, without changing any sibling route's cache policy.
+`TestVaultKeyPathNoStoreOnWrongMethodAndFallback` and `TestSnapshotPathNoStoreOnWrongMethodAndFallback`
+pin this on the production router: a wrong-method request to those paths answers 405 with no-store,
+and a sibling route's 405 does NOT inherit the header.
 
 **`routeControl` is the sixth group and it needs SEVEN keys for seven handlers, because every control
 leaf is one verb on one pattern.** There is **no `GET /v1/control/commands`**, and adding one to
@@ -1033,14 +1035,18 @@ inside one PostgreSQL `REPEATABLE READ` transaction managed by pgx (`BeginTx` wi
 `pgx.TxOptions{IsoLevel: pgx.RepeatableRead}` — never hand-written SQL `BEGIN`). The first statement
 reads `sync_record_versions.next_ver` for the owner in the same MVCC view as the copy; a missing row
 means `base_version = 0` (the DDL default of 1 is **not** an allocated version — a user who has never
-pushed has no row at all). The copy then reads every visible current row for that owner in the SAME
-MVCC view, ordered by `(version, record_id)`, assigning 1-based ordinals, streaming each row into
-snapshot storage and folding SHA-256 incrementally — the whole corpus is never buffered in memory. If
-any visible row has `version > base_version` the transaction **aborts** rather than silently omitting
-it. Creating a new snapshot **replaces** the previous one: the prior snapshot's records and its
-metadata row are deleted in the same short transaction, so a reader holding an old snapshot id answers
-404 afterwards. The commit happens **before** the HTTP response is written — no transaction or pool
-connection remains open while a response is being written.
+pushed has no row at all). Before the copy, an **unfiltered high-water assertion** reads the owner's
+first row with `version > base_version` — without the copy's upper-bound filter — so a disagreement
+between the MVCC view and the counter is seen and the transaction **aborts**, leaving the prior
+snapshot intact. (The copy's own `version <= base_version` filter alone could never see such a row;
+the assertion exists precisely so the required abort is reachable.) The copy then reads every visible
+current row for that owner in the SAME MVCC view, ordered by `(version, record_id)`, assigning 1-based
+ordinals, streaming each row into snapshot storage and folding SHA-256 incrementally — the whole corpus
+is never buffered in memory. If any visible row has `version > base_version` the transaction **aborts**
+rather than silently omitting it. Creating a new snapshot **replaces** the previous one: the prior
+snapshot's records and its metadata row are deleted in the same short transaction, so a reader holding
+an old snapshot id answers 404 afterwards. The commit happens **before** the HTTP response is written —
+no transaction or pool connection remains open while a response is being written.
 
 **The snapshot contains `sync_records` only, NEVER `sync_vault_keys`.** The server has no vault key
 and must not decrypt anything; the payloads are the client's sealed blobs, moved opaque. A
@@ -1087,7 +1093,9 @@ at the JSON boundary too.
 **`Cache-Control: no-store`** is set on every response this route can produce, including the arms the
 throttle and the auth middleware answer before the handler runs — the snapshot carries sealed corpus
 ciphertext, and no shared cache may retain it. The middleware is mounted outermost on the route's own
-flat group (`no-store → throttle → device auth → handler`).
+flat group (`no-store → throttle → device auth → handler`), and the path-scoped root backstop
+(`snapshotPathNoStoreMiddleware`) covers the wrong-method 405 and fallback 404 answers chi resolves at
+the mux level.
 
 ## 13. `GET /v1/sync/snapshots/{id}/records`
 
@@ -1098,20 +1106,28 @@ push committed after snapshot creation cannot tear the page sequence underneath 
 
 **Request.** `Authorization: Bearer <token>` with either `lever:device` or `lever:sync`. The snapshot
 id comes from the `{id}` path parameter; `after_ordinal` is an optional query parameter — **absent
-means 0** (the beginning). A value that is not an integer, or that is negative, is a 400: a negative
-cursor would page from the beginning silently, the same class of client-arithmetic bug
-`clampSyncCursor` prevents on the pull. There is no upper clamp — any non-negative integer is a valid
-exclusive cursor, and past the end it answers the terminal empty page.
+means 0** (the beginning). A value that is not an integer, that is negative, or that is **present but
+empty** (`?after_ordinal=`) is a 400: a negative cursor would page from the beginning silently, the same
+class of client-arithmetic bug `clampSyncCursor` prevents on the pull, and a present-but-empty parameter
+is the same slip in another spelling — the client sent the cursor with no value, which is a bad cursor,
+not the absent case. Only a parameter the request does not carry at all defaults to 0. There is no
+upper clamp — any non-negative integer is a valid exclusive cursor, and past the end it answers the
+terminal empty page.
 
 **Pagination is keyset, never a skip-n read**: filtering is strictly `ordinal > after_ordinal`,
 ordered by ordinal, with one row of over-fetch to determine `has_more`. Each page is bounded by a row
 limit (**256**) and a payload-byte limit (**8 MiB**), with the byte bound applied in Go over the rows
-actually returned. As with the existing pull, a single record larger than the byte limit is still
-returned so progress is guaranteed. `next_ordinal` is the **last ordinal actually returned**, never
+actually returned. **The over-fetch row is a signal, not a record**: the query asks for 257 rows and
+the page returns at most 256 — when the 257th row is fetched the page stops with `has_more=true` and
+`next_ordinal` at the last returned row, so the 257th row is never returned and `has_more` can never be
+false with records remaining. As with the existing pull, a single record larger than the byte limit is
+still returned so progress is guaranteed. `next_ordinal` is the **last ordinal actually returned**, never
 past it, and is used as the next page's exclusive `after_ordinal` cursor. A terminal empty page returns
 the input cursor and `has_more=false`; a nonterminal page returns at least one record and advances the
-cursor. Metadata and records are read in one short read transaction, committed before the response is
-written.
+cursor. Metadata and records are read in **one REPEATABLE READ transaction** — one consistent MVCC view
+for both statements, committed before the response is written — so a snapshot replaced mid-read cannot
+tear the page: a page that started before the replacement either returns the old snapshot's metadata
+and records consistently or answers 404, never a mixture.
 
 **Response `200`.** Exactly seven keys:
 
@@ -1140,14 +1156,15 @@ the accumulated records and comparing it with `digest` and `record_count`.
 | Status | Body | When |
 | --- | --- | --- |
 | **200 OK** | the seven-key page above | one bounded page was read |
-| **400 Bad Request** | `{"error":"after_ordinal must be a non-negative integer"}` | the cursor is not an integer or is negative; the value is never echoed |
+| **400 Bad Request** | `{"error":"after_ordinal must be a non-negative integer"}` | the cursor is not an integer, is negative, or is present but empty; the value is never echoed |
 | **401 Unauthorized** | `{"error":"a device token is required"}` | no bearer token |
 | **403 Forbidden** | `{"error":"the device has no user, so it cannot sync records"}` | the device is authenticated but has NO OWNER |
 | **404 Not Found** | `{"error":"the sync snapshot was not found"}` | the snapshot id is **unknown, belongs to another owner, or was replaced** — ONE answer for all three, so the route cannot enumerate another tenant's snapshots. A replaced snapshot mid-download means the desktop discards its staging and retries only by creating a fresh snapshot, always before any local mutation |
 | **500 Internal Server Error** | `{"error":"the sync records could not be read or written"}` | a driver failure or a cancelled context. **Never a 401, never a 404** — a store outage must not read as "snapshot not found". The log line carries the error's TYPE and not its text |
 | **503 Service Unavailable** | `{"error":"sync is unavailable: no database (LEVER_DATABASE_URL) is configured"}` | `Deps.Sync` is nil, answered as the handler's FIRST statement |
 
-**`Cache-Control: no-store`** on every response, on the same reasoning as section 12.
+**`Cache-Control: no-store`** on every response, on the same reasoning as section 12 — including the
+wrong-method 405 and fallback 404 answers covered by the path-scoped root backstop.
 
 ## 14. `POST /v1/notifications`
 
@@ -2125,8 +2142,8 @@ control surface's. Read a bullet as covering only the surface it names.
 | The document's shape and the version's meaning | `internal/store/migrations/0006_settings_sync.sql`, `internal/store/store_settings.go` |
 | The design, its rejected options and its two corrections | `docs/decisions/0006-settings-sync.md` |
 | **The eight sync routes' handlers, their degrade order and their fixed messages** | `internal/server/handlers_sync.go`, `internal/server/handlers_sync_vault.go`, `internal/server/handlers_sync_vault_key.go`, `internal/server/handlers_sync_snapshots.go`, `internal/server/sync_service.go` (the `SyncStore` seam, and the absence of a cipher field in it) |
-| The sync group's flat registration, its own throttle, the key-delivery group's `no-store → throttle → device auth → handler` order, and the root-level path-scoped no-store backstop | `internal/server/routes.go` (`routeSync`, `buildRouter`), `internal/server/handlers_sync_vault_key.go` (`vaultKeyNoStoreMiddleware`, `vaultKeyPathNoStoreMiddleware`), `internal/server/scope_resolver.go` |
-| The four `/v1/sync*` scope keys, that each names a TWO-MEMBER set, and that no route was narrowed | `internal/server/scope_resolver.go` (`routeScopes`' four entries), `internal/server/scope_resolver_test.go` (`TestResolverResolvesEachProtectedRoute` — **the test that asserts a VALUE**: all six `POST`/`GET`/`PUT` sync rows against `auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}`. ⚠️ `TestEveryProtectedRouteHasADeclaredScope`'s pinned route list proves PRESENCE only — that a key exists — so it is not proof of a value and is not cited for one), `internal/server/scope_widening_test.go` (`TestASyncOnlyDeviceIsAdmittedByEverySyncRoute` and `TestASyncOnlyDeviceIsRefusedByANonSyncRoute` — the admitted/refused pair, which is what "widened and not narrowed" means observably), `internal/auth/service.go` (`MintPairingCode`'s THREE parameters after `ctx`, with `scope` last), `internal/auth/scope.go` (`ScopeSync`), `internal/store/migrations/0011_pairing_code_scope.sql`, `docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md` |
+| The sync group's flat registration, its own throttle, the key-delivery and snapshot groups' `no-store → throttle → device auth → handler` order, and the root-level path-scoped no-store backstops | `internal/server/routes.go` (`routeSync`, `buildRouter`), `internal/server/handlers_sync_vault_key.go` (`vaultKeyNoStoreMiddleware`, `vaultKeyPathNoStoreMiddleware`), `internal/server/handlers_sync_snapshots.go` (`snapshotNoStoreMiddleware`, `snapshotPathNoStoreMiddleware`), `internal/server/scope_resolver.go` |
+| The six `/v1/sync*` scope keys, that each names a TWO-MEMBER set, and that no route was narrowed | `internal/server/scope_resolver.go` (`routeScopes`' six entries), `internal/server/scope_resolver_test.go` (`TestResolverResolvesEachProtectedRoute` — **the test that asserts a VALUE**: all six `POST`/`GET`/`PUT` sync rows against `auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}`. ⚠️ `TestEveryProtectedRouteHasADeclaredScope`'s pinned route list proves PRESENCE only — that a key exists — so it is not proof of a value and is not cited for one), `internal/server/scope_widening_test.go` (`TestASyncOnlyDeviceIsAdmittedByEverySyncRoute` and `TestASyncOnlyDeviceIsRefusedByANonSyncRoute` — the admitted/refused pair, which is what "widened and not narrowed" means observably), `internal/auth/service.go` (`MintPairingCode`'s THREE parameters after `ctx`, with `scope` last), `internal/auth/scope.go` (`ScopeSync`), `internal/store/migrations/0011_pairing_code_scope.sql`, `docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md` |
 | The push's 4 MiB bound, its 413 and its 400 taxonomy | `TestPushOversizedBodyIs413`, `TestPushRejectsAMalformedBody`, `TestPushReturnsTheAllocatedVersions` |
 | The push's 4,096-record bound, that crossing it is a **400 and not a 413**, and that exactly 4,096 is accepted | `TestPushWithMoreRecordsThanTheBoundIs400`, `internal/server/handlers_sync.go` (`maxSyncRecordsPerPush`, the statement-count reason it exists) |
 | The pull's two clamp ranges — the cursor `[0, 8388608]` and the byte bound `[1, 8388608]` — and that an out-of-range value is clamped rather than refused | `TestPullClampsAnOverLargeCursor`, `TestPullClampsAnOverLargeLimitBytes`, `internal/server/sync_pull_clamps.go` (the two floors and why they differ) |

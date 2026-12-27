@@ -1,4 +1,11 @@
 // Content and discovery pins for 0015_notification_provider_pacing.sql.
+//
+// 0015 is NOT the newest file: 0016_notification_queue_control.sql and
+// 0017_sync_snapshots.sql landed after it and own the later slots, with the
+// positive newest-file pins in 0017_sync_snapshots_test.go. This file's
+// discovery test therefore asserts the NEGATIVE historical fact — 0015 is
+// present and is not last — which preserves valid history rather than
+// weakening the newest-file pin.
 package migrations
 
 import (
@@ -23,7 +30,7 @@ func TestNotificationProviderPacingMigrationIsDiscovered(t *testing.T) {
 		t.Fatalf("Names() = %v, want it to include %s", names, notificationProviderPacingMigration)
 	}
 	if names[len(names)-1] == notificationProviderPacingMigration {
-		t.Errorf("Names() still ends with %q: 0016 took the newest slot — full list is %v",
+		t.Errorf("Names() still ends with %q: 0016 and 0017 took the later slots — full list is %v",
 			notificationProviderPacingMigration, names)
 	}
 }

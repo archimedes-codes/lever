@@ -103,7 +103,7 @@ import (
 // they WIDENED rather than narrowed. The claim can now carry a scope — card #39
 // gave the mint path a scope parameter, 0011_pairing_code_scope.sql a
 // pairing_codes.scope column and auth.ScopeSync the second member of the
-// vocabulary — so those six have a second value to offer and the other eleven
+// vocabulary — so those six have a second value to offer and the other thirteen
 // have one. What stops the widening becoming a per-route scope is the CREDENTIAL
 // side: Device.Scope is ONE string, nothing in the tree splits it, and no device
 // holds two values, so a route demanding {auth.ScopeSync} alone would 403 the

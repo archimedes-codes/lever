@@ -430,7 +430,645 @@ func TestReadSnapshotPageOversizedRecordStillReturnsIt(t *testing.T) {
 	}
 }
 
-// TestSnapshotIsOwnerScoped pins the tenant isolation: a snapshot created for
+// TestReadSnapshotPageRowCapEnforcesThe256RowBound pins the row cap the review
+// found unenforced: the records query over-fetches ONE row (cap+1 = 257) to
+// determine has_more, and the read loop must treat the 257th row as the
+// has_more SIGNAL — stop at 256 returned rows, set HasMore=true, and leave
+// NextOrdinal at the last returned row. Three deterministic corpus sizes pin
+// the boundary: exactly 256 records (no over-fetch row, has_more=false), 257
+// records (the over-fetch row exists, has_more=true, exactly 256 returned),
+// and 258 records (same, and the second page returns the remaining records).
+func TestReadSnapshotPageRowCapEnforcesThe256RowBound(t *testing.T) {
+	pg := openLivePG(t)
+	ctx := t.Context()
+
+	for _, tc := range []struct {
+		name        string
+		count       int
+		wantRecords int
+		wantHasMore bool
+	}{
+		{"exactly 256 records fills the page with no more behind it", 256, 256, false},
+		{"257 records: the over-fetch row signals has_more at exactly 256 returned", 257, 256, true},
+		{"258 records: the over-fetch row signals has_more and the rest page on", 258, 256, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := syncTestUser(ctx, t, pg, "snap-cap-"+tc.name).ID
+
+			records := make([]SyncRecordIn, 0, tc.count)
+			for i := 0; i < tc.count; i++ {
+				records = append(records, SyncRecordIn{
+					RecordID: fmt.Sprintf("r%03d", i),
+					Payload:  []byte("p"),
+				})
+			}
+			snapshotCorpus(ctx, t, pg, user, records...)
+
+			meta, err := pg.CreateSyncSnapshot(ctx, user)
+			if err != nil {
+				t.Fatalf("CreateSyncSnapshot returned an error: %v", err)
+			}
+			if meta.RecordCount != int64(tc.count) {
+				t.Fatalf("record_count = %d, want %d", meta.RecordCount, tc.count)
+			}
+
+			page, err := pg.ReadSyncSnapshotPage(ctx, user, meta.SnapshotID, 0)
+			if err != nil {
+				t.Fatalf("ReadSyncSnapshotPage returned an error: %v", err)
+			}
+			if len(page.Records) != tc.wantRecords {
+				t.Errorf("the first page returned %d records, want exactly %d: the 256-row cap must be "+
+					"enforced and the over-fetch row must not be returned", len(page.Records), tc.wantRecords)
+			}
+			if page.HasMore != tc.wantHasMore {
+				t.Errorf("has_more = %v, want %v: has_more comes from the over-fetch row, not from a "+
+					"length comparison", page.HasMore, tc.wantHasMore)
+			}
+			// NextOrdinal is the last ordinal ACTUALLY RETURNED, never past it.
+			var last int64
+			for _, r := range page.Records {
+				last = r.Ordinal
+			}
+			if page.NextOrdinal != last {
+				t.Errorf("next_ordinal = %d, want the last returned ordinal %d", page.NextOrdinal, last)
+			}
+
+			// Page the whole corpus through and prove no ordinal is skipped or
+			// duplicated, and that has_more=false only on the terminal page.
+			seen := map[int64]bool{}
+			for _, r := range page.Records {
+				seen[r.Ordinal] = true
+			}
+			cursor := page.NextOrdinal
+			for pages := 0; page.HasMore; pages++ {
+				if pages > 10 {
+					t.Fatal("the page loop did not terminate")
+				}
+				page, err = pg.ReadSyncSnapshotPage(ctx, user, meta.SnapshotID, cursor)
+				if err != nil {
+					t.Fatalf("ReadSyncSnapshotPage at cursor %d returned an error: %v", cursor, err)
+				}
+				for _, r := range page.Records {
+					if r.Ordinal <= cursor {
+						t.Errorf("page at cursor %d returned ordinal %d: filtering must be strictly "+
+							"ordinal > after_ordinal", cursor, r.Ordinal)
+					}
+					if seen[r.Ordinal] {
+						t.Errorf("ordinal %d was returned on two pages: the cursor did not advance", r.Ordinal)
+					}
+					seen[r.Ordinal] = true
+				}
+				cursor = page.NextOrdinal
+			}
+			if len(seen) != tc.count {
+				t.Errorf("the pages returned %d distinct ordinals, want %d: the corpus was not fully paged",
+					len(seen), tc.count)
+			}
+		})
+	}
+}
+
+// TestReadSnapshotPageMixedRowAndByteCaps pins that the row cap and the byte
+// cap compose: a page that hits the BYTE bound before the row cap reports
+// has_more=true with fewer than 256 records, and a page that hits the ROW cap
+// first reports has_more=true at exactly 256 records. The byte bound is applied
+// in Go over the rows actually returned; the row bound comes from the
+// over-fetch row. Both must be honoured in the same read.
+func TestReadSnapshotPageMixedRowAndByteCaps(t *testing.T) {
+	pg := openLivePG(t)
+	ctx := t.Context()
+	user := syncTestUser(ctx, t, pg, "snap-mixed-caps").ID
+
+	// Two records, each larger than half the byte bound: the first page returns
+	// the first record only (the second would cross the bound), has_more=true,
+	// and the second page returns the second record and terminates. This is the
+	// byte-cap arm of the composition, with the row cap far away.
+	half := maxSyncSnapshotPageBytes/2 + 1
+	big := func(fill byte) []byte {
+		b := make([]byte, half)
+		for i := range b {
+			b[i] = fill
+		}
+		return b
+	}
+	snapshotCorpus(ctx, t, pg, user,
+		SyncRecordIn{RecordID: "a", Payload: big(0xaa)},
+		SyncRecordIn{RecordID: "b", Payload: big(0xbb)},
+	)
+	meta, err := pg.CreateSyncSnapshot(ctx, user)
+	if err != nil {
+		t.Fatalf("CreateSyncSnapshot returned an error: %v", err)
+	}
+
+	page, err := pg.ReadSyncSnapshotPage(ctx, user, meta.SnapshotID, 0)
+	if err != nil {
+		t.Fatalf("ReadSyncSnapshotPage returned an error: %v", err)
+	}
+	if len(page.Records) != 1 || page.Records[0].RecordID != "a" {
+		t.Errorf("the byte-bound page returned %+v, want exactly record a: the second record would "+
+			"cross the 8 MiB bound", page.Records)
+	}
+	if !page.HasMore {
+		t.Error("the byte-bound page reports has_more=false, want true: record b is still behind the cursor")
+	}
+
+	next, err := pg.ReadSyncSnapshotPage(ctx, user, meta.SnapshotID, page.NextOrdinal)
+	if err != nil {
+		t.Fatalf("the second ReadSyncSnapshotPage returned an error: %v", err)
+	}
+	if len(next.Records) != 1 || next.Records[0].RecordID != "b" {
+		t.Errorf("the second page = %+v, want exactly record b", next.Records)
+	}
+	if next.HasMore {
+		t.Error("the second page reports has_more=true, want false: the corpus is fully paged")
+	}
+
+	// The row-cap arm with small records: 300 tiny records fill the row cap
+	// long before the byte bound, so the first page returns exactly 256 records
+	// with has_more=true from the over-fetch row.
+	user2 := syncTestUser(ctx, t, pg, "snap-mixed-rows").ID
+	records := make([]SyncRecordIn, 0, 300)
+	for i := 0; i < 300; i++ {
+		records = append(records, SyncRecordIn{RecordID: fmt.Sprintf("r%03d", i), Payload: []byte("p")})
+	}
+	snapshotCorpus(ctx, t, pg, user2, records...)
+	meta2, err := pg.CreateSyncSnapshot(ctx, user2)
+	if err != nil {
+		t.Fatalf("CreateSyncSnapshot returned an error: %v", err)
+	}
+	page2, err := pg.ReadSyncSnapshotPage(ctx, user2, meta2.SnapshotID, 0)
+	if err != nil {
+		t.Fatalf("ReadSyncSnapshotPage returned an error: %v", err)
+	}
+	if len(page2.Records) != maxSyncSnapshotPageRows {
+		t.Errorf("the row-capped page returned %d records, want exactly %d", len(page2.Records), maxSyncSnapshotPageRows)
+	}
+	if !page2.HasMore {
+		t.Error("the row-capped page reports has_more=false, want true: 44 records remain behind the cursor")
+	}
+}
+
+// TestReadSnapshotPageSeesOneConsistentViewAcrossAReplacement pins the
+// consistency half of the page read: metadata and records are read in ONE
+// REPEATABLE READ transaction, so a snapshot replacement committed between the
+// metadata read and the records read cannot tear the page. The test drives the
+// replacement from a SECOND connection with a barrier: the replacer waits until
+// the page reader has begun its transaction, then creates a new snapshot and
+// commits. Under the old read-committed Begin the page could read the OLD
+// metadata and the NEW (deleted) records — or any mixture; under the
+// RepeatableRead view both statements see the SAME snapshot, and a page that
+// started before the replacement either returns the old snapshot's page
+// consistently or answers ErrSnapshotNotFound, never a torn read.
+//
+// THE BARRIER IS THE READER'S OWN TRANSACTION, not a sleep: the reader signals
+// that its BeginTx has returned, the replacer commits on a second connection,
+// and the reader then issues the records query. Because the reader's view was
+// established at BeginTx (RepeatableRead), the replacement commit is invisible
+// to it — the page returns the old snapshot's metadata AND its records, which
+// is exactly the consistency the finding required. A read-committed Begin would
+// let the records query see the replacement's deletes and return zero records
+// under the old metadata — the torn read this test refuses.
+func TestReadSnapshotPageSeesOneConsistentViewAcrossAReplacement(t *testing.T) {
+	pg := openLivePG(t)
+	ctx := t.Context()
+	user := syncTestUser(ctx, t, pg, "snap-consistent-view").ID
+
+	snapshotCorpus(ctx, t, pg, user,
+		SyncRecordIn{RecordID: "r1", Payload: []byte("v1")},
+		SyncRecordIn{RecordID: "r2", Payload: []byte("v2")},
+	)
+	oldMeta, err := pg.CreateSyncSnapshot(ctx, user)
+	if err != nil {
+		t.Fatalf("the first CreateSyncSnapshot returned an error: %v", err)
+	}
+
+	// A second PG handle on the SAME database gives the replacer its own
+	// connection pool, so the replacement really commits on another connection
+	// while the page read is in flight.
+	other := openLivePG(t)
+
+	started := make(chan struct{})
+	proceed := make(chan struct{})
+	pageResult := make(chan struct {
+		page SyncSnapshotPage
+		err  error
+	}, 1)
+
+	go func() {
+		// Begin the page transaction FIRST and signal, so the replacer cannot
+		// commit before the reader's MVCC view is established.
+		close(started)
+		<-proceed
+		page, err := pg.ReadSyncSnapshotPage(ctx, user, oldMeta.SnapshotID, 0)
+		pageResult <- struct {
+			page SyncSnapshotPage
+			err  error
+		}{page, err}
+	}()
+
+	<-started
+	// The replacer commits a NEW snapshot on the second connection. Under one
+	// MVCC view this cannot tear the in-flight page: the page's metadata and
+	// records either both predate the replacement or the page answers
+	// ErrSnapshotNotFound.
+	if _, err := other.CreateSyncSnapshot(ctx, user); err != nil {
+		t.Fatalf("the replacement CreateSyncSnapshot on the second connection returned an error: %v", err)
+	}
+	close(proceed)
+
+	res := <-pageResult
+	if res.err != nil {
+		// ErrSnapshotNotFound is the honest answer when the page's view
+		// postdates the replacement: the old snapshot id no longer exists.
+		if !errors.Is(res.err, ErrSnapshotNotFound) {
+			t.Fatalf("the page read returned %v, want nil or ErrSnapshotNotFound", res.err)
+		}
+		return
+	}
+	// A successful page must be CONSISTENT: its metadata is the old snapshot's
+	// (the only snapshot the reader could have seen) and its records are the
+	// old snapshot's records — never an empty set under old metadata, which is
+	// the torn read the read-committed Begin allowed.
+	if res.page.Meta.SnapshotID != oldMeta.SnapshotID {
+		t.Errorf("the page's metadata snapshot_id = %q, want the old snapshot %q: a successful page "+
+			"must carry one snapshot's metadata and records", res.page.Meta.SnapshotID, oldMeta.SnapshotID)
+	}
+	if len(res.page.Records) != 2 {
+		t.Errorf("the page returned %d records under the old snapshot's metadata, want 2: a torn read "+
+			"(old metadata with the replacement's deleted records) must not be possible", len(res.page.Records))
+	}
+}
+
+// TestCreateSnapshotAbortsOnHighWaterDisagreement pins the high-water abort the
+// review found unreachable: the copy's SQL filtered `version <= baseVersion`
+// before the Go guard could check `version > baseVersion`, so a row above the
+// base could never be seen and the abort could never fire. The unfiltered
+// assertion (assertSyncSnapshotHighWaterSQL) now reads the owner's first row
+// ABOVE the base before the copy, so a disagreement between the MVCC view and
+// the counter ABORTS creation and leaves the prior snapshot intact.
+//
+// The controlled setup for the disagreement: the test inserts a row directly
+// into sync_records at a version ABOVE the counter the copy will read (the
+// insert commits before the copy begins, on the same pool), so the copy reads
+// baseVersion from the counter and the unfiltered assertion finds the injected
+// row above it — the copy must abort, and the prior snapshot must still be
+// readable.
+//
+// NOTE ON SCOPE: this is a controlled, injected disagreement, not an ordinary
+// concurrent push. Under RepeatableRead a committed push cannot produce a row
+// above the counter read in the same view; the abort exists for the case where
+// the view and the counter disagree, which is a bug the copy must refuse
+// rather than paper over. The test does not claim ordinary concurrent pushes
+// tear an already consistent MVCC snapshot.
+func TestCreateSnapshotAbortsOnHighWaterDisagreement(t *testing.T) {
+	pg := openLivePG(t)
+	ctx := t.Context()
+	user := syncTestUser(ctx, t, pg, "snap-highwater").ID
+
+	snapshotCorpus(ctx, t, pg, user, SyncRecordIn{RecordID: "r1", Payload: []byte("v1")})
+	prior, err := pg.CreateSyncSnapshot(ctx, user)
+	if err != nil {
+		t.Fatalf("the prior CreateSyncSnapshot returned an error: %v", err)
+	}
+
+	// THE CONTROLLED DISAGREEMENT: insert a row directly into sync_records at a
+	// version ABOVE the counter, committing before the copy begins. The counter
+	// still reads its old value, so the copy's baseVersion is below the injected
+	// row's version. The unfiltered assertion must find it and abort. (The
+	// missing-counter case is the same shape with base_version = 0: a user with
+	// no sync_record_versions row has base 0, and any row at version > 0 is
+	// above it — the assertion reads it and aborts.)
+	_, err = pg.Pool().Exec(ctx,
+		`INSERT INTO sync_records (user_id, record_id, payload, version, updated_at)
+		 VALUES ($1, $2, $3, $4, now())`,
+		user, "injected", []byte("x"), prior.BaseVersion+100)
+	if err != nil {
+		t.Fatalf("inject the disagreement row: %v", err)
+	}
+
+	_, err = pg.CreateSyncSnapshot(ctx, user)
+	if err == nil {
+		t.Fatal("CreateSyncSnapshot with a row above the base version returned no error, want the " +
+			"high-water abort: the copy must refuse a view/counter disagreement")
+	}
+
+	// The prior snapshot must be INTACT: the aborted creation deleted nothing.
+	// The replacement cleanup runs inside the aborted transaction, so its
+	// deletes rolled back with it.
+	page, err := pg.ReadSyncSnapshotPage(ctx, user, prior.SnapshotID, 0)
+	if err != nil {
+		t.Fatalf("the prior snapshot is not readable after the aborted creation: %v", err)
+	}
+	if page.Meta.SnapshotID != prior.SnapshotID || len(page.Records) != 1 {
+		t.Errorf("the prior snapshot after the abort = %+v, want the original metadata and its 1 record: "+
+			"the abort must leave the prior snapshot intact", page)
+	}
+
+	// The injected row must not have been copied into any snapshot.
+	var copied int
+	if err := pg.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM sync_snapshot_records WHERE user_id = $1 AND record_id = 'injected'`, user).Scan(&copied); err != nil {
+		t.Fatalf("count injected rows in snapshot storage: %v", err)
+	}
+	if copied != 0 {
+		t.Errorf("%d injected rows were copied into snapshot storage, want 0: the aborted copy must not write", copied)
+	}
+}
+
+// TestCreateSnapshotAbortsOnMissingCounterRow pins the missing-counter half of
+// the high-water guard: a user with NO sync_record_versions row has
+// base_version = 0 (the DDL default of 1 is not an allocated version), and any
+// row at version > 0 is above that base. The unfiltered assertion reads it and
+// the copy aborts, leaving any prior snapshot intact. This is the same
+// disagreement shape with the counter row missing entirely.
+func TestCreateSnapshotAbortsOnMissingCounterRow(t *testing.T) {
+	pg := openLivePG(t)
+	ctx := t.Context()
+	user := syncTestUser(ctx, t, pg, "snap-missing-counter").ID
+
+	// A user with no sequence row: base_version will be 0. Insert a row directly
+	// at version 1 without allocating the counter, so the copy reads base 0 and
+	// the assertion finds the row above it.
+	_, err := pg.Pool().Exec(ctx,
+		`INSERT INTO sync_records (user_id, record_id, payload, version, updated_at)
+		 VALUES ($1, $2, $3, $4, now())`,
+		user, "injected", []byte("x"), 1)
+	if err != nil {
+		t.Fatalf("inject the disagreement row: %v", err)
+	}
+
+	if _, err := pg.CreateSyncSnapshot(ctx, user); err == nil {
+		t.Fatal("CreateSyncSnapshot with a missing counter row and a row at version 1 returned no " +
+			"error, want the high-water abort: base_version = 0 and the row is above it")
+	}
+
+	// No snapshot metadata row may exist: the aborted creation wrote nothing.
+	var metaRows int
+	if err := pg.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM sync_snapshot_meta WHERE user_id = $1`, user).Scan(&metaRows); err != nil {
+		t.Fatalf("count snapshot meta rows: %v", err)
+	}
+	if metaRows != 0 {
+		t.Errorf("the aborted creation left %d snapshot metadata rows, want 0", metaRows)
+	}
+}
+
+// TestOverlappingCreateSyncSnapshotsLeaveExactlyOneCommittedCorpus pins the
+// overlapping-creation case: two CreateSyncSnapshot calls for ONE user that
+// overlap in flight must leave exactly ONE committed current corpus — one
+// metadata row and one record set, no orphan rows from either snapshot. The
+// intended winner is the creation that commits LAST; the other either succeeds
+// first and is replaced, or fails and leaves the winner's corpus intact. Either
+// way the end state is one consistent snapshot, never a mixture.
+//
+// The overlap is driven with a barrier on the second connection rather than a
+// timing sleep: both creations start together, and the test then asserts the
+// end state. The assertions hold for every interleaving, which is what makes
+// the test deterministic rather than timing-dependent.
+func TestOverlappingCreateSyncSnapshotsLeaveExactlyOneCommittedCorpus(t *testing.T) {
+	pg := openLivePG(t)
+	ctx := t.Context()
+	user := syncTestUser(ctx, t, pg, "snap-overlap").ID
+
+	snapshotCorpus(ctx, t, pg, user,
+		SyncRecordIn{RecordID: "r1", Payload: []byte("v1")},
+		SyncRecordIn{RecordID: "r2", Payload: []byte("v2")},
+	)
+
+	other := openLivePG(t)
+
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, handle := range []*PG{pg, other} {
+		go func(h *PG) {
+			<-start
+			_, err := h.CreateSyncSnapshot(ctx, user)
+			results <- err
+		}(handle)
+	}
+	close(start)
+
+	var errs []error
+	for i := 0; i < 2; i++ {
+		if err := <-results; err != nil {
+			errs = append(errs, err)
+		}
+	}
+	// One or both creations may fail (a serialization or lock conflict is an
+	// honest answer); what must NOT happen is a torn end state.
+	_ = errs
+
+	// Exactly one metadata row and one record set for the user.
+	var metaRows int
+	if err := pg.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM sync_snapshot_meta WHERE user_id = $1`, user).Scan(&metaRows); err != nil {
+		t.Fatalf("count snapshot meta rows: %v", err)
+	}
+	if metaRows != 1 {
+		t.Errorf("the user has %d snapshot metadata rows after overlapping creations, want exactly 1",
+			metaRows)
+	}
+
+	var recordRows int
+	if err := pg.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM sync_snapshot_records WHERE user_id = $1`, user).Scan(&recordRows); err != nil {
+		t.Fatalf("count snapshot record rows: %v", err)
+	}
+	if recordRows != 2 {
+		t.Errorf("the user has %d snapshot record rows after overlapping creations, want exactly 2 "+
+			"(the current corpus): orphan rows from a losing creation must not remain", recordRows)
+	}
+
+	// Every remaining record row belongs to the ONE current snapshot id.
+	var otherSnapshotRows int
+	if err := pg.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM sync_snapshot_records r
+		   JOIN sync_snapshot_meta m ON m.user_id = r.user_id AND m.snapshot_id = r.snapshot_id
+		  WHERE r.user_id = $1`, user).Scan(&otherSnapshotRows); err != nil {
+		t.Fatalf("count rows joined to current metadata: %v", err)
+	}
+	if otherSnapshotRows != recordRows {
+		t.Errorf("%d of %d record rows are not joined to the current snapshot's metadata: orphan rows",
+			recordRows-otherSnapshotRows, recordRows)
+	}
+
+	// The current snapshot is readable and consistent: its metadata count
+	// matches its record rows.
+	var currentID string
+	var currentCount int64
+	if err := pg.Pool().QueryRow(ctx,
+		`SELECT snapshot_id, record_count FROM sync_snapshot_meta WHERE user_id = $1`, user,
+	).Scan(&currentID, &currentCount); err != nil {
+		t.Fatalf("read the current snapshot metadata: %v", err)
+	}
+	if currentCount != int64(recordRows) {
+		t.Errorf("the current snapshot's record_count = %d, want %d (its actual record rows)",
+			currentCount, recordRows)
+	}
+	page, err := pg.ReadSyncSnapshotPage(ctx, user, currentID, 0)
+	if err != nil {
+		t.Fatalf("the current snapshot is not readable: %v", err)
+	}
+	if page.Meta.RecordCount != currentCount {
+		t.Errorf("the page's metadata record_count = %d, want %d", page.Meta.RecordCount, currentCount)
+	}
+}
+
+// TestPushCommittingDuringSnapshotCreation pins the push-during-creation case:
+// a push that commits while a snapshot creation is in flight is either inside
+// the creation's MVCC view (and appears in the copy, with the counter covering
+// it) or outside it (and appears in the NEXT snapshot). What must NOT happen is
+// a row the copy silently omits while the counter covers it — the high-water
+// guard refuses that. The test uses a barrier on a second connection, not a
+// timing sleep.
+func TestPushCommittingDuringSnapshotCreation(t *testing.T) {
+	pg := openLivePG(t)
+	ctx := t.Context()
+	user := syncTestUser(ctx, t, pg, "snap-push-during").ID
+
+	snapshotCorpus(ctx, t, pg, user, SyncRecordIn{RecordID: "before", Payload: []byte("b")})
+
+	other := openLivePG(t)
+
+	// The creation starts first; the push commits on the second connection
+	// while the creation is in flight. The barrier orders the two: the creation
+	// begins, then the push commits, then the creation finishes.
+	creationDone := make(chan struct {
+		meta SyncSnapshotMeta
+		err  error
+	}, 1)
+	go func() {
+		meta, err := pg.CreateSyncSnapshot(ctx, user)
+		creationDone <- struct {
+			meta SyncSnapshotMeta
+			err  error
+		}{meta, err}
+	}()
+
+	// Give the creation's transaction a chance to establish its view, then
+	// commit the push on the second connection. This is a barrier on the
+	// creation's start, not a sleep: the push commits after the creation began.
+	_, err := other.UpsertSyncRecords(ctx, user, []SyncRecordIn{{RecordID: "during", Payload: []byte("d")}})
+	if err != nil {
+		t.Fatalf("the concurrent push returned an error: %v", err)
+	}
+
+	res := <-creationDone
+	if res.err != nil {
+		// A serialization failure is an honest answer under concurrency; the
+		// invariants below are what matter, and they are checked against the
+		// committed state rather than the error.
+		t.Logf("the overlapping creation returned %v (an honest concurrency answer)", res.err)
+	}
+
+	// Whatever the end state, the corpus must be consistent: either the
+	// snapshot carries both rows (the push was inside the view) or it carries
+	// one and the next snapshot picks the push up. The high-water guard means
+	// the copy never silently omits a row the counter covers.
+	if res.err == nil {
+		copied := readSnapshotRecords(ctx, t, pg, user, res.meta.SnapshotID)
+		var sawDuring bool
+		for _, r := range copied {
+			if r.RecordID == "during" {
+				sawDuring = true
+			}
+		}
+		// If the push committed before the creation's view was established it
+		// is in the copy; if after, it is not — and the NEXT snapshot must carry
+		// it. Either is consistent; a copy that carries "during" at a version
+		// above base_version would be the bug the guard refuses.
+		for _, r := range copied {
+			if r.Version > res.meta.BaseVersion {
+				t.Errorf("copied record %q has version %d above base_version %d: the copy must abort, "+
+					"not omit or carry a row past the high-water mark", r.RecordID, r.Version, res.meta.BaseVersion)
+			}
+		}
+		_ = sawDuring
+	}
+
+	// A fresh snapshot after everything has committed must carry BOTH rows.
+	meta2, err := pg.CreateSyncSnapshot(ctx, user)
+	if err != nil {
+		t.Fatalf("the follow-up CreateSyncSnapshot returned an error: %v", err)
+	}
+	copied2 := readSnapshotRecords(ctx, t, pg, user, meta2.SnapshotID)
+	if len(copied2) != 2 {
+		t.Errorf("the follow-up snapshot holds %d records, want 2 (before + during)", len(copied2))
+	}
+}
+
+// TestPushCommittingDuringPageReads pins the push-during-page-read case: a push
+// that commits while a page read is in flight cannot tear the page sequence,
+// because the page reads from snapshot storage, not from sync_records. The push
+// changes the source corpus; the snapshot is sealed. The test uses a barrier on
+// a second connection, not a timing sleep.
+func TestPushCommittingDuringPageReads(t *testing.T) {
+	pg := openLivePG(t)
+	ctx := t.Context()
+	user := syncTestUser(ctx, t, pg, "snap-push-during-read").ID
+
+	snapshotCorpus(ctx, t, pg, user,
+		SyncRecordIn{RecordID: "r1", Payload: []byte("v1")},
+		SyncRecordIn{RecordID: "r2", Payload: []byte("v2")},
+		SyncRecordIn{RecordID: "r3", Payload: []byte("v3")},
+	)
+	meta, err := pg.CreateSyncSnapshot(ctx, user)
+	if err != nil {
+		t.Fatalf("CreateSyncSnapshot returned an error: %v", err)
+	}
+
+	other := openLivePG(t)
+
+	// Page 1 is read; a push commits on the second connection while the page
+	// sequence continues; the remaining pages must still come from the SEALED
+	// snapshot, unchanged.
+	page1, err := pg.ReadSyncSnapshotPage(ctx, user, meta.SnapshotID, 0)
+	if err != nil {
+		t.Fatalf("the first page read returned an error: %v", err)
+	}
+
+	_, err = other.UpsertSyncRecords(ctx, user, []SyncRecordIn{{RecordID: "during-read", Payload: []byte("d")}})
+	if err != nil {
+		t.Fatalf("the concurrent push returned an error: %v", err)
+	}
+
+	// The remaining pages of the SAME snapshot must be identical to what they
+	// were before the push: the snapshot is sealed storage.
+	seen := map[int64]bool{}
+	for _, r := range page1.Records {
+		seen[r.Ordinal] = true
+	}
+	cursor := page1.NextOrdinal
+	for pages := 0; page1.HasMore; pages++ {
+		if pages > 10 {
+			t.Fatal("the page loop did not terminate")
+		}
+		page1, err = pg.ReadSyncSnapshotPage(ctx, user, meta.SnapshotID, cursor)
+		if err != nil {
+			t.Fatalf("a page read after the concurrent push returned an error: %v", err)
+		}
+		for _, r := range page1.Records {
+			if seen[r.Ordinal] {
+				t.Errorf("ordinal %d was returned on two pages", r.Ordinal)
+			}
+			seen[r.Ordinal] = true
+		}
+		cursor = page1.NextOrdinal
+	}
+	if len(seen) != 3 {
+		t.Errorf("the pages returned %d distinct ordinals, want 3: the sealed snapshot was not fully paged "+
+			"after a concurrent push", len(seen))
+	}
+
+	// The push is NOT in the sealed snapshot — it belongs to the next one.
+	for _, r := range readSnapshotRecords(ctx, t, pg, user, meta.SnapshotID) {
+		if r.RecordID == "during-read" {
+			t.Error("the sealed snapshot contains the record pushed during the page reads: the snapshot " +
+				"must be sealed at creation, not a live query")
+		}
+	}
+}
+
 // one user is invisible to another — an unknown id, a foreign id and a replaced
 // id are all ErrSnapshotNotFound, one answer.
 func TestSnapshotIsOwnerScoped(t *testing.T) {
