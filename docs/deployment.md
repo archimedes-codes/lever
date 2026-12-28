@@ -398,6 +398,10 @@ rather than in process memory:
   `lever queue pause [-reason <note>] [-wait]` atomically halts new claims across every worker
   sharing the database without altering any row's `not_before` retry schedule; `lever queue resume`
   restores claiming immediately.
+- **Atomic corpus snapshots (`sync_snapshot_meta`, `sync_snapshot_records`, migration 0017):** the
+  sync snapshot routes copy one consistent, sealed-corpus view per user into snapshot storage inside
+  one REPEATABLE READ transaction; old binaries never read these tables, so they are additive and
+  safe to apply alongside a stopped-writer cutover like 0015/0016.
 - **No-database deployment unchanged:** when `LEVER_DATABASE_URL` is unset, `lever` boots with
   `*store.Disabled`, starts no queue worker, logs synchronous notifications, and answers `/healthz`.
 
@@ -408,17 +412,20 @@ leases (`internal/presence`), and live control SSE streams (`server.ControlStrea
 running more than one `lever` instance behind a reverse proxy must account for those per-process
 subsystems (for example, sticky routing or per-instance budget sizing for control/rate-limit paths).
 
-### Migrations 0015 and 0016 stopped-writer cutover
+### Migrations 0015, 0016 and 0017 stopped-writer cutover
 
-Rolling upgrades with mixed old and new workers are **not safe** across migrations `0015` and
-`0016`: old workers sleep locally, ignore `notification_provider_pacing`, ignore
+Rolling upgrades with mixed old and new workers are **not safe** across migrations `0015`, `0016`
+and `0017`: old workers sleep locally, ignore `notification_provider_pacing`, ignore
 `notification_queue_control`, and write application-clock `not_before` timestamps instead of
-PostgreSQL `now() + interval`. Follow the same stopped-writer sequence as 0013/0014:
+PostgreSQL `now() + interval`; the snapshot tables (`sync_snapshot_meta`, `sync_snapshot_records`)
+added by 0017 are unknown to old binaries, which simply never read them. Follow the same
+stopped-writer sequence as 0013/0014:
 
 1. **Stop all old `lever` processes** (every serving/worker instance).
 2. **Deploy the new binary without starting it.**
-3. **Run `./bin/lever -migrate up`** and verify that `0015_notification_provider_pacing.sql` and
-   `0016_notification_queue_control.sql` are recorded in `schema_migrations`.
+3. **Run `./bin/lever -migrate up`** and verify that `0015_notification_provider_pacing.sql`,
+   `0016_notification_queue_control.sql` and `0017_sync_snapshots.sql` are recorded in
+   `schema_migrations`.
 4. **Start only the new binary** and verify queue status with `lever queue status`.
 
 ---

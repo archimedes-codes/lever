@@ -5,6 +5,11 @@
 // Unlike 0013, which forbids DEFAULT, this file's whole subject is DEFAULT 0 — the
 // forbidden set below is written for THIS migration and must not be copied from
 // 0013's.
+//
+// 0014 is NOT the newest file: 0015, 0016 and 0017 landed after it. The discovery
+// test asserts the negative historical fact (0014 is present and is not last),
+// preserving valid history while the positive newest-file pin lives in
+// 0017_sync_snapshots_test.go.
 
 package migrations
 
@@ -14,12 +19,13 @@ import (
 )
 
 // notificationQueueRecoveryAttemptsMigration is the filename shared by the
-// discovery, content, and live-database tests for this migration. Every
-// "newest migration" pin in this package points at this constant.
+// discovery, content, and live-database tests for this migration.
 const notificationQueueRecoveryAttemptsMigration = "0014_notification_queue_recovery_attempts.sql"
 
-// TestNotificationQueueRecoveryAttemptsMigrationIsDiscovered pins both the
-// filename and its position as the newest migration in the embedded list.
+// TestNotificationQueueRecoveryAttemptsMigrationIsDiscovered pins the filename
+// and its position in the embedded list. 0014 is no longer the newest migration
+// — 0015, 0016 and 0017 took the later slots — so this test asserts the negative
+// historical fact: 0014 is present and is NOT last.
 func TestNotificationQueueRecoveryAttemptsMigrationIsDiscovered(t *testing.T) {
 	names, err := Names()
 	if err != nil {
@@ -36,7 +42,7 @@ func TestNotificationQueueRecoveryAttemptsMigrationIsDiscovered(t *testing.T) {
 		t.Fatalf("Names() = %v, want it to include %s", names, notificationQueueRecoveryAttemptsMigration)
 	}
 	if names[len(names)-1] == notificationQueueRecoveryAttemptsMigration {
-		t.Errorf("Names() still ends with %q: 0016_notification_queue_control.sql took the newest slot — full list is %v",
+		t.Errorf("Names() still ends with %q: 0017_sync_snapshots.sql took the newest slot — full list is %v",
 			notificationQueueRecoveryAttemptsMigration, names)
 	}
 }

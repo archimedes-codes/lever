@@ -1,5 +1,5 @@
 // The widening, asserted from the outside: a device holding lever:sync passes the
-// six sync leaves and is refused everywhere else.
+// eight sync leaves and is refused everywhere else.
 //
 // WHY THIS FILE EXISTS. routeScopes is DATA, and a data change is invisible to a
 // test that never supplies a credential the change could affect. Before this card
@@ -36,7 +36,7 @@ import (
 	"github.com/archimedes-codes/lever/internal/auth"
 )
 
-// TestASyncOnlyDeviceIsAdmittedByEverySyncRoute drives all six /v1/sync leaves
+// TestASyncOnlyDeviceIsAdmittedByEverySyncRoute drives all eight /v1/sync leaves
 // with a credential whose Device.Scope is auth.ScopeSync ALONE and asserts that
 // the middleware admits it.
 //
@@ -57,11 +57,12 @@ import (
 // and scope responses. Other statuses are logged rather than asserted because
 // they came from a handler, which is the whole claim.
 //
-// THE SIX ARE ONE VERB-SET OVER FOUR PATTERNS, which is why the list is six
-// rows and routeScopes carries four keys: POST and GET /v1/sync/records share a
-// key, GET and PUT /v1/sync/vault share one, and /v1/sync/manifest and
-// /v1/sync/vault/key each have a single verb. The keys are asserted flat,
-// matching routes.go's routeSync.
+// THE EIGHT ARE ONE VERB-SET OVER SIX PATTERNS, which is why the list is eight
+// rows and routeScopes carries six keys: POST and GET /v1/sync/records share a
+// key, GET and PUT /v1/sync/vault share one, /v1/sync/manifest and
+// /v1/sync/vault/key each have a single verb, and the snapshot pair is two
+// leaves on two patterns — the collection path and the member path with its
+// {id} parameter. The keys are asserted flat, matching routes.go's routeSync.
 func TestASyncOnlyDeviceIsAdmittedByEverySyncRoute(t *testing.T) {
 	fake := &syncFakeStore{}
 	srv, _ := syncRouter(t, fake, "")
@@ -74,6 +75,8 @@ func TestASyncOnlyDeviceIsAdmittedByEverySyncRoute(t *testing.T) {
 		{http.MethodGet, syncVaultPath, ""},
 		{http.MethodPut, syncVaultPath, ""},
 		{http.MethodGet, syncVaultKeyPath, ""},
+		{http.MethodPost, syncSnapshotsPath, ""},
+		{http.MethodGet, syncSnapshotsPath + "/snap-test-id/records", ""},
 	} {
 		t.Run(leaf.method+" "+leaf.path, func(t *testing.T) {
 			rec := d.do(t, leaf.method, leaf.path, syncTestTokenSyncOnly, leaf.body)
@@ -104,7 +107,7 @@ func TestASyncOnlyDeviceIsAdmittedByEverySyncRoute(t *testing.T) {
 // credential on a route whose key names ONE member is refused 403.
 //
 // A device minted lever:sync-only is locked out of the other eleven keys. That
-// is not a defect this card papers over, it is the reason the four sync keys were
+// is not a defect this card papers over, it is the reason the six sync keys were
 // WIDENED rather than narrowed: a device cannot hold two values, so a
 // {auth.ScopeSync}-only entry would have 403'd every device that exists, and a
 // device holding lever:sync alone has nothing else to reach. The widening is a

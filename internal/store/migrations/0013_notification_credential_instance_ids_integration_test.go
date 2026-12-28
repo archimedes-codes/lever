@@ -222,12 +222,13 @@ func TestInstanceIDMigrationBackfillsWithoutChangingRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Up() returned an error: %v", err)
 	}
-	// Up() now applies 0013 through 0016 in order: the legacy helper stops at 0012.
+	// Up() now applies 0013 through 0017 in order: the legacy helper stops at 0012.
 	wantRan := []string{
 		notificationCredentialInstanceIDsMigration,
 		notificationQueueRecoveryAttemptsMigration,
 		notificationProviderPacingMigration,
 		notificationQueueControlMigration,
+		syncSnapshotsMigration,
 	}
 	if !reflect.DeepEqual(ran, wantRan) {
 		t.Fatalf("Up() ran %v, want exactly %v", ran, wantRan)

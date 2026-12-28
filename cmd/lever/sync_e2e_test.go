@@ -474,10 +474,13 @@ func TestSyncVaultRoundTripNeverReturnsTheWrappedKey(t *testing.T) {
 }
 
 // TestSyncRoutesAreMountedAndAnswer401WithoutACredential is the composition
-// half: all six leaves are REGISTERED in the composition root, so an
+// half: all EIGHT leaves are REGISTERED in the composition root, so an
 // unauthenticated request is gated by the middleware (401) rather than answered
 // 404 — and a 404 would say the feature does not exist, which is a different
-// fact from "the route is there and the credential is not".
+// fact from "the route is there and the credential is not". The list carries
+// the two snapshot leaves beside the six pre-snapshot ones; the snapshot leaves
+// also assert the unauthenticated response carries Cache-Control: no-store,
+// because the path-scoped root backstop covers the middleware's own 401 arm.
 func TestSyncRoutesAreMountedAndAnswer401WithoutACredential(t *testing.T) {
 	_, _, router, _ := buildLiveApp(t)
 
@@ -488,6 +491,8 @@ func TestSyncRoutesAreMountedAndAnswer401WithoutACredential(t *testing.T) {
 		{http.MethodGet, "/v1/sync/vault"},
 		{http.MethodPut, "/v1/sync/vault"},
 		{http.MethodGet, "/v1/sync/vault/key"},
+		{http.MethodPost, "/v1/sync/snapshots"},
+		{http.MethodGet, "/v1/sync/snapshots/sync-e2e-probe-id/records"},
 	} {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
@@ -499,6 +504,19 @@ func TestSyncRoutesAreMountedAndAnswer401WithoutACredential(t *testing.T) {
 			t.Errorf("%s %s with no bearer token = %d, want 401: the middleware's bearer "+
 				"check runs before anything that could answer 503",
 				tc.method, tc.path, rec.Code)
+		}
+		// The key-delivery route and BOTH snapshot paths carry an absolute
+		// no-store contract: every response from those paths — including the
+		// middleware's own 401 arm — carries Cache-Control: no-store. The
+		// sibling sync routes do NOT inherit it; this assertion is scoped to
+		// the paths that hold key or corpus material.
+		switch tc.path {
+		case "/v1/sync/vault/key", "/v1/sync/snapshots",
+			"/v1/sync/snapshots/sync-e2e-probe-id/records":
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Errorf("%s %s with no credential carried Cache-Control %q, want no-store on every arm",
+					tc.method, tc.path, got)
+			}
 		}
 	}
 }

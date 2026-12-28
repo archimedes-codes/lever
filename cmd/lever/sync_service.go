@@ -1,5 +1,5 @@
 // The API-side wiring of total sync: the one builder that turns the composition
-// root's store into the collaborator the six /v1/sync statements are served by.
+// root's store into the collaborator the eight /v1/sync statements are served by.
 //
 // WHY THIS IS A FILE OF ITS OWN. main.go is the composition root and this feature
 // grew it past AGENTS.md's 600-line breakpoint — "A file you are about to grow past
@@ -19,8 +19,8 @@
 // login_budget.go and sweepers.go already use for the two budgets that meet in
 // buildApp.
 //
-// WHAT IS NOT HERE. No route, no handler and no decrypt: the server holds ciphertext
-// only (ADR 0007), so the six statements need a *store.PG and nothing else, and this
+// What IS NOT HERE. No route, no handler and no decrypt: the server holds ciphertext
+// only (ADR 0007), so the eight statements need a *store.PG and nothing else, and this
 // function is that and nothing more. Its doc says why the return type is the concrete
 // *server.SyncService and why there is no secret to look for; cmd/lever/sync.go's
 // header is where the browser side says the same thing about the vault key's
@@ -33,14 +33,14 @@ import (
 )
 
 // buildSyncService is the composition root's one line for the total-sync
-// collaborator: the six /v1/sync statements over the SAME *store.PG
+// collaborator: the eight /v1/sync statements over the SAME *store.PG
 // buildDevices and buildSettingsService received, or nil when there is no
 // database to back them.
 //
 // IT NEEDS NO NEW ENV VAR AND NO NEW SECRET, and saying so is the point of
 // this comment: the ABSENCE of a key is the interesting fact. Unlike the
 // settings collaborator there is no second argument to check — the server
-// holds CIPHERTEXT ONLY on this route (the records are sealed client-side
+// holds CIPHERTEXT ONLY on these routes (the records are sealed client-side
 // under a vault key the client derives, ADR 0007) — so there is no
 // LEVER_SYNC_MASTER_KEY to decode, no config field to read and nothing for
 // this function to fail on beyond the store assertion.
@@ -56,7 +56,7 @@ import (
 // that unreachability visible at the call site.
 //
 // The nil branch is buildDevices' and buildSettingsService's: a store.Store
-// that is not a *store.PG cannot back the six sync statements, which live on
+// that is not a *store.PG cannot back the eight sync statements, which live on
 // *store.PG. The nil is not logged, for the same reason theirs is not:
 // store.Open has already warned at Warn level that LEVER_DATABASE_URL is
 // unset, and a third line would be the same fact twice.

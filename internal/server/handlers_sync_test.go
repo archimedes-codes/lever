@@ -27,7 +27,7 @@
 //   - TestNilSyncCollaboratorIs503 — the 503 arrives BEFORE the body is read
 //     (the TestNilMinterIs503 shape: a malformed body that would earn a 400
 //     if it were parsed, and a 503 that arrives anyway). It drives all SIX
-//     routes, the vault pair and the key-delivery route included: the
+//     routes, the vault pair, the key-delivery route and the snapshot pair included: the
 //     nil-collaborator arm is one fact about the collaborator and not about
 //     any one route;
 //   - TestUnauthenticatedRequestCannotPush — the middleware's gate; the seam
@@ -67,7 +67,7 @@ import (
 )
 
 // TestNilSyncCollaboratorIs503 pins the FIRST statement of the degrade order on
-// all six routes: a nil Deps.Sync answers 503 before any body is read.
+// all eight routes: a nil Deps.Sync answers 503 before any body is read.
 //
 // THE BODY IS MALFORMED ON PURPOSE, and that is the TestNilMinterIs503 shape:
 // the push route's body reader would answer 400 for this body if it were ever
@@ -94,6 +94,8 @@ func TestNilSyncCollaboratorIs503(t *testing.T) {
 		{"vault get", http.MethodGet, syncVaultPath, ""},
 		{"vault put", http.MethodPut, syncVaultPath, malformed},
 		{"vault key get", http.MethodGet, syncVaultKeyPath, ""},
+		{"snapshot create", http.MethodPost, syncSnapshotsPath, malformed},
+		{"snapshot page get", http.MethodGet, syncSnapshotsPath + "/snap-nil-collaborator/records", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := newSyncRequest(tc.method, tc.path, tc.body, syncTestTokenA)
@@ -448,6 +450,12 @@ func TestStoreFailureIs500AndNever401(t *testing.T) {
 	fake.vaultKeyBundle = func(string) (store.VaultKeyBundle, bool, error) {
 		return store.VaultKeyBundle{}, false, boom
 	}
+	fake.createSnapshot = func(string) (store.SyncSnapshotMeta, error) {
+		return store.SyncSnapshotMeta{}, boom
+	}
+	fake.readSnapshotPage = func(string, string, int64) (store.SyncSnapshotPage, error) {
+		return store.SyncSnapshotPage{}, boom
+	}
 	d := &syncServer{srv: mustSyncRouter(t, fake), store: fake}
 
 	calls := []struct {
@@ -468,6 +476,12 @@ func TestStoreFailureIs500AndNever401(t *testing.T) {
 		}},
 		{"vault key get", func() *httptest.ResponseRecorder {
 			return d.get(t, syncVaultKeyPath, syncTestTokenA, "")
+		}},
+		{"snapshot create", func() *httptest.ResponseRecorder {
+			return d.do(t, http.MethodPost, syncSnapshotsPath, syncTestTokenA, "")
+		}},
+		{"snapshot page get", func() *httptest.ResponseRecorder {
+			return d.get(t, syncSnapshotsPath+"/snap-store-failure/records", syncTestTokenA, "")
 		}},
 	}
 	for _, call := range calls {

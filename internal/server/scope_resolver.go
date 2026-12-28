@@ -25,8 +25,9 @@ import (
 // This map is the ONLY place a protected route's requirement is declared. The
 // file that registers the routes is internal/server/routes.go, and it says
 // nothing about scopes: routeNotifications, routeDevices, routeSettings,
-// routeSync (TWO groups — the original sync group and the key-delivery group
-// that carries the no-store middleware) and routeControl each mount
+// routeSync (THREE groups — the original sync group, the key-delivery group
+// that carries the no-store middleware, and the two snapshot no-store groups)
+// and routeControl each mount
 // s.requireDeviceToken() on their group, and a leaf added under any of the SIX
 // is protected the moment it is registered. If that leaf has no entry here it
 // answers 503 "route scope is not declared" to EVERY caller, including one
@@ -80,7 +81,7 @@ import (
 // worse, it invites the next reader to invent a device scope for a browser. Do
 // not add one.
 //
-// # Four of fifteen entries are {auth.ScopeDevice, auth.ScopeSync}, and the
+// # Six of seventeen entries are {auth.ScopeDevice, auth.ScopeSync}, and the
 // rest are {auth.ScopeDevice}
 //
 // The protected routes are self-scoped by construction — the device id comes
@@ -98,11 +99,11 @@ import (
 // answer 403 for every real caller — a live lockout, invisible to the middleware's
 // own tests because those hand back a scope.
 //
-// The ONE exception is the four /v1/sync* keys at the bottom of this table, and
+// The ONE exception is the six /v1/sync* keys at the bottom of this table, and
 // they WIDENED rather than narrowed. The claim can now carry a scope — card #39
 // gave the mint path a scope parameter, 0011_pairing_code_scope.sql a
 // pairing_codes.scope column and auth.ScopeSync the second member of the
-// vocabulary — so those four have a second value to offer and the other eleven
+// vocabulary — so those six have a second value to offer and the other thirteen
 // have one. What stops the widening becoming a per-route scope is the CREDENTIAL
 // side: Device.Scope is ONE string, nothing in the tree splits it, and no device
 // holds two values, so a route demanding {auth.ScopeSync} alone would 403 the
@@ -193,19 +194,24 @@ var routeScopes = map[string]auth.ScopeSet{
 	// than the 403 that says what is actually true: a human must answer this.
 	"/v1/control/decisions": {auth.ScopeDevice},
 
-	// THE FOUR /v1/sync* KEYS, one per flat pattern, and SIX HANDERS NEED
-	// FOUR KEYS AND THAT IS NOT AN OVERSIGHT TO "FIX". routeScopes is keyed on
+	// THE SIX /v1/sync* KEYS, one per flat pattern, and EIGHT HANDLERS NEED
+	// SIX KEYS AND THAT IS NOT AN OVERSIGHT TO "FIX". routeScopes is keyed on
 	// the PATTERN, not the pattern plus a method — the rule this file's
 	// "The key is a PATTERN, not a pattern plus a method" section states, and
 	// the GET/PUT /v1/settings pair above is the precedent. POST and GET
 	// /v1/sync/records share one key and GET and PUT /v1/sync/vault share one,
 	// because chi's Find returns the same pattern for both verbs of each.
 	//
-	// THESE FOUR WIDEN, AND THEY ARE THE ONLY FOUR THAT DO. A minted pairing
+	// THE LAST TWO KEYS ARE THE SNAPSHOT PAIR: POST /v1/sync/snapshots and
+	// GET /v1/sync/snapshots/{id}/records are TWO leaves on TWO patterns — the
+	// collection path and the member path — so they are two keys, and together
+	// with the four above they make six.
+	//
+	// THESE SIX WIDEN, AND THEY ARE THE ONLY SIX THAT DO. A minted pairing
 	// code can carry a scope of its own since card #39 — 0011_pairing_code_scope.sql
 	// gives pairing_codes a scope column and auth.ScopeSync gives the vocabulary a
 	// second member — so the claim can copy something other than lever:device onto
-	// the device row it creates, and each of these four keys names a TWO-MEMBER set
+	// the device row it creates, and each of these six keys names a TWO-MEMBER set
 	// of auth.ScopeDevice and auth.ScopeSync rather than the one. A device holding
 	// EITHER value passes, which is all ScopeSet.Covers needs: it is exact set
 	// membership over the requirement, compared against the ONE string a Device
@@ -216,17 +222,19 @@ var routeScopes = map[string]auth.ScopeSet{
 	// device cannot hold two values and an {auth.ScopeSync}-only entry here would
 	// 403 every device minted today — the live lockout this file's header and
 	// ADRs 0005, 0006 and 0012 all warn against. A device that IS minted
-	// lever:sync-only passes these six leaves and is refused everywhere else,
+	// lever:sync-only passes these eight leaves and is refused everywhere else,
 	// which is ADR 0014's "What this decision does NOT close" and is why the
 	// widening stopped here rather than at a per-route scope.
 	//
 	// The keys are the FLAT patterns, for routeSettings' stated reason: a
 	// nested r.Route("/v1/sync") would make chi.Walk report trailing-slash
 	// patterns that are not these keys.
-	"/v1/sync/records":   {auth.ScopeDevice, auth.ScopeSync},
-	"/v1/sync/manifest":  {auth.ScopeDevice, auth.ScopeSync},
-	"/v1/sync/vault":     {auth.ScopeDevice, auth.ScopeSync},
-	"/v1/sync/vault/key": {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/records":                {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/manifest":               {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/vault":                  {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/vault/key":              {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/snapshots":              {auth.ScopeDevice, auth.ScopeSync},
+	"/v1/sync/snapshots/{id}/records": {auth.ScopeDevice, auth.ScopeSync},
 }
 
 // resolveRouteScopes is the auth.ScopeResolver RequireDeviceToken is handed: it

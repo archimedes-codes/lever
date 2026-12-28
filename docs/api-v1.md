@@ -16,9 +16,9 @@ the key-set assertions are the ones to trust when this file and the code disagre
 field for**. Its settings siblings are `TestSettingsGetCarriesExactlyThreeKeys` and
 `TestSettingsPutCarriesExactlyTwoKeys`.
 
-**Scope.** **Twenty** method+path pairs across **sixteen** distinct paths, all under `/v1`. The pair
+**Scope.** **Twenty-two** method+path pairs across **eighteen** distinct paths, all under `/v1`. The pair
 count is the table's row count and is exact; the distinct-path count is stated explicitly below.
-**Fifteen** of those distinct paths carry device-token protection; `POST /v1/pairing/claim` is the
+**Seventeen** of those distinct paths carry device-token protection; `POST /v1/pairing/claim` is the
 only unauthenticated row:
 
 | # | Method and path | Auth | Answers |
@@ -34,28 +34,34 @@ only unauthenticated row:
 | 9 | `GET /v1/sync/vault` | device token | 200, 401, 403, 500, 503 |
 | 10 | `PUT /v1/sync/vault` | device token | 200, 204, 400, 401, 403, 413, 500, 503 |
 | 11 | `GET /v1/sync/vault/key` | device token | 200, 401, 403, 429, 500, 503 |
-| 12 | `POST /v1/notifications` | device token | 202, 204, 400, 401, 403, 413, 500, 502, 503 |
-| 13 | `POST /v1/notifications/test` | device token | 204, 400, 401, 413, 502, 503 |
-| 14 | `GET /v1/control/stream` | device token | 200, 401, 403, 503; a stream that outlives a method check also answers 405 |
-| 15 | `POST /v1/control/beat` | device token | 200, 400, 401, 413, 500, 503 |
-| 16 | `POST /v1/control/release` | device token | 204, 401, 500, 503 |
-| 17 | `GET /v1/control/targets` | device token | 200, 400, 401, 500, 503 |
-| 18 | `POST /v1/control/commands` | device token | 200, 202, 400, 401, 403, 404, 409, 413, 429, 500, 502, 503 |
-| 19 | `GET /v1/control/commands/recent` | device token | 200, 400, 401, 403, 500, 503 |
-| 20 | `POST /v1/control/decisions` | device token | 403, 401, 503 |
+| 12 | `POST /v1/sync/snapshots` | device token | 200, 401, 403, 500, 503 |
+| 13 | `GET /v1/sync/snapshots/{id}/records` | device token | 200, 400, 401, 403, 404, 500, 503 |
+| 14 | `POST /v1/notifications` | device token | 202, 204, 400, 401, 403, 413, 500, 502, 503 |
+| 15 | `POST /v1/notifications/test` | device token | 204, 400, 401, 413, 502, 503 |
+| 16 | `GET /v1/control/stream` | device token | 200, 401, 403, 503; a stream that outlives a method check also answers 405 |
+| 17 | `POST /v1/control/beat` | device token | 200, 400, 401, 413, 500, 503 |
+| 18 | `POST /v1/control/release` | device token | 204, 401, 500, 503 |
+| 19 | `GET /v1/control/targets` | device token | 200, 400, 401, 500, 503 |
+| 20 | `POST /v1/control/commands` | device token | 200, 202, 400, 401, 403, 404, 409, 413, 429, 500, 502, 503 |
+| 21 | `GET /v1/control/commands/recent` | device token | 200, 400, 401, 403, 500, 503 |
+| 22 | `POST /v1/control/decisions` | device token | 403, 401, 503 |
 
-Rows 6 to 11 are **total sync** (ADR 0007). The first five move sealed record ciphertext or vault
+Rows 6 to 13 are **total sync** (ADR 0007). The first five move sealed record ciphertext or vault
 metadata; row 11, `GET /v1/sync/vault/key`, deliberately delivers the wrapped key and its KDF inputs
-to the authenticated device owner. All six answer no 404 for an empty state. A nil
-`Deps.Sync` is the handler-level 503 cause among them — no database, and no master key, because the
-server holds ciphertext and never decrypts it.
+to the authenticated device owner; rows 12 and 13 are the **atomic corpus snapshot pair** — creation
+and one bounded keyset page — which serve one consistent, sealed-corpus view for the confirmed Replace
+flow instead of a client-side cursor-0 replay. All eight answer no 404 for an empty state, except the
+snapshot page route, which answers 404 for an unknown, foreign or replaced snapshot id — one answer for
+all three, so the route cannot enumerate another tenant's snapshots. A nil `Deps.Sync` is the
+handler-level 503 cause among them — no database, and no master key, because the server holds
+ciphertext and never decrypts it.
 
-**Rows 14 to 20 are the CONTROL surface** (ADR 0012, `docs/decisions/0012-control-session-push-channel-and-held-connection-revocation.md`):
-the seven routes a **Control session** is made of, and sections 14 to 20 document all seven. They join
+**Rows 16 to 22 are the CONTROL surface** (ADR 0012, `docs/decisions/0012-control-session-push-channel-and-held-connection-revocation.md`):
+the seven routes a **Control session** is made of, and sections 16 to 22 document all seven. They join
 the table rather than sitting beside it, which is the opposite of the `POST /v1/pairing/code` case
 below — that route answers the router's 404 and has no handler here, and these seven have handlers,
-keys and status taxonomies. One of them, row 20, exists **in order to refuse**, and the route that
-accepts is not under `/v1`; section 20 names it rather than dropping it.
+keys and status taxonomies. One of them, row 22, exists **in order to refuse**, and the route that
+accepts is not under `/v1`; section 22 names it rather than dropping it.
 
 Pairing's mint is NOT in this list, and the omission is deliberate: `POST /v1/pairing/code` was a 501
 seam until the website card retired it. Its real handler is `POST /mint` in `internal/web`, behind
@@ -69,7 +75,7 @@ contract with cookie sessions.
 **THE TWO NOTIFICATION ROUTES WERE PROMOTED INTO THE TABLE ABOVE, and the promotion is the point of
 this paragraph's edit rather than a tidying.** They used to be listed here as a seam that answered
 501. Once both are real, leaving them in this paragraph while the count said twelve would produce a
-file that promises twelve routes and tabulates ten, so sections 12 and 13 below carry them with the
+file that promises twelve routes and tabulates ten, so sections 14 and 15 below carry them with the
 same per-route status tables every other row has. `POST /v1/notifications/test` is a SEPARATE ROW
 from `POST /v1/notifications` and not a footnote on it: the two take different request bodies, and
 the probe's answers are missing two statuses the real route can produce (403 and 500, both of which
@@ -82,31 +88,31 @@ same habit about a DIFFERENT figure — the number of protected groups, "wrong t
 count is a property of hand-kept counts here and not bad luck in this file. What the table holds
 today:
 
-- **Rows 1 to 13: thirteen method+path pairs across NINE distinct paths.** `/v1/devices/current`,
-  `/v1/settings`, `/v1/sync/records` and `/v1/sync/vault` each carry two verbs, so 13 − 4 = 9.
-- **Rows 14 to 20: seven pairs across seven distinct paths.** `/v1/control/commands` and
+- **Rows 1 to 15: fifteen method+path pairs across ELEVEN distinct paths.** `/v1/devices/current`,
+  `/v1/settings`, `/v1/sync/records` and `/v1/sync/vault` each carry two verbs, so 15 − 4 = 11.
+- **Rows 16 to 22: seven pairs across seven distinct paths.** `/v1/control/commands` and
   `/v1/control/commands/recent` are two patterns carrying one verb each, so the control surface
   contributes exactly one row per path and shares no key.
-- **Therefore twenty pairs across sixteen distinct paths; fifteen of those paths are protected.**
+- **Therefore twenty-two pairs across eighteen distinct paths; seventeen of those paths are protected.**
 
 **AND THE PATH FIGURE NEEDS ONE SENTENCE OF CARE, because it is the figure that has gone wrong in
 this repo before.** The Scope sentence counts **method+path PAIRS**, while the path figures below are
 **distinct paths**, not paths that merely carry a row. `/v1/pairing/claim` is one row whose path carries
-no second verb. Counted explicitly, the table has **sixteen distinct paths**, of which **fifteen are
+no second verb. Counted explicitly, the table has **eighteen distinct paths**, of which **seventeen are
 protected** and only `POST /v1/pairing/claim` is unauthenticated. Both figures are reproducible from
 the table's second column alone:
 
 ```bash
-grep -cE '^\| [0-9]+ \| `' docs/api-v1.md                                  # pairs: 20
+grep -cE '^\| [0-9]+ \| `' docs/api-v1.md                                  # pairs: 22
 grep -oE '^\| [0-9]+ \| `(GET|POST|PUT|DELETE) /v1[^`]*`' docs/api-v1.md \
-  | sed -E 's/^\| [0-9]+ \| `(GET|POST|PUT|DELETE) //; s/`$//' | sort -u | wc -l   # distinct: 16
+  | sed -E 's/^\| [0-9]+ \| `(GET|POST|PUT|DELETE) //; s/`$//' | sort -u | wc -l   # distinct: 18
 grep -oE '^\| [0-9]+ \| `(GET|POST|PUT|DELETE) /v1[^`]*` \| device token' docs/api-v1.md \
-  | sed -E 's/^\| [0-9]+ \| `(GET|POST|PUT|DELETE) //; s/` \| device token//' | sort -u | wc -l # protected distinct: 15
+  | sed -E 's/^\| [0-9]+ \| `(GET|POST|PUT|DELETE) //; s/` \| device token//' | sort -u | wc -l # protected distinct: 17
 ```
 
 A third check reproduces the pair count from the code rather than from the prose:
-`TestEveryProtectedRouteHasADeclaredScope`'s pinned list enumerates the **nineteen**
-method+path rows the six device-token groups register — nineteen and not twenty, because
+`TestEveryProtectedRouteHasADeclaredScope`'s pinned list enumerates the **twenty-one**
+method+path rows the device-token groups register — twenty-one and not twenty-two, because
 `POST /v1/pairing/claim` is unauthenticated and is not in that list — and fails loudly if the router
 and the list ever disagree.
 
@@ -145,7 +151,7 @@ status alone. The collaborator was configured and reached, and it returned an er
   the same synchronous ambiguity and writes no queue row.
 - **Control failure:** `POST /v1/control/commands` records the command in the ledger before the
   write to a Target stream that EXISTED fails (today: its queue is full), so the body says so and a
-  retry of that KEY is a replay rather than a second execution (section 18). **It is NOT a 202**:
+  retry of that KEY is a replay rather than a second execution (section 20). **It is NOT a 202**:
   202 on this route means "recorded, and no stream was open to write to", which is a different fact
   from "a stream was there and the write failed" —
   `TestControlCommandToAnUnreadableStreamIsA502AndNotA202` is the pin.
@@ -197,11 +203,12 @@ found"}`; a known path with an unsupported method is `405 {"error":"method not a
 route"}`. The two are distinct on purpose — collapsing them would hide a client bug behind a missing
 route.
 
-**Fifteen keys cover every protected route, and ELEVEN of them carry exactly one value; the four
+**Seventeen keys cover every protected route, and ELEVEN of them carry exactly one value; the six
 `/v1/sync*` keys carry two.** The requirement table in `internal/server/scope_resolver.go` carries an
-entry for every one of the four `/v1/sync*` patterns — `/v1/sync/records`, `/v1/sync/manifest`,
-`/v1/sync/vault`, `/v1/sync/vault/key` — and each of those four is **`{auth.ScopeDevice, auth.ScopeSync}`**, so a device
-holding **either** `lever:device` or `lever:sync` is admitted by the scope gate on all six sync handlers.
+entry for every one of the six `/v1/sync*` patterns — `/v1/sync/records`, `/v1/sync/manifest`,
+`/v1/sync/vault`, `/v1/sync/vault/key`, `/v1/sync/snapshots` and `/v1/sync/snapshots/{id}/records` —
+and each of those six is **`{auth.ScopeDevice, auth.ScopeSync}`**, so a device
+holding **either** `lever:device` or `lever:sync` is admitted by the scope gate on all eight sync handlers.
 The other **eleven** keys — the device, notification, settings and seven control keys — remain exactly
 **`{auth.ScopeDevice}`**, the same scope every other `/v1` route carries. **No route is narrowed**, and
 the reason is structural rather than a matter of taste: **`Device.Scope` holds ONE string**
@@ -219,13 +226,13 @@ creates — so the reason this paragraph used to give ("a narrower scope cannot 
 mint path has no way to express one") **is gone**. What survives is the rule, on a new reason: making
 a disjoint requirement safe needs a device to hold TWO values, and it cannot, because `Device.Scope` is
 one string. **`{auth.ScopeSync}` alone on any key would 403 every device in existence**, and a device
-minted `lever:sync`-only passes the six sync leaves and is refused by the other eleven. Turning that
+minted `lever:sync`-only passes the eight sync leaves and is refused by the other eleven. Turning that
 cumulative state into something real is a TWO-change problem — a list-valued `devices.scope` plus a
 splitting `ScopeSet.Covers` — both rewriting a hot path in `internal/auth`, and the second contradicting
 `CONTEXT.md`'s glossary term for **Scope** ("a closed `resource:action` string, **not a list a client
 picks from**"). ADR 0014 records it under "What this decision does NOT close" as a card of its own, so
 it is refused by decision rather than deferred by oversight. `auth.ScopeSync` and its store twin
-`defaultSyncScope` are the second members of the vocabulary, and the widening of the four sync keys is
+`defaultSyncScope` are the second members of the vocabulary, and the widening of the six sync keys is
 what they were minted for.
 
 **THE SEVEN CONTROL LEAVES JOIN THE DEFAULT-VALUE SET BY DECISION, AND NOT BY OMISSION** — which is
@@ -244,42 +251,48 @@ nothing in the mint path restricts the value to one vocabulary member. What is u
 conclusion, and it now stands on its own: **declaring a control scope would still 403 every device in
 existence**, because no device in existence HOLDS one — `Device.Scope` is a single string, so
 declaring `{lever:control}` anywhere would refuse every caller that exists. Issuable-and-undeclared is
-the state, and ADR 0012's Decision 3 owns the decision to reopen it. (The four `/v1/sync*` keys
+the state, and ADR 0012's Decision 3 owns the decision to reopen it. (The six `/v1/sync*` keys
 widened precisely because a WIDENED set does not lock anyone out; a disjoint one does, and no control
 key is widened.)
 
 A control session's authority is therefore bounded by **its connection and by the device row's own
 revocation state**, not by a scope string: a held stream is re-checked against `devices` every 30 s
 and closed on a miss, and the beat refreshes the **Presence lease** rather than the credential
-(section 14). So the single value in this table is doing less work on the control surface than
+(section 16). So the single value in this table is doing less work on the control surface than
 anywhere else, and the security boundary there is R1's absent vocabulary plus the re-check — not a
 scope.
 
-**The six sync routes use two protected groups: the original sync group is the fourth and the key-delivery group is the fifth; the seven control leaves are the sixth.**
+**The eight sync routes use four protected groups: the original sync group is the fourth, the key-delivery group the fifth, and the two snapshot no-store groups the sixth and seventh; the seven control leaves are the eighth.**
 `routeSync` in `internal/server/routes.go` mounts `ThrottleBacklog` and
 `requireDeviceToken` on its original `r.Group`, so it has its own 256-in-flight
 / 128-deep / 5 s concurrency throttle and **no** per-address attempt budget (the budget exists for
 `POST /v1/pairing/claim`, the one route an unauthenticated client can reach). Its five original leaves are
 registered FLAT, for the reason **the flat-path rule** above gives: a nested `r.Route("/v1/sync")`
 would make `chi.Walk` report `"/v1/sync/records/"`, which is not a `routeScopes` key, and the leaf
-would answer 503 to every caller. Six handlers need four keys and that is the pattern-keyed table's
+would answer 503 to every caller. Eight handlers need six keys and that is the pattern-keyed table's
 documented semantics, not an oversight — `POST` and `GET /v1/sync/records` share one key, `GET`
-and `PUT /v1/sync/vault` share one, and `/v1/sync/manifest` and `/v1/sync/vault/key` each have one verb.
+and `PUT /v1/sync/vault` share one, `/v1/sync/manifest` and `/v1/sync/vault/key` each have one verb,
+and the snapshot pair is two leaves on two patterns — the collection path and the member path with its
+`{id}` parameter.
 
 The key-delivery leaf has its own flat group with the middleware order **no-store → throttle → device auth → handler**.
 That order is load-bearing: `Cache-Control: no-store` covers the handler's 200 and error responses as
 well as the throttle's 429 and the authentication middleware's 401/403/503 responses. It is not mounted
-on the original sync group, so sibling routes do not inherit that policy.
+on the original sync group, so sibling routes do not inherit that policy. The two snapshot leaves each
+get their own flat no-store group on the same order and for the same reason: the snapshot page carries
+sealed corpus ciphertext, and every response it can produce must carry `Cache-Control: no-store`.
 
-**The path-level contract is absolute, and it is backed by a second middleware.** chi resolves wrong-method
-405s and not-found 404s at the mux level, BEFORE any route-group middleware runs — so the group-level
-no-store middleware cannot cover them. A root-level `vaultKeyPathNoStoreMiddleware` is therefore mounted
-before every other middleware and sets `Cache-Control: no-store` whenever the request path is exactly
-`/v1/sync/vault/key`, regardless of method or fallback. This makes the approved contract — every response
-from this path carries no-store — true for every response the router can produce, without changing any
-sibling route's cache policy. `TestVaultKeyPathNoStoreOnWrongMethodAndFallback` pins this on the production
-router: a POST/PUT/DELETE to the path answers 405 with no-store, and a sibling route's 405 does NOT inherit
-the header.
+**The path-level contract is absolute, and it is backed by path-scoped root middlewares.** chi resolves
+wrong-method 405s and not-found 404s at the mux level, BEFORE any route-group middleware runs — so the
+group-level no-store middlewares cannot cover them. Root-level `vaultKeyPathNoStoreMiddleware` and
+`snapshotPathNoStoreMiddleware` are therefore mounted before every other middleware and set
+`Cache-Control: no-store` whenever the request path is exactly `/v1/sync/vault/key`, exactly
+`/v1/sync/snapshots`, or under the `/v1/sync/snapshots/` member prefix, regardless of method or
+fallback. This makes the approved contract — every response from those paths carries no-store — true
+for every response the router can produce, without changing any sibling route's cache policy.
+`TestVaultKeyPathNoStoreOnWrongMethodAndFallback` and `TestSnapshotPathNoStoreOnWrongMethodAndFallback`
+pin this on the production router: a wrong-method request to those paths answers 405 with no-store,
+and a sibling route's 405 does NOT inherit the header.
 
 **`routeControl` is the sixth group and it needs SEVEN keys for seven handlers, because every control
 leaf is one verb on one pattern.** There is **no `GET /v1/control/commands`**, and adding one to
@@ -293,7 +306,7 @@ rather than engineered around, and the reason it is affordable is that the strea
 database connection** for its life — the re-check is a point query that starts and ends inside one
 tick (`MaxConns` is 10). `cmd/lever` logs the open-stream count at shutdown, and the count is the
 only observable signal that a drain expired, because a held connection is NOT cut by `Shutdown`
-(section 14).
+(section 16).
 
 ## 1. `POST /v1/pairing/claim`
 
@@ -378,7 +391,7 @@ caller holding `lever:sync` is refused by `/v1/devices/current`, whose `routeSco
 replaces called that 403 unreachable and traffic-less, on the grounds that "every device holds
 `lever:device` and every route requires exactly that"; **both halves are false.** A minted pairing
 code can carry a scope, so a device can now be born holding `lever:sync` ALONE, and a device holding
-only that value is admitted by the four `/v1/sync*` keys and refused by this one. See the scope
+only that value is admitted by the six `/v1/sync*` keys and refused by this one. See the scope
 section under **Rules that hold across the whole API**, and
 `TestASyncOnlyDeviceIsRefusedByANonSyncRoute`
 (`internal/server/scope_widening_test.go`), which drives this exact path through the router and
@@ -620,9 +633,9 @@ section 7.** A push reports what was allocated; it carries no cursor and no cont
 | **403 Forbidden** | `{"error":"the device has no user, so it cannot sync records"}` | The device is authenticated and correctly scoped but has NO OWNER, so there is no corpus to write to. Section 4's reasoning for the settings 403 applies unchanged: 403 rather than 404, and the empty owner id is never handed to the store. |
 | **413 Payload Too Large** | `{"error":"the request body is too large"}` | The body crosses `maxSyncPushBytes`, recognised by `*http.MaxBytesError` — the same technique `maxSettingsBytes` uses. `TestPushOversizedBodyIs413` pins it. |
 | **500 Internal Server Error** | `{"error":"the sync records could not be read or written"}` | A driver failure or a cancelled context on the version allocation or the upsert. **Never a 401** — a store outage must not blame the device, which `TestStoreFailureIs500AndNever401` pins. The log line carries the error's TYPE and not its text, because a pgx error can carry a bound parameter and on this route that parameter is a sealed payload. |
-| **503 Service Unavailable** | `{"error":"sync is unavailable: no database (LEVER_DATABASE_URL) is configured"}` | `Deps.Sync` is nil. **ONE cause, not two**: unlike the settings 503 this names no master key, because these routes hold ciphertext and need no key to name. Answered as the handler's FIRST statement, before any body is read, so a deployment with no database spends no work on parsing — `TestNilSyncCollaboratorIs503` drives all six routes. |
+| **503 Service Unavailable** | `{"error":"sync is unavailable: no database (LEVER_DATABASE_URL) is configured"}` | `Deps.Sync` is nil. **ONE cause, not two**: unlike the settings 503 this names no master key, because these routes hold ciphertext and need no key to name. Answered as the handler's FIRST statement, before any body is read, so a deployment with no database spends no work on parsing — `TestNilSyncCollaboratorIs503` drives all eight routes. |
 
-**There is no 404 on any of the six sync routes**, and no 412 or 428: a push creates, a pull answers
+**There is no 404 on any of the record, manifest or vault sync routes**, and no 412 or 428: a push creates, a pull answers
 an empty page, the manifest answers an empty array, the vault GET answers `has_vault_key:false`, and
 the key-delivery GET answers the same miss shape without a 404, so
 "you have nothing yet" is never a failure status here. The absence is a decision rather than an
@@ -1009,12 +1022,151 @@ order IS the security property here, since a 503 arriving after a parse spends w
 without a database should not spend.
 
 The handlers' defensive 401 — `{"error":"a device token is required"}` — is unreachable through the
-router on all six routes, because `RequireDeviceToken` guarantees a device in the context on every
+router on all eight routes, because `RequireDeviceToken` guarantees a device in the context on every
 one. It earns its lines for `handlers_sync.go`'s stated reason: a handler that proceeded with a zero
 `Device{}` would sync the EMPTY user id, a query that returns nothing, which would read as "you have
 no records" for a caller whose corpus exists.
 
-## 12. `POST /v1/notifications`
+## 12. `POST /v1/sync/snapshots`
+
+Creates (or replaces) the authenticated owner's **atomic corpus snapshot**: one consistent,
+sealed-corpus view of every `sync_records` row visible to that owner, copied into snapshot storage
+inside one PostgreSQL `REPEATABLE READ` transaction managed by pgx (`BeginTx` with
+`pgx.TxOptions{IsoLevel: pgx.RepeatableRead}` — never hand-written SQL `BEGIN`). The first statement
+reads `sync_record_versions.next_ver` for the owner in the same MVCC view as the copy; a missing row
+means `base_version = 0` (the DDL default of 1 is **not** an allocated version — a user who has never
+pushed has no row at all). Before the copy, an **unfiltered high-water assertion** reads the owner's
+first row with `version > base_version` — without the copy's upper-bound filter — so a disagreement
+between the MVCC view and the counter is seen and the transaction **aborts**, leaving the prior
+snapshot intact. (The copy's own `version <= base_version` filter alone could never see such a row;
+the assertion exists precisely so the required abort is reachable.) The copy then reads every visible
+current row for that owner in the SAME MVCC view, ordered by `(version, record_id)`, assigning 1-based
+ordinals, streaming each row into snapshot storage and folding SHA-256 incrementally — the whole corpus
+is never buffered in memory. If any visible row has `version > base_version` the transaction **aborts**
+rather than silently omitting it. Creating a new snapshot **replaces** the previous one: the prior
+snapshot's records and its metadata row are deleted in the same short transaction, so a reader holding
+an old snapshot id answers 404 afterwards. The commit happens **before** the HTTP response is written —
+no transaction or pool connection remains open while a response is being written.
+
+**The snapshot contains `sync_records` only, NEVER `sync_vault_keys`.** The server has no vault key
+and must not decrypt anything; the payloads are the client's sealed blobs, moved opaque. A
+client-side cursor-0 replay is explicitly rejected — this route pair is the server-side answer to it.
+
+**Request.** `Authorization: Bearer <token>` with either `lever:device` or `lever:sync`; **no body is
+read** — the owner comes from `auth.DeviceFrom(r.Context())` and nowhere else, so a body field named
+`user_id` or `snapshot_id` changes nothing.
+
+**Response `200`.** Exactly four keys:
+
+```json
+{
+  "snapshot_id": "<32 hex chars, server-generated opaque>",
+  "base_version": 7,
+  "record_count": 2,
+  "digest": "<64 hex chars, SHA-256 over the canonical stream>"
+}
+```
+
+`base_version` is the counter value from the snapshot's consistent view — the top of the last
+allocated version block, or 0 when no sequence row exists. After a complete Replace the desktop
+advances its cursor to `base_version` only if the stored cursor is less than or equal to it; if the
+stored cursor is greater, Replace fails with `lever_cursor_ahead` before any local mutation.
+
+**The digest** is defined identically in Go and Rust. For each record in ordinal order, concatenate:
+`u32be(len(record_id)) || record_id UTF-8 || u64be(len(payload)) || raw payload bytes || i64be(version)
+|| u32be(len(canonical_timestamp)) || canonical_timestamp UTF-8`. SHA-256 over that stream is the
+snapshot digest, hex encoded. The server emits `updated_at` (on the page route, section 13) as UTC
+RFC3339 with **exactly six fractional digits and a `Z` suffix** — the canonical form the digest is
+defined over — and the client hashes the exact timestamp string it receives on the page, so no lossy
+timestamp parser is involved in digest validation. The payload is stored as raw bytes and
+base64-encoded only at the JSON boundary; the timestamp is stored as `timestamptz` and rendered only
+at the JSON boundary too.
+
+| Status | Body | When |
+| --- | --- | --- |
+| **200 OK** | the four-key metadata above | the snapshot was sealed and committed |
+| **401 Unauthorized** | `{"error":"missing bearer token"}` | no bearer token (the middleware's gate) |
+| **403 Forbidden** | `{"error":"the device has no user, so it cannot sync records"}` | the device is authenticated but has NO OWNER |
+| **500 Internal Server Error** | `{"error":"the sync records could not be read or written"}` | a driver failure or a cancelled context. **Never a 401** — a store outage must not blame the device. The log line carries the error's TYPE and not its text, because a pgx error can carry a bound parameter and on this route that parameter is sealed corpus ciphertext |
+| **503 Service Unavailable** | `{"error":"sync is unavailable: no database (LEVER_DATABASE_URL) is configured"}` | `Deps.Sync` is nil, answered as the handler's FIRST statement, before any input is read |
+
+**`Cache-Control: no-store`** is set on every response this route can produce, including the arms the
+throttle and the auth middleware answer before the handler runs — the snapshot carries sealed corpus
+ciphertext, and no shared cache may retain it. The middleware is mounted outermost on the route's own
+flat group (`no-store → throttle → device auth → handler`), and the path-scoped root backstop
+(`snapshotPathNoStoreMiddleware`) covers the wrong-method 405 and fallback 404 answers chi resolves at
+the mux level.
+
+## 13. `GET /v1/sync/snapshots/{id}/records`
+
+Returns **one bounded keyset page** of a snapshot: the metadata every page carries plus the records
+at ordinals strictly greater than `after_ordinal`, ordered by ordinal. The page is read from the
+snapshot storage the creation route copied — it is NOT a live query against `sync_records`, so a
+push committed after snapshot creation cannot tear the page sequence underneath a reading client.
+
+**Request.** `Authorization: Bearer <token>` with either `lever:device` or `lever:sync`. The snapshot
+id comes from the `{id}` path parameter; `after_ordinal` is an optional query parameter — **absent
+means 0** (the beginning). A value that is not an integer, that is negative, or that is **present but
+empty** (`?after_ordinal=`) is a 400: a negative cursor would page from the beginning silently, the same
+class of client-arithmetic bug `clampSyncCursor` prevents on the pull, and a present-but-empty parameter
+is the same slip in another spelling — the client sent the cursor with no value, which is a bad cursor,
+not the absent case. Only a parameter the request does not carry at all defaults to 0. There is no
+upper clamp — any non-negative integer is a valid exclusive cursor, and past the end it answers the
+terminal empty page.
+
+**Pagination is keyset, never a skip-n read**: filtering is strictly `ordinal > after_ordinal`,
+ordered by ordinal, with one row of over-fetch to determine `has_more`. Each page is bounded by a row
+limit (**256**) and a payload-byte limit (**8 MiB**), with the byte bound applied in Go over the rows
+actually returned. **The over-fetch row is a signal, not a record**: the query asks for 257 rows and
+the page returns at most 256 — when the 257th row is fetched the page stops with `has_more=true` and
+`next_ordinal` at the last returned row, so the 257th row is never returned and `has_more` can never be
+false with records remaining. As with the existing pull, a single record larger than the byte limit is
+still returned so progress is guaranteed. `next_ordinal` is the **last ordinal actually returned**, never
+past it, and is used as the next page's exclusive `after_ordinal` cursor. A terminal empty page returns
+the input cursor and `has_more=false`; a nonterminal page returns at least one record and advances the
+cursor. Metadata and records are read in **one REPEATABLE READ transaction** — one consistent MVCC view
+for both statements, committed before the response is written — so a snapshot replaced mid-read cannot
+tear the page: a page that started before the replacement either returns the old snapshot's metadata
+and records consistently or answers 404, never a mixture.
+
+**Response `200`.** Exactly seven keys:
+
+```json
+{
+  "snapshot_id": "<echoes the path's id>",
+  "base_version": 7,
+  "record_count": 2,
+  "digest": "<identical on every page>",
+  "records": [
+    {"ordinal": 1, "record_id": "r1", "payload": "<base64 of the whole sealed blob, nonce included>",
+     "version": 3, "updated_at": "2026-12-14T09:30:00.123456Z"}
+  ],
+  "next_ordinal": 1,
+  "has_more": false
+}
+```
+
+`records` is an **array, never null** — a terminal empty page answers `"records":[]`. Each record
+carries exactly five keys; `payload` is base64 of the whole stored blob (nonce included, 0007 section
+10) and `updated_at` is the canonical UTC RFC3339 rendering with exactly six fractional digits and a
+`Z` suffix — the exact string the digest is defined over. The metadata keys are **identical on every
+page**, so a client can tell a complete, authentic read from a torn one by recomputing the digest over
+the accumulated records and comparing it with `digest` and `record_count`.
+
+| Status | Body | When |
+| --- | --- | --- |
+| **200 OK** | the seven-key page above | one bounded page was read |
+| **400 Bad Request** | `{"error":"after_ordinal must be a non-negative integer"}` | the cursor is not an integer, is negative, or is present but empty; the value is never echoed |
+| **401 Unauthorized** | `{"error":"missing bearer token"}` | no bearer token |
+| **403 Forbidden** | `{"error":"the device has no user, so it cannot sync records"}` | the device is authenticated but has NO OWNER |
+| **404 Not Found** | `{"error":"the sync snapshot was not found"}` | the snapshot id is **unknown, belongs to another owner, or was replaced** — ONE answer for all three, so the route cannot enumerate another tenant's snapshots. A replaced snapshot mid-download means the desktop discards its staging and retries only by creating a fresh snapshot, always before any local mutation |
+| **500 Internal Server Error** | `{"error":"the sync records could not be read or written"}` | a driver failure or a cancelled context. **Never a 401, never a 404** — a store outage must not read as "snapshot not found". The log line carries the error's TYPE and not its text |
+| **503 Service Unavailable** | `{"error":"sync is unavailable: no database (LEVER_DATABASE_URL) is configured"}` | `Deps.Sync` is nil, answered as the handler's FIRST statement |
+
+**`Cache-Control: no-store`** on every response, on the same reasoning as section 12 — including the
+wrong-method 405 and fallback 404 answers covered by the path-scoped root backstop.
+
+## 14. `POST /v1/notifications`
 
 A paired device tells its owning human that a session has a question or finished. **The body carries
 one key and the recipient is never in it**: the address is the owner's own OIDC email of record,
@@ -1132,10 +1284,10 @@ at-least-once contract. The combined deployment + per-user fan-out and its any-s
 unchanged, and no deployment-only fallback is added on resolver error: a resolver error still
 prevents the combined fan-out from running.
 
-## 13. `POST /v1/notifications/test`
+## 15. `POST /v1/notifications/test`
 
 The operator probe: one message to an address the REQUEST names, sent synchronously, so it needs no
-provisioned human and no verified `users` row. **Its body differs from section 12's on purpose, and
+provisioned human and no verified `users` row. **Its body differs from section 14's on purpose, and
 that is the split rather than an inconsistency** — an operator checking a transport is entitled to
 name an address, and merging the two routes would either let a device pick its own recipient or make
 the probe untestable without a `users` row.
@@ -1169,11 +1321,11 @@ refused by `Message.Validate` and answered as a 500 for what is plainly a malfor
 
 | Status | Body | When |
 | --- | --- | --- |
-| **204 No Content** | *(empty, with lever's content type)* | The message was submitted to the configured notifier, which accepted it. **There is no miss arm here** — the probe has no owner to resolve, so it never consults the address lookup and cannot answer section 12's second 204. |
+| **204 No Content** | *(empty, with lever's content type)* | The message was submitted to the configured notifier, which accepted it. **There is no miss arm here** — the probe has no owner to resolve, so it never consults the address lookup and cannot answer section 14's second 204. |
 | **400 Bad Request** | `{"error":"the request body must be a JSON object with \"kind\""}` | The body is absent, unparseable, not an object, carries trailing data or an unknown key, carries a missing/invalid `kind`, or carries an EMPTY or absent `to`. One message for all of them, as on the real route. |
 | **401 Unauthorized** | `{"error":"invalid token"}` | As on every protected route. |
 | **413 Payload Too Large** | `{"error":"the notification is too large"}` | Over the bound, with a deliverable JSON body, by the same nil-w rule. |
-| **502 Bad Gateway** | the same fixed message as section 12 | The configured notifier returned an error after the synchronous send arm was attempted; this is the probe's only 502 body because it has no enqueue arm. There is no durable queue retry: the probe writes no queue row and creates no queue state. The configured notifier may perform its own synchronous retry (the email channel is wrapped in `notify.Retry`), and a channel may already have accepted the message at/after DATA, so a client retry may duplicate. |
+| **502 Bad Gateway** | the same fixed message as section 14 | The configured notifier returned an error after the synchronous send arm was attempted; this is the probe's only 502 body because it has no enqueue arm. There is no durable queue retry: the probe writes no queue row and creates no queue state. The configured notifier may perform its own synchronous retry (the email channel is wrapped in `notify.Retry`), and a channel may already have accepted the message at/after DATA, so a client retry may duplicate. |
 | **503 Service Unavailable** | the middleware's, not the handler's | No verifier, or an undeclared route scope. **The handler has no 503 of its own**, because it needs no collaborator beyond the notifier — which is exactly why the probe works on a deployment whose address lookup is nil. |
 
 **No 403, no 500 and no 202, and all three absences are the same fact.** The probe never reads a
@@ -1187,7 +1339,7 @@ nothing was queued either. The configured notifier may nevertheless perform a sy
 before the handler answers (the email channel is wrapped in `notify.Retry`). The probe KEEPS 204 and
 KEEPS sending synchronously, on purpose: probing is an operator asking "does this work *now*", which
 is the opposite of what a queue means.
-That is why row 13 of the table at the top of this file lists SIX statuses and row 12 lists NINE — the
+That is why row 15 of the table at the top of this file lists SIX statuses and row 14 lists NINE — the
 ninth being the 202 the real route gained when the queue landed, and the one this route will never
 have.
 
@@ -1214,7 +1366,7 @@ all seven and are stated once here rather than seven times:
 - **A **Control session** is bounded in time by construction.** There is no queued-command table
   behind these routes and none may be added as a convenience: the capability ladder is available
   *only while connected*, so authority **expires with the connection** rather than being revoked from
-  a store. What that costs is stated in section 20 rather than smoothed over.
+  a store. What that costs is stated in section 22 rather than smoothed over.
 
 **Four authority rules bind the whole surface**, and they are constraints on the WIRE VOCABULARY
 rather than on any one handler — a vocabulary that shipped without them could not acquire them later
@@ -1224,12 +1376,12 @@ without a breaking change. They are quoted here because the sections below lean 
 | --- | --- | --- |
 | **R1** | A Controller sends **decisions, never policy**. The vocabulary contains **no** operation that writes a rule, edits Beyond-boundary policy, changes a Trusted Space flag or alters an allowlist. Not "restricted" — **absent**. | `control_wire.go`: the answer is a closed two-member enum with no `option_id`, and `TestControlVocabularyHasNoPolicyWriteField` walks every exported field in the package by reflection and fails on one named `OptionID`, `Policy`, `Rule` or `Allowlist`. |
 | **R2** | **A dropped connection is a deny.** ACP v2's normative rule: an error response is not approval, and neither is a connection that ends before the Client answers. | Nothing in the tree may look like a pending answer; the ledger is a record and not a spool, and a stream that ends writes a fixed `revoked` frame rather than promising a retry. |
-| **R3** | **Only a human session may answer a Permission prompt.** A device token proves a machine, not a person: `auth.Device` is exactly `{ID, Name, Scope, UserID}` and carries nothing about who holds it. | Section 20: `POST /v1/control/decisions` answers **403** on this side, and the route that accepts is `POST /control/decisions` on the website, behind `RequireHumanSession` — **not under `/v1`, and therefore not in this file's scope**. |
+| **R3** | **Only a human session may answer a Permission prompt.** A device token proves a machine, not a person: `auth.Device` is exactly `{ID, Name, Scope, UserID}` and carries nothing about who holds it. | Section 22: `POST /v1/control/decisions` answers **403** on this side, and the route that accepts is `POST /control/decisions` on the website, behind `RequireHumanSession` — **not under `/v1`, and therefore not in this file's scope**. |
 | **R4** | **At-most-once, keyed, never auto-retried.** Every command carries a client-issued id the stream echoes. Ordering across the two connections is lever's to guarantee, and **a Controller must not infer ordering from arrival** — a command POST and the event stream are separate TCP connections. | `internal/store/store_control.go` and `0010_control_commands.sql`: the key is recorded BEFORE the dispatch, so a crash between the two leaves a row with an `accepted_at` and no `delivered_at` — the **unknown** state, visible rather than re-runnable. |
 
 **The delivery guarantee is the OPPOSITE of the notification queue's, and the two status codes are
-where a reader meets the difference.** Section 12's queued route answers `202` for "queued, with
-bounded delivery attempts and a duplicate window on a worker crash" (ADR 0009). Section 13's probe
+where a reader meets the difference.** Section 14's queued route answers `202` for "queued, with
+bounded delivery attempts and a duplicate window on a worker crash" (ADR 0009). Section 15's probe
 never answers `202`: it sends synchronously and has no durable queue retry. These control routes
 answer `202` for "recorded, and nothing will deliver it" (R4), and the reason the two cannot share a
 semantics is ADR 0009's own: the producer→queue leg *can* be idempotent while the worker→channel leg
@@ -1240,7 +1392,7 @@ section ever means "it ran".
 
 ---
 
-## 14. `GET /v1/control/stream`
+## 16. `GET /v1/control/stream`
 
 The **Target's** outbound half of a control session: one server-sent event stream, and the only
 streaming code in this tree. **This route is opened by the device that will be DRIVEN**, which is the
@@ -1260,11 +1412,11 @@ addition, because a Controller that does not know a name has to guess whether it
 | `event:` | Payload | Written when |
 | --- | --- | --- |
 | *(a comment, `: control stream open`)* | — | Once, at open. An SSE COMMENT and not an event, so the opening line does not add a sixth name to the vocabulary. |
-| `command` | `CommandEnvelope` — `{"id","verb","target_id","controller_id"}` plus an optional `"decision"` | A recorded command reached this Target's stream (section 18's step (5)). The optional `decision` field carries the human's validated `{allow, reject}` answer when the command is an answer to a Permission prompt; it is omitted when empty, so a plain command carries exactly the four fields it always did. |
+| `command` | `CommandEnvelope` — `{"id","verb","target_id","controller_id"}` plus an optional `"decision"` | A recorded command reached this Target's stream (section 20's step (5)). The optional `decision` field carries the human's validated `{allow, reject}` answer when the command is an answer to a Permission prompt; it is omitted when empty, so a plain command carries exactly the four fields it always did. |
 | `revoked` | `RevokedBody` — `{"message":"the control session was closed: the target was revoked or could not be re-checked"}` | Exactly once, immediately BEFORE the stream closes. **The order is the rule**: R2 makes a connection that ends before the Client answer a deny, and a Controller that cannot tell "revoked" from "the network blinked" has to guess. The body names WHICH check did not pass in NEITHER case, because revoked and uncheckable are one answer and naming the cause would tell a Controller when lever's database was down. |
 | `lease` | — | **Declared in the vocabulary and NOT written by any code in this tree today.** The presence notice carries no body — `GET /v1/control/targets` is the relist primitive and is where leases are read — but no handler writes the frame. A Controller must not wait for it. |
 | `event` | — | Declared, likewise unwritten: the generic lever-side state change. Its body would be a fixed id rather than a payload, for the never-store rule's reason. |
-| `decision-request` | `DecisionEnvelope` — `{"command_id","target_id"}` | Declared, likewise unwritten. **The REQUEST would ride the stream and the ANSWER would never come back on it** — R3 puts the answer on the website (section 20). |
+| `decision-request` | `DecisionEnvelope` — `{"command_id","target_id"}` | Declared, likewise unwritten. **The REQUEST would ride the stream and the ANSWER would never come back on it** — R3 puts the answer on the website (section 22). |
 
 **Only `command` and `revoked` are written today**, and that is worth stating in a contract file
 rather than leaving a reader to discover it from a `grep`: `handlers_control_stream.go`'s two
@@ -1332,7 +1484,7 @@ before the first event was written.
 
 ---
 
-## 15. `POST /v1/control/beat`
+## 17. `POST /v1/control/beat`
 
 A Target says "I am here, and here is what my disappearance means". This is the **write** behind the
 **Presence lease**, and the lease is the whole of what this route touches: no table, no row, one map
@@ -1421,18 +1573,18 @@ in `internal/server` would outlive the registry it swept.
 | **400 Bad Request** | `{"error":"the beat must carry a \"will\" of \"offline\", \"busy\" or \"shutdown\""}` | `will` is absent, empty, or outside the three members. The vocabulary is named IN the message on purpose: a client sending a fourth word needs to know it is outside a closed set, and "the will is required" alone would read as though any string were welcome. |
 | **400 Bad Request** | `{"error":"\"tls_spki_pin_sha256\" must be \"sha256:v1:\" followed by 43 unpadded base64url characters encoding a 32-byte SHA-256 digest"}` | The pin is present but malformed, has the wrong algorithm/version/encoding, or has the wrong decoded size. An oversized pin is also a 400; the ordinary shared body bound still answers 413 for other over-limit control bodies. |
 | | `{"error":"TLS pin distribution requires an authenticated HTTPS Lever base URL in production"}` | A production beat tries to write a pin over plaintext HTTP or through an untrusted forwarding assertion. No lease is written. |
-| | `{"error":"the request body must be a JSON object of known fields"}` | The body is absent, unparseable, not an object, carries trailing data or an UNKNOWN KEY — including a `device_id`. ONE message for all of them, on section 12's stated rule. |
+| | `{"error":"the request body must be a JSON object of known fields"}` | The body is absent, unparseable, not an object, carries trailing data or an UNKNOWN KEY — including a `device_id`. ONE message for all of them, on the tree's stated rule for malformed JSON bodies. |
 | **401 Unauthorized** | the middleware's, or `{"error":"a device token is required"}` from the handler's defensive arm | As elsewhere; the handler's arm is unreachable through the router and is kept because a zero `Device{}` would write a lease for the empty device id. |
 | **413 Payload Too Large** | `{"error":"the control request is too large"}` | The body crosses 512 bytes **and is not an oversized pin**: an oversized pin is instead a field validation 400 above. On the notifications' stated ground that a body over the bound is a distinct client fact — and the 413 carries a body, which is why `http.MaxBytesReader` is handed a NIL response writer: the writer argument would ask the connection to CLOSE on overflow, and a closed connection would make that body undeliverable. |
 | **500 Internal Server Error** | `{"error":"the control request could not be completed"}` | `presence.Registry.Beat` failed. Its only real error is the REQUEST CONTEXT's, checked before the map is touched, so every arm is a cancelled client — but it is still not swallowed, because **a beat that failed to land has NO lease behind it** and answering 200 would be a claim the registry cannot support. The log line carries the error's TYPE and none of its text. |
-| **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | `Deps.Control` is not ready, answered as the handler's FIRST statement so a deployment with no database spends no work on parsing. ONE constant shared with every other control route in sections 15 to 19, because it is ONE deployment fact reported wherever it arises. |
+| **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | `Deps.Control` is not ready, answered as the handler's FIRST statement so a deployment with no database spends no work on parsing. ONE constant shared with every other control route in sections 17 to 21, because it is ONE deployment fact reported wherever it arises. |
 
 There is no 403 here: the beat writes the CALLER'S OWN lease and there is no owner to check.
 `TestControlBeatForAnotherUsersDeviceDoesNotCreateALease` is the pin that a body cannot redirect it.
 
 ---
 
-## 16. `POST /v1/control/release`
+## 18. `POST /v1/control/release`
 
 The goodbye: this device says its lease should go away now rather than at the expiry. **It takes no
 body at all**, and that is the rule rather than a simplification — the only party who may end a lease
@@ -1451,12 +1603,12 @@ documents.
 | **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | `Deps.Control` is not ready, as the handler's first statement. |
 
 **A release does NOT close the caller's stream**, and the two are different bounds: this route drops a
-**Presence lease**, while a held stream is closed by the re-check (section 14) or by the client going
+**Presence lease**, while a held stream is closed by the re-check (section 16) or by the client going
 away. A device that wants its stream gone closes it.
 
 ---
 
-## 17. `GET /v1/control/targets`
+## 19. `GET /v1/control/targets`
 
 **The RELIST primitive**, and the reason it exists outlives the amendment that made it necessary.
 ADR 0006's Decision 10 argued against a push channel from a fact every surveyed system confirms: one
@@ -1530,7 +1682,7 @@ forbidden about and nothing to be missing.
 
 ---
 
-## 18. `POST /v1/control/commands`
+## 20. `POST /v1/control/commands`
 
 One keyed command to one live Target, **recorded before it is dispatched**. This is the Controller's
 only write into a control session, and its six steps are the substance of the route rather than its
@@ -1593,14 +1745,14 @@ unacknowledged command is not a state — it is the absence of one.
 | --- | --- | --- |
 | **200 OK** | the five keys above | Recorded AND written to the Target's stream, with `delivered_at` stamped. **A 200 is NOT evidence the command RAN** — it is evidence lever handed it over, and `result_code` is where an outcome would appear. |
 | **202 Accepted** | the five keys above, with `delivered_at` `null` | **No stream was open for that Target** — or every stream it had was full, in which case the answer is the 502 below rather than this one. The command is RECORDED and this is the unknown state made visible: 202 rather than 204 because lever accepted the work and has not done it, which is the case RFC 9110 §15.3.3 reserves 202 for — and the same reading the notification queue's 202 took, for a different reason (R4 above). `TestControlCommandWithNoStreamIsA202AndTheKeyStaysRecorded` pins it. |
-| **400 Bad Request** | `{"error":"the command must be a JSON object with \"command_id\", \"target_id\" and \"verb\""}` | The body is absent, unparseable, not an object, carries trailing data or an unknown key, or carries an empty `command_id` or `target_id`. ONE message, on section 12's stated rule. |
+| **400 Bad Request** | `{"error":"the command must be a JSON object with \"command_id\", \"target_id\" and \"verb\""}` | The body is absent, unparseable, not an object, carries trailing data or an unknown key, or carries an empty `command_id` or `target_id`. ONE message for all of them, on the tree's stated rule for malformed command bodies. |
 | | `{"error":"the \"verb\" must be one of \"prompt\", \"decision\", \"start\", \"stop\" or \"status\""}` | The verb is outside the five. Its own message because the body is WELL-FORMED and within the bound, so the malformed one would be FALSE. `TestControlCommandRefusesAVerbOutsideTheClosedSet` pins it. |
 | **401 Unauthorized** | the middleware's, or the handler's defensive `{"error":"a device token is required"}` | As elsewhere; the handler's arm is unreachable through the router. |
 | **403 Forbidden** | `{"error":"the device has no user, so it cannot command anything"}` | An authenticated device with NO OWNER. It is NOT a defensive-only arm: a device row with a null `user_id` authenticates fine, and a command from it would otherwise be recorded with an empty owner — a row no ledger read can return, and one whose foreign key would have to be nullable to be written at all. |
 | **404 Not Found** | `{"error":"no such target for this device"}` | **ONE answer for "not yours" and "not found"**, and the collapse is the enumeration defence: telling them apart would let a Controller probe which device ids are paired, which is a leak about other households. 404 and not 403, because the honest claim is "there is nothing here for you" and a 403 would assert the resource exists. `TestControlCommandToAnotherUsersTargetIsTheSameAnswerAsAMissingOne` pins it. |
 | **409 Conflict** | `{"error":"the target is not live: no recent beat, so nothing would deliver the command"}` | Step (2)'s miss. **A 409 and NOT a queue entry** — see the step table — and not the 404 above, because the Target IS the caller's, so this is a STATE rather than a lookup, and a Controller retrying after a beat is the normal recovery. `TestControlCommandToANonLiveTargetIsA409AndNotAQueueEntry` pins it. |
 | | `{"error":"that command id is already recorded with different content"}` | The same key with DIFFERENT content. **This is the card's central rule**: collapsing a conflict into "accepted" would let a Controller replay someone else's verb under a key it already holds, and the retry that was supposed to be safe becomes a second execution nobody approved. A repeat of the same key with IDENTICAL content returns the ORIGINAL row and is not a conflict — `TestControlCommandRepeatsTheSameKeyOnceAndRecordsItOnce` and `TestControlCommandRepeatsTheSameKeyWithADifferentVerbIsRefused` pin both halves. |
-| **413 Payload Too Large** | `{"error":"the control request is too large"}` | Over 512 bytes, with a deliverable body, by the nil-w rule sections 15 and 20 give. |
+| **413 Payload Too Large** | `{"error":"the control request is too large"}` | Over 512 bytes, with a deliverable body, by the nil-w rule sections 17 and 20 give. |
 | **429 Too Many Requests** | `{"error":"too many commands: the controller's rate budget is spent"}` plus a whole-second `Retry-After`, rounded up, and **omitted entirely** when the wait would exceed 600 s or is zero | Step (3)'s refusal. **The header is set BEFORE `respondError` and the order is not negotiable**: `respondJSON` writes `Content-Type` and then calls `WriteHeader`, so a header set after that is DROPPED — a 429 with no `Retry-After` is the easy mistake to ship, and a test reading only the status code does not notice. `TestControlCommandOverRateIsA429CarryingRetryAfter` reads the header off the response and asserts the ledger holds no row, because step (3) refuses BEFORE step (4) records. |
 | **429 Too Many Requests** | `{"error":"too many commands are recorded but not delivered: the target's stream is not keeping up"}` with **NO `Retry-After`** | Step (0)'s refusal: **32** commands recorded-but-not-delivered for ONE controller. Its own message and no wait header, because the two refusals ask for different things — this one says "finish what you have started" and the one above says "come back". **A token bucket bounds RATE and not OUTSTANDING COMMANDS**, so this is a second bound rather than a restatement of the first, and the count is per CONTROLLER rather than per Target: a Target that stops reading must not be able to stop its owner's other Controllers, and one Controller must not be able to fill another's backlog. **It is not an outbox** — nothing here retries, queues or replays. |
 | **500 Internal Server Error** | `{"error":"the command could not be recorded"}` | Step (4) or (6) failed for a reason that is neither a conflict nor a disabled store: a driver failure, a cancelled context, a foreign-key violation. **Nothing was recorded and nothing was sent** in the (4) case. |
@@ -1610,18 +1762,18 @@ unacknowledged command is not a state — it is the absence of one.
 
 **What this route does NOT do, and each absence is settled rather than omitted:** no retry, no queue
 and no auto-replay of an undelivered command (R4); no decision round trip — `decision` is a VERB a
-Controller may send, and the route that carries a human's answer is section 20's; no per-route
-deadline, for section 15's reason; and no stream registry of its own, because step (5) reaches the one
+Controller may send, and the route that carries a human's answer is section 22's; no per-route
+deadline, for section 20's reason; and no stream registry of its own, because step (5) reaches the one
 registry `Deps.Control.Streams` already is and that registry holds STREAMS ONLY — its count is
 `cmd/lever`'s shutdown number and it exposes no command counter, because the outstanding bound above
 is this handler's own.
 
 ---
 
-## 19. `GET /v1/control/commands/recent`
+## 21. `GET /v1/control/commands/recent`
 
 The audit read: the caller's ledger, newest first, **metadata only**. It is the read half of section
-18's write and it returns exactly the five keys section 18 documents, per row, under an envelope:
+20's write and it returns exactly the five keys section 20 documents, per row, under an envelope:
 
 ```json
 {"commands":[{"command_id":"cmd-7f3a","verb":"prompt","accepted_at":"2026-12-14T09:30:00Z",
@@ -1646,11 +1798,11 @@ REFUSED.
 | Status | Body | When |
 | --- | --- | --- |
 | **200 OK** | the two keys above | The caller's rows. `{"commands":[],"limit":100}` for an owner with none is a successful answer and not a 404. `TestControlRecentCommandsReturnsMetadataAndOnlyTheCallersOwn` pins the shape and the scoping. |
-| **400 Bad Request** | `{"error":"the \"limit\" query parameter must be a positive integer"}` | As section 17, with this route's own ceiling. |
+| **400 Bad Request** | `{"error":"the \"limit\" query parameter must be a positive integer"}` | As section 19, with this route's own ceiling. |
 | **401 Unauthorized** | the middleware's | As elsewhere. |
-| **403 Forbidden** | `{"error":"the device has no user, so it cannot command anything"}` | An unowned device, as on section 18 — the same constant, because it is the same fact. |
-| **500 Internal Server Error** | `{"error":"the command could not be recorded"}` | The ledger read failed. The message is section 18's rather than a new one, because it is one constant per failure fact on this surface; the log subject differs (`control: command ledger failed`). |
-| **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | Two paths, as section 18: the surface is not ready, or the ledger answered `store.ErrDisabled`. |
+| **403 Forbidden** | `{"error":"the device has no user, so it cannot command anything"}` | An unowned device, as on section 20 — the same constant, because it is the same fact. |
+| **500 Internal Server Error** | `{"error":"the command could not be recorded"}` | The ledger read failed. The message is section 20's rather than a new one, because it is one constant per failure fact on this surface; the log subject differs (`control: command ledger failed`). |
+| **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | Two paths, as section 20: the surface is not ready, or the ledger answered `store.ErrDisabled`. |
 
 **There is no retention policy, no sweeper and no purge on this table.** The only removal the schema
 does on its own is the cascade when the human, the Target or the Controller row is deleted — all
@@ -1660,7 +1812,7 @@ growth, and it is a filed follow-up rather than an oversight of this route.
 
 ---
 
-## 20. `POST /v1/control/decisions` — the refusal, and the route that is NOT here
+## 22. `POST /v1/control/decisions` — the refusal, and the route that is NOT here
 
 **This route answers 403 on the device-token side, always, with or without a database.** It is a
 handler and not an absence, and the reason is R3: **only a human session may answer a Permission
@@ -1745,7 +1897,7 @@ There is no merge, no field-level write, no idempotency key and no last-writer-w
   on a different table, and reading this section as covering them is the mistake to avoid.
 - **The seven control routes do NOT share it either, and they answer the question with a KEY rather
   than a validator.** A command carries a client-issued `command_id` and a retry of the same key with
-  the same content returns the recorded row (section 18), so the idempotency question on that surface
+  the same content returns the recorded row (section 20), so the idempotency question on that surface
   is answered by the caller's own key and not by a version. **The last bullet below is about
   `/v1/settings` alone and must not be read as covering the control surface**: "no idempotency key"
   is true of the settings document and false of `POST /v1/control/commands`, which has one by design.
@@ -1766,7 +1918,7 @@ There is no merge, no field-level write, no idempotency key and no last-writer-w
 
 **Everything in the four bullets below is about `/v1/settings` and the total-sync routes**: the
 section's own bullets are the settings document's limits, `### Not a guarantee: total sync (sections
-6 to 11)` is the corpus's, and `### Not a guarantee: the Control surface (sections 14 to 20)` is the
+6 to 13)` is the corpus's, and `### Not a guarantee: the Control surface (sections 16 to 22)` is the
 control surface's. Read a bullet as covering only the surface it names.
 
 - **lever does not understand the document.** It does not parse it, does not know its keys, and cannot
@@ -1785,7 +1937,7 @@ control surface's. Read a bullet as covering only the surface it names.
 - **Nothing here is schema for a key.** No status, no key set and no header in this file depends on a
   key the document contains, so adding a key to a client's document is not an API change.
 
-### Not a guarantee: total sync (sections 6 to 11)
+### Not a guarantee: total sync (sections 6 to 13)
 
 - **There is no search, and its absence is a decision.** ADR 0007 rejects server-side search under
   end-to-end encryption for v1, on Proton's measured verdict — *"servers would need to serve a lot of
@@ -1857,7 +2009,7 @@ control surface's. Read a bullet as covering only the surface it names.
   Every `/v1/sync` leaf requires `{auth.ScopeDevice, auth.ScopeSync}` (`internal/server/scope_resolver.go`'s
   four keys, one per pattern, because the table is keyed on the chi pattern and one key covers every
   verb on it), and `ScopeSet.Covers` is exact set membership over the requirement compared against the
-  **one** scope string a `Device` carries — so either value passes the scope gate on all six handlers.
+  **one** scope string a `Device` carries — so either value passes the scope gate on all eight handlers.
   The second value is real: `auth.ScopeSync` is the vocabulary's second member and a minted pairing code
   can carry it, which is what card #39 shipped (`docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md`,
   **ADR 0014**). **No route was narrowed**, and the reason is that `Device.Scope` holds one string: a
@@ -1879,10 +2031,12 @@ control surface's. Read a bullet as covering only the surface it names.
   — so a reader must not conclude the two are one feature, that the settings document is a sync
   record, or that a settings version is a sync version. They are separate documents, separate version
   spaces and separate tables, and one can change without the other.
-- **The sync routes answer no 404; the metadata GET is key-free, the vault PUT stores a wrap, and the
+- **The sync record, manifest, and vault routes answer no 404; the metadata GET is key-free, the vault PUT stores a wrap, and the
   key-delivery route deliberately returns that wrap with `no-store`.** "You have nothing yet" is a 200 with an empty
   page, an empty manifest array or `has_vault_key:false`, never a failure status; and no route here
   reads a master key, which is why their 503 names one cause and not the two the settings 503 names.
+  The ONE exception is the snapshot page route (section 13), which answers 404 for an unknown, foreign,
+  or replaced snapshot id — that 404 is the replaced-snapshot signal a client must honour.
 - **Two bounds exist on these routes and neither is a quota, because there is still no per-user
   limit.** A push carries at most 4 MiB of body AND at most 4,096 records — the second is the one that
   bounds the statements inside one transaction, and crossing it is a **400, not a 413** — while a
@@ -1915,9 +2069,9 @@ control surface's. Read a bullet as covering only the surface it names.
   the whole database leg rather than of settings sync, and total sync does not close it — it makes
   the plaintext half worse to leave open. See ADR 0007's "Two corrections to the design".
 
-### Not a guarantee: the Control surface (sections 14 to 20)
+### Not a guarantee: the Control surface (sections 16 to 22)
 
-- **Nothing in this file is evidence that a Target RAN anything.** Every status on sections 14 to 19
+- **Nothing in this file is evidence that a Target RAN anything.** Every status on sections 16 to 21
   is a statement about lever's own half: a `200` means the frame reached the Target's stream, a `202`
   means it was recorded and no stream was open to take it, and a `409` means the Target held no live
   lease at all — which is a weaker fact than "not reading", because a Target can hold a live lease and
@@ -1941,7 +2095,7 @@ control surface's. Read a bullet as covering only the surface it names.
   header is the argument. Nothing on this surface reports a connected flag or a timestamp of the last
   beat, and neither may be added without re-deriving that decision.
 - **The stream's five event names are a vocabulary and three of them are unwritten today.** Only
-  `command` and `revoked` are written by any code in this tree (section 14), so a Controller that
+  `command` and `revoked` are written by any code in this tree (section 16), so a Controller that
   waits for `lease`, `event` or `decision-request` is waiting for a frame nothing sends. They are
   declared because **a vocabulary cannot be widened later for free**, and the count of five is the
   count ADR 0012 records rather than a claim about traffic.
@@ -1950,7 +2104,7 @@ control surface's. Read a bullet as covering only the surface it names.
   `buildControlDeps` for `ControlDeps.Rate`, and stores the same value for `run()` to hand to the
   background sweeper. The default pair is burst 10 over a one-minute window; a non-positive burst
   disables the limiter for a hand-built `Config`, while `config.Load` refuses a negative burst and
-  a non-positive window. Step (3)'s 429-with-`Retry-After` row in section 18's table is therefore a
+  a non-positive window. Step (3)'s 429-with-`Retry-After` row in section 20's table is therefore a
   live production path, not only a handler-level test arm. Step (0)'s separate bound of 32
   recorded-but-undelivered commands per controller remains a package constant.
 - **A dropped connection is a deny, and the cost of that rule is on the Controller.** lever departs
@@ -1989,9 +2143,9 @@ control surface's. Read a bullet as covering only the surface it names.
 | The leak sweep over all sixteen cases and the ten statuses they answer | `internal/server/settings_log_test.go` |
 | The document's shape and the version's meaning | `internal/store/migrations/0006_settings_sync.sql`, `internal/store/store_settings.go` |
 | The design, its rejected options and its two corrections | `docs/decisions/0006-settings-sync.md` |
-| **The six sync routes' handlers, their degrade order and their fixed messages** | `internal/server/handlers_sync.go`, `internal/server/handlers_sync_vault.go`, `internal/server/handlers_sync_vault_key.go`, `internal/server/sync_service.go` (the `SyncStore` seam, and the absence of a cipher field in it) |
-| The sync group's flat registration, its own throttle, the key-delivery group's `no-store → throttle → device auth → handler` order, and the root-level path-scoped no-store backstop | `internal/server/routes.go` (`routeSync`, `buildRouter`), `internal/server/handlers_sync_vault_key.go` (`vaultKeyNoStoreMiddleware`, `vaultKeyPathNoStoreMiddleware`), `internal/server/scope_resolver.go` |
-| The four `/v1/sync*` scope keys, that each names a TWO-MEMBER set, and that no route was narrowed | `internal/server/scope_resolver.go` (`routeScopes`' four entries), `internal/server/scope_resolver_test.go` (`TestResolverResolvesEachProtectedRoute` — **the test that asserts a VALUE**: all six `POST`/`GET`/`PUT` sync rows against `auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}`. ⚠️ `TestEveryProtectedRouteHasADeclaredScope`'s pinned route list proves PRESENCE only — that a key exists — so it is not proof of a value and is not cited for one), `internal/server/scope_widening_test.go` (`TestASyncOnlyDeviceIsAdmittedByEverySyncRoute` and `TestASyncOnlyDeviceIsRefusedByANonSyncRoute` — the admitted/refused pair, which is what "widened and not narrowed" means observably), `internal/auth/service.go` (`MintPairingCode`'s THREE parameters after `ctx`, with `scope` last), `internal/auth/scope.go` (`ScopeSync`), `internal/store/migrations/0011_pairing_code_scope.sql`, `docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md` |
+| **The eight sync routes' handlers, their degrade order and their fixed messages** | `internal/server/handlers_sync.go`, `internal/server/handlers_sync_vault.go`, `internal/server/handlers_sync_vault_key.go`, `internal/server/handlers_sync_snapshots.go`, `internal/server/sync_service.go` (the `SyncStore` seam, and the absence of a cipher field in it) |
+| The sync group's flat registration, its own throttle, the key-delivery and snapshot groups' `no-store → throttle → device auth → handler` order, and the root-level path-scoped no-store backstops | `internal/server/routes.go` (`routeSync`, `buildRouter`), `internal/server/handlers_sync_vault_key.go` (`vaultKeyNoStoreMiddleware`, `vaultKeyPathNoStoreMiddleware`), `internal/server/handlers_sync_snapshots.go` (`snapshotNoStoreMiddleware`, `snapshotPathNoStoreMiddleware`), `internal/server/scope_resolver.go` |
+| The six `/v1/sync*` scope keys, that each names a TWO-MEMBER set, and that no route was narrowed | `internal/server/scope_resolver.go` (`routeScopes`' six entries), `internal/server/scope_resolver_test.go` (`TestResolverResolvesEachProtectedRoute` — **the test that asserts a VALUE**: all six `POST`/`GET`/`PUT` sync rows against `auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}`. ⚠️ `TestEveryProtectedRouteHasADeclaredScope`'s pinned route list proves PRESENCE only — that a key exists — so it is not proof of a value and is not cited for one), `internal/server/scope_widening_test.go` (`TestASyncOnlyDeviceIsAdmittedByEverySyncRoute` and `TestASyncOnlyDeviceIsRefusedByANonSyncRoute` — the admitted/refused pair, which is what "widened and not narrowed" means observably), `internal/auth/service.go` (`MintPairingCode`'s THREE parameters after `ctx`, with `scope` last), `internal/auth/scope.go` (`ScopeSync`), `internal/store/migrations/0011_pairing_code_scope.sql`, `docs/decisions/0014-pairing-code-scope-and-the-sync-routes-widened.md` |
 | The push's 4 MiB bound, its 413 and its 400 taxonomy | `TestPushOversizedBodyIs413`, `TestPushRejectsAMalformedBody`, `TestPushReturnsTheAllocatedVersions` |
 | The push's 4,096-record bound, that crossing it is a **400 and not a 413**, and that exactly 4,096 is accepted | `TestPushWithMoreRecordsThanTheBoundIs400`, `internal/server/handlers_sync.go` (`maxSyncRecordsPerPush`, the statement-count reason it exists) |
 | The pull's two clamp ranges — the cursor `[0, 8388608]` and the byte bound `[1, 8388608]` — and that an out-of-range value is clamped rather than refused | `TestPullClampsAnOverLargeCursor`, `TestPullClampsAnOverLargeLimitBytes`, `internal/server/sync_pull_clamps.go` (the two floors and why they differ) |
@@ -2003,7 +2157,7 @@ control surface's. Read a bullet as covering only the surface it names.
 | The manifest selects no payload column, on both sides | `TestSyncManifestSelectsNoPayloadColumn` (the statement), `TestManifestNeverCarriesThePayload` (the response type) |
 | The manifest's 5,000-row cap, and that `truncated` is answered by a one-row over-read rather than guessed from a full page | `TestSyncManifestIsBoundedAtTheDocumentedCap` (the cap, the over-read and the derivation), `TestManifestReportsTruncation` (the key in both directions) |
 | `total_size` is the sum of the records CARRIED and not of the corpus | `internal/server/handlers_sync.go` (`syncManifestResponse.TotalSize`), `internal/server/sync_manifest_test.go`'s header |
-| The 503 for a nil collaborator on all six routes, before any body is read | `TestNilSyncCollaboratorIs503` |
+| The 503 for a nil collaborator on all eight routes, before any body is read | `TestNilSyncCollaboratorIs503` |
 | The PBKDF2 round count is MEASURED rather than picked, and the constant cannot drift from the record | `internal/sync/vault.go` (`PBKDF2Iterations`, `DeriveWithDefault`), `BenchmarkDeriveVaultKey` (the cost table), `TestDeriveWithDefaultAgreesWithTheADRRecordedRoundCount`, and ADR 0007's "The PBKDF2 cost parameter is measured" |
 | The 401 gate ahead of the handler on the sync routes | `TestUnauthenticatedRequestCannotPush`, `TestSyncRoutesAreMountedAndAnswer401WithoutACredential` |
 | A store failure after authentication is 500 and never 401 | `TestStoreFailureIs500AndNever401` |
@@ -2061,10 +2215,10 @@ answer 401 without a credential — it asserts nothing about the notifier. And
 are non-nil, and `app.notifier.Send` succeeds and is not `ErrNotConfigured`. **It does NOT prove the
 real route answers through the log notifier, and in that exact deployment it cannot**: the same test
 asserts `Deps.NotifierAddress` IS NIL, and a nil address collaborator makes `POST /v1/notifications`
-answer **503** as its first statement (section 12's own 503 row). What answers through the log notifier
+answer **503** as its first statement (section 14's own 503 row). What answers through the log notifier
 there is the PROBE — `POST /v1/notifications/test`, whose handler needs no collaborator beyond the
-notifier, which is section 13's "the handler has no 503 of its own". Everything else about
-these two routes — every status in sections 12 and 13, the fixed prose, the miss's `len(sent) == 0`,
+notifier, which is section 15's "the handler has no 503 of its own". Everything else about
+these two routes — every status in sections 14 and 15, the fixed prose, the miss's `len(sent) == 0`,
 the 413's deliverable body, the 502 and the leak sweep — is proved in the plain run by
 `internal/server/handlers_notifications_test.go` (the success and client-error halves),
 `notifications_failure_test.go` (the 500/502/503 arms), `notifications_probe_test.go` (the operator
@@ -2074,20 +2228,20 @@ fake notifier records what a log notifier cannot. The three gated tests are the 
 contract proofs.
 
 **And the control surface's proofs are the plain run's, with one exception worth naming.** Every
-status, header and message in sections 14 to 19 is proved in `internal/server`'s own tests —
+status, header and message in sections 16 to 21 is proved in `internal/server`'s own tests —
 `handlers_control_stream_test.go`, `handlers_control_presence_test.go`,
 `handlers_control_commands_test.go`, `control_commands_bound_test.go` and `control_wire_test.go` —
 over the doubles in `control_fake_test.go` and `control_harness_test.go`, and none of them needs a
 database. The two exceptions are the ledger's own SQL, which is integration-gated
 (`internal/store/migrations/0010_control_commands_integration_test.go`), and the website's answer
 route, which is proved in `internal/web/handlers_control_decisions_test.go` and is **not** part of
-this file's contract (section 20). `TestControlCommandOverRateIsA429CarryingRetryAfter` reads
+this file's contract (section 22). `TestControlCommandOverRateIsA429CarryingRetryAfter` reads
 `Retry-After` off `rec.Result().Header` rather than off the recorder's code, which is the mistake
 `respondRetryAfter`'s doc exists to prevent. The production composition root also builds and shares
 that limiter through `ControlDeps.Rate` and the background sweeper; this handler test proves the
 route's refusal arm, while `cmd/lever`'s wiring tests prove the shared-limiter construction.
 
-| The seven control routes' registrations and their flat patterns, and the seven current scope values | `internal/server/routes.go` (`routeControl`), `internal/server/scope_resolver.go` (`routeScopes` — the source for the current values, which remain `{auth.ScopeDevice}` and are NOT widened by ADR 0014), `internal/server/scope_resolver_test.go` (`TestEveryProtectedRouteHasADeclaredScope`'s pinned list — **nineteen** method+path rows, the claim route being unauthenticated — for PRESENCE, and `TestUndeclaredRouteScopeTableHasNoWebEntries`) |
+| The seven control routes' registrations and their flat patterns, and the seven current scope values | `internal/server/routes.go` (`routeControl`), `internal/server/scope_resolver.go` (`routeScopes` — the source for the current values, which remain `{auth.ScopeDevice}` and are NOT widened by ADR 0014), `internal/server/scope_resolver_test.go` (`TestEveryProtectedRouteHasADeclaredScope`'s pinned list — **twenty-one** method+path rows, the claim route being unauthenticated — for PRESENCE, and `TestUndeclaredRouteScopeTableHasNoWebEntries`) |
 | **The closed event vocabulary (five names) and that only `command` and `revoked` are written** | `internal/server/control_wire.go`, `TestControlEventNamesAreTheClosedSet`, and the two `writeSSE` call sites in `internal/server/handlers_control_stream.go` |
 | **The command verbs (five) and the decision enum (two, with no `option_id`)** | `internal/server/control_wire.go` (`validCommandVerbs`, `Decision`, `DecisionAllow`, `DecisionReject`), `TestDecisionEnumHasExactlyTwoMembers`, `TestCommandVerbVocabularyIsTheFiveTheLedgerNames`, and `TestControlVocabularyHasNoPolicyWriteField` — R1 as an executable rule |
 | The stream's four headers, its flush, and that it is never gzipped | `TestControlStreamSetsTheSSEHeadersAndFlushes`, `TestControlStreamIsNotGzippedForAClientThatAsksForIt`, `writeStreamHeaders` |

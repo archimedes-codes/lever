@@ -178,12 +178,12 @@ type Deps struct {
 	Settings SettingsStore
 
 	// Sync is the total-sync collaborator: N sealed records per user, one
-	// monotonic version sequence per user, and one wrapped recovery key per
-	// user — the collaborator the six /v1/sync routes reach. When nil, every
-	// /v1/sync route answers 503: there is no database to read the records
-	// from, and that is the ONE fact that makes it nil — unlike Settings
-	// there is no second cause, because the server holds CIPHERTEXT ONLY on
-	// this route and needs no key of its own.
+	// monotonic version sequence per user, one wrapped recovery key per user,
+	// and one atomic corpus snapshot per user — the collaborator the eight
+	// /v1/sync routes reach. When nil, every /v1/sync route answers 503: there
+	// is no database to read the records from, and that is the ONE fact that
+	// makes it nil — unlike Settings there is no second cause, because the
+	// server holds CIPHERTEXT ONLY on these routes and needs no key of its own.
 	//
 	// IT IS AN INTERFACE FOR Settings' REASON AND WITH Settings' SHAPE:
 	// exactly one implementation, *SyncService, and the interface exists so a

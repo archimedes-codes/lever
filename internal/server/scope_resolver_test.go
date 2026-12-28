@@ -65,12 +65,13 @@ func TestResolverResolvesEachProtectedRoute(t *testing.T) {
 		// row while the nested form still passed chi's own Find.
 		{http.MethodGet, "/v1/settings", auth.ScopeSet{auth.ScopeDevice}},
 		{http.MethodPut, "/v1/settings", auth.ScopeSet{auth.ScopeDevice}},
-		// THE SIX SYNC LEAVES, and these are the first rows in this table that
-		// assert a scope VALUE other than auth.ScopeDevice. The six are one
-		// verb-set over four PATTERNS — POST and GET /v1/sync/records share a
-		// key, GET and PUT /v1/sync/vault do, and /v1/sync/manifest and
-		// /v1/sync/vault/key each have one verb — so six method+path rows land on
-		// four keys, which is what the widened entries below name.
+		// THE EIGHT SYNC LEAVES, and these are the first rows in this table that
+		// assert a scope VALUE other than auth.ScopeDevice. The eight are one
+		// verb-set over six PATTERNS — POST and GET /v1/sync/records share a
+		// key, GET and PUT /v1/sync/vault do, /v1/sync/manifest and
+		// /v1/sync/vault/key each have one verb, and the snapshot pair is two
+		// leaves on two patterns — so eight method+path rows land on six keys,
+		// which is what the widened entries below name.
 		//
 		// ⚠️ THE EXPECTED SET IS WRITTEN IN THE ORDER routeScopes HOLDS IT. The
 		// assertion compares got.String() against rt.want.String() and
@@ -84,6 +85,10 @@ func TestResolverResolvesEachProtectedRoute(t *testing.T) {
 		{http.MethodGet, "/v1/sync/vault", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
 		{http.MethodPut, "/v1/sync/vault", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
 		{http.MethodGet, "/v1/sync/vault/key", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
+		// THE TWO SNAPSHOT LEAVES, on their two flat patterns: the collection
+		// path (POST) and the member path (GET with the {id} path parameter).
+		{http.MethodPost, "/v1/sync/snapshots", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
+		{http.MethodGet, "/v1/sync/snapshots/{id}/records", auth.ScopeSet{auth.ScopeDevice, auth.ScopeSync}},
 	} {
 		t.Run(rt.method+" "+rt.path, func(t *testing.T) {
 			got, ok := resolveOn(t, srv, rt.method, rt.path)
@@ -379,7 +384,7 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 		}
 	}
 
-	// The NINETEEN routes the six protected groups register today, asserted to
+	// The TWENTY-ONE routes the protected groups register today, asserted to
 	// have been FOUND. This is not a second hand-maintained list to keep in step
 	// with routes.go: each name is checked against what the walk actually reported,
 	// so it cannot drift into being one. If chi's shape changes, or the leaves move,
@@ -391,13 +396,15 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 	// with the pattern the nested form produces, which is the failure mode this
 	// list exists to name.
 	//
-	// THE SIX /v1/sync ROWS WERE ADDED WITH routeSync, and this list is the
-	// enumeration's anti-drift mechanism: the claim above ("the five routes the
-	// three protected groups register today") became false the moment the sync
-	// group landed, and the test would still have PASSED without this edit —
-	// nothing else would catch the stale claim. Six handlers, six method rows on
-	// four patterns, because POST and GET /v1/sync/records and GET and PUT
-	// /v1/sync/vault are separate leaves on shared patterns.
+	// THE EIGHT /v1/sync ROWS WERE ADDED WITH routeSync (six) and the snapshot
+	// card (two), and this list is the enumeration's anti-drift mechanism: the
+	// claim above ("the five routes the three protected groups register today")
+	// became false the moment the sync group landed, and the test would still
+	// have PASSED without this edit — nothing else would catch the stale claim.
+	// Eight handlers, eight method rows on six patterns, because POST and GET
+	// /v1/sync/records and GET and PUT /v1/sync/vault are separate leaves on
+	// shared patterns, while the snapshot pair is two leaves on two patterns —
+	// the collection path and the member path with its {id} parameter.
 	//
 	// THE SEVEN /v1/control ROWS WERE ADDED WITH routeControl, and they carry the
 	// same warning one feature later: eleven rows became eighteen, and the
@@ -419,6 +426,8 @@ func TestEveryProtectedRouteHasADeclaredScope(t *testing.T) {
 		http.MethodGet + " /v1/sync/vault",
 		http.MethodPut + " /v1/sync/vault",
 		http.MethodGet + " /v1/sync/vault/key",
+		http.MethodPost + " /v1/sync/snapshots",
+		http.MethodGet + " /v1/sync/snapshots/{id}/records",
 		http.MethodGet + " /v1/control/stream",
 		http.MethodPost + " /v1/control/beat",
 		http.MethodPost + " /v1/control/release",
@@ -483,12 +492,14 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 				"routeScopes", key)
 		}
 	}
-	// THE NINETEEN, and the arithmetic is stated explicitly because the
+	// THE TWENTY-ONE, and the arithmetic is stated explicitly because the
 	// intermediate baseline matters: before the sync key-delivery leaf landed,
 	// this test already demanded EIGHTEEN rows — the eleven it originally
 	// demanded (devices 2, notifications 2, settings 2, sync 5) plus the seven
-	// /v1/control rows routeControl added. The new sync key-delivery leaf is
-	// the ONE additional row that took the count from eighteen to nineteen.
+	// /v1/control rows routeControl added. The sync key-delivery leaf took the
+	// count from eighteen to nineteen, and the two snapshot leaves — POST
+	// /v1/sync/snapshots and GET /v1/sync/snapshots/{id}/records — took it from
+	// nineteen to twenty-one.
 	// The number is a hardcode on purpose and the plan names it as one of the
 	// pins that must move in the same commit: a
 	// website route that became readable as protected would show up HERE as a
@@ -497,10 +508,11 @@ func TestWebsiteRoutesAreNotDeviceTokenRoutes(t *testing.T) {
 	//
 	// It is a count of METHOD+PATTERN pairs, not of patterns: GET and DELETE
 	// /v1/devices/current are two, GET and PUT /v1/settings are two, and every
-	// control leaf is one verb on one pattern.
-	if len(protected) != 19 {
+	// control leaf is one verb on one pattern. The snapshot pair is two pairs on
+	// two patterns — the collection path and the member path.
+	if len(protected) != 21 {
 		t.Errorf("the mounted website changed the device-token protected set to %v, want "+
-			"the same nineteen /v1 leaves the unmounted router reports: a website route "+
+			"the same twenty-one /v1 leaves the unmounted router reports: a website route "+
 			"has become readable as protected", protected)
 	}
 }
@@ -524,7 +536,7 @@ func TestUndeclaredRouteScopeTableHasNoWebEntries(t *testing.T) {
 		switch pattern {
 		case "/v1/devices/current", "/v1/notifications", "/v1/notifications/test",
 			"/v1/settings", "/v1/sync/records", "/v1/sync/manifest", "/v1/sync/vault",
-			"/v1/sync/vault/key",
+			"/v1/sync/vault/key", "/v1/sync/snapshots", "/v1/sync/snapshots/{id}/records",
 			"/v1/control/stream", "/v1/control/beat", "/v1/control/release",
 			"/v1/control/targets", "/v1/control/commands", "/v1/control/commands/recent",
 			"/v1/control/decisions":
@@ -581,7 +593,7 @@ func resolveOn(t *testing.T, srv *Server, method, path string) (auth.ScopeSet, b
 		// rather than as a missing fixture.
 		r.Get("/v1/settings", scratchHandler)
 		r.Put("/v1/settings", scratchHandler)
-		// THE SIX SYNC LEAVES, FLAT AND METHOD-BY-METHOD, matching routes.go's
+		// THE EIGHT SYNC LEAVES, FLAT AND METHOD-BY-METHOD, matching routes.go's
 		// routeSync registration exactly. A table row alone is not sufficient:
 		// the scratch router has to REGISTER the path or chi's Find answers no
 		// route and the 404/405 guard below fires.
@@ -596,13 +608,18 @@ func resolveOn(t *testing.T, srv *Server, method, path string) (auth.ScopeSet, b
 		// requirement" — not a 404, which is what the guard at the bottom of
 		// this function catches. chi.Walk's flat rule is
 		// TestEveryProtectedRouteHasADeclaredScope's business, via
-		// deviceTokenProtectedRoutes. Register all six flat, for BOTH reasons.
+		// deviceTokenProtectedRoutes. Register all eight flat, for BOTH reasons.
 		r.Post("/v1/sync/records", scratchHandler)
 		r.Get("/v1/sync/records", scratchHandler)
 		r.Get("/v1/sync/manifest", scratchHandler)
 		r.Get("/v1/sync/vault", scratchHandler)
 		r.Put("/v1/sync/vault", scratchHandler)
 		r.Get("/v1/sync/vault/key", scratchHandler)
+		// THE TWO SNAPSHOT LEAVES, FLAT, matching routes.go's routeSync
+		// registration: the collection path and the member path with its {id}
+		// path parameter.
+		r.Post("/v1/sync/snapshots", scratchHandler)
+		r.Get("/v1/sync/snapshots/{id}/records", scratchHandler)
 	})
 
 	req := httptest.NewRequest(method, path, nil)

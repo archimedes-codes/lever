@@ -1,11 +1,11 @@
-// The log-hygiene sweep for the six /v1/sync routes: what a sync failure writes,
+// The log-hygiene sweep for the eight /v1/sync routes: what a sync failure writes,
 // and — the whole subject — what it must never write.
 //
 // WHY IT IS A FILE OF ITS OWN AND NOT A SECTION. Its subject is LEAKAGE, which is a
 // different argument from either of the two files it sits beside:
 // handlers_sync_test.go owns the record routes' status taxonomy and wire contract,
 // handlers_sync_vault_test.go owns the vault route's derivation inputs and 400
-// taxonomy. This file owns one question asked of all six routes at once, and the
+// taxonomy. This file owns one question asked of all eight routes at once, and the
 // answer it gives is about the boundary between a store error and the journal.
 // It is also the shape internal/server already uses for the same subject on the
 // settings routes (settings_log_test.go) and the shape internal/settings uses
@@ -101,7 +101,7 @@ const (
 )
 
 // syncLeakSecrets is the set of values that must NEVER appear in a log line on any
-// arm of any of the six routes.
+// arm of any of the eight routes.
 //
 // The wrapped key and the payload each appear in BOTH their raw and their base64
 // spelling, because the two encodings are two different leaks: the raw one means a
@@ -214,7 +214,7 @@ type syncLeakArm struct {
 }
 
 // TestNoSyncPayloadOrWrappedKeyReachesTheLogsAtAnyLevel drives every arm of the
-// six /v1/sync routes over a LevelDebug slog buffer and asserts no payload byte
+// eight /v1/sync routes over a LevelDebug slog buffer and asserts no payload byte
 // and no wrapped key appears at any level, on any arm.
 //
 // THE ARMS ARE THE TABLE, and the table is deliberately every arm a route answers
@@ -292,7 +292,7 @@ func TestNoSyncPayloadOrWrappedKeyReachesTheLogsAtAnyLevel(t *testing.T) {
 	}
 }
 
-// syncLeakArms is the sweep's table: one row per arm of the six routes.
+// syncLeakArms is the sweep's table: one row per arm of the eight routes.
 //
 // THE ORDER IS THE ROUTE ORDER AND THEN THE STATUS ORDER, so a failure list reads
 // as a map of the surface rather than as a pile of names.
@@ -510,6 +510,107 @@ func syncLeakArms() []syncLeakArm {
 			token: syncTestTokenUnowned, want: http.StatusForbidden,
 			wantLogged: `"msg":"request"`,
 		},
+
+		// --- POST /v1/sync/snapshots -----------------------------------------
+		{
+			// THE ARM WHERE THE SNAPSHOT IS CREATED. Creation takes no body, so
+			// the response carries only validation metadata — no payload byte is
+			// the product here, and the sweep's negative control is the log line.
+			name: "snapshot create 200", method: http.MethodPost, path: syncSnapshotsPath,
+			token: syncTestTokenA, want: http.StatusOK, wantLogged: `"msg":"request"`,
+			override: func(f *syncFakeStore) {
+				f.createSnapshot = func(string) (store.SyncSnapshotMeta, error) {
+					return store.SyncSnapshotMeta{
+						SnapshotID: "snap-leak-test", BaseVersion: 1, RecordCount: 1,
+						Digest: "0123456789abcdef",
+					}, nil
+				}
+			},
+		},
+		{
+			name:   "snapshot create 500 with the secrets in the error text",
+			method: http.MethodPost, path: syncSnapshotsPath, token: syncTestTokenA,
+			want: http.StatusInternalServerError,
+			override: func(f *syncFakeStore) {
+				f.createSnapshot = func(string) (store.SyncSnapshotMeta, error) {
+					return store.SyncSnapshotMeta{}, failing("snapshot create failed")
+				}
+			},
+			wantLogged: syncServiceFailedMsg,
+		},
+		{
+			name: "snapshot create 401 no credential", method: http.MethodPost, path: syncSnapshotsPath,
+			token: "", want: http.StatusUnauthorized, wantLogged: `"msg":"request"`,
+		},
+		{
+			name: "snapshot create 403 unowned device", method: http.MethodPost, path: syncSnapshotsPath,
+			token: syncTestTokenUnowned, want: http.StatusForbidden,
+			wantLogged: `"msg":"request"`,
+		},
+
+		// --- GET /v1/sync/snapshots/{id}/records ------------------------------
+		{
+			// THE ARM WHERE THE PAYLOAD IS THE PRODUCT. The 200 page carries the
+			// caller's own sealed corpus — that is the route — so the guarantee is
+			// not "the payload is nowhere" but "the payload is in the response and
+			// in no journal line".
+			name:   "snapshot page 200 carries the payload in the body and nowhere in the log",
+			method: http.MethodGet, path: syncSnapshotsPath + "/snap-leak-test/records",
+			token: syncTestTokenA, want: http.StatusOK, wantLogged: `"msg":"request"`,
+			override: func(f *syncFakeStore) {
+				f.readSnapshotPage = func(string, string, int64) (store.SyncSnapshotPage, error) {
+					return store.SyncSnapshotPage{
+						Meta: store.SyncSnapshotMeta{
+							SnapshotID: "snap-leak-test", BaseVersion: 1, RecordCount: 1,
+							Digest: "0123456789abcdef",
+						},
+						Records: []store.SyncSnapshotRecord{{
+							Ordinal: 1, RecordID: syncLeakRecordID,
+							Payload: []byte(syncLeakRecordPayload), Version: 1,
+						}},
+						NextOrdinal: 1, HasMore: false,
+					}, nil
+				}
+			},
+			bodyCarriesPayload: true,
+		},
+		{
+			name:   "snapshot page 500 with the secrets in the error text",
+			method: http.MethodGet, path: syncSnapshotsPath + "/snap-leak-test/records",
+			token: syncTestTokenA, want: http.StatusInternalServerError,
+			override: func(f *syncFakeStore) {
+				f.readSnapshotPage = func(string, string, int64) (store.SyncSnapshotPage, error) {
+					return store.SyncSnapshotPage{}, failing("snapshot page read failed")
+				}
+			},
+			wantLogged: syncServiceFailedMsg,
+		},
+		{
+			name: "snapshot page 404 unknown snapshot", method: http.MethodGet,
+			path: syncSnapshotsPath + "/snap-no-such/records", token: syncTestTokenA,
+			want: http.StatusNotFound, wantLogged: `"msg":"request"`,
+			override: func(f *syncFakeStore) {
+				f.readSnapshotPage = func(string, string, int64) (store.SyncSnapshotPage, error) {
+					return store.SyncSnapshotPage{}, store.ErrSnapshotNotFound
+				}
+			},
+		},
+		{
+			name: "snapshot page 400 a negative cursor", method: http.MethodGet,
+			path: syncSnapshotsPath + "/snap-leak-test/records", query: "?after_ordinal=-1",
+			token: syncTestTokenA, want: http.StatusBadRequest, wantLogged: `"msg":"request"`,
+		},
+		{
+			name: "snapshot page 401 no credential", method: http.MethodGet,
+			path:  syncSnapshotsPath + "/snap-leak-test/records",
+			token: "", want: http.StatusUnauthorized, wantLogged: `"msg":"request"`,
+		},
+		{
+			name: "snapshot page 403 unowned device", method: http.MethodGet,
+			path:  syncSnapshotsPath + "/snap-leak-test/records",
+			token: syncTestTokenUnowned, want: http.StatusForbidden,
+			wantLogged: `"msg":"request"`,
+		},
 	}
 }
 
@@ -551,7 +652,7 @@ func assertSyncErrorRecordNamesAType(t *testing.T, logged string) {
 // TestErrLogSyncFailedReducesAThreeSecretErrorToItsTypeIsTheMechanismPinUnderneath
 // the sweep is the same boundary from the other side.
 //
-// It is not a duplicate. The sweep drives nineteen arms and asserts an absence, so a
+// It is not a duplicate. The sweep drives the route arms and asserts an absence, so a
 // failure there reports WHERE a secret escaped without naming the function that let
 // it; this asserts the reduction directly, on an error whose text carries all three
 // secret-shaped values at once, so a future edit to errLogSyncFailed fails HERE with

@@ -45,7 +45,7 @@
 //     story with no key to stand behind it, and sync_service.go's file header
 //     is the doc-comment guard against the "helpfully" addition.
 //
-//   - NO PER-ROUTE NARROWING. The six routes accept a device holding EITHER
+//   - NO PER-ROUTE NARROWING. The eight routes accept a device holding EITHER
 //     lever:device or lever:sync — the two-member set each /v1/sync* key in
 //     scope_resolver.go's routeScopes names — and nothing narrower. A
 //     sync-only entry would 403 every device minted today, because
@@ -185,7 +185,7 @@ const (
 	// authenticated and correctly scoped, and the resource does not exist FOR
 	// THEM.
 	syncUnownedMessage = "the device has no user, so it cannot sync records"
-	// syncInternalMessage is the catch-all on all six routes. The underlying
+	// syncInternalMessage is the catch-all on all eight routes. The underlying
 	// error is logged — by TYPE, never by text — and never sent.
 	syncInternalMessage = "the sync records could not be read or written"
 	// syncMalformedBodyMessage answers a body that is not the shape the route
@@ -210,8 +210,8 @@ const (
 	// wrong is the COUNT, and a client that has to split its push needs to be told
 	// that rather than sent to re-read its JSON.
 	syncTooManyRecordsMessage = "a push carries more records than one push may carry"
-	// syncServiceFailedMsg is the fixed message of the 500 log line on all six
-	// routes. A constant rather than six literals so the leak sweep's negative
+	// syncServiceFailedMsg is the fixed message of the 500 log line on all eight
+	// routes. A constant rather than eight literals so the leak sweep's negative
 	// control has one thing to look for.
 	syncServiceFailedMsg = "sync: service call failed"
 )
@@ -561,6 +561,33 @@ func syncQueryParam(r *http.Request, name string, def int64) (int64, error) {
 		// The offending value is NOT named in the wrap's text beyond its
 		// length: the message reaches a fixed 400 anyway, and the value is
 		// the caller's own query string.
+		return 0, fmt.Errorf("server: sync query param %s is not an integer", name)
+	}
+	return parsed, nil
+}
+
+// syncQueryParamPresent reads one integer query parameter like syncQueryParam
+// but distinguishes an ABSENT parameter from a PRESENT-BUT-EMPTY one. An absent
+// parameter returns def; a present parameter with no value (or one that is not
+// an integer) returns an error.
+//
+// THE DISTINCTION IS THE POINT for after_ordinal: "?after_ordinal=" is a
+// client that sent the cursor with no value — a bad cursor that must answer
+// the route's fixed 400 — while "?after_ordinal" absent entirely is the
+// beginning of the snapshot and defaults to 0. syncQueryParam cannot tell the
+// two apart because r.URL.Query().Get returns "" for both; this variant reads
+// the raw query values, where the key's presence is observable.
+func syncQueryParamPresent(r *http.Request, name string, def int64) (int64, error) {
+	values, present := r.URL.Query()[name]
+	if !present {
+		return def, nil
+	}
+	value := strings.TrimSpace(values[0])
+	if value == "" {
+		return 0, fmt.Errorf("server: sync query param %s is present but empty", name)
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
 		return 0, fmt.Errorf("server: sync query param %s is not an integer", name)
 	}
 	return parsed, nil

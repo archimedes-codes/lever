@@ -1,4 +1,4 @@
-// The test doubles and the harness behind the six /v1/sync routes.
+// The test doubles and the harness behind the eight /v1/sync routes.
 //
 // THE SEAM, and it is settings_fake_store_test.go's seam restated for this
 // route: Deps.Sync is a server.SyncStore interface with exactly one
@@ -11,8 +11,8 @@
 // *store.PG and nothing else, because the server never touches the plaintext —
 // so there is no embedded real service to forward to and no arm the production
 // code can drive from a unit test. A poolless *store.PG answers
-// store.ErrDisabled from all seven sync statements, which is a failure arm and
-// nothing else. This double therefore DECLARES all seven SyncStore methods
+// store.ErrDisabled from every sync statement, which is a failure arm and
+// nothing else. This double therefore DECLARES every SyncStore method
 // itself and consults injected function fields; a method whose field is nil
 // answers a fixed zero value, which is a stated answer rather than a silent
 // one — every case in handlers_sync_test.go sets the fields it depends on.
@@ -56,7 +56,7 @@ const (
 	// all the router-driven sync tests would still pass — the widening would be
 	// invisible in both directions. It is the only fixture whose Scope is
 	// auth.ScopeSync, and it exists so scope_widening_test.go can prove a device
-	// holding the SECOND member is admitted by these six leaves.
+	// holding the SECOND member is admitted by these eight leaves.
 	syncTestTokenSyncOnly = "lever_dev_sync-test-device-sync-only"
 
 	// The four device rows, deliberately DIFFERENT VALUES from the owner ids
@@ -82,6 +82,11 @@ const (
 	syncPullPath     = "/v1/sync/records"
 	syncManifestPath = "/v1/sync/manifest"
 	syncVaultPath    = "/v1/sync/vault"
+	// The two snapshot route paths. The creation route is POST on the collection
+	// path; the page route is GET on the member path with the snapshot id as the
+	// {id} path parameter. Both stay here as test fixtures.
+	syncSnapshotsPath    = "/v1/sync/snapshots"
+	syncSnapshotPagePath = "/v1/sync/snapshots/"
 )
 
 // syncTestPayload is the record blob the fixtures move: opaque bytes with a
@@ -114,6 +119,13 @@ type syncFakeStore struct {
 	// vaultKeyBundleCalls records the user ids VaultKeyBundle was asked for,
 	// in order — the tenant assertion on the key-delivery route reads these.
 	vaultKeyBundleCalls []string
+	// snapshotCreates records the user ids CreateSyncSnapshot was asked for,
+	// in order — the tenant assertion on the creation route reads these.
+	snapshotCreates []string
+	// snapshotPages records one entry per ReadSyncSnapshotPage call: the owner,
+	// the snapshot id and the exclusive ordinal cursor, in order — the
+	// pagination and tenant assertions read these.
+	snapshotPages []syncSnapshotPageCall
 
 	// push, when non-nil, replaces Push's default answer.
 	push func(userID string, records []store.SyncRecordIn) ([]store.SyncRecordOut, error)
@@ -129,6 +141,22 @@ type syncFakeStore struct {
 	vaultKeyBundle func(userID string) (store.VaultKeyBundle, bool, error)
 	// putVaultKey, when non-nil, replaces PutVaultKey's default answer.
 	putVaultKey func(userID, params string, version int16, salt, wrappedKey []byte) error
+	// createSnapshot, when non-nil, replaces CreateSyncSnapshot's default
+	// answer.
+	createSnapshot func(userID string) (store.SyncSnapshotMeta, error)
+	// readSnapshotPage, when non-nil, replaces ReadSyncSnapshotPage's default
+	// answer.
+	readSnapshotPage func(userID, snapshotID string, afterOrdinal int64) (store.SyncSnapshotPage, error)
+}
+
+// syncSnapshotPageCall is one recorded ReadSyncSnapshotPage's arguments.
+type syncSnapshotPageCall struct {
+	// userID is the owner the handler asked for.
+	userID string
+	// snapshotID is the snapshot handle the path named.
+	snapshotID string
+	// afterOrdinal is the exclusive ordinal cursor the handler passed.
+	afterOrdinal int64
 }
 
 // syncPullCall is one recorded Pull's arguments.
@@ -242,6 +270,36 @@ func (f *syncFakeStore) PutVaultKey(ctx context.Context, userID, params string, 
 	return nil
 }
 
+// CreateSyncSnapshot implements SyncStore.CreateSyncSnapshot.
+//
+// The double's default answer is a stated one: an empty metadata row with no
+// error, which is what a nil function field means everywhere in this file. A
+// case that wants a real snapshot shape sets createSnapshot.
+func (f *syncFakeStore) CreateSyncSnapshot(ctx context.Context, userID string) (store.SyncSnapshotMeta, error) {
+	f.snapshotCreates = append(f.snapshotCreates, userID)
+	if f.createSnapshot != nil {
+		return f.createSnapshot(userID)
+	}
+	return store.SyncSnapshotMeta{}, nil
+}
+
+// ReadSyncSnapshotPage implements SyncStore.ReadSyncSnapshotPage.
+//
+// The double records the owner, the snapshot handle and the exclusive cursor
+// on every call, so a test can prove the handler passed the authenticated
+// device's owner and the path's snapshot id — never a body field or another
+// tenant's handle. A nil function field answers an empty page, a stated
+// answer rather than a silent one.
+func (f *syncFakeStore) ReadSyncSnapshotPage(ctx context.Context, userID, snapshotID string, afterOrdinal int64) (store.SyncSnapshotPage, error) {
+	f.snapshotPages = append(f.snapshotPages, syncSnapshotPageCall{
+		userID: userID, snapshotID: snapshotID, afterOrdinal: afterOrdinal,
+	})
+	if f.readSnapshotPage != nil {
+		return f.readSnapshotPage(userID, snapshotID, afterOrdinal)
+	}
+	return store.SyncSnapshotPage{}, nil
+}
+
 // syncVerifier is the injected auth.TokenVerifier, and IT ANSWERS FOUR DEVICES
 // AND NOT ONE, on settingsVerifier's reasoning: devices_fake_store_test.go's
 // one-device double cannot express "two devices of different users".
@@ -272,7 +330,7 @@ func (*syncVerifier) VerifyDeviceToken(_ context.Context, token string) (auth.De
 		return auth.Device{ID: syncTestDeviceUnowned, Name: "sync-test-unowned", Scope: auth.ScopeDevice}, nil
 	case syncTestTokenSyncOnly:
 		// The ONLY fixture credential whose Scope is not auth.ScopeDevice. A
-		// device minted lever:sync ALONE: it passes the four /v1/sync* keys,
+		// device minted lever:sync ALONE: it passes the six /v1/sync* keys,
 		// which name both members, and is refused on every other protected key,
 		// which name one.
 		return auth.Device{ID: syncTestDeviceSyncOnly, Name: "sync-test-sync-only", Scope: auth.ScopeSync, UserID: syncTestUserA}, nil

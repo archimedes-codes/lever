@@ -62,8 +62,10 @@ func providerPacingTestURL(t *testing.T, rawURL string) string {
 }
 
 // applyProviderPacingLegacyMigrations records the real migrations through 0014,
-// then leaves 0015 pending. It deliberately does not call Up for the whole
-// embedded set, so the test can prove that only 0015 runs.
+// then leaves 0015, 0016 and 0017 pending. It deliberately does not call Up for
+// the whole embedded set, so the test can prove which migrations a single Up()
+// applies from that starting point: 0015 FIRST, then 0016 and 0017 in filename
+// order — Up applies every PENDING migration, not just the one the test names.
 func applyProviderPacingLegacyMigrations(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 
@@ -92,7 +94,10 @@ func applyProviderPacingLegacyMigrations(ctx context.Context, t *testing.T, pool
 // notification_provider_pacing table with the exact column set, the primary
 // key on pacing_key, the three explicitly nullable columns, the NOT NULL
 // updated_at with its now() default, and the purge index over updated_at.
-// It also proves that a second Up() applies nothing.
+// Starting from migrations recorded through 0014, one Up() applies EVERY
+// pending migration in filename order — 0015, then 0016 and 0017 — so the
+// assertion checks the COMPLETE ran list, not only ran[0]. It also proves that
+// a second Up() applies nothing.
 func TestProviderPacingMigrationCreatesTable(t *testing.T) {
 	pool := providerPacingTestPool(t)
 	ctx := t.Context()
@@ -102,8 +107,23 @@ func TestProviderPacingMigrationCreatesTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Up() returned an error: %v", err)
 	}
-	if len(ran) == 0 || ran[0] != notificationProviderPacingMigration {
-		t.Fatalf("Up() ran %v, want first migration %s", ran, notificationProviderPacingMigration)
+	// Up applies every pending migration in filename order. With 0001..0014
+	// recorded, the pending set is exactly 0015, 0016 and 0017 — the complete
+	// expected list, in order. Checking only ran[0] would let 0016 or 0017
+	// silently fail to apply (or apply out of order) without failing this test.
+	wantRan := []string{
+		notificationProviderPacingMigration, // 0015
+		notificationQueueControlMigration,   // 0016
+		syncSnapshotsMigration,              // 0017
+	}
+	if len(ran) != len(wantRan) {
+		t.Fatalf("Up() ran %v, want the complete pending list %v: Up applies every pending "+
+			"migration in filename order, not just 0015", ran, wantRan)
+	}
+	for i, want := range wantRan {
+		if ran[i] != want {
+			t.Errorf("Up() ran[%d] = %q, want %q: migrations apply in filename order", i, ran[i], want)
+		}
 	}
 
 	// The table exists in the private schema's search path.

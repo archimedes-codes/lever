@@ -218,18 +218,18 @@ func TestTotalSyncMigrationIsDiscovered(t *testing.T) {
 			"card that landed out of order — the full list is %v", totalSyncMigration, names)
 	}
 
-	// THE POSITIVE HALF OF THE SAME PIN, added by the card that owns 0014: the
-	// newest-file assertion in the sibling files now points at
-	// notificationQueueRecoveryAttemptsMigration, and this test is the sixth place that
-	// fact is covered. Without the positive half, a migration that landed out of
+	// THE POSITIVE HALF OF THE SAME PIN, moved to 0017_sync_snapshots.sql by the
+	// snapshot card: the newest-file assertion in the sibling files now points
+	// at syncSnapshotsMigration, and this test is one of the places that fact is
+	// covered. Without the positive half, a migration that landed out of
 	// order could satisfy the negative assertion (0007 is not last) while every
 	// newest-file pin pointed at the wrong file — the negative says only "not
 	// 0007", and the positive says exactly which file IS last.
-	if names[len(names)-1] != notificationQueueControlMigration {
-		t.Errorf("Names() ends with %q, want %q last: 0016_notification_queue_control.sql is the "+
+	if names[len(names)-1] != syncSnapshotsMigration {
+		t.Errorf("Names() ends with %q, want %q last: 0017_sync_snapshots.sql is the "+
 			"newest migration until a card adds one, and a newest-file assertion that has not "+
 			"moved is a card that landed out of order — the full list is %v",
-			names[len(names)-1], notificationQueueControlMigration, names)
+			names[len(names)-1], syncSnapshotsMigration, names)
 	}
 }
 

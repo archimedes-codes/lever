@@ -31,16 +31,17 @@ func (s *Server) buildRouter() http.Handler {
 	r := chi.NewRouter()
 
 	// chi panics if Use is called after the first route, so the whole global
-	// The vault-key delivery path carries an ABSOLUTE no-store contract: every
-	// response whose request path is /v1/sync/vault/key must carry
+	// middleware chain is declared here.
+	// The vault-key delivery path AND the two snapshot paths carry an ABSOLUTE
+	// no-store contract: every response whose request path is /v1/sync/vault/key,
+	// /v1/sync/snapshots or a /v1/sync/snapshots/{id}/... member path must carry
 	// Cache-Control: no-store, whatever the method and whatever the router
 	// answers. chi resolves wrong-method 405s and not-found 404s at the mux
-	// level, before any route-group middleware runs, so the route group's own
-	// no-store middleware (mounted inside routeSync's key-delivery group) cannot
-	// cover them. vaultKeyPathNoStoreMiddleware is mounted at the ROOT, before
-	// every other middleware, and sets the header for this one path only — no
-	// sibling route's cache policy changes.
-	r.Use(vaultKeyPathNoStoreMiddleware)
+	// level, before any route-group middleware runs, so the route groups' own
+	// no-store middlewares cannot cover them. The path-scoped root middlewares
+	// are mounted here, before every other middleware, and set the header for
+	// these paths only — no sibling route's cache policy changes.
+	r.Use(vaultKeyPathNoStoreMiddleware, snapshotPathNoStoreMiddleware)
 
 	// The trusted-proxy allowlist reaches the chain here and nowhere else:
 	// it is the one piece of config the client-address rule is parameterised
@@ -355,12 +356,16 @@ func (s *Server) routeSettings(r chi.Router) {
 	})
 }
 
-// routeSync registers the six total-sync endpoints. The first five are the
+// routeSync registers the eight total-sync endpoints. The first five are the
 // fourth group behind RequireDeviceToken (the sixth group is routeControl); the
 // sixth, GET /v1/sync/vault/key, is registered in its OWN flat group directly
 // below with its own no-store middleware, because it delivers key material and
 // every response it can produce must carry Cache-Control: no-store — including
 // the arms the throttle and the auth middleware answer before the handler runs.
+// The last two, POST /v1/sync/snapshots and GET /v1/sync/snapshots/{id}/records,
+// are the atomic corpus snapshot pair, registered in their own flat no-store
+// groups for the same reason: the snapshot carries sealed corpus ciphertext,
+// and every response it can produce must carry Cache-Control: no-store.
 //
 // The first five are the fourth group behind RequireDeviceToken (the sixth is
 // routeControl) and the first whose collaborator holds ciphertext and nothing
@@ -382,7 +387,7 @@ func (s *Server) routeSettings(r chi.Router) {
 // would find no key, and TestEveryProtectedRouteHasADeclaredScope would fail
 // the leaf rather than the table.
 //
-// THE SIX LEAVES WIDENED, NOT NARROWED, and the reason is on the credential
+// THE EIGHT LEAVES WIDENED, NOT NARROWED, and the reason is on the credential
 // side rather than the requirement side: each key in scope_resolver.go's
 // routeScopes now names a two-member set, device or sync, so a device holding
 // EITHER value passes and every device minted today keeps passing. A
@@ -394,7 +399,7 @@ func (s *Server) routeSettings(r chi.Router) {
 // headings are "## Why this reopens ADR 0002", "## Considered options",
 // "## Consequences" and "## Supersedes" — and Decision 12 is ADR 0006's, at
 // docs/decisions/0006-settings-sync.md:151.) A device minted lever:sync-only
-// passes these six leaves and is refused on the other eleven keys, which is
+// passes these eight leaves and is refused on the other thirteen keys, which is
 // ADR 0014's "What this decision does NOT close" and not an oversight of this
 // card.
 func (s *Server) routeSync(r chi.Router) {
@@ -436,6 +441,45 @@ func (s *Server) routeSync(r chi.Router) {
 			s.requireDeviceToken(),
 		)
 		r.Get("/v1/sync/vault/key", s.handleGetVaultKey)
+	})
+
+	// THE TWO SNAPSHOT LEAVES EACH GET THEIR OWN FLAT NO-STORE GROUP, on
+	// vaultKeyNoStoreMiddleware's stated reason: the snapshot carries sealed
+	// corpus ciphertext, and EVERY response it can produce — the 200, the 404
+	// for an unknown/foreign/replaced snapshot, and every arm the throttle and
+	// the auth middleware answer before the handler runs — must carry
+	// Cache-Control: no-store. The middleware order below is load-bearing:
+	//
+	//	no-store → throttle → device auth → handler
+	//
+	// snapshotNoStoreMiddleware is listed FIRST so it is the outermost
+	// middleware and its header is already on the response writer when the
+	// throttle or the auth middleware writes their own status. Mounting no-store
+	// with r.Use on the EXISTING sync group instead would silently give every
+	// sibling route the same header, which is a change to routes that never
+	// carried corpus material; the separate flat groups are the shape that gets
+	// the policy right without touching the siblings.
+	//
+	// THE LEAVES ARE FLAT, not r.Route("/v1/sync/snapshots", …): scope_resolver.go's
+	// key is a chi.Walk pattern and only the flat form makes it match — a nested
+	// group would report "/v1/sync/snapshots/" and "/v1/sync/snapshots/{id}/records/"
+	// patterns that are not table keys, and every leaf would answer 503 to every
+	// caller while holding a perfectly valid token.
+	r.Group(func(r chi.Router) {
+		r.Use(
+			snapshotNoStoreMiddleware,
+			chimw.ThrottleBacklog(apiThrottle, apiThrottleBacklog, apiThrottleBacklogTimeout),
+			s.requireDeviceToken(),
+		)
+		r.Post("/v1/sync/snapshots", s.handleCreateSyncSnapshot)
+	})
+	r.Group(func(r chi.Router) {
+		r.Use(
+			snapshotNoStoreMiddleware,
+			chimw.ThrottleBacklog(apiThrottle, apiThrottleBacklog, apiThrottleBacklogTimeout),
+			s.requireDeviceToken(),
+		)
+		r.Get("/v1/sync/snapshots/{id}/records", s.handleReadSyncSnapshotPage)
 	})
 }
 
