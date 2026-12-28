@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -102,6 +103,26 @@ func readSnapshotRecords(ctx context.Context, t *testing.T, pg *PG, userID, snap
 		t.Fatalf("iterate snapshot records: %v", err)
 	}
 	return out
+}
+
+// TestSnapshotCreationUsesADedicatedSingleConnectionPool pins the database-work
+// boundary: whole-corpus creation must not consume one of the shared pool's ten
+// connections while other tenants and the notification queue need capacity.
+func TestSnapshotCreationUsesADedicatedSingleConnectionPool(t *testing.T) {
+	pg := openLivePG(t)
+	if pg.snapshotPool == nil {
+		t.Fatal("Open() returned a PG without a snapshot pool")
+	}
+	if got := pg.snapshotPool.Config().MaxConns; got != 1 {
+		t.Errorf("snapshot pool MaxConns = %d, want exactly 1", got)
+	}
+	if got := pg.pool.Config().MaxConns; got != poolConfig().MaxConns {
+		t.Errorf("shared pool MaxConns = %d, want the normal pool ceiling %d", got, poolConfig().MaxConns)
+	}
+	if pg.snapshotPool.Config().ConnConfig.RuntimeParams["statement_timeout"] !=
+		pg.pool.Config().ConnConfig.RuntimeParams["statement_timeout"] {
+		t.Error("snapshot pool did not inherit the shared pool's statement_timeout")
+	}
 }
 
 // TestCreateSnapshotOnAnEmptyCorpus pins the no-sequence-row case: a user who
@@ -610,25 +631,14 @@ func TestReadSnapshotPageMixedRowAndByteCaps(t *testing.T) {
 
 // TestReadSnapshotPageSeesOneConsistentViewAcrossAReplacement pins the
 // consistency half of the page read: metadata and records are read in ONE
-// REPEATABLE READ transaction, so a snapshot replacement committed while the
-// page read is in flight cannot tear the page. The test starts the page read
-// on one connection, then commits a replacement on a SECOND connection while
-// the page read is in flight. Under RepeatableRead the page's MVCC view was
-// established at BeginTx, so the replacement commit is invisible to it: the
-// page returns the old snapshot's metadata AND its records, or answers
-// ErrSnapshotNotFound if its view postdates the replacement. A read-committed
-// page transaction would let the records query see the replacement's deletes
-// and return zero records under the old metadata — the torn read this test
-// refuses.
-//
-// The synchronization is a start barrier, not a mid-transaction pause: the
-// reader goroutine signals that it is about to call ReadSyncSnapshotPage, the
-// main goroutine commits the replacement on the second connection, and the
-// reader proceeds. Because the page transaction begins when the reader calls
-// ReadSyncSnapshotPage, the replacement commit races with the transaction's
-// view establishment. The assertion accepts either consistent outcome — the
-// old snapshot's page, or ErrSnapshotNotFound — and rejects a torn page (old
-// metadata with the replacement's deleted records).
+// REPEATABLE READ transaction, so a snapshot replacement committed between
+// those two statements cannot tear the page. The integration-only hook pauses
+// the real page transaction after its metadata query; the replacer commits on
+// a second connection during that pause, then the records query resumes. Under
+// RepeatableRead the replacement is invisible to the page's established view,
+// so the page returns the old snapshot's metadata and records together. A
+// read-committed transaction would instead see the replacement's deletes and
+// return an empty record set under the old metadata.
 func TestReadSnapshotPageSeesOneConsistentViewAcrossAReplacement(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
@@ -643,57 +653,50 @@ func TestReadSnapshotPageSeesOneConsistentViewAcrossAReplacement(t *testing.T) {
 		t.Fatalf("the first CreateSyncSnapshot returned an error: %v", err)
 	}
 
-	// A second PG handle on the SAME database gives the replacer its own
-	// connection pool, so the replacement really commits on another connection
-	// while the page read is in flight.
 	other := secondConnectionToLiveSchema(t)
-
-	started := make(chan struct{})
+	metadataRead := make(chan struct{})
+	proceedToRecords := make(chan struct{})
+	var proceedOnce sync.Once
+	releaseReader := func() {
+		proceedOnce.Do(func() { close(proceedToRecords) })
+	}
+	t.Cleanup(releaseReader)
 	pageResult := make(chan struct {
 		page SyncSnapshotPage
 		err  error
 	}, 1)
-
 	go func() {
-		// Signal that the reader is about to begin the page transaction, so
-		// the replacer can commit while the page read is in flight.
-		close(started)
-		page, err := pg.ReadSyncSnapshotPage(ctx, user, oldMeta.SnapshotID, 0)
+		page, err := pg.readSyncSnapshotPage(ctx, user, oldMeta.SnapshotID, 0, func() {
+			close(metadataRead)
+			<-proceedToRecords
+		})
 		pageResult <- struct {
 			page SyncSnapshotPage
 			err  error
 		}{page, err}
 	}()
 
-	<-started
-	// The replacer commits a NEW snapshot on the second connection while the
-	// page read is in flight. Under one RepeatableRead MVCC view this cannot
-	// tear the page: the page's metadata and records either both predate the
-	// replacement or the page answers ErrSnapshotNotFound.
+	<-metadataRead
 	if _, err := other.CreateSyncSnapshot(ctx, user); err != nil {
+		releaseReader()
 		t.Fatalf("the replacement CreateSyncSnapshot on the second connection returned an error: %v", err)
 	}
+	releaseReader()
 
 	res := <-pageResult
 	if res.err != nil {
-		// ErrSnapshotNotFound is the honest answer when the page's view
-		// postdates the replacement: the old snapshot id no longer exists.
-		if !errors.Is(res.err, ErrSnapshotNotFound) {
-			t.Fatalf("the page read returned %v, want nil or ErrSnapshotNotFound", res.err)
-		}
-		return
+		t.Fatalf("the in-flight page read returned %v, want the old snapshot's consistent page", res.err)
 	}
-	// A successful page must be CONSISTENT: its metadata is the old snapshot's
-	// (the only snapshot the reader could have seen) and its records are the
-	// old snapshot's records — never an empty set under old metadata, which is
-	// the torn read the read-committed Begin allowed.
 	if res.page.Meta.SnapshotID != oldMeta.SnapshotID {
-		t.Errorf("the page's metadata snapshot_id = %q, want the old snapshot %q: a successful page "+
-			"must carry one snapshot's metadata and records", res.page.Meta.SnapshotID, oldMeta.SnapshotID)
+		t.Errorf("the page's metadata snapshot_id = %q, want the old snapshot %q", res.page.Meta.SnapshotID, oldMeta.SnapshotID)
 	}
 	if len(res.page.Records) != 2 {
-		t.Errorf("the page returned %d records under the old snapshot's metadata, want 2: a torn read "+
-			"(old metadata with the replacement's deleted records) must not be possible", len(res.page.Records))
+		t.Errorf("the page returned %d records under the old snapshot's metadata, want 2: a torn read", len(res.page.Records))
+	}
+	for _, record := range res.page.Records {
+		if record.RecordID != "r1" && record.RecordID != "r2" {
+			t.Errorf("the page returned record %q, want only the old snapshot's r1 and r2", record.RecordID)
+		}
 	}
 }
 

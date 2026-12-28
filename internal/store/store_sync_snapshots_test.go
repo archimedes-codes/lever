@@ -366,18 +366,25 @@ func TestSnapshotMethodShapesArePinned(t *testing.T) {
 // pool's default Begin anywhere in its body.
 func TestSnapshotPageReadUsesOneRepeatableReadView(t *testing.T) {
 	src := storeSyncSnapshotsSourceText(t)
-	pageStart := strings.Index(src, "func (p *PG) ReadSyncSnapshotPage")
-	if pageStart < 0 {
-		t.Fatal("store_sync_snapshots.go no longer declares ReadSyncSnapshotPage")
+	pageBody, ok := funcBody(src, "func (p *PG) readSyncSnapshotPage(")
+	if !ok {
+		t.Fatal("store_sync_snapshots.go no longer declares the internal page-read implementation")
 	}
-	pageBody := src[pageStart:]
 	if !strings.Contains(pageBody, "p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})") {
-		t.Error("ReadSyncSnapshotPage must begin one pgx.RepeatableRead transaction for metadata AND " +
+		t.Error("the page read must begin one pgx.RepeatableRead transaction for metadata AND " +
 			"records, so both statements see one consistent MVCC view")
 	}
 	if strings.Contains(pageBody, "p.pool.Begin(ctx)") {
-		t.Error("ReadSyncSnapshotPage still uses the pool's default read-committed Begin: metadata and " +
+		t.Error("the page read still uses the pool's default read-committed Begin: metadata and " +
 			"records could see different snapshot replacements")
+	}
+	beginAt := strings.Index(pageBody, "p.pool.BeginTx(")
+	if beginAt < 0 {
+		t.Fatal("the page read does not begin a transaction")
+	}
+	optionsAt := strings.Index(pageBody[beginAt:], "pgx.TxOptions{IsoLevel: pgx.RepeatableRead}")
+	if optionsAt < 0 {
+		t.Error("the page read's BeginTx does not explicitly select pgx.RepeatableRead")
 	}
 }
 

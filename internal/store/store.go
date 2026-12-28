@@ -100,13 +100,18 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (Store, e
 	if err != nil {
 		return nil, err
 	}
+	snapshotPool, err := openSnapshotPool(ctx, pool)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
 	if logger != nil {
 		logger.Info("store: connected to postgres", "driver", "postgres")
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &PG{pool: pool, logger: logger}, nil
+	return &PG{pool: pool, snapshotPool: snapshotPool, logger: logger}, nil
 }
 
 // poolConfig returns the pool tuning lever uses: how many connections may exist,
@@ -189,6 +194,24 @@ func openPool(ctx context.Context, databaseURL string, statementTimeout time.Dur
 	return pool, nil
 }
 
+// openSnapshotPool clones the configured pool with one connection. Whole-
+// corpus snapshot creation scans and rewrites the owner's corpus in one
+// transaction; it must not consume one of the shared pool's ten connections
+// while other tenants and the notification queue need capacity.
+func openSnapshotPool(ctx context.Context, pool *pgxpool.Pool) (*pgxpool.Pool, error) {
+	cfg := pool.Config().Copy()
+	cfg.MaxConns = 1
+	snapshotPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("store: create snapshot database pool: %w", redactURLErr(err))
+	}
+	if err := snapshotPool.Ping(ctx); err != nil {
+		snapshotPool.Close()
+		return nil, fmt.Errorf("store: ping snapshot database: %w", redactURLErr(err))
+	}
+	return snapshotPool, nil
+}
+
 // applyStatementTimeout sets statement_timeout on a parsed pool config. It is a
 // FUNCTION rather than a block inside openPool for one reason: openPool needs a
 // real database and therefore an integration test, while this decision does not,
@@ -259,7 +282,8 @@ func applyStatementTimeout(cfg *pgxpool.Config, d time.Duration) error {
 
 // PG is the PostgreSQL Store over a pgxpool.
 type PG struct {
-	pool *pgxpool.Pool
+	pool         *pgxpool.Pool
+	snapshotPool *pgxpool.Pool
 
 	// logger is where best-effort database failures get reported — the last_used_at
 	// touch on the auth path, which fails open and must still be visible somewhere.
@@ -304,6 +328,9 @@ func (p *PG) Driver() string {
 func (p *PG) Close() {
 	if p.pool != nil {
 		p.pool.Close()
+	}
+	if p.snapshotPool != nil {
+		p.snapshotPool.Close()
 	}
 }
 

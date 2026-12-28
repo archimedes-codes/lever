@@ -249,11 +249,15 @@ var ErrSnapshotNotFound = fmt.Errorf("store: sync snapshot not found")
 // snapshot id is named in any error's text: the wraps carry the operation name
 // only, per the sync store's no-leak discipline.
 func (p *PG) CreateSyncSnapshot(ctx context.Context, userID string) (SyncSnapshotMeta, error) {
-	if p.pool == nil {
+	pool := p.snapshotPool
+	if pool == nil {
+		pool = p.pool
+	}
+	if pool == nil {
 		return SyncSnapshotMeta{}, fmt.Errorf("store: create sync snapshot: %w", ErrDisabled)
 	}
 
-	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return SyncSnapshotMeta{}, fmt.Errorf("store: begin sync snapshot: %w", err)
 	}
@@ -412,6 +416,13 @@ func (p *PG) CreateSyncSnapshot(ctx context.Context, userID string) (SyncSnapsho
 // Returns ErrDisabled when no pool exists. No payload byte, record id or
 // snapshot id is named in any error's text.
 func (p *PG) ReadSyncSnapshotPage(ctx context.Context, userID, snapshotID string, afterOrdinal int64) (SyncSnapshotPage, error) {
+	return p.readSyncSnapshotPage(ctx, userID, snapshotID, afterOrdinal, nil)
+}
+
+// readSyncSnapshotPage is the internal page-read implementation. afterMeta is
+// nil in production; the integration test supplies a barrier to pause between
+// the metadata and records statements without changing the public API.
+func (p *PG) readSyncSnapshotPage(ctx context.Context, userID, snapshotID string, afterOrdinal int64, afterMeta func()) (SyncSnapshotPage, error) {
 	if p.pool == nil {
 		return SyncSnapshotPage{}, fmt.Errorf("store: read sync snapshot page: %w", ErrDisabled)
 	}
@@ -440,6 +451,9 @@ func (p *PG) ReadSyncSnapshotPage(ctx context.Context, userID, snapshotID string
 	}
 	if err != nil {
 		return SyncSnapshotPage{}, fmt.Errorf("store: read sync snapshot meta: %w", err)
+	}
+	if afterMeta != nil {
+		afterMeta()
 	}
 
 	// THE RECORDS READ, with one row of over-fetch so has_more comes from the
