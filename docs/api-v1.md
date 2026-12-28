@@ -151,7 +151,7 @@ status alone. The collaborator was configured and reached, and it returned an er
   the same synchronous ambiguity and writes no queue row.
 - **Control failure:** `POST /v1/control/commands` records the command in the ledger before the
   write to a Target stream that EXISTED fails (today: its queue is full), so the body says so and a
-  retry of that KEY is a replay rather than a second execution (section 18). **It is NOT a 202**:
+  retry of that KEY is a replay rather than a second execution (section 20). **It is NOT a 202**:
   202 on this route means "recorded, and no stream was open to write to", which is a different fact
   from "a stream was there and the write failed" —
   `TestControlCommandToAnUnreadableStreamIsA502AndNotA202` is the pin.
@@ -1085,7 +1085,7 @@ at the JSON boundary too.
 | Status | Body | When |
 | --- | --- | --- |
 | **200 OK** | the four-key metadata above | the snapshot was sealed and committed |
-| **401 Unauthorized** | `{"error":"a device token is required"}` | no bearer token (the middleware's gate) |
+| **401 Unauthorized** | `{"error":"missing bearer token"}` | no bearer token (the middleware's gate) |
 | **403 Forbidden** | `{"error":"the device has no user, so it cannot sync records"}` | the device is authenticated but has NO OWNER |
 | **500 Internal Server Error** | `{"error":"the sync records could not be read or written"}` | a driver failure or a cancelled context. **Never a 401** — a store outage must not blame the device. The log line carries the error's TYPE and not its text, because a pgx error can carry a bound parameter and on this route that parameter is sealed corpus ciphertext |
 | **503 Service Unavailable** | `{"error":"sync is unavailable: no database (LEVER_DATABASE_URL) is configured"}` | `Deps.Sync` is nil, answered as the handler's FIRST statement, before any input is read |
@@ -1157,7 +1157,7 @@ the accumulated records and comparing it with `digest` and `record_count`.
 | --- | --- | --- |
 | **200 OK** | the seven-key page above | one bounded page was read |
 | **400 Bad Request** | `{"error":"after_ordinal must be a non-negative integer"}` | the cursor is not an integer, is negative, or is present but empty; the value is never echoed |
-| **401 Unauthorized** | `{"error":"a device token is required"}` | no bearer token |
+| **401 Unauthorized** | `{"error":"missing bearer token"}` | no bearer token |
 | **403 Forbidden** | `{"error":"the device has no user, so it cannot sync records"}` | the device is authenticated but has NO OWNER |
 | **404 Not Found** | `{"error":"the sync snapshot was not found"}` | the snapshot id is **unknown, belongs to another owner, or was replaced** — ONE answer for all three, so the route cannot enumerate another tenant's snapshots. A replaced snapshot mid-download means the desktop discards its staging and retries only by creating a fresh snapshot, always before any local mutation |
 | **500 Internal Server Error** | `{"error":"the sync records could not be read or written"}` | a driver failure or a cancelled context. **Never a 401, never a 404** — a store outage must not read as "snapshot not found". The log line carries the error's TYPE and not its text |
@@ -1380,8 +1380,8 @@ without a breaking change. They are quoted here because the sections below lean 
 | **R4** | **At-most-once, keyed, never auto-retried.** Every command carries a client-issued id the stream echoes. Ordering across the two connections is lever's to guarantee, and **a Controller must not infer ordering from arrival** — a command POST and the event stream are separate TCP connections. | `internal/store/store_control.go` and `0010_control_commands.sql`: the key is recorded BEFORE the dispatch, so a crash between the two leaves a row with an `accepted_at` and no `delivered_at` — the **unknown** state, visible rather than re-runnable. |
 
 **The delivery guarantee is the OPPOSITE of the notification queue's, and the two status codes are
-where a reader meets the difference.** Section 12's queued route answers `202` for "queued, with
-bounded delivery attempts and a duplicate window on a worker crash" (ADR 0009). Section 13's probe
+where a reader meets the difference.** Section 14's queued route answers `202` for "queued, with
+bounded delivery attempts and a duplicate window on a worker crash" (ADR 0009). Section 15's probe
 never answers `202`: it sends synchronously and has no durable queue retry. These control routes
 answer `202` for "recorded, and nothing will deliver it" (R4), and the reason the two cannot share a
 semantics is ADR 0009's own: the producer→queue leg *can* be idempotent while the worker→channel leg
@@ -1763,7 +1763,7 @@ unacknowledged command is not a state — it is the absence of one.
 **What this route does NOT do, and each absence is settled rather than omitted:** no retry, no queue
 and no auto-replay of an undelivered command (R4); no decision round trip — `decision` is a VERB a
 Controller may send, and the route that carries a human's answer is section 22's; no per-route
-deadline, for section 17's reason; and no stream registry of its own, because step (5) reaches the one
+deadline, for section 20's reason; and no stream registry of its own, because step (5) reaches the one
 registry `Deps.Control.Streams` already is and that registry holds STREAMS ONLY — its count is
 `cmd/lever`'s shutdown number and it exposes no command counter, because the outstanding bound above
 is this handler's own.
@@ -1773,7 +1773,7 @@ is this handler's own.
 ## 21. `GET /v1/control/commands/recent`
 
 The audit read: the caller's ledger, newest first, **metadata only**. It is the read half of section
-18's write and it returns exactly the five keys section 18 documents, per row, under an envelope:
+20's write and it returns exactly the five keys section 20 documents, per row, under an envelope:
 
 ```json
 {"commands":[{"command_id":"cmd-7f3a","verb":"prompt","accepted_at":"2026-12-14T09:30:00Z",
@@ -1798,11 +1798,11 @@ REFUSED.
 | Status | Body | When |
 | --- | --- | --- |
 | **200 OK** | the two keys above | The caller's rows. `{"commands":[],"limit":100}` for an owner with none is a successful answer and not a 404. `TestControlRecentCommandsReturnsMetadataAndOnlyTheCallersOwn` pins the shape and the scoping. |
-| **400 Bad Request** | `{"error":"the \"limit\" query parameter must be a positive integer"}` | As section 17, with this route's own ceiling. |
+| **400 Bad Request** | `{"error":"the \"limit\" query parameter must be a positive integer"}` | As section 19, with this route's own ceiling. |
 | **401 Unauthorized** | the middleware's | As elsewhere. |
-| **403 Forbidden** | `{"error":"the device has no user, so it cannot command anything"}` | An unowned device, as on section 18 — the same constant, because it is the same fact. |
+| **403 Forbidden** | `{"error":"the device has no user, so it cannot command anything"}` | An unowned device, as on section 20 — the same constant, because it is the same fact. |
 | **500 Internal Server Error** | `{"error":"the command could not be recorded"}` | The ledger read failed. The message is section 20's rather than a new one, because it is one constant per failure fact on this surface; the log subject differs (`control: command ledger failed`). |
-| **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | Two paths, as section 18: the surface is not ready, or the ledger answered `store.ErrDisabled`. |
+| **503 Service Unavailable** | `{"error":"control is unavailable: no control surface is configured"}` | Two paths, as section 20: the surface is not ready, or the ledger answered `store.ErrDisabled`. |
 
 **There is no retention policy, no sweeper and no purge on this table.** The only removal the schema
 does on its own is the cascade when the human, the Target or the Controller row is deleted — all
@@ -1897,7 +1897,7 @@ There is no merge, no field-level write, no idempotency key and no last-writer-w
   on a different table, and reading this section as covering them is the mistake to avoid.
 - **The seven control routes do NOT share it either, and they answer the question with a KEY rather
   than a validator.** A command carries a client-issued `command_id` and a retry of the same key with
-  the same content returns the recorded row (section 18), so the idempotency question on that surface
+  the same content returns the recorded row (section 20), so the idempotency question on that surface
   is answered by the caller's own key and not by a version. **The last bullet below is about
   `/v1/settings` alone and must not be read as covering the control surface**: "no idempotency key"
   is true of the settings document and false of `POST /v1/control/commands`, which has one by design.
@@ -2031,10 +2031,12 @@ control surface's. Read a bullet as covering only the surface it names.
   — so a reader must not conclude the two are one feature, that the settings document is a sync
   record, or that a settings version is a sync version. They are separate documents, separate version
   spaces and separate tables, and one can change without the other.
-- **The sync routes answer no 404; the metadata GET is key-free, the vault PUT stores a wrap, and the
+- **The sync record, manifest, and vault routes answer no 404; the metadata GET is key-free, the vault PUT stores a wrap, and the
   key-delivery route deliberately returns that wrap with `no-store`.** "You have nothing yet" is a 200 with an empty
   page, an empty manifest array or `has_vault_key:false`, never a failure status; and no route here
   reads a master key, which is why their 503 names one cause and not the two the settings 503 names.
+  The ONE exception is the snapshot page route (section 13), which answers 404 for an unknown, foreign,
+  or replaced snapshot id — that 404 is the replaced-snapshot signal a client must honour.
 - **Two bounds exist on these routes and neither is a quota, because there is still no per-user
   limit.** A push carries at most 4 MiB of body AND at most 4,096 records — the second is the one that
   bounds the statements inside one transaction, and crossing it is a **400, not a 413** — while a

@@ -610,24 +610,25 @@ func TestReadSnapshotPageMixedRowAndByteCaps(t *testing.T) {
 
 // TestReadSnapshotPageSeesOneConsistentViewAcrossAReplacement pins the
 // consistency half of the page read: metadata and records are read in ONE
-// REPEATABLE READ transaction, so a snapshot replacement committed between the
-// metadata read and the records read cannot tear the page. The test drives the
-// replacement from a SECOND connection with a barrier: the replacer waits until
-// the page reader has begun its transaction, then creates a new snapshot and
-// commits. Under the old read-committed Begin the page could read the OLD
-// metadata and the NEW (deleted) records — or any mixture; under the
-// RepeatableRead view both statements see the SAME snapshot, and a page that
-// started before the replacement either returns the old snapshot's page
-// consistently or answers ErrSnapshotNotFound, never a torn read.
+// REPEATABLE READ transaction, so a snapshot replacement committed while the
+// page read is in flight cannot tear the page. The test starts the page read
+// on one connection, then commits a replacement on a SECOND connection while
+// the page read is in flight. Under RepeatableRead the page's MVCC view was
+// established at BeginTx, so the replacement commit is invisible to it: the
+// page returns the old snapshot's metadata AND its records, or answers
+// ErrSnapshotNotFound if its view postdates the replacement. A read-committed
+// page transaction would let the records query see the replacement's deletes
+// and return zero records under the old metadata — the torn read this test
+// refuses.
 //
-// THE BARRIER IS THE READER'S OWN TRANSACTION, not a sleep: the reader signals
-// that its BeginTx has returned, the replacer commits on a second connection,
-// and the reader then issues the records query. Because the reader's view was
-// established at BeginTx (RepeatableRead), the replacement commit is invisible
-// to it — the page returns the old snapshot's metadata AND its records, which
-// is exactly the consistency the finding required. A read-committed Begin would
-// let the records query see the replacement's deletes and return zero records
-// under the old metadata — the torn read this test refuses.
+// The synchronization is a start barrier, not a mid-transaction pause: the
+// reader goroutine signals that it is about to call ReadSyncSnapshotPage, the
+// main goroutine commits the replacement on the second connection, and the
+// reader proceeds. Because the page transaction begins when the reader calls
+// ReadSyncSnapshotPage, the replacement commit races with the transaction's
+// view establishment. The assertion accepts either consistent outcome — the
+// old snapshot's page, or ErrSnapshotNotFound — and rejects a torn page (old
+// metadata with the replacement's deleted records).
 func TestReadSnapshotPageSeesOneConsistentViewAcrossAReplacement(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
@@ -648,17 +649,15 @@ func TestReadSnapshotPageSeesOneConsistentViewAcrossAReplacement(t *testing.T) {
 	other := secondConnectionToLiveSchema(t)
 
 	started := make(chan struct{})
-	proceed := make(chan struct{})
 	pageResult := make(chan struct {
 		page SyncSnapshotPage
 		err  error
 	}, 1)
 
 	go func() {
-		// Begin the page transaction FIRST and signal, so the replacer cannot
-		// commit before the reader's MVCC view is established.
+		// Signal that the reader is about to begin the page transaction, so
+		// the replacer can commit while the page read is in flight.
 		close(started)
-		<-proceed
 		page, err := pg.ReadSyncSnapshotPage(ctx, user, oldMeta.SnapshotID, 0)
 		pageResult <- struct {
 			page SyncSnapshotPage
@@ -667,14 +666,13 @@ func TestReadSnapshotPageSeesOneConsistentViewAcrossAReplacement(t *testing.T) {
 	}()
 
 	<-started
-	// The replacer commits a NEW snapshot on the second connection. Under one
-	// MVCC view this cannot tear the in-flight page: the page's metadata and
-	// records either both predate the replacement or the page answers
-	// ErrSnapshotNotFound.
+	// The replacer commits a NEW snapshot on the second connection while the
+	// page read is in flight. Under one RepeatableRead MVCC view this cannot
+	// tear the page: the page's metadata and records either both predate the
+	// replacement or the page answers ErrSnapshotNotFound.
 	if _, err := other.CreateSyncSnapshot(ctx, user); err != nil {
 		t.Fatalf("the replacement CreateSyncSnapshot on the second connection returned an error: %v", err)
 	}
-	close(proceed)
 
 	res := <-pageResult
 	if res.err != nil {
@@ -1002,16 +1000,26 @@ func TestPushCommittingDuringSnapshotCreation(t *testing.T) {
 // because the page reads from snapshot storage, not from sync_records. The push
 // changes the source corpus; the snapshot is sealed. The test uses a barrier on
 // a second connection, not a timing sleep.
+//
+// The fixture carries more than maxSyncSnapshotPageRows records so the first
+// page reports HasMore=true: with only three records everything fits on page
+// one, HasMore is false, and the pagination loop never calls
+// ReadSyncSnapshotPage after the push — the very case this test pins.
 func TestPushCommittingDuringPageReads(t *testing.T) {
 	pg := openLivePG(t)
 	ctx := t.Context()
 	user := syncTestUser(ctx, t, pg, "snap-push-during-read").ID
 
-	snapshotCorpus(ctx, t, pg, user,
-		SyncRecordIn{RecordID: "r1", Payload: []byte("v1")},
-		SyncRecordIn{RecordID: "r2", Payload: []byte("v2")},
-		SyncRecordIn{RecordID: "r3", Payload: []byte("v3")},
-	)
+	// More than maxSyncSnapshotPageRows (256) records so page1.HasMore is
+	// true and the loop below actually reads another page after the push.
+	records := make([]SyncRecordIn, 0, maxSyncSnapshotPageRows+10)
+	for i := 0; i < maxSyncSnapshotPageRows+10; i++ {
+		records = append(records, SyncRecordIn{
+			RecordID: fmt.Sprintf("r%03d", i),
+			Payload:  []byte("v"),
+		})
+	}
+	snapshotCorpus(ctx, t, pg, user, records...)
 	meta, err := pg.CreateSyncSnapshot(ctx, user)
 	if err != nil {
 		t.Fatalf("CreateSyncSnapshot returned an error: %v", err)
@@ -1026,6 +1034,13 @@ func TestPushCommittingDuringPageReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the first page read returned an error: %v", err)
 	}
+	if !page1.HasMore {
+		t.Fatal("the first page reports has_more=false with more than maxSyncSnapshotPageRows records " +
+			"in the snapshot: the pagination loop below would never read another page after the push")
+	}
+	if len(page1.Records) != maxSyncSnapshotPageRows {
+		t.Errorf("the first page returned %d records, want exactly %d (the row cap)", len(page1.Records), maxSyncSnapshotPageRows)
+	}
 
 	_, err = other.UpsertSyncRecords(ctx, user, []SyncRecordIn{{RecordID: "during-read", Payload: []byte("d")}})
 	if err != nil {
@@ -1039,8 +1054,10 @@ func TestPushCommittingDuringPageReads(t *testing.T) {
 		seen[r.Ordinal] = true
 	}
 	cursor := page1.NextOrdinal
-	for pages := 0; page1.HasMore; pages++ {
-		if pages > 10 {
+	pagesRead := 0
+	for page1.HasMore {
+		pagesRead++
+		if pagesRead > 10 {
 			t.Fatal("the page loop did not terminate")
 		}
 		page1, err = pg.ReadSyncSnapshotPage(ctx, user, meta.SnapshotID, cursor)
@@ -1055,9 +1072,14 @@ func TestPushCommittingDuringPageReads(t *testing.T) {
 		}
 		cursor = page1.NextOrdinal
 	}
-	if len(seen) != 3 {
-		t.Errorf("the pages returned %d distinct ordinals, want 3: the sealed snapshot was not fully paged "+
-			"after a concurrent push", len(seen))
+	if pagesRead == 0 {
+		t.Error("the pagination loop never called ReadSyncSnapshotPage after the push: " +
+			"page1.HasMore was false, so the sealed-snapshot-after-push case was not exercised")
+	}
+	want := maxSyncSnapshotPageRows + 10
+	if len(seen) != want {
+		t.Errorf("the pages returned %d distinct ordinals, want %d: the sealed snapshot was not fully paged "+
+			"after a concurrent push", len(seen), want)
 	}
 
 	// The push is NOT in the sealed snapshot — it belongs to the next one.

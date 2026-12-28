@@ -358,20 +358,23 @@ func TestSnapshotMethodShapesArePinned(t *testing.T) {
 // consistency half: metadata and records are read in ONE pgx.RepeatableRead
 // transaction, never the pool's default read-committed Begin, so a snapshot
 // replacement between the two statements cannot tear the page. The pin reads
-// the REAL source file: the page method must begin with
+// the REAL source file and extracts ONLY the ReadSyncSnapshotPage method body:
+// CreateSyncSnapshot also uses pgx.RepeatableRead, so a file-wide search could
+// be satisfied by the create method even when the page method regresses to
+// read-committed. The page method must begin with
 // pgx.TxOptions{IsoLevel: pgx.RepeatableRead} and must not fall back to the
 // pool's default Begin anywhere in its body.
 func TestSnapshotPageReadUsesOneRepeatableReadView(t *testing.T) {
 	src := storeSyncSnapshotsSourceText(t)
-	if !strings.Contains(src, "p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})") {
-		t.Error("ReadSyncSnapshotPage must begin one pgx.RepeatableRead transaction for metadata AND " +
-			"records, so both statements see one consistent MVCC view")
-	}
 	pageStart := strings.Index(src, "func (p *PG) ReadSyncSnapshotPage")
 	if pageStart < 0 {
 		t.Fatal("store_sync_snapshots.go no longer declares ReadSyncSnapshotPage")
 	}
 	pageBody := src[pageStart:]
+	if !strings.Contains(pageBody, "p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})") {
+		t.Error("ReadSyncSnapshotPage must begin one pgx.RepeatableRead transaction for metadata AND " +
+			"records, so both statements see one consistent MVCC view")
+	}
 	if strings.Contains(pageBody, "p.pool.Begin(ctx)") {
 		t.Error("ReadSyncSnapshotPage still uses the pool's default read-committed Begin: metadata and " +
 			"records could see different snapshot replacements")
