@@ -13,10 +13,14 @@
 <td>{{if .LastUsedAt}}{{.LastUsedAt.Format "2006-01-02 15:04"}}{{else}}never{{end}}</td>
 {{if $.Presence}}<td>{{reachableCell $.Presence .ID $.Now}}</td>{{end}}
 <td>
+<details>
+<summary>Revoke</summary>
+<p>Revoking disconnects this installation. This cannot be undone.</p>
 <form method="post" action="{{$.BaseURL}}/devices/revoke">
 <input type="hidden" name="device_id" value="{{.ID}}">
 <button type="submit">Revoke</button>
 </form>
+</details>
 </td>
 </tr>
 {{end}}

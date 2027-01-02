@@ -441,12 +441,12 @@ func assertCellIsBlank(t *testing.T, body, deviceName string) {
 	if !strings.Contains(tail, "Revoke") {
 		t.Errorf("the row does not end with a revoke form, so the column read is not the Reachable one:\n%s", row)
 	}
-	// Cutting at the <form> leaves exactly the cells between Last used and the revoke,
-	// so a page with NO Reachable column at all leaves an empty string here and a page
-	// with a stale value in it does not. Both states are the assertion's, and neither
-	// is reached by an index.
-	beforeForm := strings.TrimSpace(strings.SplitN(tail, "<form", 2)[0])
-	reachable := strings.TrimSpace(strings.SplitN(beforeForm, "</td>", 2)[0])
+	// Cutting at the <details> element leaves exactly the cells between Last used
+	// and the revoke confirmation, so a page with NO Reachable column at all leaves
+	// an empty string here and a page with a stale value in it does not. Both states
+	// are the assertion's, and neither is reached by an index.
+	beforeDetails := strings.TrimSpace(strings.SplitN(tail, "<details", 2)[0])
+	reachable := strings.TrimSpace(strings.SplitN(beforeDetails, "</td>", 2)[0])
 	if reachable != "" {
 		t.Errorf("the row for %q renders %q in the Reachable cell, where a device with no live "+
 			"lease must render NOTHING rather than a stale value:\n%s", deviceName, reachable, row)
