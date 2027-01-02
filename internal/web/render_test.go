@@ -48,7 +48,7 @@ import (
 // pageData renders it as the empty string AND drops the whole column — the two
 // guards are not redundant, and this test is what would notice if one were removed.
 func TestEveryTemplateParses(t *testing.T) {
-	// THE FIVE PAGES, not the base: base.html is the layout every page is parsed
+	// THE SIX PAGES, not the base: base.html is the layout every page is parsed
 	// over, and parsing it alone leaves its {{template "content"}} undefined —
 	// which is the layout mechanism working, not a bug.
 	//
@@ -56,7 +56,7 @@ func TestEveryTemplateParses(t *testing.T) {
 	// from the day the settings page landed, and the list below is now the four.
 	// It went one short again when sync.html landed, which is the standing
 	// argument for deriving this list from the embed rather than typing it out.)
-	pages := []string{"login.html", "devices.html", "mint.html", "settings.html", "sync.html"}
+	pages := []string{"login.html", "devices.html", "mint.html", "settings.html", "sync.html", "overview.html"}
 	for _, page := range pages {
 		t.Run(page, func(t *testing.T) {
 			rendered, err := renderPage(page, pageData{})

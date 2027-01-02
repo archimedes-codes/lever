@@ -396,10 +396,10 @@ func NewRouter(cfg WebsiteConfig) http.Handler {
 	session := RequireHumanSession(cfg.Sessions, loginPath)
 	csrf := CrossOriginMiddleware(cfg.Protection)
 
-	// homePath is the landing page: the devices view for a signed-in human.
-	home := devicesHandler(cfg)
-	r.With(session).Get(homePath, home)
-	r.With(session).Get(devicesPath, home)
+	// homePath is the landing page: the dedicated overview for a signed-in human.
+	// GET /devices stays on devicesHandler.
+	r.With(session).Get(homePath, overviewHandler(cfg))
+	r.With(session).Get(devicesPath, devicesHandler(cfg))
 	r.With(session, csrf).Post(devicesPath+"/revoke", revokeDeviceHandler(cfg))
 	r.With(session).Get(mintPath, mintHandler(cfg))
 	r.With(session, csrf).Post(mintPath, mintHandler(cfg))

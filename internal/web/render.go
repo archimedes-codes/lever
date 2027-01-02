@@ -171,6 +171,16 @@ type pageData struct {
 	// sync_view.go's header is why, and the sealed blobs reach the browser through
 	// the export route rather than through this field.
 	Sync *SyncManifest
+	// OverviewPresenceUnavailable marks the overview's presence section as
+	// unavailable: the PresenceReader is nil or its read failed. The overview
+	// template renders an explicit "unavailable" card instead of the section.
+	OverviewPresenceUnavailable bool
+	// OverviewSettingsUnavailable marks the overview's settings section as
+	// unavailable, for the same reason.
+	OverviewSettingsUnavailable bool
+	// OverviewSyncUnavailable marks the overview's sync section as unavailable,
+	// for the same reason.
+	OverviewSyncUnavailable bool
 	// Code is the plaintext pairing code, rendered ONCE on the mint page and
 	// never persisted. Empty when no code has been minted this request.
 	Code string

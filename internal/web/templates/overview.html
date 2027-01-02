@@ -1,0 +1,58 @@
+{{define "title"}}overview{{end}}
+{{define "content"}}
+<h1>Overview</h1>
+{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+
+<section>
+<h2>Installations</h2>
+{{if .Devices}}
+<table>
+<thead><tr><th>Name</th><th>Paired</th><th>Last used</th>{{if .Presence}}<th>{{.ReachableHeading}}</th>{{end}}</tr></thead>
+<tbody>
+{{range .Devices}}
+<tr>
+<td>{{.Name}}</td>
+<td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td>
+<td>{{if .LastUsedAt}}{{.LastUsedAt.Format "2006-01-02 15:04"}}{{else}}never{{end}}</td>
+{{if $.Presence}}<td>{{reachableCell $.Presence .ID $.Now}}</td>{{end}}
+</tr>
+{{end}}
+</tbody>
+</table>
+{{else}}
+<p>No installations paired yet.</p>
+{{end}}
+{{if .OverviewPresenceUnavailable}}<p>Reachability unavailable right now.</p>{{end}}
+<p><a href="{{.BaseURL}}/mint">Pair a device</a></p>
+</section>
+
+<section>
+<h2>Settings</h2>
+{{if .OverviewSettingsUnavailable}}
+<p>Unavailable right now.</p>
+{{else}}
+{{if .Settings.HasSettings}}
+<p>Last synced {{.Settings.UpdatedAt.Format "2006-01-02 15:04"}} at version {{.Settings.Version}}.</p>
+{{else}}
+<p>Not synced yet.</p>
+{{end}}
+{{end}}
+</section>
+
+<section>
+<h2>Records</h2>
+{{if .OverviewSyncUnavailable}}
+<p>Unavailable right now.</p>
+{{else}}
+{{if .Sync}}
+{{if .Sync.Records}}
+<p>{{len .Sync.Records}} records, {{.Sync.TotalSize}} bytes sealed.</p>
+{{else}}
+<p>No records synced yet.</p>
+{{end}}
+{{else}}
+<p>Unavailable right now.</p>
+{{end}}
+{{end}}
+</section>
+{{end}}
