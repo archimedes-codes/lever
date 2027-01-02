@@ -250,7 +250,7 @@ func TestWebsiteRouteCountIsPinned(t *testing.T) {
 	//
 	// It counts METHOD+PATTERN pairs in the tree. homePath and devicesPath are TWO
 	// entries and not one: routes.go registers the landing page and the devices page
-	// as two lines over the same handler, and chi keeps both patterns — so a reader
+	// as two lines with separate handlers, and chi keeps both patterns — so a reader
 	// counting routes.go's registration lines gets the same number this does.
 	if len(got) != 16 {
 		t.Errorf("the website registers %d routes, want 16:\n%s", len(got), strings.Join(got, "\n"))
@@ -348,8 +348,8 @@ func registeredRoutes(t *testing.T) []string {
 	// served, and a nil would be a tree chi refuses to build.
 	//
 	// homePath and devicesPath are registered as two lines, exactly as routes.go does
-	// — the landing page and the devices page are the same view over devicesHandler.
-	// chi keeps both patterns in its tree, so the walk reports both.
+	// — the landing page uses the dedicated overview handler, while the devices page
+	// uses devicesHandler. Chi keeps both patterns in its tree, so the walk reports both.
 	noop := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
 	r.Get(homePath, noop)
 	r.Get(devicesPath, noop)

@@ -1,4 +1,4 @@
-// The dedicated current-data overview for GET /.
+// Package web provides the dedicated current-data overview for GET /.
 //
 // Task 2 of the management-console plan binds GET / to its own handler instead
 // of sharing devicesHandler with GET /devices. The two pages answer different
@@ -33,9 +33,6 @@ const (
 	overviewUnavailableMessage = "device management is unavailable: lever cannot read your devices right now"
 	// overviewInternalMessage is the catch-all on a device-list read failure.
 	overviewInternalMessage = "the device list could not be read"
-	// overviewSectionUnavailable is the card text for a section whose
-	// collaborator is nil or whose read failed.
-	overviewSectionUnavailable = "Unavailable right now."
 )
 
 // overviewHandler answers GET / with the signed-in human's current data.
