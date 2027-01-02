@@ -126,7 +126,7 @@ summary:focus-visible {
   cursor: pointer;
 }
 
-.console-error {
+.error {
   color: var(--console-accent);
 }
 

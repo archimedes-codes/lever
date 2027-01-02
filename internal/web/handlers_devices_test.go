@@ -391,6 +391,32 @@ func getDevicesStatus(t *testing.T, lister DeviceLister, presence PresenceReader
 	return rec.Code
 }
 
+// reachableCellValue returns the value in the row's Reachable cell. It is the
+// devices-page and overview-page helper for the same column: both rows place
+// that cell between Last used and the next cell, and the overview has no revoke
+// form. An absent Reachable cell returns an empty value, which is also the
+// expected value for a device without a live lease.
+func reachableCellValue(t *testing.T, body, deviceName string) string {
+	t.Helper()
+	row, ok := htmlRowContaining(body, deviceName)
+	if !ok {
+		t.Fatalf("the page dropped the row for %q entirely:\n%s", deviceName, body)
+	}
+	cells := strings.Split(row, "<td>")
+	if len(cells) < 4 {
+		t.Fatalf("the row for %q has %d cells, want name, paired, last used and reachability:\n%s",
+			deviceName, len(cells)-1, row)
+	}
+	lastUsed := strings.TrimSpace(strings.SplitN(cells[3], "</td>", 2)[0])
+	if lastUsed != "never" {
+		t.Fatalf("the row's Last used cell reads %q rather than \"never\", so the fixture is not the row being read:\n%s",
+			lastUsed, row)
+	}
+	tail := strings.Join(cells[4:], "")
+	beforeNextCell := strings.TrimSpace(strings.SplitN(tail, "</td>", 2)[0])
+	return strings.TrimSpace(beforeNextCell)
+}
+
 // assertCellIsBlank checks that the row for deviceName carries no reachability value:
 // the row is there, and the cell that would hold "in 45s" is empty.
 //

@@ -41,10 +41,11 @@ const (
 // internal/server's contract is one Content-Type for every route, the 404 and the
 // 405 included, and a browser-facing front door answers text/html. See ADR 0003.
 //
-// IT IS NOT THE PACKAGE'S WHOLE VOCABULARY ANY MORE, AND THE TWO ADDITIONS ARE
-// NAMED HERE SO THIS COMMENT CANNOT MISLEAD. Total sync added exactly two
-// non-HTML responses, and neither is a page:
+// IT IS NOT THE PACKAGE'S WHOLE VOCABULARY ANY MORE. Besides the JavaScript and
+// ciphertext responses named here, the console serves a text/css stylesheet.
+// None of those non-HTML responses is a page:
 //
+//   - text/css; charset=utf-8 — static/console.css, the console shell's stylesheet.
 //   - javascriptContentType (application/javascript; charset=utf-8) — the one
 //     same-origin .js asset, static/sync.js, which exists because the browser
 //     decrypts the records and `script-src 'self'` forbids doing that inline.
@@ -53,9 +54,7 @@ const (
 //
 // What did NOT change: no response is untyped, nothing here is JSON served as an
 // API (that stays internal/server's /v1 contract), and no plaintext body is ever
-// written. Both content types live in handlers_sync.go and both are pinned by
-// TestExportSetsContentDispositionAndJSONLinesContentType and
-// TestTheStaticAssetIsServedAndNothingElseIs.
+// written. All content types are pinned by the asset and sync tests.
 const htmlContentType = "text/html; charset=utf-8"
 
 // contextKeyHuman is the key a Human travels under. The type is unexported so

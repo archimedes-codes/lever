@@ -65,8 +65,7 @@ const (
 	devicesReachableHeading = "Reachable"
 )
 
-// devicesHandler answers GET /devices (and the home landing page) with the
-// signed-in human's devices.
+// devicesHandler answers GET /devices with the signed-in human's devices.
 //
 // The user id comes from HumanFrom, never from the request: the page is
 // self-scoped by construction, the same rule internal/server's device routes

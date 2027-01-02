@@ -84,26 +84,6 @@ func TestMintedCodePageCarriesSingleCodeDisplay(t *testing.T) {
 	}
 }
 
-// TestMintPageCarriesRevokeConfirmation pins that the devices page offers a
-// safe revoke confirmation using pure HTML.
-func TestMintPageCarriesRevokeConfirmation(t *testing.T) {
-	lister := newFakeDeviceLister("user-1",
-		Device{ID: "d-1", Name: "work-laptop", CreatedAt: deviceTime()},
-	)
-	router, cookie := devicesRouter(t, lister, nil, "user-1")
-	req := httptest.NewRequest(http.MethodGet, devicesPath, nil)
-	req.AddCookie(cookie)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /devices = %d, want 200", rec.Code)
-	}
-	body := rec.Body.String()
-	if !strings.Contains(body, "<details>") && !strings.Contains(body, "<summary>") {
-		t.Errorf("the devices page carries no pure-HTML revoke confirmation:\n%s", body)
-	}
-}
-
 // TestMintPageKeepsHeadings pins that the existing h1 copy is preserved.
 func TestMintPageKeepsHeadings(t *testing.T) {
 	minter := newFakeMinter("lever_pair_once_only_code")

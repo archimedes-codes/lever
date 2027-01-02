@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // getSettings serves GET /settings and returns the recorder.
@@ -34,6 +35,29 @@ func TestSettingsPageExplainsMetadataOnly(t *testing.T) {
 	lower := strings.ToLower(body)
 	if !strings.Contains(lower, "metadata") {
 		t.Errorf("the page does not explain it shows metadata:\n%s", body)
+	}
+}
+
+// TestSettingsPageExplainsUTC pins the timestamp note and the actual UTC
+// rendering, including a non-UTC input.
+func TestSettingsPageExplainsUTC(t *testing.T) {
+	reader := newFakeSettingsReader()
+	reader.set("user-1", SettingsStatus{
+		HasSettings: true,
+		Version:     7,
+		UpdatedAt:   time.Date(2026, 1, 2, 4, 4, 5, 0, time.FixedZone("test", 3600)),
+	})
+	router, cookie, _ := settingsRouter(t, reader, "user-1")
+	rec := getSettings(t, router, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /settings = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "Times are shown in UTC") {
+		t.Errorf("the settings page has no UTC note:\n%s", body)
+	}
+	if !strings.Contains(body, "2026-01-02 03:04") {
+		t.Errorf("the settings timestamp is not rendered in UTC:\n%s", body)
 	}
 }
 

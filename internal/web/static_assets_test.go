@@ -38,6 +38,9 @@ func consoleRouter(t *testing.T, userID string) (http.Handler, *http.Cookie) {
 		Registry:   fixtureRegistry(t),
 		Sessions:   sessionsSvc,
 		Devices:    newFakeDeviceLister("user-1"),
+		Presence:   newFakePresenceReader(),
+		Settings:   newFakeSettingsReader(),
+		Sync:       newFakeSyncReader(),
 		Minter:     newFakeMinter("lever_pair_once_only_code"),
 		Protection: mustProtection(t),
 	})
@@ -166,10 +169,10 @@ func TestTheShellCarriesSemanticLandmarksAndTheAccountArea(t *testing.T) {
 // tests; every page the shell renders must be free of inline active content.
 func TestTheShellCarriesNoInlineActiveContent(t *testing.T) {
 	router, cookie := consoleRouter(t, "user-1")
-	for _, path := range []string{loginPath, devicesPath, mintPath, settingsPath, syncPath} {
+	for _, path := range []string{homePath, loginPath, devicesPath, mintPath, settingsPath, syncPath} {
 		rec := getConsole(t, router, cookie, path)
 		if rec.Code != http.StatusOK {
-			continue // the nil-collaborator 503 pages carry no shell markup
+			t.Fatalf("GET %s = %d, want 200 (body %q)", path, rec.Code, rec.Body.String())
 		}
 		body := rec.Body.String()
 		lower := strings.ToLower(body)

@@ -51,6 +51,22 @@ func getOverview(t *testing.T, router http.Handler, cookie *http.Cookie) *httpte
 	return rec
 }
 
+// overviewSection returns one section of the overview, delimited by its heading
+// and the next section. It makes a degradation assertion about the section the
+// reader means rather than about any matching text on the page.
+func overviewSection(t *testing.T, body, heading string) string {
+	t.Helper()
+	start := strings.Index(body, "<h2>"+heading+"</h2>")
+	if start < 0 {
+		t.Fatalf("the overview has no %q section:\n%s", heading, body)
+	}
+	section := body[start:]
+	if end := strings.Index(section, "<section>"); end >= 0 {
+		section = section[:end]
+	}
+	return section
+}
+
 // TestOverviewFirstUseRendersConnectAction pins the first-use state: no
 // devices, an explicit connect action, and "not yet" prose for the other
 // sections rather than a claim.
@@ -128,11 +144,17 @@ func TestOverviewDegradesNilCollaboratorsToUnavailableCards(t *testing.T) {
 		t.Fatalf("GET / = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "work-laptop") {
+	if !strings.Contains(overviewSection(t, body, "Installations"), "work-laptop") {
 		t.Errorf("the installations section did not render:\n%s", body)
 	}
-	if !strings.Contains(body, "Unavailable right now.") {
-		t.Errorf("the unavailable cards are missing:\n%s", body)
+	if !strings.Contains(overviewSection(t, body, "Installations"), "Reachability unavailable right now.") {
+		t.Errorf("the presence degradation is missing from the installations section:\n%s", body)
+	}
+	if !strings.Contains(overviewSection(t, body, "Settings"), "Unavailable right now.") {
+		t.Errorf("the settings degradation is missing:\n%s", body)
+	}
+	if !strings.Contains(overviewSection(t, body, "Records"), "Unavailable right now.") {
+		t.Errorf("the records degradation is missing:\n%s", body)
 	}
 }
 
@@ -155,11 +177,97 @@ func TestOverviewDegradesSectionReadErrorsToUnavailableCards(t *testing.T) {
 		t.Fatalf("GET / = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "work-laptop") {
+	if !strings.Contains(overviewSection(t, body, "Installations"), "work-laptop") {
 		t.Errorf("the installations section did not render:\n%s", body)
 	}
-	if !strings.Contains(body, "Unavailable right now.") {
-		t.Errorf("the unavailable cards are missing:\n%s", body)
+	if !strings.Contains(overviewSection(t, body, "Installations"), "Reachability unavailable right now.") {
+		t.Errorf("the presence degradation is missing from the installations section:\n%s", body)
+	}
+	if !strings.Contains(overviewSection(t, body, "Settings"), "Unavailable right now.") {
+		t.Errorf("the settings degradation is missing:\n%s", body)
+	}
+	if !strings.Contains(overviewSection(t, body, "Records"), "Unavailable right now.") {
+		t.Errorf("the records degradation is missing:\n%s", body)
+	}
+}
+
+// TestOverviewLivePresenceRendersHeadingAndReachabilityCell pins the overview's
+// live-presence state: the Reachable heading is present and the device row
+// carries the same relative-time cell the devices page renders.
+func TestOverviewLivePresenceRendersHeadingAndReachabilityCell(t *testing.T) {
+	lister := newFakeDeviceLister("user-1",
+		Device{ID: "d-live", Name: "work-laptop", CreatedAt: deviceTime()},
+	)
+	presence := newFakePresenceReader()
+	presence.set("user-1", Presence{
+		DeviceID:  "d-live",
+		Name:      "work-laptop",
+		ExpiresAt: time.Now().Add(45 * time.Second),
+		Will:      "the laptop closed",
+	})
+
+	router, cookie := overviewRouter(t, lister, presence, nil, nil, "user-1")
+	rec := getOverview(t, router, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "<th>"+devicesReachableHeading+"</th>") {
+		t.Errorf("the overview does not carry the %q heading:\n%s", devicesReachableHeading, body)
+	}
+	row, ok := htmlRowContaining(body, "work-laptop")
+	if !ok {
+		t.Fatalf("the overview dropped the live device row:\n%s", body)
+	}
+	if got := reachableCellValue(t, body, "work-laptop"); !strings.HasPrefix(got, "in ") {
+		t.Errorf("the live device row has no reachability cell, got %q:\n%s", got, row)
+	}
+	if len(presence.queried) != 1 || presence.queried[0] != "user-1" {
+		t.Errorf("LiveForUser was asked about %+v, want [user-1]", presence.queried)
+	}
+}
+
+// TestOverviewIsScopedToTheSignedInOwner pins that GET / reads every section
+// for the caller and does not render another owner's devices or metadata.
+func TestOverviewIsScopedToTheSignedInOwner(t *testing.T) {
+	lister := newFakeDeviceLister("user-1",
+		Device{ID: "d-mine", Name: "work-laptop", CreatedAt: deviceTime()},
+	)
+	lister.devices["user-2"] = []Device{{ID: "d-theirs", Name: "someone-else", CreatedAt: deviceTime()}}
+	presence := newFakePresenceReader()
+	presence.set("user-1", Presence{DeviceID: "d-mine", Name: "work-laptop", ExpiresAt: time.Now().Add(time.Minute)})
+	presence.set("user-2", Presence{DeviceID: "d-theirs", Name: "someone-else", ExpiresAt: time.Now().Add(time.Minute)})
+	settings := newFakeSettingsReader()
+	settings.set("user-1", SettingsStatus{HasSettings: true, Version: 3, UpdatedAt: deviceTime()})
+	settings.set("user-2", SettingsStatus{HasSettings: true, Version: 9182, UpdatedAt: deviceTime()})
+	sync := newFakeSyncReader()
+	sync.setManifest("user-1", SyncRecordSummary{RecordID: "rec-mine", Version: 1, Size: 100, UpdatedAt: deviceTime()})
+	sync.setManifest("user-2", SyncRecordSummary{RecordID: "rec-theirs", Version: 9182, Size: 100, UpdatedAt: deviceTime()})
+
+	router, cookie := overviewRouter(t, lister, presence, settings, sync, "user-1")
+	rec := getOverview(t, router, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"work-laptop", "version 3", "1 records"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the overview does not carry the caller's %q:\n%s", want, body)
+		}
+	}
+	for _, unwanted := range []string{"someone-else", "d-theirs", "rec-theirs", "9182", "user-2"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("the overview leaked another owner's %q:\n%s", unwanted, body)
+		}
+	}
+	if len(presence.queried) != 1 || presence.queried[0] != "user-1" {
+		t.Errorf("LiveForUser was asked about %+v, want [user-1]", presence.queried)
+	}
+	if len(settings.resets) != 0 {
+		t.Errorf("GET / reset settings: %+v", settings.resets)
+	}
+	if len(sync.manifests) != 1 || sync.manifests[0] != "user-1" {
+		t.Errorf("SyncManifestFor was asked about %+v, want [user-1]", sync.manifests)
 	}
 }
 

@@ -61,10 +61,11 @@ func overviewHandler(cfg WebsiteConfig) http.HandlerFunc {
 		}
 
 		data := pageData{
-			Human:   human,
-			Devices: devices,
-			BaseURL: baseURLOf(r),
-			Now:     time.Now(),
+			Human:            human,
+			Devices:          devices,
+			BaseURL:          baseURLOf(r),
+			ReachableHeading: devicesReachableHeading,
+			Now:              time.Now(),
 		}
 
 		// Presence degrades to an unavailable card, never a whole-page failure.

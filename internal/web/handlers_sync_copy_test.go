@@ -58,6 +58,48 @@ func TestSyncPageExplainsNotBackupHistory(t *testing.T) {
 	}
 }
 
+// TestSyncPageExplainsTimeZoneAndKeyState pins the plain-language notes for
+// timestamps and the in-tab key lifecycle.
+func TestSyncPageExplainsTimeZoneAndKeyState(t *testing.T) {
+	reader := newFakeSyncReader()
+	reader.setManifest("user-1", SyncRecordSummary{RecordID: "rec-1", Version: 1, Size: 100, UpdatedAt: syncTime()})
+	reader.setVaultKey(SyncManifest{HasVaultKey: true, KDFParams: `{"iterations":600000}`, KDFVersion: 1, KDFSalt: "cw=="})
+	router, cookie, _ := syncRouter(t, reader, "user-1")
+	rec := getSync(t, router, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /sync = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"Times are shown in UTC",
+		"The key stays in this tab until you select Lock or reload the page",
+		"signing out does not clear it",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the sync page does not carry %q:\n%s", want, body)
+		}
+	}
+}
+
+// TestSyncPageExplainsTruncationAndExportLimit pins the two existing bounds:
+// the manifest displays at most 5,000 rows and one export accepts 500 ids.
+func TestSyncPageExplainsTruncationAndExportLimit(t *testing.T) {
+	reader := newFakeSyncReader()
+	reader.setManifest("user-1", SyncRecordSummary{RecordID: "rec-1", Version: 1, Size: 100, UpdatedAt: syncTime()})
+	reader.setTruncated(true)
+	router, cookie, _ := syncRouter(t, reader, "user-1")
+	rec := getSync(t, router, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /sync = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"showing the first 1 of more", "at most 5,000 records", "at most 500 records"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the sync page does not carry %q:\n%s", want, body)
+		}
+	}
+}
+
 // TestSyncPageKeepsExistingDOMIds pins that the sync.js DOM contract is
 // unchanged.
 func TestSyncPageKeepsExistingDOMIds(t *testing.T) {
