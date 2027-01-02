@@ -1,0 +1,147 @@
+/* Archimedes personal console stylesheet.
+ *
+ * Served from the embedded tree at /static/console.css. No inline style,
+ * no style= attribute and no inline event handler is permitted anywhere in
+ * the rendered pages under the existing Content-Security-Policy, so every
+ * visual rule of the console shell lives in this file.
+ *
+ * The sheet is deliberately small: it styles the shared shell (header,
+ * navigation, account area, main column), the form controls the existing
+ * pages already render, and the focus ring keyboard users need. It carries
+ * light and dark variants behind prefers-color-scheme and collapses the
+ * navigation to a single column on narrow screens.
+ */
+
+:root {
+  color-scheme: light dark;
+  --console-bg: #ffffff;
+  --console-fg: #1a1a1a;
+  --console-muted: #5c5c5c;
+  --console-accent: #0b5fff;
+  --console-border: #d4d4d4;
+  --console-surface: #f4f4f4;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --console-bg: #121212;
+    --console-fg: #e8e8e8;
+    --console-muted: #a8a8a8;
+    --console-accent: #7aa7ff;
+    --console-border: #3a3a3a;
+    --console-surface: #1e1e1e;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--console-bg);
+  color: var(--console-fg);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.5;
+}
+
+/* Visible focus for keyboard users, on every interactive element. */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+summary:focus-visible {
+  outline: 3px solid var(--console-accent);
+  outline-offset: 2px;
+}
+
+.console-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid var(--console-border);
+}
+
+.console-brand {
+  font-weight: 700;
+  color: var(--console-fg);
+  text-decoration: none;
+}
+
+.console-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.console-nav a {
+  color: var(--console-accent);
+}
+
+.console-account {
+  margin-left: auto;
+}
+
+.console-account form {
+  margin: 0;
+}
+
+.console-main {
+  max-width: 60rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
+.console-main table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.console-main th,
+.console-main td {
+  border: 1px solid var(--console-border);
+  padding: 0.4rem 0.6rem;
+  text-align: left;
+}
+
+.console-main label {
+  display: block;
+  margin: 0.5rem 0;
+}
+
+.console-main input[type="text"],
+.console-main input[type="password"] {
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--console-border);
+  background: var(--console-bg);
+  color: var(--console-fg);
+}
+
+.console-main button {
+  padding: 0.35rem 0.8rem;
+  border: 1px solid var(--console-border);
+  background: var(--console-surface);
+  color: var(--console-fg);
+  cursor: pointer;
+}
+
+.console-error {
+  color: var(--console-accent);
+}
+
+/* Narrow screens: the navigation and the account area stack. */
+@media (max-width: 40rem) {
+  .console-header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .console-account {
+    margin-left: 0;
+  }
+
+  .console-nav {
+    flex-direction: column;
+  }
+}

@@ -73,6 +73,15 @@ const (
 	// request's path against this constant and answers 404 for anything else, so
 	// there is no directory to traverse and no path parameter to resolve.
 	staticPath = "/static/sync.js"
+	// consoleStaticPath is the console shell's same-origin stylesheet, served
+	// from the embedded tree by writeStaticCSS.
+	//
+	// IT IS AN EXACT PATH FOR THE SAME REASON staticPath IS: the Content-
+	// Security-Policy forbids an inline <style> block and a style= attribute,
+	// so the shell's visuals live in an external same-origin file. It is
+	// mounted WITHOUT the human-session middleware because the sign-in page —
+	// the one page a signed-out browser can reach — has to load it.
+	consoleStaticPath = "/static/console.css"
 	// controlDecisionPath is the ONE route in lever that accepts a remote answer to
 	// a permission prompt: POST /control/decisions, behind RequireHumanSession and
 	// the CSRF protection, in handlers_control_decisions.go.
@@ -416,6 +425,13 @@ func NewRouter(cfg WebsiteConfig) http.Handler {
 	r.With(session).Get(syncPath, syncHandler(cfg))
 	r.With(session).Get(syncExportPath, syncExportHandler(cfg))
 	r.With(session).Get(staticPath, syncStaticHandler())
+	// The console shell's stylesheet. It sits OUTSIDE the session middleware on
+	// purpose: the sign-in page is the one page a signed-out browser can reach,
+	// and it has to be able to load the sheet. The asset is public, non-secret
+	// CSS; every page that carries the human's data stays behind RequireHumanSession.
+	r.Get(consoleStaticPath, func(w http.ResponseWriter, r *http.Request) {
+		writeStaticCSS(w, r)
+	})
 
 	// The remote-control human surface: the ONE route where a remote answer to a
 	// gate is accepted. Session THEN CSRF, in that order, matching the three

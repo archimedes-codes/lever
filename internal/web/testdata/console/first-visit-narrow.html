@@ -1,0 +1,49 @@
+<!doctype html>
+<!--
+  Static mockup: first visit, narrow screen.
+
+  A human with no devices, no settings and no records. Every section says
+  "unavailable" or "not yet" rather than claiming a state. No live secrets.
+  Human visual review is a pre-merge checkpoint.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Archimedes — first visit</title>
+<link rel="stylesheet" href="/static/console.css">
+</head>
+<body>
+<header class="console-header">
+<a class="console-brand" href="/">Archimedes</a>
+<nav class="console-nav" aria-label="Console">
+<a href="/devices">Your devices</a>
+<a href="/mint">Pair a device</a>
+<a href="/settings">Settings</a>
+<a href="/sync">Records</a>
+</nav>
+<div class="console-account">
+<form method="post" action="/auth/logout">
+<button type="submit">Sign out</button>
+</form>
+</div>
+</header>
+<main class="console-main">
+<h1>Welcome to Archimedes</h1>
+<p>Connect an installation to start syncing.</p>
+<p><a href="/mint">Pair your first device</a></p>
+<section>
+<h2>Installations</h2>
+<p>No installations paired yet.</p>
+</section>
+<section>
+<h2>Settings</h2>
+<p>Not synced yet.</p>
+</section>
+<section>
+<h2>Records</h2>
+<p>No records synced yet.</p>
+</section>
+</main>
+</body>
+</html>

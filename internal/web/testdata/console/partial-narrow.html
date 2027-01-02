@@ -1,0 +1,52 @@
+<!doctype html>
+<!--
+  Static mockup: partial data, narrow screen.
+
+  Some collaborators are unavailable: the installations list renders, while
+  settings and records answer "unavailable". Unavailable is distinguished
+  from empty. No live secrets. Human visual review is a pre-merge checkpoint.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Archimedes — partial data</title>
+<link rel="stylesheet" href="/static/console.css">
+</head>
+<body>
+<header class="console-header">
+<a class="console-brand" href="/">Archimedes</a>
+<nav class="console-nav" aria-label="Console">
+<a href="/devices">Your devices</a>
+<a href="/mint">Pair a device</a>
+<a href="/settings">Settings</a>
+<a href="/sync">Records</a>
+</nav>
+<div class="console-account">
+<form method="post" action="/auth/logout">
+<button type="submit">Sign out</button>
+</form>
+</div>
+</header>
+<main class="console-main">
+<h1>Overview</h1>
+<section>
+<h2>Installations</h2>
+<table>
+<thead><tr><th>Name</th><th>Paired</th><th>Last used</th></tr></thead>
+<tbody>
+<tr><td>work-laptop</td><td>2026-01-02 03:04</td><td>never</td></tr>
+</tbody>
+</table>
+</section>
+<section>
+<h2>Settings</h2>
+<p>Unavailable right now.</p>
+</section>
+<section>
+<h2>Records</h2>
+<p>Unavailable right now.</p>
+</section>
+</main>
+</body>
+</html>
