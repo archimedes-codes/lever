@@ -2,12 +2,17 @@
 {{define "content"}}
 <h1>your settings</h1>
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+<p>This page shows metadata only — when settings were last synced and the version. It does not show the settings themselves.</p>
 {{if .Settings.HasSettings}}
 <p>Last synced {{.Settings.UpdatedAt.Format "2006-01-02 15:04"}} at version {{.Settings.Version}}.</p>
+<details>
+<summary>Reset settings</summary>
+<p>Resetting deletes your synced settings. This is separate from revoking a device and cannot be undone.</p>
 <form method="post" action="{{$.BaseURL}}/settings/reset">
 <input type="hidden" name="confirm" value="reset">
 <button type="submit">Reset settings</button>
 </form>
+</details>
 {{else}}
 <p>You have not synced settings yet.</p>
 {{end}}

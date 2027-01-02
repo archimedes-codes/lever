@@ -414,7 +414,7 @@ func TestSettingsPageEmptyStateIsProse(t *testing.T) {
 	if strings.Contains(body, "<table") {
 		t.Errorf("the empty state is rendered as a table rather than prose:\n%s", body)
 	}
-	if strings.Contains(body, "version") {
+	if strings.Contains(body, "at version") {
 		t.Errorf("the empty state claims a version:\n%s", body)
 	}
 }

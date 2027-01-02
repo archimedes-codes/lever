@@ -3,6 +3,8 @@
 <h1>your records</h1>
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
 
+<p>These are your current sealed records — the data your installations last synced. They are not a history of backups, and a download is not a restore.</p>
+
 {{if .Sync}}
 {{if .Sync.Records}}
 <p>{{len .Sync.Records}} records, {{.Sync.TotalSize}} bytes sealed.</p>
@@ -32,7 +34,7 @@
 <button type="button" id="sync-unlock">Unlock in this tab</button>
 <button type="button" id="sync-lock" hidden>Lock</button>
 <button type="button" id="sync-open">Open the records above</button>
-<p>The password is used only to derive the key in this tab. It is never sent to lever.</p>
+<p>The password is used only to derive the key in this tab. It is never sent to lever. Unlocking happens locally in your browser.</p>
 </form>
 {{else}}
 <p>You have not enrolled an encryption password on any device yet.</p>
@@ -41,7 +43,7 @@
 {{range .Sync.Records}}<input type="hidden" name="records" value="{{.RecordID}}">
 {{end}}
 <button type="submit">Export a snapshot to a file</button>
-<p>The file holds CIPHERTEXT. Your encryption password is never sent to lever.</p>
+<p>The file holds CIPHERTEXT — sealed data your browser cannot read without your password. It is a copy of current records, not a backup history and not a restore.</p>
 </form>
 {{else}}
 <p>You have not synced any records yet.</p>
